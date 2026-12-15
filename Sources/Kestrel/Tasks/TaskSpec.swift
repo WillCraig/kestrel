@@ -174,6 +174,14 @@ public struct ExpandedTask: Equatable, Hashable {
     public var cwd: String?
     public var env: [String: String]
     public var group: TaskGroup?
+    /// Text fed to the child's stdin before EOF (the day's puzzle
+    /// input, inlined by the run-config conversion — issue #31).
+    /// `nil` for tasks from `.kestrel/tasks.json`, which carry no
+    /// stdin in the v1 file format.
+    public var stdin: String?
+    /// Per-step deadline in milliseconds; `nil` means no daemon
+    /// deadline (the client can still cancel).
+    public var timeoutMs: UInt64?
 
     public init(
         label: String,
@@ -181,7 +189,9 @@ public struct ExpandedTask: Equatable, Hashable {
         args: [String] = [],
         cwd: String? = nil,
         env: [String: String] = [:],
-        group: TaskGroup? = nil
+        group: TaskGroup? = nil,
+        stdin: String? = nil,
+        timeoutMs: UInt64? = nil
     ) {
         self.label = label
         self.command = command
@@ -189,6 +199,8 @@ public struct ExpandedTask: Equatable, Hashable {
         self.cwd = cwd
         self.env = env
         self.group = group
+        self.stdin = stdin
+        self.timeoutMs = timeoutMs
     }
 
     public var commandLinePreview: String {

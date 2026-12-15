@@ -81,6 +81,51 @@ final class AccessibilityTests: XCTestCase {
         XCTAssertEqual(symbols.map(\.kind), [.function, .struct, .trait])
     }
 
+    func testExtractorFindsJavaDeclarations() {
+        // Issue #31: the AoC Java outline — class, constructor,
+        // methods (incl. main/throws), record, interface — without
+        // mistaking calls or keyword-led statements for decls.
+        let java = """
+        import java.util.List;
+
+        public class Day01 {
+            private final List<String> lines;
+
+            public Day01(List<String> lines) {
+                this.lines = lines;
+            }
+
+            public static void main(String[] args) {
+                System.out.println(String.valueOf(42));
+            }
+
+            public int solvePart1() {
+                return compute(lines);
+            }
+
+            private int compute(List<String> input) throws Exception {
+                return 0;
+            }
+        }
+
+        record Point(int x, int y) {}
+        interface Grid {}
+        """
+        let symbols = TextSymbolExtractor.symbols(in: java)
+        XCTAssertEqual(
+            symbols.map { "\($0.kind.spokenName) \($0.name)" },
+            [
+                "Class Day01",
+                "Method Day01",
+                "Method main",
+                "Method solvePart1",
+                "Method compute",
+                "Class Point",
+                "Protocol Grid",
+            ],
+            "fields, calls (String.valueOf), and `return compute(…)` are not symbols")
+    }
+
     func testExtractorSkipsCommentedDeclarationsAndEmptyText() {
         let commented = "// func fake() {}\n# def alsoFake():\nlet real = 1"
         XCTAssertEqual(TextSymbolExtractor.symbols(in: commented).map(\.name), ["real"])

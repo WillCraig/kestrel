@@ -175,7 +175,8 @@ public struct EditorSymbol: Equatable {
 /// remote-LSP bridge, kestrel-core#42) feed the view's
 /// `externalSymbols`, the Symbols rotor is built from declaration
 /// lines in the text. The patterns cover the languages Advent of
-/// Code is solved in here (Swift, Python) plus the declarations
+/// Code is solved in here (Swift, Python, Java — methods,
+/// constructors, records/interfaces) plus the declarations
 /// Rust, C++ and TypeScript share (`fn`, `struct`, `class`, …).
 /// Matches inside comments are skipped; matches inside string
 /// literals are not — a known limitation of reading the text
@@ -194,10 +195,17 @@ public enum TextSymbolExtractor {
     }
 
     private struct Pattern {
-        /// Capture group 1 is the declared name. `kind` resolves
-        /// keyword-dependent kinds (let vs var, class vs struct).
+        /// Capture group 1 is the declared name (or group 2 when a
+        /// keyword/return-type group 1 precedes it). `kind`
+        /// resolves keyword-dependent kinds (let vs var, class vs
+        /// struct).
         let regex: NSRegularExpression
         let kind: (String, Bool) -> EditorSymbolKind
+        /// Optional veto on a match, given (group-1 keyword text,
+        /// declared name) — the Java method pattern uses it to
+        /// reject statements that merely look like declarations
+        /// (`return solve(x)`, `if (ready)`).
+        var rejectIf: ((String, String) -> Bool)?
     }
 
     /// Compiled once: extraction runs over every line of a changed
@@ -216,7 +224,39 @@ public enum TextSymbolExtractor {
             try! NSRegularExpression(pattern: source)
         }
         let name = "([A-Za-z_][A-Za-z0-9_]*)"
+        // Java method: modifiers, optional type parameters, a
+        // return type (possibly generic/array/varargs), the name,
+        // params. Two identifiers before `(` keep bare calls
+        // (`solve(x);`) out; `rejectIf` drops keyword-led
+        // statements (`return solve(x)`). Shared with C-family
+        // shapes (`int solve(…)`), which read the same way.
+        let javaKeywords: Set<String> = [
+            "return", "if", "else", "for", "while", "do", "switch",
+            "case", "catch", "throw", "throws", "new", "try", "super",
+            "this", "assert", "instanceof", "synchronized", "yield",
+            // Type keywords: `public record Point(int x)` is a type
+            // declaration (handled by the type pattern below), not
+            // a method named Point.
+            "class", "record", "interface", "enum", "struct",
+            "protocol", "trait", "union", "actor", "extension", "typealias",
+        ]
+        let javaMethod = Pattern(
+            regex: regex("^\\s*(?:(?:public|private|protected|static|final|abstract|synchronized|native|strictfp|default|transient|volatile)\\s+)*(?:<[^>\\n]+>\\s*)?([A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)*(?:\\s*<[^>\\n]+>)?(?:\\s*\\[\\s*\\])*(?:\\s*\\.\\.\\.)?)\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\("),
+            kind: { _, indented in indented ? .method : .function },
+            rejectIf: { returnType, declared in
+                javaKeywords.contains(returnType) || javaKeywords.contains(declared)
+            })
+        // Java constructor: optional access modifier, a
+        // ClassName, params. A leading capital plus `(` right
+        // after the name keeps calls (`String.valueOf(x)`,
+        // `new Day01(`) out — those have a dot or a lowercase
+        // `new` first.
+        let javaConstructor = Pattern(
+            regex: regex("^\\s*(?:(?:public|private|protected)\\s+)?([A-Z][A-Za-z0-9_$]*)\\s*\\("),
+            kind: { _, _ in .method })
         return [
+            javaMethod,
+            javaConstructor,
             // Swift / Kotlin: func. Indented => method of its type.
             Pattern(regex: regex("\\bfunc\\s+\(name)"), kind: { _, indented in
                 indented ? .method : .function
@@ -233,12 +273,14 @@ public enum TextSymbolExtractor {
                 indented ? .method : .function
             }),
             // Type declarations: the keyword decides the kind.
-            Pattern(regex: regex("\\b(class|struct|enum|protocol|extension|actor|typealias|trait|union)\\s+\(name)"), kind: { keyword, _ in
+            // Java `record` reads as a class, `interface` as a
+            // protocol — the closest spoken kinds this list has.
+            Pattern(regex: regex("\\b(class|struct|enum|protocol|extension|actor|typealias|trait|union|record|interface)\\s+\(name)"), kind: { keyword, _ in
                 switch keyword {
-                case "class": return .class
+                case "class", "record": return .class
                 case "struct": return .struct
                 case "enum": return .enum
-                case "protocol": return .protocol
+                case "protocol", "interface": return .protocol
                 case "extension": return .extension
                 case "typealias": return .typealias
                 case "trait": return .trait
@@ -256,7 +298,7 @@ public enum TextSymbolExtractor {
     private static func symbol(in line: EditorFrameBuilder.TextLine) -> EditorSymbol? {
         let trimmed = line.text.drop(while: { $0 == " " || $0 == "\t" })
         // Commented-out declarations are not jump targets.
-        if trimmed.hasPrefix("//") || trimmed.hasPrefix("#") { return nil }
+        if trimmed.hasPrefix("//") || trimmed.hasPrefix("#") || trimmed.hasPrefix("/*") { return nil }
         let indented = trimmed.count < line.text.count
         let nsLine = line.text as NSString
         for pattern in compiledPatterns {
@@ -271,6 +313,10 @@ public enum TextSymbolExtractor {
                 let keyword: String = nameGroup == 2
                     ? nsLine.substring(with: match.range(at: 1))
                     : ""
+                let declaredName = nsLine.substring(with: match.range(at: nameGroup))
+                if let rejectIf = pattern.rejectIf, rejectIf(keyword, declaredName) {
+                    continue
+                }
                 let nameRange16 = match.range(at: nameGroup)
                 let map = UTF16OffsetMap(line.text)
                 let nameStart = line.startCharIndex + map.charIndex(forUTF16Offset: nameRange16.location)
