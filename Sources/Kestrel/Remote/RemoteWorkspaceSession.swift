@@ -271,24 +271,40 @@ final class RemoteWorkspaceSession: ObservableObject {
 
     /// Host-side project search under the open workspace root. Collects
     /// the streamed hits (bounded by `maxResults`) for the results list.
+    /// Failures land in `errorMessage` and read as no hits — the
+    /// non-throwing convenience the search sheet uses.
     func search(pattern: String, regex: Bool, caseSensitive: Bool,
                 glob: String? = nil, maxResults: Int = 200) async -> [RemoteSearchHit] {
-        guard let client, let openWorkspace else { return [] }
-        isSearching = true
-        defer { isSearching = false }
         do {
-            var hits: [RemoteSearchHit] = []
-            let stream = try await client.search(root: openWorkspace.rootPath, pattern: pattern,
-                                           regex: regex, caseSensitive: caseSensitive,
+            return try await performSearch(pattern: pattern, regex: regex,
+                                           caseSensitive: caseSensitive,
                                            glob: glob, maxResults: maxResults)
-            for try await hit in stream {
-                hits.append(hit)
-            }
-            return hits
         } catch {
             errorMessage = "Search failed. \(error.localizedDescription)"
             return []
         }
+    }
+
+    /// Throwing host-side search (the panel transport's path):
+    /// the streamed hits, or the client's error (not connected,
+    /// daemon refusal, dropped connection) for the caller to
+    /// surface. Cancelling the calling task cancels the daemon
+    /// search.
+    func performSearch(pattern: String, regex: Bool, caseSensitive: Bool,
+                       glob: String? = nil, maxResults: Int = 200) async throws -> [RemoteSearchHit] {
+        guard let client, let openWorkspace else {
+            throw RemoteClientError.notConnected
+        }
+        isSearching = true
+        defer { isSearching = false }
+        var hits: [RemoteSearchHit] = []
+        let stream = try await client.search(root: openWorkspace.rootPath, pattern: pattern,
+                                       regex: regex, caseSensitive: caseSensitive,
+                                       glob: glob, maxResults: maxResults)
+        for try await hit in stream {
+            hits.append(hit)
+        }
+        return hits
     }
 
     // MARK: - Language server

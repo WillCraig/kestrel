@@ -494,6 +494,7 @@ public func expandedTasks(
             env: step.env,
             group: group,
             stdin: step.stdinFile.flatMap(readStdinFile),
+            stdinFile: step.stdinFile,
             timeoutMs: step.timeoutMs
         )
     }

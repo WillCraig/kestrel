@@ -4,7 +4,7 @@ import XCTest
 
 /// Issue #37: project-wide search — the local walk transport,
 /// glob filtering, the replace planner (preview == apply), the
-/// panel view model, and the kestrel-capi remote frame builder.
+/// panel view model, and the remote session transport.
 /// Fixtures are real temp files because the local transport is a
 /// filesystem walk; no XCUITests tonight per the task rules.
 final class ProjectSearchTests: XCTestCase {
@@ -79,6 +79,22 @@ final class ProjectSearchTests: XCTestCase {
         func set(_ completion: ProjectSearchCompletion) {
             lock.lock()
             stored = completion
+            lock.unlock()
+        }
+    }
+
+    /// Thread-safe streamed-hit capture for the async transport.
+    private final class HitsBox {
+        private let lock = NSLock()
+        private var stored: [ProjectSearchHit] = []
+        var value: [ProjectSearchHit] {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+        func append(_ hit: ProjectSearchHit) {
+            lock.lock()
+            stored.append(hit)
             lock.unlock()
         }
     }
@@ -286,45 +302,77 @@ final class ProjectSearchTests: XCTestCase {
     }
 
     @MainActor
-    func testViewModelPendingRemoteSurfacesHonestError() {
+    func testViewModelDisconnectedRemoteSurfacesGuidance() async throws {
+        // No session connected (no remote folder open): the panel
+        // must fail with connect/open guidance, never fake hits.
+        let session = RemoteWorkspaceSession()
         let model = ProjectSearchViewModel()
         model.query = "solve"
-        let transport = PendingWireSearchTransport(hostDisplayName: "devbox", workspaceRoot: "~/aoc")
-        model.search(root: "~/aoc", transport: transport)
-        let drained = expectation(description: "remote settled")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { drained.fulfill() }
-        wait(for: [drained], timeout: 5)
+        let transport = RemoteWorkspaceSearchTransport(
+            session: session, hostDisplayName: "devbox")
+        model.search(root: "/remote/ws", transport: transport)
+        // Transport and view-model completions hop through
+        // MainActor tasks; poll until the failure lands.
+        for _ in 0..<250 where model.errorMessage == nil && model.isSearching {
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
         XCTAssertFalse(model.isSearching)
         XCTAssertTrue(
-            model.errorMessage?.contains("isn't available yet") == true,
+            model.errorMessage?.contains("needs a remote workspace") == true,
             model.errorMessage ?? "nil")
         XCTAssertTrue(model.hits.isEmpty)
     }
 
-    // MARK: - Remote frame builder (real kestrel-capi)
+    // MARK: - Remote session transport (scripted daemon)
 
-    func testRemoteSearchFrameBuilderBuildsFrameViaCore() {
-        let result = buildRemoteSearchFrame(
-            root: "advent-of-code", pattern: "solve",
-            options: FindOptions(caseSensitive: false), glob: nil, maxResults: 100)
-        switch result {
-        case .success(let frame):
-            XCTAssertFalse(frame.bytes.isEmpty, "frame #\(frame.id) has no bytes")
-            XCTAssertNotNil(
-                Data(frame.bytes).range(of: Data("solve".utf8)),
-                "frame bytes should carry the pattern")
-            XCTAssertNotEqual(frame.id, 0)
-        case .failure(let error):
-            XCTFail("frame builder failed: \(error.message)")
-        }
+    @MainActor
+    func testRemoteSearchTransportStreamsDaemonHits() async throws {
+        // Real session path: the scripted daemon answers the core
+        // workspace protocol and its hits map onto the panel model
+        // (host paths, workspace-relative display, local columns).
+        let fake = ScriptedDaemonChannel(
+            root: "/remote/ws",
+            files: [
+                "/remote/ws/Day01.java": "class Day01 {\n  // TODO parse input\n}\n",
+                "/remote/ws/lib/Util.java": "final class Util {}\n// TODO helper\n",
+            ],
+            dirs: ["/remote/ws", "/remote/ws/lib"])
+        let session = RemoteWorkspaceSession()
+        let host = RemoteHost(name: "AoC Mac", host: "macbook.local",
+                              username: "will", roots: ["/remote/ws"])
+        await session.connect(host: host) { _, _ in fake }
+        await session.openFolder(at: "/remote/ws")
+        XCTAssertEqual(session.openWorkspace?.rootPath, "/remote/ws")
 
-        let withRegex = buildRemoteSearchFrame(
-            root: "advent-of-code", pattern: "s.lve",
-            options: FindOptions(caseSensitive: true, useRegex: true),
-            glob: "**/*.py", maxResults: -1)
-        if case .failure(let error) = withRegex {
-            XCTFail("regex/glob frame builder failed: \(error.message)")
+        let transport = RemoteWorkspaceSearchTransport(
+            session: session, hostDisplayName: "AoC Mac")
+        let request = ProjectSearchRequest(
+            query: "TODO", root: "/remote/ws",
+            options: FindOptions(caseSensitive: true), glob: nil, maxResults: 200)
+        let box = OutcomeBox()
+        let hitsBox = HitsBox()
+        let done = expectation(description: "remote search finished")
+        _ = transport.search(request,
+                             onHit: { hitsBox.append($0) },
+                             onCompletion: { box.set($0); done.fulfill() })
+        await fulfillment(of: [done], timeout: 10)
+
+        guard case .finished(let outcome) = box.value else {
+            XCTFail("expected finished, got \(String(describing: box.value))")
+            return
         }
+        XCTAssertEqual(outcome.totalMatches, 2)
+        XCTAssertEqual(hitsBox.value.count, 2)
+        XCTAssertEqual(outcome.groups.map(\.relativePath), ["Day01.java", "lib/Util.java"])
+        XCTAssertFalse(outcome.truncated)
+        let day01 = outcome.groups.first { $0.relativePath == "Day01.java" }?.hits.first
+        XCTAssertEqual(day01?.filePath, "/remote/ws/Day01.java")
+        XCTAssertEqual(day01?.line, 2)
+        // "  // TODO…" — TODO starts at Character 5 (column 6).
+        XCTAssertEqual(day01?.column, 6)
+        XCTAssertEqual(day01?.matchRangeInLine, 5..<9)
+        XCTAssertEqual(day01?.lineText, "  // TODO parse input")
+        session.disconnect()
     }
 }
 

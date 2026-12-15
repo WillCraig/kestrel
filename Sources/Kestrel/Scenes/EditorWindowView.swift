@@ -1493,12 +1493,14 @@ public struct EditorWindowView: View {
             readStdinFile: { path in
                 try? String(contentsOfFile: path, encoding: .utf8)
             })
-        // Same live transport as named tasks (issue #30): the
-        // core runner expands each pre-expanded step, streams
-        // output and core-matched problems back, and the view
-        // model sequences compile → run. Until the SSH channel
-        // (#24) vends a channel, the transport's unavailable
-        // message names the exact step command that would run.
+        // Same live transport as named tasks (issue #30): each
+        // pre-expanded step starts through the core's
+        // `start_plan` export (stdin + deadline on the wire),
+        // streams output and core-matched problems back, and
+        // the view model sequences compile → run. Until the SSH
+        // channel (#24) vends a channel, the transport's
+        // unavailable message names the exact step command that
+        // would run.
         let context = makeTaskContext()
         taskRunner.run(
             steps: steps, root: resolvedRemoteRoot(),
@@ -2215,18 +2217,22 @@ public struct EditorWindowView: View {
     }
 
     /// The search root + transport for the panel: the open
-    /// workspace folder locally, else the selected remote host
-    /// (pending wire transport with the panel's remote folder as
-    /// root), else an empty local search that finds nothing —
-    /// the panel's empty state explains what to open instead.
+    /// local workspace folder, else the remote workspace session
+    /// (the search runs on the host under its open folder; with
+    /// no folder open the transport fails with connect/open
+    /// guidance), else an empty local search that finds nothing
+    /// — the panel's empty state explains what to open instead.
     private func makeProjectSearchContext() -> (root: String, transport: ProjectSearchTransport) {
         if let url = workspaceSession.openWorkspace?.url {
             return (url.path, LocalProjectSearchTransport())
         }
+        if let workspace = remoteSession.openWorkspace {
+            return (workspace.rootPath, RemoteWorkspaceSearchTransport(
+                session: remoteSession, hostDisplayName: workspace.host.displayName))
+        }
         if let host = selectedHost {
-            let root = resolvedRemoteRoot()
-            return (root, PendingWireSearchTransport(
-                hostDisplayName: host.displayName, workspaceRoot: root))
+            return (resolvedRemoteRoot(), RemoteWorkspaceSearchTransport(
+                session: remoteSession, hostDisplayName: host.displayName))
         }
         return ("", LocalProjectSearchTransport())
     }
@@ -2234,15 +2240,37 @@ public struct EditorWindowView: View {
     /// Jumps to a project-search hit: opens (or focuses) its file
     /// and reveals the match selected. Also seeds the find bar
     /// with the search query/options, so ⌘F continues in-file
-    /// with the same pattern.
+    /// with the same pattern. Hits under the open remote
+    /// workspace root name host paths, so they open through the
+    /// remote session and reveal once loaded.
     private func jumpToProjectHit(_ hit: ProjectSearchHit) {
         if model.document(forPath: hit.filePath) != nil {
             model.select(path: hit.filePath)
+        } else if isRemoteSearchHit(hit) {
+            Task {
+                await openRemoteFileAsync(hit.filePath)
+                revealProjectHit(hit)
+            }
+            return
         } else if !model.openTextFile(at: URL(fileURLWithPath: hit.filePath)) {
             workspaceSession.errorMessage =
                 "Can't open “\(hit.relativePath)” from the search result."
             return
         }
+        revealProjectHit(hit)
+    }
+
+    /// Whether a panel hit lives under the connected remote
+    /// workspace's root (session searches return host paths).
+    private func isRemoteSearchHit(_ hit: ProjectSearchHit) -> Bool {
+        guard let root = remoteSession.openWorkspace?.rootPath else { return false }
+        return hit.filePath == root || hit.filePath.hasPrefix(root + "/")
+    }
+
+    /// Reveals an opened hit's match and seeds the find bar
+    /// (see `jumpToProjectHit`). No-ops when the file never
+    /// opened (the opener already reported why).
+    private func revealProjectHit(_ hit: ProjectSearchHit) {
         guard let document = model.document(forPath: hit.filePath) else { return }
         let lines = EditorFrameBuilder().splitLines(document.text)
         guard hit.line >= 1, hit.line <= lines.count else { return }

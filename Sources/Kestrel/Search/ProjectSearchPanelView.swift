@@ -9,7 +9,7 @@ import SwiftUI
 ///
 /// Dumb view over `ProjectSearchViewModel`: the window supplies
 /// the search root/transport and owns jumps and writes, so the
-/// local walk and the pending remote frame surface identically.
+/// local walk and the host session search surface identically.
 struct ProjectSearchPanelView: View {
     @ObservedObject var model: ProjectSearchViewModel
     /// Builds the request's root + transport for the current

@@ -22,10 +22,11 @@ import Foundation
 /// the view model: `run(steps:...)` executes each expanded step
 /// over the same transport, advancing only on `exited(0)`, with
 /// output and problems (core-reported or mirror-parsed, per
-/// step) accumulating in one scrollback. The core runner's own
-/// plan support is not exposed over the C ABI at this pin
-/// (`start_task` takes one spec), so sequencing stays Swift-side
-/// — each step is one ordinary transport execution.
+/// step) accumulating in one scrollback. The live transport
+/// starts each step through the core's `start_plan` export, so
+/// a step's stdin and deadline reach the daemon frame;
+/// sequencing stays Swift-side because the view model owns the
+/// scrollback, per-step problem folding and panel state.
 
 /// Which output stream a chunk arrived on (mirrors the remote
 /// protocol's `Stream`).
