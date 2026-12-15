@@ -8,6 +8,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+kestrel-remote-proto = { path = "../remote-proto" }
+kestrel-terminal = { path = "../terminal" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
