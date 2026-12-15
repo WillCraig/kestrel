@@ -175,16 +175,20 @@ final class PointerSupportTests: XCTestCase {
         XCTAssertTrue(view.interactions.contains { $0 is UIContextMenuInteraction })
     }
 
-    func testPointerRegionCoversBoundsAndStyleIsBeamOverText() {
+    func testPointerRegionCoversBoundsAndStyleIsBeamOverText() throws {
         let view = makeView(text: "abc")
         let interaction = UIPointerInteraction(delegate: view)
-        let region = view.pointerInteraction(
+        // XCTUnwrap, not a force-unwrap: a nil region on a host
+        // without a pointer service must fail this one test, not
+        // trap and kill the whole test host (and the suite's
+        // remaining results) with it.
+        let region = try XCTUnwrap(view.pointerInteraction(
             interaction,
             regionFor: UIPointerRegionRequest(),
-            defaultRegion: UIPointerRegion(rect: view.bounds, identifier: nil))
-        XCTAssertEqual(region?.rect, view.bounds)
+            defaultRegion: UIPointerRegion(rect: view.bounds, identifier: nil)))
+        XCTAssertEqual(region.rect, view.bounds)
 
-        let beam = view.pointerInteraction(interaction, styleFor: region!)
+        let beam = view.pointerInteraction(interaction, styleFor: region)
         XCTAssertNotNil(beam, "the text region gets the I-beam style")
 
         let elsewhere = UIPointerRegion(rect: view.bounds, identifier: nil)

@@ -5,13 +5,13 @@ import XCTest
 /// Startup budget, signposts and lazy init (issue #9).
 ///
 /// The profiler is driven by a fake monotonic clock, so every
-/// duration asserted here is exact. The device-facing gate is
-/// `XCTApplicationLaunchMetric` in `UITests/LaunchTests.swift`
-/// (not wired into a test target yet — see that file); these unit
-/// tests pin the pure logic that gate and the in-app diagnostics
-/// share: interval recording, the 400/150 ms budget evaluation,
-/// the rolling baseline, deferred-task ordering, and the lazy
-/// loads that keep work off the first-frame path.
+/// duration asserted here is exact. These unit tests pin the pure
+/// logic behind the budget: interval recording, the 400/150 ms
+/// budget evaluation, the rolling baseline, deferred-task
+/// ordering, and the lazy loads that keep work off the
+/// first-frame path. (No `XCTApplicationLaunchMetric` UI test:
+/// a baseline-less measure test enforces nothing in CI, and the
+/// budgets are device numbers — see `StartupBudget`.)
 @MainActor
 final class LaunchPerformanceTests: XCTestCase {
     /// Deterministic monotonic clock (nanoseconds).

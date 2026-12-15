@@ -112,9 +112,12 @@ public struct StartupBudgetEvaluation: Equatable {
 }
 
 /// Pure budget gate (issue #9): snapshot in, verdict out. Unit-tested
-/// without a device; on device, `XCTApplicationLaunchMetric` (see
-/// `UITests/LaunchTests.swift`) is the CI-facing gate and this is the
-/// in-process one used for diagnostics.
+/// without a device; this is the in-process gate used for
+/// diagnostics (`LaunchProfiler`/`LaunchBaseline` below). There is
+/// deliberately no `XCTApplicationLaunchMetric` UI test: a
+/// baseline-less measure test enforces nothing on a fresh CI
+/// checkout, and its 400/150 ms budgets are device numbers, not
+/// simulator ones.
 public enum StartupBudgetEvaluator {
     public static func evaluate(
         kind: LaunchKind,

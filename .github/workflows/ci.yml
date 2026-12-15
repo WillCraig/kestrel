@@ -12,6 +12,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust iOS targets
@@ -29,5 +30,23 @@ jobs:
             -project Kestrel.xcodeproj \
             -scheme Kestrel \
             -destination 'generic/platform=iOS Simulator' \
+            -configuration Debug \
+            CODE_SIGNING_ALLOWED=NO
+      - name: Run unit tests (iPad simulator)
+        run: |
+          # First available iPad simulator on the runner, by UDID:
+          # simulator names vary between Xcode versions bundled in
+          # the macos-latest image, UDIDs do not. The app is
+          # iPad-only (TARGETED_DEVICE_FAMILY 2).
+          SIM_UDID=$(xcrun simctl list devices available \
+            | grep -E 'iPad' \
+            | grep -oE '[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}' \
+            | head -n 1)
+          test -n "$SIM_UDID"
+          xcrun simctl list devices available | grep -F "$SIM_UDID"
+          xcodebuild test \
+            -project Kestrel.xcodeproj \
+            -scheme Kestrel \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
             -configuration Debug \
             CODE_SIGNING_ALLOWED=NO
