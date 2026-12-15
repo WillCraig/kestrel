@@ -7335,6 +7335,7 @@ fn text_object_keys(spec: TextObjectSpec) -> String {
         crate::operator::TextObjectKind::AnyQuote => 'q',
         crate::operator::TextObjectKind::AnyBracket => 'b',
         crate::operator::TextObjectKind::Argument => 'a',
+        crate::operator::TextObjectKind::Tag => 't',
     };
     format!("{inner}{c}")
 }
