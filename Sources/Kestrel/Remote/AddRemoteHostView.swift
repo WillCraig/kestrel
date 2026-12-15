@@ -14,6 +14,7 @@ struct AddRemoteHostView: View {
     @State private var name: String
     @State private var host: String
     @State private var portText: String
+    @State private var daemonPortText: String
     @State private var username: String
     @State private var rootsText: String
     @State private var selectedKeyID: UUID?
@@ -26,6 +27,7 @@ struct AddRemoteHostView: View {
         _name = State(initialValue: existing?.name ?? "")
         _host = State(initialValue: existing?.host ?? "")
         _portText = State(initialValue: String(existing?.port ?? RemoteHostValidation.defaultPort))
+        _daemonPortText = State(initialValue: existing?.daemonPort.map(String.init) ?? "")
         _username = State(initialValue: existing?.username ?? "")
         _rootsText = State(initialValue: existing.map { RemoteHostValidation.rootsText($0.roots) } ?? "")
         _selectedKeyID = State(initialValue: existing?.keyID)
@@ -34,9 +36,26 @@ struct AddRemoteHostView: View {
     private var port: Int { Int(portText.trimmingCharacters(in: .whitespaces)) ?? -1 }
     private var roots: [String] { RemoteHostValidation.parseRoots(rootsText) }
 
+    /// Parsed daemon port, or nil when blank (meaning the default).
+    /// An out-of-range entry parses to nil here and is reported by
+    /// `validationMessages` instead.
+    private var daemonPort: Int? {
+        let trimmed = daemonPortText.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return nil }
+        return Int(trimmed).flatMap { (1...65_535).contains($0) ? $0 : nil }
+    }
+
+    private var daemonPortIsValid: Bool {
+        let trimmed = daemonPortText.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty || daemonPort != nil
+    }
+
     private var validationMessages: [String] {
         var messages = RemoteHostValidation.errors(
             host: host, port: port, username: username, roots: roots)
+        if !daemonPortIsValid {
+            messages.append("Daemon port must be between 1 and 65535, or blank for the default (\(RemoteDaemonClient.defaultPort)).")
+        }
         if let selectedKeyID {
             if store.key(id: selectedKeyID) == nil {
                 messages.append("The selected SSH key no longer exists. Choose another key.")
@@ -84,6 +103,15 @@ struct AddRemoteHostView: View {
                             .multilineTextAlignment(.trailing)
                             .accessibilityLabel("SSH port")
                             .accessibilityIdentifier("remote.port")
+                    }
+                    HStack {
+                        Text("Daemon Port")
+                        Spacer()
+                        TextField("\(RemoteDaemonClient.defaultPort)", text: $daemonPortText)
+                            .keyboardType(.numberPad)
+                            .multilineTextAlignment(.trailing)
+                            .accessibilityLabel("kestrel-remote daemon port, blank for default")
+                            .accessibilityIdentifier("remote.daemonPort")
                     }
                     TextField("Username", text: $username)
                         .textContentType(.username)
@@ -169,6 +197,7 @@ struct AddRemoteHostView: View {
             port: port,
             username: username.trimmingCharacters(in: .whitespacesAndNewlines),
             roots: roots,
+            daemonPort: daemonPort,
             keyID: selectedKeyID,
             createdAt: existing?.createdAt ?? Date())
         do {

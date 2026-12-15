@@ -71,6 +71,7 @@ public struct EditorWindowView: View {
     // Additive change for issue #12: the source-control model lives
     // with the window so the sidebar badge and panel share state.
     @StateObject private var sourceControl = SourceControlModel()
+    @StateObject private var remoteSession = RemoteWorkspaceSession()
     @StateObject private var workspaceSession = WorkspaceSession()
     /// Run/build/test state for this window (issue #25): output
     /// streaming, problems, rerun-last.
@@ -108,6 +109,11 @@ public struct EditorWindowView: View {
     @AppStorage("kestrel.run.remoteFolder") private var remoteFolder: String = ""
     @AppStorage("kestrel.run.hostID") private var selectedHostIDString: String = ""
     @State private var showFolderPicker = false
+    @State private var showRemotePicker = false
+    @State private var showRemoteSearch = false
+    @State private var showCompletions = false
+    @State private var completionItems: [RemoteCompletionItem] = []
+    @State private var lspChangeTask: Task<Void, Never>?
     @State private var didScheduleDeferredStartup = false
     private let core = KestrelCore()
 
@@ -447,6 +453,7 @@ public struct EditorWindowView: View {
                 refreshAvailableTasks()
                 lastLayoutMode = mode
                 scheduleDeferredStartupIfNeeded()
+                wireRemoteSession()
             }
             .onChange(of: mode) { _, newMode in
                 lastLayoutMode = newMode
@@ -466,7 +473,10 @@ public struct EditorWindowView: View {
                 // matches, highlights and current match current.
                 if showFindBar { refreshFindModel() }
             }
-            .onChange(of: model.documents) { _, _ in persist() }
+            .onChange(of: model.documents) { _, _ in
+                persist()
+                scheduleRemoteLspSync()
+            }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background || phase == .inactive {
                     persist()
@@ -487,6 +497,24 @@ public struct EditorWindowView: View {
                 },
                 onCancel: { showFolderPicker = false }
             )
+        }
+        .sheet(isPresented: $showRemotePicker) {
+            RemoteWorkspacePickerView(
+                session: remoteSession,
+                hostStore: remoteStore
+            ) {
+                showRemotePicker = false
+            }
+        }
+        .sheet(isPresented: $showRemoteSearch) {
+            RemoteSearchView(session: remoteSession) { hit in
+                openRemoteFile(hit.path)
+            }
+        }
+        .sheet(isPresented: $showCompletions) {
+            RemoteCompletionSheet(items: completionItems) { item in
+                insertCompletion(item)
+            }
         }
         .fileImporter(
             isPresented: $showVimrcPicker,
@@ -594,7 +622,15 @@ public struct EditorWindowView: View {
             get: { model.selectedFileID },
             set: { if let id = $0 { model.select(path: id) } }
         )) {
-            if workspaceSession.openWorkspace != nil {
+            if remoteSession.openWorkspace != nil {
+                RemoteTreeSection(
+                    session: remoteSession,
+                    selectedPath: model.selectedFileID,
+                    onOpenOther: { showRemotePicker = true },
+                    onSelectFile: openRemoteFile,
+                    onSearch: { showRemoteSearch = true }
+                )
+            } else if workspaceSession.openWorkspace != nil {
                 WorkspaceTreeSection(
                     session: workspaceSession,
                     onOpenFolder: { showFolderPicker = true },
@@ -650,6 +686,22 @@ public struct EditorWindowView: View {
                     Label("Remote Hosts", systemImage: "server.rack")
                 }
                 .accessibilityIdentifier("sidebar.remoteHosts")
+                Button {
+                    showRemotePicker = true
+                } label: {
+                    Label("Open Remote Folder…", systemImage: "folder.badge.plus")
+                }
+                .accessibilityLabel("Open a folder on a remote host")
+                .accessibilityIdentifier("sidebar.openRemoteFolder")
+                if remoteSession.isConnected {
+                    Button {
+                        showRemoteSearch = true
+                    } label: {
+                        Label("Search on Host…", systemImage: "magnifyingglass")
+                    }
+                    .accessibilityLabel("Search files on the remote host")
+                    .accessibilityIdentifier("sidebar.remoteSearch")
+                }
             }
             Section("Window") {
                 Button {
@@ -847,6 +899,15 @@ public struct EditorWindowView: View {
             }
             inspectorRow("Layout", mode.rawValue)
             inspectorRow("Core", core.version)
+            if let document = model.selectedDocument,
+               document.isRemote,
+               let lsp = remoteSession.lspSession {
+                Divider()
+                RemoteDiagnosticsSection(
+                    lsp: lsp,
+                    documentPath: document.path,
+                    onRequestCompletions: requestCompletions)
+            }
             Divider()
             // Vim settings (issue #16): the toggle persists through
             // `VimUIState` (default ON); the vimrc actions load a
@@ -926,6 +987,10 @@ public struct EditorWindowView: View {
                 if let document = model.selectedDocument {
                     Text(document.path)
                         .fixedSize(horizontal: false, vertical: true)
+                    if case .remote(_, let hostName) = document.origin {
+                        Label(hostName, systemImage: "server.rack")
+                            .foregroundStyle(.secondary)
+                    }
                     if document.isDirty {
                         Text("Edited").foregroundStyle(.secondary)
                     }
@@ -961,6 +1026,10 @@ public struct EditorWindowView: View {
                 if let document = model.selectedDocument {
                     Text(document.path)
                         .lineLimit(1)
+                    if case .remote(_, let hostName) = document.origin {
+                        Label(hostName, systemImage: "server.rack")
+                            .foregroundStyle(.secondary)
+                    }
                     if document.isDirty {
                         Text("Edited").foregroundStyle(.secondary)
                     }
@@ -1067,10 +1136,75 @@ public struct EditorWindowView: View {
             root: resolvedRemoteRoot(), transport: makeExecTransport(host: host))
     }
 
+    /// The run plan for the selected document (issue #31): the
+    /// compatible project plan (Gradle `run -Pday=N` for a Java day
+    /// file) when one exists at the workspace root, else the
+    /// single-file plan — mirroring kestrel-core's `run_plan`. The
+    /// root is the open workspace folder; without one, an absolute
+    /// file's own directory is the best available root (project
+    /// markers then simply do not match, and the single-file plan
+    /// applies). Starter-sample documents have relative paths and
+    /// no root, so only single-file plans with bare paths result.
+    private func currentRunPlan() -> (plan: RunPlanConfig, root: String, file: String)? {
+        guard let selected = model.selectedDocument else { return nil }
+        let root: String
+        if let workspaceRoot = workspaceSession.openWorkspace?.url.path {
+            root = workspaceRoot
+        } else if selected.path.hasPrefix("/") {
+            root = (selected.path as NSString).deletingLastPathComponent
+        } else {
+            root = ""
+        }
+        let context = DayRunContext(
+            root: root, file: selected.path, line: model.cursorLine)
+        guard let plan = runPlan(
+            context: context,
+            exists: { FileManager.default.fileExists(atPath: $0) })
+        else { return nil }
+        return (plan, root, selected.path)
+    }
+
+    /// Runs a run plan (compile → run) over the selected remote
+    /// host, converting local paths to the remote workspace root
+    /// and inlining the puzzle input from the local folder.
+    private func executePlan(_ planned: (plan: RunPlanConfig, root: String, file: String)) {
+        showRunPanel = true
+        guard let host = selectedHost else {
+            taskRunner.failToStart(
+                message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
+            return
+        }
+        let steps = expandedTasks(
+            for: planned.plan,
+            root: planned.root,
+            file: planned.file,
+            readStdinFile: { path in
+                try? String(contentsOfFile: path, encoding: .utf8)
+            })
+        // Same live transport as named tasks (issue #30): the
+        // core runner expands each pre-expanded step, streams
+        // output and core-matched problems back, and the view
+        // model sequences compile → run. Until the SSH channel
+        // (#24) vends a channel, the transport's unavailable
+        // message names the exact step command that would run.
+        let context = makeTaskContext()
+        taskRunner.run(
+            steps: steps, root: resolvedRemoteRoot(),
+            file: context.file, line: context.line,
+            transport: makeExecTransport(host: host))
+    }
+
     /// Runs the first available task in `group` (menu order); with
     /// none available, opens the picker so the empty state explains
-    /// why.
+    /// why. ⌘R is plan-first (issue #31): "run what I'm looking
+    /// at" — the day's Gradle task for the open Java file — and
+    /// only falls back to the first `.run` group task when no plan
+    /// applies to the selected document.
     private func runDefaultTask(group: TaskGroup) {
+        if group == .run, let planned = currentRunPlan() {
+            executePlan(planned)
+            return
+        }
         refreshAvailableTasks()
         if let task = availableTasks.first(where: { $0.group == group }) {
             runTask(task)
@@ -1092,34 +1226,49 @@ public struct EditorWindowView: View {
 
     /// Live task transport for `host` (issue #30): drives the core
     /// task runner over a `RemoteFrameChannel` to the host's
-    /// `kestrel-remote` daemon. The SSH channel implementation
-    /// lands with the remote-connection layer (issue #24); until
-    /// `remoteFrameChannel(for:)` vends one, runs finish with an
-    /// honest `unavailable` naming the exact command.
+    /// `kestrel-remote` daemon. `remoteFrameChannel(for:)` vends
+    /// the TCP channel (issue #24); a host whose daemon endpoint
+    /// is unreachable finishes runs with an honest `unavailable`
+    /// naming the exact command.
     private func makeExecTransport(host: RemoteHost) -> RemoteExecTransport {
         CapiExecTransport(host: host, channelProvider: remoteFrameChannel(for:))
     }
 
-    /// Frame channel factory for task runs. Returns `nil` until the
-    /// SSH connection layer (issue #24) can vend a channel to the
-    /// host's daemon; the transport treats `nil` as unavailable.
+    /// Frame channel factory for task runs: one TCP channel to the
+    /// host's daemon endpoint per run (issue #24, the same carrier
+    /// the remote workspace session uses). The transport treats a
+    /// channel that never connects as `unavailable` with the
+    /// reason attached.
     private func remoteFrameChannel(for host: RemoteHost) -> RemoteFrameChannel? {
-        nil
+        TCPRemoteFrameChannel(host: host.host, port: host.effectiveDaemonPort)
     }
 
     /// Jumps to a problem's location: opens (or focuses) the file
     /// in this window and asks the Metal editor to reveal the
     /// line/column. Relative paths resolve against the open
-    /// workspace folder — the same root tasks ran in.
+    /// workspace folder — the same root tasks ran in; bare Java
+    /// stack-frame files (`Day01.java`) additionally resolve by
+    /// basename search under the root (issue #31,
+    /// `resolveProblemFile`).
     private func jumpToProblem(_ problem: TaskProblem) {
         guard let file = problem.file, let line = problem.line else { return }
+        // An already-open document wins even before resolution —
+        // its path is definitionally the file the user is editing.
+        let isBareFileName = !file.contains("/")
         let url: URL
-        if file.hasPrefix("/") {
-            url = URL(fileURLWithPath: file)
-        } else if let root = workspaceSession.openWorkspace?.url {
-            url = root.appendingPathComponent(file)
+        if let open = model.documents.first(where: { document in
+            document.path == file
+                || document.path.hasSuffix("/" + file)
+                || (isBareFileName && document.displayName == file)
+        }) {
+            url = URL(fileURLWithPath: open.path)
+        } else if let resolved = resolveProblemFile(
+            file, workspaceRoot: workspaceSession.openWorkspace?.url) {
+            url = resolved
         } else {
-            url = URL(fileURLWithPath: file)
+            workspaceSession.errorMessage =
+                "Can't open “\(file)” from the problem location. It may be outside the open workspace folder."
+            return
         }
         if model.document(forPath: url.path) != nil {
             model.select(path: url.path)
@@ -1141,6 +1290,20 @@ public struct EditorWindowView: View {
     /// smooth-scrolling toggles — each carrying its shortcut hint.
     private func paletteCommands() -> [PaletteCommand] {
         var registry = CommandRegistry()
+        // "Run what I'm looking at" first (issue #31): the current
+        // file's plan (Gradle day task / single-file run), ahead of
+        // the named project tasks — same priority as ⌘R.
+        if let planned = currentRunPlan() {
+            let runStep = planned.plan.run
+            registry.register(EditorCommand(
+                id: "run-current-file",
+                title: runStep.label,
+                subtitle: ([runStep.program] + runStep.args).joined(separator: " "),
+                systemImage: "play.fill",
+                shortcutDisplay: "⌘R",
+                category: "Tasks",
+                action: { executePlan(planned) }))
+        }
         for task in availableTasks {
             registry.register(EditorCommand(
                 id: "task:\(task.label)",
@@ -1619,6 +1782,13 @@ public struct EditorWindowView: View {
     @discardableResult
     private func saveSelectedDocument() -> Bool {
         guard let selected = model.selectedDocument else { return false }
+        if selected.isRemote {
+            // Remote saves round-trip to the daemon (issue #24);
+            // the async path clears the dirty marker on success
+            // and reports failures through `errorMessage`.
+            Task { await saveSelectedDocumentAsync() }
+            return true
+        }
         if model.saveDocument(forPath: selected.path) {
             // Issue #5: a successful save has no visual trace
             // beyond the dirty marker clearing — announce it so
@@ -1628,6 +1798,142 @@ public struct EditorWindowView: View {
         }
         workspaceSession.errorMessage = "Couldn't save “\(selected.displayName)”."
         return false
+    }
+
+    /// Saves a remote document to the host through the daemon and
+    /// resyncs the language server so diagnostics reflect what is
+    /// now on the host.
+    private func saveSelectedDocumentAsync() async {
+        guard let selected = model.selectedDocument else { return }
+        if await model.saveDocumentAsync(forPath: selected.path) {
+            EditorAccessibilityAnnouncer.announce("Saved \(selected.displayName).")
+            if selected.isRemote, let lsp = remoteSession.lspSession, lsp.isReady,
+               let freshText = model.document(forPath: selected.path)?.text {
+                try? await lsp.didChange(path: selected.path, text: freshText)
+            }
+        } else {
+            workspaceSession.errorMessage = "Couldn't save “\(selected.displayName)”."
+        }
+    }
+
+    // MARK: - Remote workspace wiring (issue #24)
+
+    /// Connects the window model to the remote session: saves route to
+    /// the host, and live-watch changes reload clean remote buffers.
+    /// Installed on appear; both closures capture the stable
+    /// `@StateObject`/`@State` model instances for this scene.
+    private func wireRemoteSession() {
+        let session = remoteSession
+        let windowModel = model
+        model.remoteTextSaver = { path, text in
+            do {
+                try await session.writeText(text, at: path)
+                return true
+            } catch {
+                return false
+            }
+        }
+        remoteSession.onRemoteFileChanged = { path in
+            Task { @MainActor in
+                guard let document = windowModel.document(forPath: path),
+                      document.isRemote, !document.isDirty, document.holdsFullText,
+                      let text = try? await session.readText(at: path) else { return }
+                _ = windowModel.reloadRemoteText(text, forPath: path)
+            }
+        }
+    }
+
+    private func openRemoteFile(_ path: String) {
+        Task { await openRemoteFileAsync(path) }
+    }
+
+    /// Reads a remote file into the editor (bounded preview for
+    /// preview-tier sizes, mirroring local large files) and syncs it
+    /// with the workspace language server.
+    private func openRemoteFileAsync(_ path: String) async {
+        guard let workspace = remoteSession.openWorkspace else { return }
+        let alreadyOpen = model.document(forPath: path) != nil
+        do {
+            let stat = try await remoteSession.stat(at: path)
+            let fileBytes = stat.size ?? 0
+            model.memoryWatchdog.pollOnce()
+            let assessment = LargeFileAssessor.assess(
+                fileBytes: fileBytes,
+                availableBytes: model.memoryWatchdog.availableBytes,
+                thresholds: model.memoryWatchdog.thresholds,
+                limits: model.largeFileLimits)
+            let text: String
+            let holdsFullText: Bool
+            if assessment.degradation == .previewOnly {
+                text = try await remoteSession.readText(
+                    at: path, maxBytes: assessment.previewByteLimit).text
+                holdsFullText = false
+            } else {
+                text = try await remoteSession.readText(at: path)
+                holdsFullText = true
+            }
+            model.openRemoteTextFile(
+                atRemotePath: path,
+                text: text,
+                hostID: workspace.host.id,
+                hostName: workspace.host.displayName,
+                fileBytes: fileBytes,
+                degradation: holdsFullText ? assessment.degradation : .previewOnly,
+                largeFileAssessment: assessment,
+                holdsFullText: holdsFullText)
+            if !alreadyOpen, let lsp = await remoteSession.ensureLsp(forFileAt: path) {
+                try? await lsp.didOpen(path: path, text: text)
+            }
+        } catch {
+            workspaceSession.errorMessage = "Couldn't open “\(RemoteWorkspaceSession.baseName(path))” on \(workspace.host.displayName). \(error.localizedDescription)"
+        }
+    }
+
+    /// Debounced `textDocument/didChange` for the selected remote
+    /// document, so diagnostics track typing without a round-trip per
+    /// keystroke.
+    private func scheduleRemoteLspSync() {
+        guard let document = model.selectedDocument,
+              document.isRemote, !document.isPreviewOnly,
+              let lsp = remoteSession.lspSession, lsp.isReady else { return }
+        let path = document.path
+        let text = document.text
+        lspChangeTask?.cancel()
+        lspChangeTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled else { return }
+            try? await lsp.didChange(path: path, text: text)
+        }
+    }
+
+    private func requestCompletions() {
+        guard let document = model.selectedDocument, document.isRemote,
+              let lsp = remoteSession.lspSession else { return }
+        let path = document.path
+        // Editor coordinates are 1-based characters; LSP wants
+        // 0-based line/character. (UTF-16 vs character units differ
+        // only outside the BMP; code at the caret is fine.)
+        let line = max(0, model.cursorLine - 1)
+        let character = max(0, model.cursorColumn - 1)
+        Task {
+            do {
+                completionItems = try await lsp.completion(
+                    path: path, line: line, character: character)
+            } catch {
+                completionItems = []
+                workspaceSession.errorMessage = "Couldn't get completions. \(error.localizedDescription)"
+            }
+            showCompletions = true
+        }
+    }
+
+    private func insertCompletion(_ item: RemoteCompletionItem) {
+        guard let document = model.selectedDocument,
+              document.isRemote, !document.isPreviewOnly else { return }
+        let newText = RemoteCompletionInserter.inserting(
+            item.insertionText, into: document.text,
+            atLine: model.cursorLine, column: model.cursorColumn)
+        model.updateText(newText, forPath: document.path)
     }
 
     private func restoreIfNeeded() {

@@ -1,0 +1,174 @@
+import SwiftUI
+
+/// Remote-workspace section for the window sidebar: the open folder on
+/// the host as an expandable tree fed by ``RemoteWorkspaceSession``
+/// listings (loaded on expand, refreshed live by the daemon watch).
+/// Mirrors the local `WorkspaceTreeSection` shape so both sidebars read
+/// the same way. Renders nothing when no remote folder is open.
+struct RemoteTreeSection: View {
+    @ObservedObject var session: RemoteWorkspaceSession
+    var selectedPath: String?
+    var onOpenOther: () -> Void
+    var onSelectFile: (String) -> Void
+    var onSearch: () -> Void
+
+    @State private var expandedPaths: Set<String> = []
+
+    var body: some View {
+        if let workspace = session.openWorkspace {
+            Section {
+                Label("\(workspace.host.displayName) · \(workspace.rootPath)",
+                      systemImage: "server.rack")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                ForEach(session.entries(for: workspace.rootPath)) { entry in
+                    RemoteDirectoryRow(
+                        entry: entry,
+                        depth: 0,
+                        session: session,
+                        expandedPaths: $expandedPaths,
+                        selectedPath: selectedPath,
+                        onSelectFile: onSelectFile)
+                }
+
+                HStack(spacing: 16) {
+                    Button(action: onOpenOther) {
+                        Label("Open Other…", systemImage: "folder.badge.plus")
+                    }
+                    .accessibilityLabel("Open another remote folder")
+                    Button(action: onSearch) {
+                        Label("Search Host…", systemImage: "magnifyingglass")
+                    }
+                    .accessibilityLabel("Search files on the host")
+                    .disabled(!session.isConnected)
+                    Button(role: .destructive) {
+                        session.disconnect()
+                    } label: {
+                        Label("Disconnect", systemImage: "xmark.circle")
+                    }
+                    .accessibilityLabel("Disconnect from \(workspace.host.displayName)")
+                }
+                .font(.body)
+            } header: {
+                Text(workspace.displayName)
+            }
+        }
+    }
+}
+
+/// One recursive row of the remote tree. Folders load their children
+/// from the host when expanded; files open in the editor on tap.
+private struct RemoteDirectoryRow: View {
+    let entry: RemoteDirectoryEntry
+    let depth: Int
+    @ObservedObject var session: RemoteWorkspaceSession
+    @Binding var expandedPaths: Set<String>
+    var selectedPath: String?
+    var onSelectFile: (String) -> Void
+
+    @State private var isHovered = false
+
+    private var isExpanded: Bool { expandedPaths.contains(entry.path) }
+
+    var body: some View {
+        Group {
+            HStack(spacing: 6) {
+                Color.clear
+                    .frame(width: CGFloat(depth) * 18, height: 1)
+                    .accessibilityHidden(true)
+
+                if entry.isDirectory {
+                    Button {
+                        toggleExpanded()
+                    } label: {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, height: 20)
+                            .accessibilityHidden(true)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isExpanded ? "Collapse \(entry.name)" : "Expand \(entry.name)")
+                    .accessibilityAddTraits(.isButton)
+                } else {
+                    Color.clear
+                        .frame(width: 20, height: 20)
+                        .accessibilityHidden(true)
+                }
+
+                if entry.isDirectory {
+                    Button {
+                        toggleExpanded()
+                    } label: {
+                        Label(entry.name, systemImage: isExpanded ? "folder.fill" : "folder")
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(isExpanded ? "Collapse" : "Expand") folder \(entry.name)")
+                } else {
+                    Button {
+                        onSelectFile(entry.path)
+                    } label: {
+                        Label(entry.name, systemImage: Self.fileIconName(for: entry.path))
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open file \(entry.name) on the host")
+                    .accessibilityAddTraits(selectedPath == entry.path ? [.isSelected] : [])
+                }
+
+                if entry.isDirectory && isExpanded && !session.isLoaded(entry.path) {
+                    ProgressView()
+                }
+            }
+
+            if entry.isDirectory && isExpanded {
+                ForEach(session.entries(for: entry.path)) { child in
+                    RemoteDirectoryRow(
+                        entry: child,
+                        depth: depth + 1,
+                        session: session,
+                        expandedPaths: $expandedPaths,
+                        selectedPath: selectedPath,
+                        onSelectFile: onSelectFile)
+                }
+            }
+        }
+        .onHover { hovering in isHovered = hovering }
+        .listRowBackground(
+            selectedPath == entry.path && !entry.isDirectory
+                ? Color.accentColor.opacity(0.15)
+                : isHovered ? Color.white.opacity(0.08) : Color.clear)
+    }
+
+    private func toggleExpanded() {
+        if isExpanded {
+            expandedPaths.remove(entry.path)
+        } else {
+            expandedPaths.insert(entry.path)
+            Task { await session.loadDirectory(entry.path) }
+        }
+    }
+
+    static func fileIconName(for path: String) -> String {
+        switch (path as NSString).pathExtension.lowercased() {
+        case "swift": return "swift"
+        case "py": return "terminal"
+        case "java": return "cup.and.saucer"
+        case "md": return "doc.richtext"
+        case "txt": return "doc.plaintext"
+        case "rs": return "hammer"
+        case "ts", "js": return "textformat"
+        case "json", "yml", "yaml", "toml", "gradle": return "list.bullet.rectangle"
+        case "png", "jpg", "jpeg", "gif", "webp": return "photo"
+        case "zip": return "archivebox"
+        default: return "doc"
+        }
+    }
+}

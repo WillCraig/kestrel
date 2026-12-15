@@ -165,6 +165,40 @@ banner says which features are paused, and the preview is read-only and
 unsavable so it cannot overwrite the file. See `LargeFileTests` for the
 threshold table.
 
+## Remote workspaces
+
+Open a folder on a configured build host (sidebar → Development →
+Open Remote Folder…): pick a host from Remote Hosts (#11) and a folder
+inside one of its workspace roots, and the sidebar browses the host's
+tree, files open/edit/save on the host, the daemon's file watch
+refreshes listings and clean buffers live, project search runs on the
+host (Search on Host…), and the folder's language server runs on the
+host too — diagnostics in the inspector, completions at the caret
+(Java via `jdtls` for Advent of Code Gradle repos, plus Python,
+TypeScript/JavaScript, Swift, Rust, C/C++ and Go servers by file type).
+
+The wire protocol lives in kestrel-core: `RemoteDaemonClient`
+(`Sources/Kestrel/Remote/`) drives the core remote workspace
+(`kestrel_remote_workspace_*` C ABI, core #202 — the same frame-bridge
+pattern as the task runner, #34) over a `RemoteFrameChannel` (#34's
+seam); the core builds every `remote-proto` v1 frame, routes daemon
+responses by request id, and streams typed events back. Until the
+in-core SSH carrier lands, the channel is TCP to a daemon endpoint —
+expose the daemon on the host and point the host's daemon port at it,
+e.g. on the Mac/Linux host:
+
+```sh
+socat TCP-LISTEN:7899,fork,reuseaddr \
+  EXEC:"kestrel-remote --stdio --root /path/to/advent-of-code-2026"
+```
+
+(An SSH-forwarded stdio endpoint works the same way, and is the
+intended setup: `ssh -L 7899:127.0.0.1:7899 <host>`.) The channel is
+the only piece that changes when the SSH carrier lands behind the
+same seam: workspace, watch, search and LSP layers stay put — task
+runs (#34) already share it. `Remote Hosts → Test` runs a real
+handshake against the endpoint and reports the negotiated
+capabilities.
 ## Source control
 
 `Sources/Kestrel/SourceControl/` (issue #12) is the Git panel: the
@@ -218,15 +252,64 @@ with a run summary; cancel sends the core `Cancel` frame. Frames
 travel over a `RemoteFrameChannel` to the `kestrel-remote` daemon
 on the selected host (4-byte length-prefixed JSON, `Hello`
 handshake advertising `exec`). The SSH channel implementation
-lands with the remote-connection layer (issue #24); until a
-provider vends a channel, runs finish with an honest
-`unavailable` naming the exact command that would run. Task
+lands with the remote-connection layer (issue #24, now in
+`Sources/Kestrel/Remote/` as `RemoteDaemonClient` over a TCP
+daemon endpoint); hosts without a reachable endpoint finish
+with an honest `unavailable` naming the exact command that
+would run. Task
 config, defaults and the matcher mirror remain Swift-side
 (`Sources/Kestrel/Tasks/TaskSpec.swift` etc., the
 `EditorKeyCommands` precedent for discovery/UI), pinned by
 `TaskRunnerTests`; the core-ABI path is pinned by
 `CoreTaskRunnerTests` against `FakeDaemonChannel`, a fake daemon
-speaking the genuine wire format.
+speaking the genuine wire format. For scripted/replayed runs the
+runner falls back to the Swift matcher mirror; runs whose
+transport reports core problems use those verbatim.
+
+### Advent of Code end-to-end (Java/Gradle)
+
+`Sources/Kestrel/Tasks/RunConfig.swift` (issue #31) mirrors
+kestrel-core's `run_config`: ⌘R runs *what you're looking at*, not
+just the first task in a group. In a Gradle project (`gradlew` +
+`build.gradle[.kts]` at the workspace root) an open
+`…/day12/Day12.java` runs `./gradlew run -Pday=12` with the
+workspace as cwd — the project's own `Input` helper finds
+`inputs/day12.txt`, so no stdin is attached — and ⌘⇧R reruns
+exactly that. A day-less Java file still belongs to the Gradle
+project (plain `./gradlew run`). Without a project plan, the
+single-file defaults apply (`java Day01.java`, `python3 -u
+day01.py`, compiled `rustc`/`cc`/`c++` pairs), with the day's
+puzzle input resolved from the conventional candidates
+(`inputs/dayNN.txt`, `dayNN.txt`, `input.txt`, …) and fed to
+stdin. Multi-step plans run compile-then-run through the same
+transport (`TaskRunViewModel.run(steps:...)`): each step must
+exit 0 before the next starts, and output/problems accumulate
+in one scrollback and problems list across steps. Plans go
+through `CapiExecTransport` like named tasks; until the SSH
+channel (#24) vends one, the unavailable message names the
+exact plan command that would run (stdin-attached single-file
+inputs ride the scripted/preview path — the core `start_task`
+spec has no stdin field at this pin, which the Gradle flow
+does not need since it reads `inputs/` itself).
+
+Problems from a Gradle/JUnit run land in the Problems tab
+anchored at *your* line: `Day01Test > part1() FAILED` blocks
+(with the indented `AssertionFailedError: expected …` detail)
+skip JUnit/Gradle/`java.base` frames to the first user frame,
+and `Execution failed for task ':test'.` names the failed task.
+(That anchoring is the Swift mirror's; on the live core path
+problems come from the core matcher.) Tapping a problem whose
+file is a bare stack-frame name (`Day01.java:42`) resolves it
+by basename search under the workspace, preferring
+`src/main/java`, then `src/test/java`. The Symbols rotor knows
+Java declarations too — classes, constructors, methods,
+records, interfaces — without mistaking calls for declarations.
+Pinned by `RunConfigTests`, `TaskRunnerTests` and
+`AccessibilityTests`.
+
+Syntax highlighting, folds and jdtls diagnostics come with the
+`kestrel_frame`/LSP engine swap on the remote channel (#24).
+
 
 ## Find and project search
 
