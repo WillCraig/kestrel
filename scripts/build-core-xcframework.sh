@@ -14,7 +14,9 @@ set -euo pipefail
 CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
 # Pinned kestrel-core revision: main 12b484e (2026-12-15), the merge
 # commit of core PR #364 ("capi: highlight-install exports —
-# set_language + set_highlights", Closes core #329).
+# set_language + set_highlights", Closes core #329). It also contains
+# 72f81f5, the remote-workspace pin #40 merged with, so it satisfies
+# both bridges.
 # `kestrel_editor_set_language` / `kestrel_editor_set_highlights` are
 # wired into the shell by issue #39, on top of main's #249 vim merge,
 # #231 standalone Vim handle and #236 editor bridge. (Not the current

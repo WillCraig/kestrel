@@ -106,6 +106,26 @@ public final class MetalEditorView: UIView {
         }
     }
 
+    /// Find-key commands (⌘F / ⌘G / ⌘⇧G / ⌘⇧F, issue #37)
+    /// forwarded to the SwiftUI host, which owns the find bar and
+    /// project search panel. Set by `MetalEditorRepresentable`;
+    /// nil drops the commands (the host's toolbar shortcuts then
+    /// handle them when the view is not first responder).
+    public var onFindKeyCommand: ((EditorKeyAction) -> Void)?
+
+    /// Find-match highlight ranges (issue #37): Character ranges
+    /// painted in the selection colour under the glyphs, alongside
+    /// any column selection. The current match is additionally
+    /// the real selection, so it reads as selected text. Setting
+    /// a new set repaints fully (highlights span the document).
+    public var findHighlightRanges: [Range<Int>] = [] {
+        didSet {
+            if oldValue != findHighlightRanges {
+                requestRedraw(.full)
+            }
+        }
+    }
+
     /// Where spoken announcements go (issue #5). Production posts
     /// VoiceOver announcements; tests substitute a spy.
     public var accessibilityAnnouncer: AccessibilityAnnouncer = SystemAccessibilityAnnouncer()
@@ -452,7 +472,7 @@ public final class MetalEditorView: UIView {
             scrollOffset: scrollOffset,
             caretCharIndex: caretCharIndex,
             selection: columnSelectionRanges == nil ? selectedRange : nil,
-            additionalSelectionRanges: columnSelectionRanges ?? vimAdditionalSelectionRanges ?? [],
+            additionalSelectionRanges: (columnSelectionRanges ?? vimAdditionalSelectionRanges ?? []) + findHighlightRanges,
             font: ctFont,
             metrics: fontMetrics,
             theme: theme,

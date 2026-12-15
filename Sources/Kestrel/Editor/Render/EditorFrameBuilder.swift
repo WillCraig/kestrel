@@ -452,6 +452,11 @@ public struct EditorFrameBuilder {
         var rects: [CGRect] = []
         for (i, line) in lines.enumerated() {
             let lineStart = line.startCharIndex
+            // Lines are ascending: past the selection's end no
+            // later line can intersect it. Find highlights pass
+            // thousands of ranges through here (issue #37), so
+            // this keeps each range's cost at its own lines.
+            if lineStart > selection.upperBound { break }
             let lineEnd = lineStart + line.text.count
             // Selections covering the newline itself highlight to line end.
             let lo = max(selection.lowerBound, lineStart)

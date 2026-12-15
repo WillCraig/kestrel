@@ -17,6 +17,11 @@ struct RemoteHost: Codable, Identifiable, Hashable {
     var username: String
     /// Allowed remote workspace roots, e.g. `~/projects`.
     var roots: [String]
+    /// TCP port of a directly reachable `kestrel-remote` daemon
+    /// endpoint on this host. Nil means the default
+    /// (``RemoteDaemonClient/defaultPort``); SSH-carried sessions
+    /// (the core russh client) ignore it.
+    var daemonPort: Int?
     /// Identity used for public-key authentication, if chosen.
     var keyID: UUID?
     var createdAt: Date
@@ -28,6 +33,7 @@ struct RemoteHost: Codable, Identifiable, Hashable {
         port: Int = 22,
         username: String,
         roots: [String] = [],
+        daemonPort: Int? = nil,
         keyID: UUID? = nil,
         createdAt: Date = Date()
     ) {
@@ -37,6 +43,7 @@ struct RemoteHost: Codable, Identifiable, Hashable {
         self.port = port
         self.username = username
         self.roots = roots
+        self.daemonPort = daemonPort
         self.keyID = keyID
         self.createdAt = createdAt
     }
@@ -46,6 +53,9 @@ struct RemoteHost: Codable, Identifiable, Hashable {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? sshTarget : trimmed
     }
+
+    /// Daemon endpoint port, falling back to the client default.
+    var effectiveDaemonPort: Int { daemonPort ?? RemoteDaemonClient.defaultPort }
 
     /// `user@host`, or `user@host:port` for a non-default port.
     var sshTarget: String {

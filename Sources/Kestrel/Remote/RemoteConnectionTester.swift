@@ -2,15 +2,21 @@ import Foundation
 
 /// Outcome of testing a remote host from the settings UI.
 enum ConnectionTestResult: Equatable {
-    /// Settings are locally valid; the live SSH test arrives when the
-    /// host connects through kestrel-core (russh client, wave R2).
+    /// Settings are locally valid; the live test arrives when the host
+    /// connects through kestrel-core (russh client).
     case validPendingWire(detail: String)
+    /// Live handshake succeeded against the host's daemon endpoint.
+    case connected(detail: String)
+    /// The daemon endpoint could not be reached or refused the session.
+    case unreachable(detail: String)
     /// Settings failed local validation; nothing was contacted.
     case invalid([String])
 
     var isValid: Bool {
-        if case .validPendingWire = self { return true }
-        return false
+        switch self {
+        case .validPendingWire, .connected: return true
+        case .unreachable, .invalid: return false
+        }
     }
 
     /// One-line headline for the host row / result banner.
@@ -18,6 +24,10 @@ enum ConnectionTestResult: Equatable {
         switch self {
         case .validPendingWire:
             return "Settings valid — live test coming with core"
+        case .connected:
+            return "Connected to kestrel-remote"
+        case .unreachable:
+            return "Couldn't reach the daemon"
         case .invalid(let messages):
             return messages.first ?? "Check the host settings."
         }
@@ -25,7 +35,7 @@ enum ConnectionTestResult: Equatable {
 
     var detail: String? {
         switch self {
-        case .validPendingWire(let detail):
+        case .validPendingWire(let detail), .connected(let detail), .unreachable(let detail):
             return detail
         case .invalid(let messages):
             return messages.count > 1 ? messages.joined(separator: "\n") : nil
@@ -69,5 +79,55 @@ struct PlaceholderRemoteConnectionTester: RemoteConnectionTesting {
         able to check it with: ssh \(portFlag)\(host.sshTarget)
         """
         return .validPendingWire(detail: detail)
+    }
+}
+
+/// Live tester: dials the host's daemon endpoint over TCP and completes
+/// the real protocol handshake (`Hello` → `Pong`) through the core
+/// remote workspace, reporting the daemon version and negotiated
+/// capabilities. This is the test behind the Remote Hosts "Test"
+/// button; an SSH-carried channel drops in behind the same
+/// `RemoteFrameChannel` seam without changing the handshake.
+struct LiveRemoteConnectionTester: RemoteConnectionTesting {
+    /// Builds the frame channel for one host. Injected in tests with
+    /// a scripted fake daemon channel.
+    var channelFactory: (RemoteHost) -> RemoteFrameChannel =
+        { TCPRemoteFrameChannel(host: $0.host, port: $0.effectiveDaemonPort) }
+
+    func test(host: RemoteHost, key: SSHKeyMetadata?) async -> ConnectionTestResult {
+        // Field validation only: the live wire test needs no key (a
+        // forwarded daemon channel is already authenticated by whoever
+        // forwarded it), so `key` is intentionally unused here.
+        _ = key
+        let errors = RemoteHostValidation.errors(
+            host: host.host, port: host.port, username: host.username, roots: host.roots)
+        guard errors.isEmpty else { return .invalid(errors) }
+        let client = RemoteDaemonClient()
+        do {
+            try await client.connect(channel: channelFactory(host))
+            let version = await client.daemonVersion ?? "unknown version"
+            let capabilities = await client.negotiatedCapabilities
+            await client.disconnect()
+            return .connected(detail: """
+                kestrel-remote \(version) at \(host.host):\(host.effectiveDaemonPort). \
+                Enabled: \(Self.capabilitySummary(capabilities)).
+                """)
+        } catch {
+            return .unreachable(detail: """
+                Nothing answered at \(host.host):\(host.effectiveDaemonPort). \
+                On the host, expose the daemon (for example: \
+                socat TCP-LISTEN:\(host.effectiveDaemonPort),fork EXEC:"kestrel-remote --stdio --root <folder>"), \
+                or forward its stdio through SSH. \
+                \(error.localizedDescription)
+                """)
+        }
+    }
+
+    static func capabilitySummary(_ capabilities: RemoteCapabilities?) -> String {
+        guard let capabilities else { return "none negotiated" }
+        let enabled = RemoteCapability.allCases
+            .filter { capabilities.isEnabled($0) }
+            .map(\.displayName)
+        return enabled.isEmpty ? "none" : enabled.joined(separator: ", ")
     }
 }

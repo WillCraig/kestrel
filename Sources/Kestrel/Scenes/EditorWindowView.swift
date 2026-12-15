@@ -71,6 +71,7 @@ public struct EditorWindowView: View {
     // Additive change for issue #12: the source-control model lives
     // with the window so the sidebar badge and panel share state.
     @StateObject private var sourceControl = SourceControlModel()
+    @StateObject private var remoteSession = RemoteWorkspaceSession()
     @StateObject private var workspaceSession = WorkspaceSession()
     /// Run/build/test state for this window (issue #25): output
     /// streaming, problems, rerun-last.
@@ -92,11 +93,27 @@ public struct EditorWindowView: View {
     @State private var availableTasks: [TaskSpec] = []
     @State private var availableTasksError: String?
     @State private var revealRequest: EditorRevealRequest?
+    // Find and project search (issue #37): the in-file find model,
+    // the project search model, and the bars/panels they drive.
+    // `caretCharIndex` mirrors the Metal view's caret (the onEdit
+    // callback carries it) so find refreshes can reselect the
+    // current match around the caret.
+    @StateObject private var findModel = FindReplaceViewModel()
+    @StateObject private var projectSearchModel = ProjectSearchViewModel()
+    @State private var showFindBar = false
+    @State private var showProjectSearch = false
+    @State private var findReplaceRequest: EditorFindReplaceRequest?
+    @State private var caretCharIndex = 0
     /// Remote folder tasks run in; empty means "the selected
     /// host's first workspace root" (see `resolvedRemoteRoot`).
     @AppStorage("kestrel.run.remoteFolder") private var remoteFolder: String = ""
     @AppStorage("kestrel.run.hostID") private var selectedHostIDString: String = ""
     @State private var showFolderPicker = false
+    @State private var showRemotePicker = false
+    @State private var showRemoteSearch = false
+    @State private var showCompletions = false
+    @State private var completionItems: [RemoteCompletionItem] = []
+    @State private var lspChangeTask: Task<Void, Never>?
     @State private var didScheduleDeferredStartup = false
     private let core = KestrelCore()
 
@@ -173,6 +190,17 @@ public struct EditorWindowView: View {
                         onConfigureHosts: { showRemoteHosts = true }
                     )
                     .frame(height: 280)
+                }
+                if showProjectSearch {
+                    Divider()
+                    ProjectSearchPanelView(
+                        model: projectSearchModel,
+                        makeSearch: makeProjectSearchContext,
+                        onJumpToHit: jumpToProjectHit,
+                        onApplyReplacements: applyProjectReplacements,
+                        onClose: { showProjectSearch = false }
+                    )
+                    .frame(height: 320)
                 }
                 statusBar(mode: mode)
             }
@@ -294,6 +322,44 @@ public struct EditorWindowView: View {
                     .accessibilityLabel("Run, build, or test a task")
                     .accessibilityIdentifier("toolbar.runMenu")
 
+                    // Find / project search (issue #37). The menu
+                    // shortcuts mirror the Metal view's keymap
+                    // (⌘F, ⌘G, ⌘⇧G, ⌘⇧F): whichever responder
+                    // sees the chord first handles it exactly
+                    // once, so the editor, the find fields and
+                    // this menu all drive the same actions.
+                    Menu {
+                        Button {
+                            openFindBar()
+                        } label: {
+                            Label("Find", systemImage: "magnifyingglass")
+                        }
+                        .keyboardShortcut("f", modifiers: .command)
+                        Button {
+                            findNextOccurrence()
+                        } label: {
+                            Label("Find Next", systemImage: "chevron.down")
+                        }
+                        .keyboardShortcut("g", modifiers: .command)
+                        Button {
+                            findPreviousOccurrence()
+                        } label: {
+                            Label("Find Previous", systemImage: "chevron.up")
+                        }
+                        .keyboardShortcut("g", modifiers: [.command, .shift])
+                        Divider()
+                        Button {
+                            showProjectSearch = true
+                        } label: {
+                            Label("Search in Files…", systemImage: "folder.badge.magnifyingglass")
+                        }
+                        .keyboardShortcut("f", modifiers: [.command, .shift])
+                    } label: {
+                        Label("Find", systemImage: "magnifyingglass")
+                    }
+                    .accessibilityLabel("Find and search")
+                    .accessibilityIdentifier("toolbar.findMenu")
+
                     Button {
                         refreshAvailableTasks()
                         showCommandPalette = true
@@ -387,13 +453,30 @@ public struct EditorWindowView: View {
                 refreshAvailableTasks()
                 lastLayoutMode = mode
                 scheduleDeferredStartupIfNeeded()
+                wireRemoteSession()
             }
             .onChange(of: mode) { _, newMode in
                 lastLayoutMode = newMode
                 persist()
             }
             .onChange(of: model.selectedFileID) { _, _ in persist() }
-            .onChange(of: model.documents) { _, _ in persist() }
+            .onChange(of: model.selectedFileID) { _, _ in
+                // A pending find-replace token must never land in
+                // the newly selected document (the representable
+                // is recreated per document, issue #37).
+                caretCharIndex = 0
+                findReplaceRequest = nil
+                if showFindBar { refreshFindModel() }
+            }
+            .onChange(of: model.selectedDocument?.text) { _, _ in
+                // Typing/replacing moves matches; keep the bar's
+                // matches, highlights and current match current.
+                if showFindBar { refreshFindModel() }
+            }
+            .onChange(of: model.documents) { _, _ in
+                persist()
+                scheduleRemoteLspSync()
+            }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background || phase == .inactive {
                     persist()
@@ -414,6 +497,24 @@ public struct EditorWindowView: View {
                 },
                 onCancel: { showFolderPicker = false }
             )
+        }
+        .sheet(isPresented: $showRemotePicker) {
+            RemoteWorkspacePickerView(
+                session: remoteSession,
+                hostStore: remoteStore
+            ) {
+                showRemotePicker = false
+            }
+        }
+        .sheet(isPresented: $showRemoteSearch) {
+            RemoteSearchView(session: remoteSession) { hit in
+                openRemoteFile(hit.path)
+            }
+        }
+        .sheet(isPresented: $showCompletions) {
+            RemoteCompletionSheet(items: completionItems) { item in
+                insertCompletion(item)
+            }
         }
         .fileImporter(
             isPresented: $showVimrcPicker,
@@ -521,7 +622,15 @@ public struct EditorWindowView: View {
             get: { model.selectedFileID },
             set: { if let id = $0 { model.select(path: id) } }
         )) {
-            if workspaceSession.openWorkspace != nil {
+            if remoteSession.openWorkspace != nil {
+                RemoteTreeSection(
+                    session: remoteSession,
+                    selectedPath: model.selectedFileID,
+                    onOpenOther: { showRemotePicker = true },
+                    onSelectFile: openRemoteFile,
+                    onSearch: { showRemoteSearch = true }
+                )
+            } else if workspaceSession.openWorkspace != nil {
                 WorkspaceTreeSection(
                     session: workspaceSession,
                     onOpenFolder: { showFolderPicker = true },
@@ -577,6 +686,22 @@ public struct EditorWindowView: View {
                     Label("Remote Hosts", systemImage: "server.rack")
                 }
                 .accessibilityIdentifier("sidebar.remoteHosts")
+                Button {
+                    showRemotePicker = true
+                } label: {
+                    Label("Open Remote Folder…", systemImage: "folder.badge.plus")
+                }
+                .accessibilityLabel("Open a folder on a remote host")
+                .accessibilityIdentifier("sidebar.openRemoteFolder")
+                if remoteSession.isConnected {
+                    Button {
+                        showRemoteSearch = true
+                    } label: {
+                        Label("Search on Host…", systemImage: "magnifyingglass")
+                    }
+                    .accessibilityLabel("Search files on the remote host")
+                    .accessibilityIdentifier("sidebar.remoteSearch")
+                }
             }
             Section("Window") {
                 Button {
@@ -653,6 +778,18 @@ public struct EditorWindowView: View {
                 }
                 Divider()
             }
+            if showFindBar {
+                FindBarView(
+                    model: findModel,
+                    onClose: closeFindBar,
+                    onNext: findNextOccurrence,
+                    onPrevious: findPreviousOccurrence,
+                    onReplace: replaceCurrentFindMatch,
+                    onReplaceAll: replaceAllFindMatches,
+                    onParametersChanged: refreshFindModel
+                )
+                Divider()
+            }
             editorContent
         }
     }
@@ -673,7 +810,8 @@ public struct EditorWindowView: View {
                         get: { document.text },
                         set: { model.updateText($0, forPath: document.path) }
                     ),
-                    onEdit: { _, _, line, column in
+                    onEdit: { _, caret, line, column in
+                        caretCharIndex = caret
                         model.cursorLine = line + 1
                         model.cursorColumn = column + 1
                     },
@@ -684,6 +822,9 @@ public struct EditorWindowView: View {
                     },
                     viewRef: metalEditorRef,
                     pendingReveal: revealRequest,
+                    findHighlights: showFindBar ? findModel.highlightRanges : [],
+                    pendingFindReplace: findReplaceRequest,
+                    onFindKeyCommand: handleFindKeyCommand,
                     fontSize: editorSettings.fontSize.map { CGFloat($0) },
                     theme: resolvedEditorTheme,
                     themeIsExplicit: editorSettings.theme.isExplicit,
@@ -758,6 +899,15 @@ public struct EditorWindowView: View {
             }
             inspectorRow("Layout", mode.rawValue)
             inspectorRow("Core", core.version)
+            if let document = model.selectedDocument,
+               document.isRemote,
+               let lsp = remoteSession.lspSession {
+                Divider()
+                RemoteDiagnosticsSection(
+                    lsp: lsp,
+                    documentPath: document.path,
+                    onRequestCompletions: requestCompletions)
+            }
             Divider()
             // Vim settings (issue #16): the toggle persists through
             // `VimUIState` (default ON); the vimrc actions load a
@@ -837,6 +987,10 @@ public struct EditorWindowView: View {
                 if let document = model.selectedDocument {
                     Text(document.path)
                         .fixedSize(horizontal: false, vertical: true)
+                    if case .remote(_, let hostName) = document.origin {
+                        Label(hostName, systemImage: "server.rack")
+                            .foregroundStyle(.secondary)
+                    }
                     if document.isDirty {
                         Text("Edited").foregroundStyle(.secondary)
                     }
@@ -872,6 +1026,10 @@ public struct EditorWindowView: View {
                 if let document = model.selectedDocument {
                     Text(document.path)
                         .lineLimit(1)
+                    if case .remote(_, let hostName) = document.origin {
+                        Label(hostName, systemImage: "server.rack")
+                            .foregroundStyle(.secondary)
+                    }
                     if document.isDirty {
                         Text("Edited").foregroundStyle(.secondary)
                     }
@@ -1068,19 +1226,21 @@ public struct EditorWindowView: View {
 
     /// Live task transport for `host` (issue #30): drives the core
     /// task runner over a `RemoteFrameChannel` to the host's
-    /// `kestrel-remote` daemon. The SSH channel implementation
-    /// lands with the remote-connection layer (issue #24); until
-    /// `remoteFrameChannel(for:)` vends one, runs finish with an
-    /// honest `unavailable` naming the exact command.
+    /// `kestrel-remote` daemon. `remoteFrameChannel(for:)` vends
+    /// the TCP channel (issue #24); a host whose daemon endpoint
+    /// is unreachable finishes runs with an honest `unavailable`
+    /// naming the exact command.
     private func makeExecTransport(host: RemoteHost) -> RemoteExecTransport {
         CapiExecTransport(host: host, channelProvider: remoteFrameChannel(for:))
     }
 
-    /// Frame channel factory for task runs. Returns `nil` until the
-    /// SSH connection layer (issue #24) can vend a channel to the
-    /// host's daemon; the transport treats `nil` as unavailable.
+    /// Frame channel factory for task runs: one TCP channel to the
+    /// host's daemon endpoint per run (issue #24, the same carrier
+    /// the remote workspace session uses). The transport treats a
+    /// channel that never connects as `unavailable` with the
+    /// reason attached.
     private func remoteFrameChannel(for host: RemoteHost) -> RemoteFrameChannel? {
-        nil
+        TCPRemoteFrameChannel(host: host.host, port: host.effectiveDaemonPort)
     }
 
     /// Jumps to a problem's location: opens (or focuses) the file
@@ -1283,6 +1443,22 @@ public struct EditorWindowView: View {
             systemImage: "server.rack",
             category: "Run",
             action: { showRemoteHosts = true }))
+        registry.register(EditorCommand(
+            id: "find",
+            title: "Find in File…",
+            subtitle: "⌘F",
+            systemImage: "magnifyingglass",
+            shortcutDisplay: "⌘F",
+            category: "Editor",
+            action: { openFindBar() }))
+        registry.register(EditorCommand(
+            id: "search-in-files",
+            title: "Search in Files…",
+            subtitle: "⌘⇧F",
+            systemImage: "folder.badge.magnifyingglass",
+            shortcutDisplay: "⌘⇧F",
+            category: "Editor",
+            action: { showProjectSearch = true }))
         return registry.search("").map { command in
             PaletteCommand(
                 id: command.id,
@@ -1344,6 +1520,220 @@ public struct EditorWindowView: View {
         model.closeDocument(forPath: path)
     }
 
+    // MARK: - Find and project search (issue #37)
+
+    /// Entry point for find chords arriving from the Metal view's
+    /// keymap while it is first responder (the toolbar menu's
+    /// shortcuts cover every other focus state).
+    private func handleFindKeyCommand(_ action: EditorKeyAction) {
+        switch action {
+        case .find: openFindBar()
+        case .findNext: findNextOccurrence()
+        case .findPrevious: findPreviousOccurrence()
+        case .projectSearch: showProjectSearch = true
+        default: break
+        }
+    }
+
+    private func openFindBar() {
+        showFindBar = true
+        refreshFindModel()
+    }
+
+    private func closeFindBar() {
+        showFindBar = false
+        // Return keyboard focus to the editor (a reveal makes
+        // the Metal view first responder), keeping the current
+        // match selected when there is one.
+        if let match = findModel.currentMatch {
+            revealFindMatch(match)
+        }
+    }
+
+    private func refreshFindModel() {
+        findModel.refresh(
+            text: model.selectedDocument?.text ?? "",
+            caretCharIndex: caretCharIndex)
+    }
+
+    private func findNextOccurrence() {
+        if !showFindBar {
+            // ⌘G with the bar closed opens it and reveals the
+            // match at/after the caret; the next press advances.
+            showFindBar = true
+            refreshFindModel()
+            if let match = findModel.currentMatch {
+                revealFindMatch(match)
+            }
+            return
+        }
+        if let match = findModel.next() {
+            revealFindMatch(match)
+        }
+    }
+
+    private func findPreviousOccurrence() {
+        if !showFindBar {
+            showFindBar = true
+            refreshFindModel()
+        }
+        if let match = findModel.previous() {
+            revealFindMatch(match)
+        }
+    }
+
+    /// Reveals a find match: caret at its end, match selected,
+    /// scrolled into view (the reveal path does all three).
+    private func revealFindMatch(_ match: FindMatch) {
+        guard let text = model.selectedDocument?.text else { return }
+        let (line, column) = EditorFrameBuilder().lineAndCharacterColumn(
+            forCharIndex: match.range.lowerBound, in: text)
+        revealRequest = EditorRevealRequest(
+            line: line + 1, column: column + 1, selectionRange: match.range)
+    }
+
+    private func replaceCurrentFindMatch() {
+        guard let document = model.selectedDocument, !document.isPreviewOnly else { return }
+        guard let edit = findModel.replacementEdit(in: document.text) else { return }
+        applyFindReplaceEdit(range: edit.range, insertion: edit.insertion, in: document)
+    }
+
+    private func replaceAllFindMatches() {
+        guard let document = model.selectedDocument, !document.isPreviewOnly else { return }
+        guard let result = findModel.replaceAllResult(in: document.text),
+              result.count > 0 else { return }
+        applyFindReplaceEdit(
+            range: 0..<document.text.count, insertion: result.text, in: document)
+    }
+
+    /// Applies one replace edit: through the Metal view (one undo
+    /// step, caret after the insertion) when available, else by
+    /// splicing the document text directly for the `TextEditor`
+    /// fallback.
+    private func applyFindReplaceEdit(range: Range<Int>, insertion: String, in document: EditorDocument) {
+        if MetalEditorAvailability.isAvailable {
+            findReplaceRequest = EditorFindReplaceRequest(range: range, insertion: insertion)
+        } else {
+            let text = document.text
+            guard range.lowerBound >= 0, range.upperBound <= text.count else { return }
+            var newText = String(text.prefix(range.lowerBound))
+            newText += insertion
+            newText += String(text.suffix(text.count - range.upperBound))
+            model.updateText(newText, forPath: document.path)
+        }
+    }
+
+    /// The search root + transport for the panel: the open
+    /// workspace folder locally, else the selected remote host
+    /// (pending wire transport with the panel's remote folder as
+    /// root), else an empty local search that finds nothing —
+    /// the panel's empty state explains what to open instead.
+    private func makeProjectSearchContext() -> (root: String, transport: ProjectSearchTransport) {
+        if let url = workspaceSession.openWorkspace?.url {
+            return (url.path, LocalProjectSearchTransport())
+        }
+        if let host = selectedHost {
+            let root = resolvedRemoteRoot()
+            return (root, PendingWireSearchTransport(
+                hostDisplayName: host.displayName, workspaceRoot: root))
+        }
+        return ("", LocalProjectSearchTransport())
+    }
+
+    /// Jumps to a project-search hit: opens (or focuses) its file
+    /// and reveals the match selected. Also seeds the find bar
+    /// with the search query/options, so ⌘F continues in-file
+    /// with the same pattern.
+    private func jumpToProjectHit(_ hit: ProjectSearchHit) {
+        if model.document(forPath: hit.filePath) != nil {
+            model.select(path: hit.filePath)
+        } else if !model.openTextFile(at: URL(fileURLWithPath: hit.filePath)) {
+            workspaceSession.errorMessage =
+                "Can't open “\(hit.relativePath)” from the search result."
+            return
+        }
+        guard let document = model.document(forPath: hit.filePath) else { return }
+        let lines = EditorFrameBuilder().splitLines(document.text)
+        guard hit.line >= 1, hit.line <= lines.count else { return }
+        let lineStart = lines[hit.line - 1].startCharIndex
+        let range = (lineStart + hit.matchRangeInLine.lowerBound)..<(lineStart + hit.matchRangeInLine.upperBound)
+        revealRequest = EditorRevealRequest(
+            line: hit.line, column: hit.column, selectionRange: range)
+        findModel.query = projectSearchModel.query
+        findModel.options = projectSearchModel.options
+    }
+
+    /// Replace All across every searched file, through the same
+    /// planner the panel previewed. Open documents take the
+    /// document text (selected + Metal: one undoable token edit;
+    /// other open tabs: dirty via the model); unopened files are
+    /// written atomically. Summarizes per-file failures instead
+    /// of stopping at the first.
+    private func applyProjectReplacements() {
+        let query = projectSearchModel.query
+        let replacement = projectSearchModel.replacement
+        let options = projectSearchModel.options
+        guard !query.isEmpty else { return }
+        var replacedFiles = 0
+        var replacedMatches = 0
+        var failedFiles: [String] = []
+        for group in projectSearchModel.groups {
+            let openDocument = model.document(forPath: group.filePath)
+            let currentText: String
+            if let openDocument {
+                currentText = openDocument.text
+            } else if let diskText = try? String(contentsOfFile: group.filePath, encoding: .utf8) {
+                currentText = diskText
+            } else {
+                failedFiles.append(group.relativePath)
+                continue
+            }
+            do {
+                let planned = try ProjectSearchReplacer.replacedContent(
+                    original: currentText, group: group,
+                    query: query, replacement: replacement, options: options)
+                guard planned.count > 0, planned.text != currentText else { continue }
+                if let openDocument {
+                    if openDocument.id == model.selectedFileID,
+                       MetalEditorAvailability.isAvailable,
+                       !openDocument.isPreviewOnly {
+                        findReplaceRequest = EditorFindReplaceRequest(
+                            range: 0..<currentText.count, insertion: planned.text)
+                    } else {
+                        model.updateText(planned.text, forPath: group.filePath)
+                    }
+                } else if !writeProjectFileText(planned.text, toPath: group.filePath) {
+                    failedFiles.append(group.relativePath)
+                    continue
+                }
+                replacedFiles += 1
+                replacedMatches += planned.count
+            } catch FindError.invalidRegex {
+                projectSearchModel.noteApplied(
+                    summary: "Invalid regular expression — nothing was replaced.")
+                return
+            } catch {
+                failedFiles.append(group.relativePath)
+            }
+        }
+        var summary: String
+        if replacedFiles == 0, failedFiles.isEmpty {
+            summary = "No matches changed."
+        } else {
+            summary = "Replaced \(replacedMatches) matches in \(replacedFiles) files."
+        }
+        if !failedFiles.isEmpty {
+            summary += " Failed: " + failedFiles.joined(separator: ", ")
+        }
+        if replacedFiles > 0 {
+            // Refresh hits against the new contents; the summary
+            // is noted after, so it survives the search reset.
+            let context = makeProjectSearchContext()
+            projectSearchModel.search(root: context.root, transport: context.transport)
+        }
+        projectSearchModel.noteApplied(summary: summary)
+    }
+
     // MARK: - Actions
 
     private func openFileInNewWindow(_ file: FileReference) {
@@ -1392,6 +1782,13 @@ public struct EditorWindowView: View {
     @discardableResult
     private func saveSelectedDocument() -> Bool {
         guard let selected = model.selectedDocument else { return false }
+        if selected.isRemote {
+            // Remote saves round-trip to the daemon (issue #24);
+            // the async path clears the dirty marker on success
+            // and reports failures through `errorMessage`.
+            Task { await saveSelectedDocumentAsync() }
+            return true
+        }
         if model.saveDocument(forPath: selected.path) {
             // Issue #5: a successful save has no visual trace
             // beyond the dirty marker clearing — announce it so
@@ -1401,6 +1798,142 @@ public struct EditorWindowView: View {
         }
         workspaceSession.errorMessage = "Couldn't save “\(selected.displayName)”."
         return false
+    }
+
+    /// Saves a remote document to the host through the daemon and
+    /// resyncs the language server so diagnostics reflect what is
+    /// now on the host.
+    private func saveSelectedDocumentAsync() async {
+        guard let selected = model.selectedDocument else { return }
+        if await model.saveDocumentAsync(forPath: selected.path) {
+            EditorAccessibilityAnnouncer.announce("Saved \(selected.displayName).")
+            if selected.isRemote, let lsp = remoteSession.lspSession, lsp.isReady,
+               let freshText = model.document(forPath: selected.path)?.text {
+                try? await lsp.didChange(path: selected.path, text: freshText)
+            }
+        } else {
+            workspaceSession.errorMessage = "Couldn't save “\(selected.displayName)”."
+        }
+    }
+
+    // MARK: - Remote workspace wiring (issue #24)
+
+    /// Connects the window model to the remote session: saves route to
+    /// the host, and live-watch changes reload clean remote buffers.
+    /// Installed on appear; both closures capture the stable
+    /// `@StateObject`/`@State` model instances for this scene.
+    private func wireRemoteSession() {
+        let session = remoteSession
+        let windowModel = model
+        model.remoteTextSaver = { path, text in
+            do {
+                try await session.writeText(text, at: path)
+                return true
+            } catch {
+                return false
+            }
+        }
+        remoteSession.onRemoteFileChanged = { path in
+            Task { @MainActor in
+                guard let document = windowModel.document(forPath: path),
+                      document.isRemote, !document.isDirty, document.holdsFullText,
+                      let text = try? await session.readText(at: path) else { return }
+                _ = windowModel.reloadRemoteText(text, forPath: path)
+            }
+        }
+    }
+
+    private func openRemoteFile(_ path: String) {
+        Task { await openRemoteFileAsync(path) }
+    }
+
+    /// Reads a remote file into the editor (bounded preview for
+    /// preview-tier sizes, mirroring local large files) and syncs it
+    /// with the workspace language server.
+    private func openRemoteFileAsync(_ path: String) async {
+        guard let workspace = remoteSession.openWorkspace else { return }
+        let alreadyOpen = model.document(forPath: path) != nil
+        do {
+            let stat = try await remoteSession.stat(at: path)
+            let fileBytes = stat.size ?? 0
+            model.memoryWatchdog.pollOnce()
+            let assessment = LargeFileAssessor.assess(
+                fileBytes: fileBytes,
+                availableBytes: model.memoryWatchdog.availableBytes,
+                thresholds: model.memoryWatchdog.thresholds,
+                limits: model.largeFileLimits)
+            let text: String
+            let holdsFullText: Bool
+            if assessment.degradation == .previewOnly {
+                text = try await remoteSession.readText(
+                    at: path, maxBytes: assessment.previewByteLimit).text
+                holdsFullText = false
+            } else {
+                text = try await remoteSession.readText(at: path)
+                holdsFullText = true
+            }
+            model.openRemoteTextFile(
+                atRemotePath: path,
+                text: text,
+                hostID: workspace.host.id,
+                hostName: workspace.host.displayName,
+                fileBytes: fileBytes,
+                degradation: holdsFullText ? assessment.degradation : .previewOnly,
+                largeFileAssessment: assessment,
+                holdsFullText: holdsFullText)
+            if !alreadyOpen, let lsp = await remoteSession.ensureLsp(forFileAt: path) {
+                try? await lsp.didOpen(path: path, text: text)
+            }
+        } catch {
+            workspaceSession.errorMessage = "Couldn't open “\(RemoteWorkspaceSession.baseName(path))” on \(workspace.host.displayName). \(error.localizedDescription)"
+        }
+    }
+
+    /// Debounced `textDocument/didChange` for the selected remote
+    /// document, so diagnostics track typing without a round-trip per
+    /// keystroke.
+    private func scheduleRemoteLspSync() {
+        guard let document = model.selectedDocument,
+              document.isRemote, !document.isPreviewOnly,
+              let lsp = remoteSession.lspSession, lsp.isReady else { return }
+        let path = document.path
+        let text = document.text
+        lspChangeTask?.cancel()
+        lspChangeTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled else { return }
+            try? await lsp.didChange(path: path, text: text)
+        }
+    }
+
+    private func requestCompletions() {
+        guard let document = model.selectedDocument, document.isRemote,
+              let lsp = remoteSession.lspSession else { return }
+        let path = document.path
+        // Editor coordinates are 1-based characters; LSP wants
+        // 0-based line/character. (UTF-16 vs character units differ
+        // only outside the BMP; code at the caret is fine.)
+        let line = max(0, model.cursorLine - 1)
+        let character = max(0, model.cursorColumn - 1)
+        Task {
+            do {
+                completionItems = try await lsp.completion(
+                    path: path, line: line, character: character)
+            } catch {
+                completionItems = []
+                workspaceSession.errorMessage = "Couldn't get completions. \(error.localizedDescription)"
+            }
+            showCompletions = true
+        }
+    }
+
+    private func insertCompletion(_ item: RemoteCompletionItem) {
+        guard let document = model.selectedDocument,
+              document.isRemote, !document.isPreviewOnly else { return }
+        let newText = RemoteCompletionInserter.inserting(
+            item.insertionText, into: document.text,
+            atLine: model.cursorLine, column: model.cursorColumn)
+        model.updateText(newText, forPath: document.path)
     }
 
     private func restoreIfNeeded() {
