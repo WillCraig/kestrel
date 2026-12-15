@@ -85,6 +85,7 @@ struct RemoteHostsView: View {
                 }
             }
             .navigationTitle("Remote Hosts")
+            .onAppear { store.ensureLoaded() }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button {

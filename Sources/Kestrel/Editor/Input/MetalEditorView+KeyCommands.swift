@@ -13,6 +13,10 @@ import UIKit
 extension MetalEditorView {
     /// Single entry point for all editor key commands.
     @objc func handleEditorKeyCommand(_ sender: UIKeyCommand) {
+        // Issue #16 (additive): with Vim on, non-Cmd bindings (and
+        // the Vim-only Ctrl/Alt letter commands) go to the engine;
+        // Cmd bindings fall through to the dispatch below.
+        if handleVimKeyCommandIfNeeded(sender) { return }
         guard let binding = EditorKeyCommands.binding(for: sender) else { return }
         // A hardware-keyboard command ends any IME composition first
         // (committing its text as one undo step); the text itself is
@@ -42,6 +46,10 @@ extension MetalEditorView {
         case .cut: cut(sender)
         case .copy: copy(sender)
         case .paste: paste(sender)
+        case .nextDiagnostic: goToNextDiagnostic()
+        case .previousDiagnostic: goToPreviousDiagnostic()
+        case .nextSymbol: goToNextSymbol()
+        case .previousSymbol: goToPreviousSymbol()
         }
     }
 

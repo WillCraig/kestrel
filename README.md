@@ -64,6 +64,55 @@ keymap (`EditorKeyCommands`, in kestrel-core's keystroke grammar)
 that generates the `UIKeyCommand`s — including hold-Cmd
 discoverability titles — and their dispatch from one table.
 
+## Vim mode
+
+`Sources/Kestrel/Editor/Vim/` (issue #16) puts a full Vim UI on the
+Metal editor. All Vim semantics live in kestrel-core: the shell
+feeds the engine hardware-key notation through the standalone
+`kestrel_vim_*` handle API (core #231 — `kestrel_vim_feed_at`,
+`kestrel_vim_text`/`kestrel_vim_status`/`kestrel_vim_which_key_hints`/
+`kestrel_vim_register`, plus `kestrel_vim_set_text` from core #249 for
+pushing outside-Vim edits back in without losing registers) and
+applies the returned text/status/effects to the Swift view. Swift
+owns only platform glue: key routing (`VimKeyPlanner`, pure and
+unit-tested), the status bar, Which-Key popup, ex line, output
+panel, and effect execution (`:w`/`:q`/`:e`, messages, listings).
+The editor-handle bridge names from core #236
+(`kestrel_editor_vim_feed`, `kestrel_editor_vim_mode`,
+`kestrel_editor_vim_enabled`) are intentionally not used yet: that
+bridge does not surface effects/status/which-key, and the Swift
+view still owns the buffer text — the #231 loop above is the
+documented shell contract until the view moves onto
+`kestrel_editor_open`.
+
+Routing while Vim is on (default ON; toggle in the inspector):
+plain/Shift/Ctrl/Alt keys and multi-key sequences go to the engine;
+any Cmd chord stays on the app keymap. Esc reaches the engine from
+the Esc key, from Ctrl-[, and from a Caps Lock key remapped to
+Escape in iPadOS Settings → General → Keyboard → Hardware Keyboard
+(those presses arrive as U+001B via `UIPress`, no delay). Arrows,
+Home/End, and paging are engine keys per mode (Insert-mode word
+deletes and Select-mode word moves stay Swift-side, then sync
+back). The status bar shows the core-driven mode
+(`-- NORMAL --`, `-- INSERT --`, `-- VISUAL --`, …) and `showcmd`;
+the caret changes shape by mode (block/bar/underline/hollow).
+After the leader (Space), the Which-Key popup appears at the
+core's configured delay with `g:WhichKeyDesc_*` descriptions.
+`:`/`/`/`?` open the ex line with incsearch highlighting,
+Up/Down history recall, and Tab completion of the command word;
+`:registers`/`:marks` output lands in a panel above the status
+bar. Yanks mirror to the pasteboard via the unnamed register.
+Your vimrc loads from Files (security-scoped bookmark, reloads on
+change, diagnostics shown with line numbers); “Reset to Will's
+defaults” reloads the shipped ideavimrc.
+
+Known limits: marks/jumps are not tracked by the engine yet
+(the panel says so); the cmdline is append/pop only at the core
+(history recall rewrites the buffer shell-side); pasteboard
+callbacks exist in core but are not wired yet (Cmd-V paste syncs
+via `set_text`); core cursor offsets are Unicode scalars, bridged
+to the view's grapheme offsets by `VimOffsetConverter`.
+
 ## Touch and Pencil selection
 
 `Sources/Kestrel/Editor/Touch/` (issue #6) owns selection
@@ -145,5 +194,139 @@ seam is the only piece that changes when the in-core SSH channel lands
 behind the C ABI: workspace, watch, search and LSP layers stay put.
 `Remote Hosts → Test` runs a real handshake against the endpoint and
 reports the negotiated capabilities.
+## Source control
+
+`Sources/Kestrel/SourceControl/` (issue #12) is the Git panel: the
+sidebar's **Source Control** item (badged with the change count)
+opens a panel with Staged / Changes / Untracked groups, status
+badges, tap-through unified diffs with per-hunk stage / unstage /
+discard, stage/unstage by file or swipe, commit with message and
+amend (reword included), and a branch picker (checkout, create,
+delete, ahead/behind against the configured upstream).
+
+The engine mirrors kestrel-core's `kestrel-git` contracts (status
+axes, exact-rename detection, hunk text transforms, commit-object
+construction) in Swift — loose + packed object reading, delta
+chains, index v2/v3/v4 parsing — because the C ABI does not export
+the git engine yet, the same swap-under arrangement as
+`EditorFrameBuilder`. When the exports land, `GitRepository` is
+replaced behind the same types. Push/pull/fetch hang off the
+`GitRemoteTransport` seam and stay disabled (with an explanation)
+until kestrel-core's transport export (#192) lands; no hooks,
+filters, or EOL conversion are applied — blobs are hashed raw,
+matching core staging semantics.
+## Run, build and test on a remote host
+
+`Sources/Kestrel/Tasks/` (issue #25) wires kestrel-core's task model
+(`kestrel_tasks`: spec, defaults, problem matchers, runner — core #50,
+PR #187) into the window. The toolbar **Run** menu runs the first
+build/run/test task (⌘B / ⌘R / ⌘U), **Rerun Last Task** (⌘⇧R) repeats
+the last expanded command with one key, ⌘J toggles the bottom run
+panel, and ⌘⇧P opens a command palette over every available task.
+Tasks come from `.kestrel/tasks.json` in the workspace folder
+(`{"version": 1, "tasks": [{"label", "command", "args", "cwd", "env",
+"group"}]}`, with `$FILE`/`$ROOT`/`$LINE` expansion) or, when no file
+is present, from built-in per-kind defaults detected from root
+marker files — `./gradlew build|run|test` for Gradle/Java projects,
+`swift`/`cargo`/`make`/`python3`/`npm` equivalents otherwise (plus a
+Python `$FILE` run task for Advent-of-Code-style folders with no
+marker). The panel's footer picks the remote host and the remote
+workspace folder tasks run in (`$ROOT`).
+
+Runs stream into the panel's **Output** tab and are parsed live into
+the **Problems** tab (Swift/clang/GCC/Rust/TypeScript/Python/Java
+diagnostic shapes, ANSI-stripped, chunk-split safe); tapping a
+problem opens its file at the reported line/column.
+
+Execution is live through kestrel-capi (issue #30):
+`CapiExecTransport` drives the core `KestrelTaskRunner`
+(`kestrel_task_runner_*` C ABI, rebuilt from current kestrel-core
+main) — the core expands the task, builds the daemon `Exec` frame,
+streams output and matched problems back as events, and finishes
+with a run summary; cancel sends the core `Cancel` frame. Frames
+travel over a `RemoteFrameChannel` to the `kestrel-remote` daemon
+on the selected host (4-byte length-prefixed JSON, `Hello`
+handshake advertising `exec`). The SSH channel implementation
+lands with the remote-connection layer (issue #24, now in
+`Sources/Kestrel/Remote/` as `RemoteDaemonClient` over a TCP
+daemon endpoint); hosts without a reachable endpoint finish
+with an honest `unavailable` naming the exact command that
+would run. Task
+config, defaults and the matcher mirror remain Swift-side
+(`Sources/Kestrel/Tasks/TaskSpec.swift` etc., the
+`EditorKeyCommands` precedent for discovery/UI), pinned by
+`TaskRunnerTests`; the core-ABI path is pinned by
+`CoreTaskRunnerTests` against `FakeDaemonChannel`, a fake daemon
+speaking the genuine wire format.
+## Accessibility
+
+`Sources/Kestrel/Accessibility/` (issue #5) gives VoiceOver users
+the same editor sighted users get. `MetalEditorView` implements
+`UIAccessibilityReadingContent` — line-by-line reading (blank
+lines read as "Blank line", diagnostics on a line are spoken as a
+suffix), viewport page content, and screen-coordinate line
+frames — plus **Diagnostics** and **Symbols** rotors, matching
+custom actions, and keyboard jumps (Ctrl-G / Ctrl-Shift-G for
+problems, Ctrl-Up/Ctrl-Down for declarations), so Full Keyboard
+Access reaches every stop the rotors do. The decisions are pure
+functions (`EditorAccessibilityPlanner`, `TextSymbolExtractor`) in
+`AccessibilityTests`; the view is the UIKit glue. Diagnostics are
+fed in through the view's `diagnostics` property (announced on
+problem-count increases and when problems clear, never on
+same-count republishes, via the injectable `AccessibilityAnnouncer`
+— task results speak through the same
+`EditorAccessibilityAnnouncer.announceTaskResult`); symbols come
+from that property's `externalSymbols` when a bridge supplies
+them, otherwise they are extracted from declaration lines until
+the C ABI exposes the engine's. Dynamic Type scales the editor
+font and all chrome text (status bar and inspector reflow instead
+of clipping at accessibility sizes), Increase Contrast swaps in
+the measured high-contrast theme (`kestrelNightHighContrast`) in
+the canvas and chrome together, and Reduce Motion disables the
+momentum-scroll glide. See `AccessibilityTests` for the contrast
+ratios and rotor behaviour.
+## Startup performance
+
+Cold launch to an editable editor must stay under 400 ms, warm
+under 150 ms, measured on device (`Sources/Kestrel/Perf/`, issue
+#9). `LaunchProfiler` signposts four intervals — `Launch`, `CoreInit`,
+`FirstFrame`, `SessionRestore` (subsystem `com.willcraig.kestrel`,
+category `Launch`) — and `StartupBudgetEvaluator` gates them
+(400/150 ms total; 100 ms each for core init and session restore).
+Anything the first frame does not need is lazy or deferred:
+the core buffer is created on first use (`KestrelCore`), the remote
+host/key JSON decodes only when Remote Hosts opens
+(`RemoteHostStore(deferLoadUntilNeeded:)`), and workspace bookmark
+resolution plus the memory-watchdog timer run after the first
+frame (`DeferredStartupTasks`). Every launch appends its total to
+the rolling on-device baseline in UserDefaults
+(`kestrel.launchBaseline.v1`; `--kestrel-warm-launch` files a warm
+sample, any other process start is cold).
+
+### Measuring on device with Instruments
+
+1. Plug in the iPad, choose it as the run destination, and build
+   **Release** (Debug numbers do not gate the budget).
+2. Instruments → **Time Profiler** with **Points of Interest**
+   enabled. Launch Kestrel from Instruments: the `Launch`,
+   `CoreInit`, `FirstFrame` and `SessionRestore` signpost intervals
+   appear by subsystem/category, and `DeferredTask:<name>` spans
+   show what was kept off the first frame.
+3. Cold: quit Kestrel from the app switcher first (or reboot), then
+   launch from Instruments. Warm: background Kestrel, wait for the
+   process to be suspended, then reopen it. Take the median of
+   5 runs; a single loaded launch is not a regression.
+4. No device handy: the Simulator numbers are in the issue #9 PR,
+   and `xcrun simctl spawn <device> log show --predicate
+   'subsystem == "com.willcraig.kestrel" AND category == "Launch"'`
+   prints the same in-app totals (`launch complete: total=…ms …`)
+   after a `simctl launch`. Treat simulator times as an upper bound
+   (the simulator shares the host), never as the gate.
+5. `UITests/LaunchTests.swift` holds the
+   `XCTApplicationLaunchMetric` gate and its baseline procedure; it
+   is not wired into a UI-test target yet (see the file header).
+
+Unit coverage for the budget/baseline/deferred logic (fake-clock
+driven, no device needed) lives in `LaunchPerformanceTests`.
 
 License: MIT. See LICENSING.md.
