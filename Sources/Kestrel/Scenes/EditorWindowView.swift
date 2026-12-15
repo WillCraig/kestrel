@@ -89,6 +89,27 @@ public struct EditorWindowView: View {
     @State private var showCloseConfirmation = false
     @State private var pendingClosePath: String?
     @State private var workspaceFileCache: [URL] = []
+    // File browser robustness (issue #43): the tree store owns
+    // async directory listings; the watcher reloads visible folders
+    // and clean documents when files change outside Kestrel. The
+    // pending-* state drives the switch-folder, delete and
+    // save-conflict confirmations below.
+    @StateObject private var treeStore = WorkspaceTreeStore()
+    @State private var directoryWatcher = DirectoryWatcher()
+    @State private var pendingCreation: FileCreationRequest?
+    @State private var pendingWorkspaceOpen: PendingWorkspaceOpen?
+    @State private var showWorkspaceSwitchConfirmation = false
+    @State private var pendingDeleteURL: URL?
+    @State private var showDeleteConfirmation = false
+    @State private var pendingSaveConflictPath: String?
+    @State private var showSaveConflictConfirmation = false
+
+    /// A workspace switch waiting on the unsaved-changes decision.
+    private enum PendingWorkspaceOpen {
+        case folder(URL)
+        case recent(RecentWorkspace)
+        case closeWorkspace
+    }
     @State private var showRemoteHosts = false
     @State private var availableTasks: [TaskSpec] = []
     @State private var availableTasksError: String?
@@ -454,6 +475,7 @@ public struct EditorWindowView: View {
                 lastLayoutMode = mode
                 scheduleDeferredStartupIfNeeded()
                 wireRemoteSession()
+                wireDirectoryWatcher()
             }
             .onChange(of: mode) { _, newMode in
                 lastLayoutMode = newMode
@@ -486,6 +508,15 @@ public struct EditorWindowView: View {
                 if phase == .active, let text = vimrcStore.vimrcTextIfChanged() {
                     vimUI.requestVimrcLoad(text: text)
                 }
+                // Issue #43: files may have changed in other apps
+                // (or a sync provider) while away — refresh the
+                // visible tree and clean open documents. Dirty
+                // buffers are never clobbered by this.
+                if phase == .active {
+                    treeStore.reloadLoadedDirectories()
+                    _ = model.refreshCleanDocumentsFromDisk(
+                        under: workspaceSession.openWorkspace?.url)
+                }
             }
         }
         }
@@ -493,7 +524,7 @@ public struct EditorWindowView: View {
             WorkspaceFolderPicker(
                 onPick: { url in
                     showFolderPicker = false
-                    workspaceSession.openFolder(at: url)
+                    requestOpenFolder(url)
                 },
                 onCancel: { showFolderPicker = false }
             )
@@ -574,6 +605,87 @@ public struct EditorWindowView: View {
                     + "Closing the tab will discard them.")
             }
         }
+        // Issue #43: switching/closing the workspace with unsaved
+        // edits in the current folder asks first — save everything,
+        // switch anyway (tabs stay open), or stay put.
+        .alert(
+            "Unsaved Changes",
+            isPresented: $showWorkspaceSwitchConfirmation
+        ) {
+            Button(pendingWorkspaceOpenIsClose ? "Save & Close" : "Save & Switch") {
+                Task {
+                    if await saveAllDirtyDocuments() {
+                        performPendingWorkspaceOpen()
+                    } else {
+                        pendingWorkspaceOpen = nil
+                        workspaceSession.errorMessage =
+                            "Couldn't save all unsaved changes. "
+                            + "Resolve the flagged tabs (a file may have changed on disk), then try again."
+                    }
+                }
+            }
+            Button(
+                pendingWorkspaceOpenIsClose ? "Close Without Saving" : "Switch Without Saving",
+                role: .destructive
+            ) {
+                performPendingWorkspaceOpen()
+            }
+            Button("Cancel", role: .cancel) { pendingWorkspaceOpen = nil }
+        } message: {
+            Text(workspaceSwitchMessage)
+        }
+        // Issue #43: deleting from the file browser confirms first,
+        // calling out any unsaved buffer edits that would be lost.
+        .alert(
+            "Delete Item?",
+            isPresented: $showDeleteConfirmation
+        ) {
+            Button("Delete", role: .destructive) {
+                performPendingDelete()
+            }
+            Button("Cancel", role: .cancel) { pendingDeleteURL = nil }
+        } message: {
+            if let url = pendingDeleteURL {
+                Text(deleteConfirmationText(for: url))
+            }
+        }
+        // Issue #43: the file changed on disk under a dirty buffer.
+        // Saving never silently overwrites it — the user picks
+        // overwrite (buffer wins) or reload (disk wins).
+        .alert(
+            "File Changed on Disk",
+            isPresented: $showSaveConflictConfirmation
+        ) {
+            Button("Overwrite Disk Version", role: .destructive) {
+                if let path = pendingSaveConflictPath {
+                    _ = model.saveDocument(forPath: path, forceOverwrite: true)
+                }
+                pendingSaveConflictPath = nil
+            }
+            Button("Reload Disk Version") {
+                if let path = pendingSaveConflictPath {
+                    _ = model.reloadDocumentFromDisk(forPath: path)
+                }
+                pendingSaveConflictPath = nil
+            }
+            Button("Cancel", role: .cancel) { pendingSaveConflictPath = nil }
+        } message: {
+            if let path = pendingSaveConflictPath {
+                Text("“\((path as NSString).lastPathComponent)” changed on disk "
+                    + "since you opened it. Saving now would overwrite those changes.")
+            }
+        }
+        .sheet(item: $pendingCreation) { request in
+            FileNamePromptView(
+                title: request.title,
+                subtitle: "In “\(request.directory.lastPathComponent)”",
+                initialName: "",
+                submitTitle: "Create",
+                directory: request.directory
+            ) { name in
+                performCreateEntry(in: request.directory, isFolder: request.isFolder, name: name)
+            }
+        }
         .sheet(isPresented: $showRemoteHosts) {
             NavigationStack {
                 RemoteHostsView()
@@ -587,6 +699,13 @@ public struct EditorWindowView: View {
         }
         .onChange(of: workspaceSession.openWorkspace?.url) { _, _ in
             refreshAvailableTasks()
+            // Issue #43: a new folder starts with an empty tree and
+            // a fresh watch set.
+            treeStore.reset()
+            updateDirectoryWatch()
+        }
+        .onChange(of: treeStore.expandedDirectoryPaths) { _, _ in
+            updateDirectoryWatch()
         }
         // Keep the settings blob's vimEnabled mirror truthful
         // (issue #32): VimUIState.isEnabled (issue #16) is the
@@ -633,14 +752,24 @@ public struct EditorWindowView: View {
             } else if workspaceSession.openWorkspace != nil {
                 WorkspaceTreeSection(
                     session: workspaceSession,
+                    store: treeStore,
                     onOpenFolder: { showFolderPicker = true },
-                    onSelectFile: openWorkspaceFile
+                    onRequestCloseWorkspace: requestCloseWorkspace,
+                    onSelectFile: openWorkspaceFile,
+                    onNewFile: { directory in
+                        pendingCreation = FileCreationRequest(directory: directory, isFolder: false)
+                    },
+                    onNewFolder: { directory in
+                        pendingCreation = FileCreationRequest(directory: directory, isFolder: true)
+                    },
+                    onRename: performRenameEntry,
+                    onRequestDelete: requestDeleteEntry
                 )
             } else {
                 WorkspaceEmptySection(session: workspaceSession) {
                     showFolderPicker = true
                 }
-                RecentWorkspacesSection(session: workspaceSession)
+                RecentWorkspacesSection(session: workspaceSession, onOpenRecent: requestOpenRecent)
             }
             Section("Advent of Code") {
                 ForEach(model.documents) { document in
@@ -1440,6 +1569,27 @@ public struct EditorWindowView: View {
                 category: "Editor",
                 action: { saveSelectedDocument() }))
         }
+        // Issue #43: create entries from the palette too, in the
+        // workspace root (per-folder creation lives in the tree's
+        // context menus).
+        if let root = workspaceSession.openWorkspace?.url {
+            registry.register(EditorCommand(
+                id: "new-file",
+                title: "New File…",
+                systemImage: "doc.badge.plus",
+                category: "Files",
+                action: {
+                    pendingCreation = FileCreationRequest(directory: root, isFolder: false)
+                }))
+            registry.register(EditorCommand(
+                id: "new-folder",
+                title: "New Folder…",
+                systemImage: "folder.badge.plus",
+                category: "Files",
+                action: {
+                    pendingCreation = FileCreationRequest(directory: root, isFolder: true)
+                }))
+        }
         registry.register(EditorCommand(
             id: "toggle-panel",
             title: showRunPanel ? "Hide Run Panel" : "Show Run Panel",
@@ -1493,12 +1643,19 @@ public struct EditorWindowView: View {
     /// Opens Quick Open, first refreshing the workspace file list
     /// so ⌘P searches the folder as it is now.
     private func openQuickOpen() {
+        refreshWorkspaceFileCache()
+        showQuickOpen = true
+    }
+
+    /// Rebuilds the bounded Quick Open file list for the open
+    /// workspace (issue #43: also called after create/rename/delete
+    /// so ⌘P never offers paths that no longer exist).
+    private func refreshWorkspaceFileCache() {
         if let root = workspaceSession.openWorkspace?.url {
             workspaceFileCache = WorkspaceFileEnumerator.files(under: root)
         } else {
             workspaceFileCache = []
         }
-        showQuickOpen = true
     }
 
     /// Opens (or focuses) the Quick Open pick in this window.
@@ -1537,6 +1694,217 @@ public struct EditorWindowView: View {
         guard let path = pendingClosePath else { return }
         pendingClosePath = nil
         model.closeDocument(forPath: path)
+    }
+
+    // MARK: - File browser operations (issue #43)
+
+    /// Points the directory watcher at the workspace root plus
+    /// every expanded folder — everything the sidebar shows.
+    private func updateDirectoryWatch() {
+        var directories: [URL] = []
+        if let root = workspaceSession.openWorkspace?.url {
+            directories.append(root)
+        }
+        directories.append(contentsOf: treeStore.expandedDirectoryPaths.map {
+            URL(fileURLWithPath: $0, isDirectory: true)
+        })
+        directoryWatcher.watch(directories)
+    }
+
+    /// Installs the watcher's refresh: visible folders reload, and
+    /// clean open documents pick up external edits. Dirty buffers
+    /// are left alone (their save will surface the conflict).
+    private func wireDirectoryWatcher() {
+        let store = treeStore
+        let windowModel = model
+        let session = workspaceSession
+        directoryWatcher.onChange = {
+            store.reloadLoadedDirectories()
+            _ = windowModel.refreshCleanDocumentsFromDisk(
+                under: session.openWorkspace?.url)
+        }
+        updateDirectoryWatch()
+    }
+
+    /// Creates the named file/folder, refreshes the parent listing,
+    /// and opens new files in the editor. Errors surface through
+    /// the workspace alert instead of failing silently.
+    private func performCreateEntry(in directory: URL, isFolder: Bool, name: String) {
+        do {
+            let operations = FileOperations()
+            let url = isFolder
+                ? try operations.createFolder(named: name, in: directory)
+                : try operations.createFile(named: name, in: directory)
+            treeStore.expand(directory)
+            treeStore.reload(directory)
+            refreshWorkspaceFileCache()
+            if isFolder {
+                EditorAccessibilityAnnouncer.announce("Created folder \(url.lastPathComponent).")
+            } else {
+                openWorkspaceFile(url)
+            }
+        } catch {
+            workspaceSession.errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Renames on disk and re-points open documents, the sidebar
+    /// selection and the tree at the new path, preserving buffers.
+    private func performRenameEntry(_ url: URL, to name: String) {
+        let wasExpanded = treeStore.isExpanded(url)
+        do {
+            let newURL = try FileOperations().rename(url, to: name)
+            guard newURL.path != url.path else { return }
+            let isDirectory = (try? newURL.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+            if isDirectory {
+                _ = model.renameDocumentsUnder(url.path, to: newURL.path)
+                treeStore.removeState(under: url)
+                if wasExpanded {
+                    treeStore.expand(newURL)
+                }
+                if let selected = workspaceSession.selectedFileURL,
+                   selected.path.hasPrefix(url.path + "/") {
+                    workspaceSession.select(fileURL: URL(
+                        fileURLWithPath: newURL.path + selected.path.dropFirst(url.path.count)))
+                }
+            } else {
+                _ = model.renameDocument(from: url.path, to: newURL.path)
+                if workspaceSession.selectedFileURL == url {
+                    workspaceSession.select(fileURL: newURL)
+                }
+            }
+            treeStore.reload(url.deletingLastPathComponent())
+            refreshWorkspaceFileCache()
+            EditorAccessibilityAnnouncer.announce("Renamed to \(newURL.lastPathComponent).")
+        } catch {
+            workspaceSession.errorMessage = error.localizedDescription
+        }
+    }
+
+    private func requestDeleteEntry(_ url: URL) {
+        pendingDeleteURL = url
+        showDeleteConfirmation = true
+    }
+
+    private func deleteConfirmationText(for url: URL) -> String {
+        let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+        var text = isDirectory
+            ? "Delete “\(url.lastPathComponent)” and everything inside it? This can't be undone."
+            : "Delete “\(url.lastPathComponent)”? This can't be undone."
+        let dirty = model.documents(atOrUnder: url.path).filter { $0.isDirty }
+        if !dirty.isEmpty {
+            text += " "
+                + UnsavedChangesPolicy.summary(dirtyDocuments: dirty)
+                + " Deleting will discard them."
+        }
+        return text
+    }
+
+    /// Deletes after confirmation, closes tabs pointing at the
+    /// deleted item (dirty ones included — the alert said so),
+    /// clears a dangling sidebar selection, and refreshes listings.
+    private func performPendingDelete() {
+        guard let url = pendingDeleteURL else { return }
+        pendingDeleteURL = nil
+        do {
+            try FileOperations().delete(url)
+            _ = model.closeDocuments(atOrUnder: url.path)
+            if let selected = workspaceSession.selectedFileURL,
+               selected.path == url.path || selected.path.hasPrefix(url.path + "/") {
+                workspaceSession.select(fileURL: nil)
+            }
+            treeStore.removeState(under: url)
+            treeStore.reload(url.deletingLastPathComponent())
+            refreshWorkspaceFileCache()
+            EditorAccessibilityAnnouncer.announce("Deleted \(url.lastPathComponent).")
+        } catch {
+            workspaceSession.errorMessage = error.localizedDescription
+            treeStore.reload(url.deletingLastPathComponent())
+        }
+    }
+
+    // MARK: - Workspace switching with unsaved changes (issue #43)
+
+    private var pendingWorkspaceOpenIsClose: Bool {
+        if case .closeWorkspace = pendingWorkspaceOpen { return true }
+        return false
+    }
+
+    private var workspaceSwitchMessage: String {
+        let dirty = model.dirtyDocuments(under: workspaceSession.openWorkspace?.url)
+        let folderName = workspaceSession.openWorkspace?.displayName ?? "the workspace"
+        let verb = pendingWorkspaceOpenIsClose ? "closing" : "switching from"
+        return "\(UnsavedChangesPolicy.summary(dirtyDocuments: dirty)) "
+            + "Save before \(verb) “\(folderName)”? "
+            + "Open tabs stay open either way."
+    }
+
+    /// Opens a picked folder, prompting first when the current
+    /// folder holds unsaved edits.
+    private func requestOpenFolder(_ url: URL) {
+        let current = workspaceSession.openWorkspace?.url.standardizedFileURL
+        guard current != url.standardizedFileURL,
+              !model.dirtyDocuments(under: workspaceSession.openWorkspace?.url).isEmpty
+        else {
+            workspaceSession.openFolder(at: url)
+            return
+        }
+        pendingWorkspaceOpen = .folder(url)
+        showWorkspaceSwitchConfirmation = true
+    }
+
+    /// Opens a recent workspace, prompting first when needed.
+    /// Re-opening the folder already open never prompts.
+    private func requestOpenRecent(_ recent: RecentWorkspace) {
+        guard workspaceSession.openWorkspace?.recentID != recent.id,
+              !model.dirtyDocuments(under: workspaceSession.openWorkspace?.url).isEmpty
+        else {
+            workspaceSession.open(recent: recent)
+            return
+        }
+        pendingWorkspaceOpen = .recent(recent)
+        showWorkspaceSwitchConfirmation = true
+    }
+
+    /// Closes the workspace, prompting first when it holds unsaved edits.
+    private func requestCloseWorkspace() {
+        guard !model.dirtyDocuments(under: workspaceSession.openWorkspace?.url).isEmpty
+        else {
+            workspaceSession.closeWorkspace()
+            return
+        }
+        pendingWorkspaceOpen = .closeWorkspace
+        showWorkspaceSwitchConfirmation = true
+    }
+
+    private func performPendingWorkspaceOpen() {
+        switch pendingWorkspaceOpen {
+        case .folder(let url):
+            workspaceSession.openFolder(at: url)
+        case .recent(let recent):
+            workspaceSession.open(recent: recent)
+        case .closeWorkspace:
+            workspaceSession.closeWorkspace()
+        case nil:
+            break
+        }
+        pendingWorkspaceOpen = nil
+    }
+
+    /// Saves every dirty local document that has a backing file
+    /// (samples and previews can't be saved and don't block).
+    /// Returns false when any save failed — conflicts included.
+    private func saveAllDirtyDocuments() async -> Bool {
+        var allSaved = true
+        let targets = model.documents.filter {
+            $0.isDirty && !$0.isRemote && !$0.isPreviewOnly && $0.path.hasPrefix("/")
+        }
+        for document in targets {
+            if !(await model.saveDocumentAsync(forPath: document.path)) {
+                allSaved = false
+            }
+        }
+        return allSaved
     }
 
     // MARK: - Find and project search (issue #37)
@@ -1815,6 +2183,13 @@ public struct EditorWindowView: View {
             EditorAccessibilityAnnouncer.announce("Saved \(selected.displayName).")
             return true
         }
+        // Issue #43: a refusal because the file changed on disk
+        // gets the overwrite/reload choice, not a bare error.
+        if model.hasExternalChange(forPath: selected.path) {
+            pendingSaveConflictPath = selected.path
+            showSaveConflictConfirmation = true
+            return false
+        }
         workspaceSession.errorMessage = "Couldn't save “\(selected.displayName)”."
         return false
     }
@@ -1830,6 +2205,11 @@ public struct EditorWindowView: View {
                let freshText = model.document(forPath: selected.path)?.text {
                 try? await lsp.didChange(path: selected.path, text: freshText)
             }
+        } else if model.hasExternalChange(forPath: selected.path) {
+            // Local save refused over an external edit (issue #43):
+            // offer overwrite/reload instead of a bare error.
+            pendingSaveConflictPath = selected.path
+            showSaveConflictConfirmation = true
         } else {
             workspaceSession.errorMessage = "Couldn't save “\(selected.displayName)”."
         }
@@ -2055,7 +2435,8 @@ public struct EditorWindowView: View {
             return saveSelectedDocument()
         }
         do {
-            try document.text.write(to: url, atomically: true, encoding: .utf8)
+            // Temp + fsync + rename like every editor save (issue #43).
+            try AtomicFileWriter.write(text: document.text, to: url)
             EditorAccessibilityAnnouncer.announce("Written to \(url.lastPathComponent).")
             return true
         } catch {
@@ -2153,7 +2534,12 @@ public struct EditorWindowView: View {
                 vimUI.showMessage("No alternate buffer.")
             }
         case "editor.saveAll":
-            _ = saveSelectedDocument()
+            // Issue #43: save every dirty backing file, not just
+            // the selected buffer the old handler settled for.
+            Task {
+                let saved = await saveAllDirtyDocuments()
+                vimUI.showMessage(saved ? "All files saved." : "Some files couldn't be saved.")
+            }
         case "explorer.toggle":
             let shown = sidebarOverride ?? model.sidebarVisible
             sidebarOverride = !shown

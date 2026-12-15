@@ -461,4 +461,35 @@ traces, and the editor's Diagnostics rotor (VoiceOver) reading
 the same set. Tapping a problem or a trace frame jumps to that
 file and line. The next successful run clears them.
 
+## File browser
+
+The sidebar tree (`Sources/Kestrel/Workspace/`, issue #43) works on
+the folder as it is on disk: **New File / New Folder** (sidebar
+buttons, per-folder context menus, or the ⌘⇧P palette), **Rename**,
+and **Delete** (always confirmed; folders go with their contents).
+`FileOperations` validates names and refuses to clobber — creating
+or renaming onto an existing item fails with both items untouched —
+and renames re-point any open tabs at the new path, preserving
+dirty buffers.
+
+Large folders don't stall the editor: listings load off the main
+thread into `WorkspaceTreeStore` (generation-guarded, so a stale
+load can't overwrite a fresher one) and render in 250-row windows
+with a **Show More** row. A `DirectoryWatcher` (kernel vnode events,
+no polling) refreshes visible folders when files change outside
+Kestrel — in another app, a build, or a sync provider — and clean
+open documents reload in place. Dirty buffers are never clobbered:
+saving over a file that changed on disk pauses for an explicit
+overwrite/reload choice (`diskFingerprint` on `EditorDocument`).
+Switching or closing the workspace prompts first when files in the
+current folder have unsaved changes (save all / switch anyway /
+cancel; tabs themselves stay open).
+
+Saves are atomic (`AtomicFileWriter`): bytes go to a temporary
+sibling file in the same folder, are fsync'ed, then `rename(2)`
+swaps them over the destination — existing permissions preserved,
+temp cleaned up on any failure, so the on-disk file is never
+observed half-written and a failed save never loses the previous
+version. Coverage lives in `FileBrowserTests`.
+
 License: MIT. See LICENSING.md.
