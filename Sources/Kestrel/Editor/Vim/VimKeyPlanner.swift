@@ -217,6 +217,10 @@ public enum VimKeyPlanner {
             // listed here so the switch stays exhaustive if their
             // bindings ever lose the Cmd modifier.
             return .fallThrough
+        case .increaseFontSize, .decreaseFontSize, .resetFontSize:
+            // Font chords (issue #45) are Cmd-modified too — same
+            // reasoning as find above: the host owns the settings.
+            return .fallThrough
         }
     }
 

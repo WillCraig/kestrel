@@ -53,6 +53,16 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
     /// Fixed editor font size in points (issue #32); nil follows
     /// Dynamic Type. Pushed into the view when it changes.
     public var fontSize: CGFloat?
+    /// Editor font family (issue #45). Pushed into the view when
+    /// it changes.
+    public var fontFamily: EditorFontFamily = .systemMono
+    /// Two-finger pinch font sizing (issue #45): the view reports
+    /// the pinched size in points; the host writes it to the
+    /// persisted settings.
+    public var onPinchFontSize: ((Double) -> Void)?
+    /// Font-size key commands from the view (issue #45), with the
+    /// size on screen as the stepping base.
+    public var onFontKeyCommand: ((EditorKeyAction, CGFloat) -> Void)?
     /// Settings-resolved editor theme (issue #32). Applied through
     /// `applySettingsTheme` so `.automatic` keeps following the
     /// system contrast trait while explicit choices lock in.
@@ -74,6 +84,9 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         pendingFindReplace: EditorFindReplaceRequest? = nil,
         onFindKeyCommand: ((EditorKeyAction) -> Void)? = nil,
         fontSize: CGFloat? = nil,
+        fontFamily: EditorFontFamily = .systemMono,
+        onPinchFontSize: ((Double) -> Void)? = nil,
+        onFontKeyCommand: ((EditorKeyAction, CGFloat) -> Void)? = nil,
         theme: EditorFrameBuilder.Theme = .kestrelNight,
         themeIsExplicit: Bool = false,
         smoothScrollingEnabled: Bool = true
@@ -89,6 +102,9 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         self.pendingFindReplace = pendingFindReplace
         self.onFindKeyCommand = onFindKeyCommand
         self.fontSize = fontSize
+        self.fontFamily = fontFamily
+        self.onPinchFontSize = onPinchFontSize
+        self.onFontKeyCommand = onFontKeyCommand
         self.theme = theme
         self.themeIsExplicit = themeIsExplicit
         self.smoothScrollingEnabled = smoothScrollingEnabled
@@ -104,6 +120,12 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         view.onFindKeyCommand = { action in
             context.coordinator.parent?.onFindKeyCommand?(action)
         }
+        view.onPinchFontSize = { size in
+            context.coordinator.parent?.onPinchFontSize?(size)
+        }
+        view.onFontKeyCommand = { action, currentSize in
+            context.coordinator.parent?.onFontKeyCommand?(action, currentSize)
+        }
         wireVimCallbacks(to: view, context: context)
         context.coordinator.parent = self
         if uiViewVimEnabled {
@@ -111,6 +133,7 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         }
         context.coordinator.applyPendingVimrcIfNeeded(to: view)
         view.preferredPointSize = fontSize
+        view.preferredFontFamily = fontFamily
         view.applySettingsTheme(theme, explicitly: themeIsExplicit)
         context.coordinator.lastAppliedTheme = theme
         context.coordinator.lastThemeExplicit = themeIsExplicit
@@ -134,6 +157,9 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         }
         if uiView.preferredPointSize != fontSize {
             uiView.preferredPointSize = fontSize
+        }
+        if uiView.preferredFontFamily != fontFamily {
+            uiView.preferredFontFamily = fontFamily
         }
         // Re-applying the theme on every SwiftUI update would mark
         // `.automatic` explicit (or fight the trait resolver), so

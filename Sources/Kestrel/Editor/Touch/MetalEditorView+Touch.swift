@@ -300,7 +300,7 @@ extension MetalEditorView {
         touchLoupeView.show(snippet: snippet.text, caretOffset: snippet.caretOffset)
         let caretRect = builder.caretRect(
             text: text, caretCharIndex: caretCharIndex,
-            scrollOffset: scrollOffset, metrics: currentFontMetrics)
+            scrollOffset: scrollOffset, metrics: currentFontMetrics, theme: theme)
         let loupeSize = touchLoupeView.frame.size
         var originX = caretRect.midX - loupeSize.width / 2
         var originY = caretRect.minY - loupeSize.height - 10
@@ -344,10 +344,10 @@ extension MetalEditorView {
         let range = selectedRange
         let startRect = builder.caretRect(
             text: text, caretCharIndex: range.lowerBound,
-            scrollOffset: scrollOffset, metrics: currentFontMetrics)
+            scrollOffset: scrollOffset, metrics: currentFontMetrics, theme: theme)
         let endRect = builder.caretRect(
             text: text, caretCharIndex: range.upperBound,
-            scrollOffset: scrollOffset, metrics: currentFontMetrics)
+            scrollOffset: scrollOffset, metrics: currentFontMetrics, theme: theme)
         // Start handle hangs below its line with its tail tip at
         // the line's bottom edge; end handle floats above its
         // line with its tail tip at the line's top edge. Tips
@@ -409,7 +409,7 @@ extension MetalEditorView {
             candidate: candidate, textCount: text.count)
         let rect = builder.caretRect(
             text: text, caretCharIndex: index,
-            scrollOffset: scrollOffset, metrics: currentFontMetrics)
+            scrollOffset: scrollOffset, metrics: currentFontMetrics, theme: theme)
         pencilHoverPreviewView.show(at: rect)
     }
 
@@ -459,11 +459,26 @@ extension MetalEditorView {
     }
 
     @objc private func handleMultiFingerPinch(_ gesture: UIPinchGestureRecognizer) {
-        // `.began` can fire at scale 1.0 before the fingers have
-        // visibly spread, so paste once the pinch-out is
-        // unambiguous — and only once per pinch.
+        // Two fingers: font size (issue #45). The base is the size
+        // on screen when the pinch began; every change resizes
+        // live through the host's settings store (throttled to
+        // half-point steps by the planner), and scroll-pan stands
+        // down for the gesture (see `handleScrollPan`).
+        if gesture.numberOfTouches == 2 {
+            handleFontPinch(gesture)
+            return
+        }
+        // Three fingers: paste (issue #6). `.began` can fire at
+        // scale 1.0 before the fingers have visibly spread, so
+        // paste once the pinch-out is unambiguous — and only
+        // once per pinch.
         if gesture.state == .ended || gesture.state == .cancelled || gesture.state == .failed {
             pinchGestureFired = false
+            // A third finger landing mid-pinch reroutes here; make
+            // sure no font-pinch stand-down outlives the gesture.
+            isFontPinching = false
+            fontPinchBaseSize = nil
+            lastPinchEmittedSize = nil
             return
         }
         guard !pinchGestureFired, gesture.numberOfTouches == 3,
@@ -473,6 +488,36 @@ extension MetalEditorView {
         else { return }
         pinchGestureFired = true
         performTouchGestureAction(action)
+    }
+
+    /// Two-finger pinch → editor font size (issue #45). Pure math
+    /// is `FontPinchPlanner`; this only owns the gesture lifecycle:
+    /// capture the base on `.began`, emit throttled sizes while
+    /// `.changed`, release the scroll-pan stand-down at the end.
+    private func handleFontPinch(_ gesture: UIPinchGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            fontPinchBaseSize = Double(currentEditorPointSize)
+            lastPinchEmittedSize = fontPinchBaseSize
+            isFontPinching = true
+        case .changed:
+            guard isFontPinching, let baseSize = fontPinchBaseSize,
+                  let size = FontPinchPlanner.size(
+                      baseSize: baseSize, scale: Double(gesture.scale)),
+                  FontPinchPlanner.shouldEmit(
+                      size: size, lastEmitted: lastPinchEmittedSize)
+            else { return }
+            lastPinchEmittedSize = size
+            onPinchFontSize?(size)
+        case .ended, .cancelled, .failed:
+            isFontPinching = false
+            fontPinchBaseSize = nil
+            lastPinchEmittedSize = nil
+        case .possible:
+            break
+        @unknown default:
+            break
+        }
     }
 
     /// Performs a mapped gesture action on the view's existing

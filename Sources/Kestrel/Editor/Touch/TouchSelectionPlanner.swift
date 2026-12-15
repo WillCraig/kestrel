@@ -80,11 +80,17 @@ public enum TouchSelectionPlanner {
         in text: String,
         builder: EditorFrameBuilder,
         metrics: EditorFontMetrics,
-        scrollOffset: CGPoint
+        scrollOffset: CGPoint,
+        theme: EditorFrameBuilder.Theme = .kestrelNight
     ) -> Int {
         guard metrics.lineHeight > 0, metrics.charAdvance > 0 else { return 0 }
         let line = Int(floor((point.y + scrollOffset.y - builder.contentInsetTop) / metrics.lineHeight))
-        let column = Double(point.x + scrollOffset.x - builder.contentInsetLeft) / metrics.charAdvance
+        // Column 0 sits after the gutter strip when the theme
+        // shows line numbers (issue #45) — same inset the builder
+        // paints with, so taps land where glyphs are drawn.
+        let leftInset = builder.textLeftInset(
+            lineCount: builder.splitLines(text).count, metrics: metrics, theme: theme)
+        let column = Double(point.x + scrollOffset.x - leftInset) / metrics.charAdvance
         return builder.charIndex(forLine: line, displayColumn: column, in: text)
     }
 

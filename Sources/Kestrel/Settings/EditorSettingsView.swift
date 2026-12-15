@@ -56,10 +56,22 @@ public struct EditorSettingsView: View {
                     )
                     .accessibilityLabel("Editor font size")
                     .accessibilityHint("Drag to set a fixed size instead of following Dynamic Type")
-                    Text("Drag to set a fixed size, or increase it from the command palette.")
+                    Text("Drag to set a fixed size, pinch the editor, or use ⌘+ / ⌘−.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                Picker("Family", selection: $store.fontFamily) {
+                    ForEach(EditorFontFamily.allCases, id: \.self) { family in
+                        Text(family.displayName)
+                            .font(family.swiftUIFont(explicitSize: 17))
+                            .tag(family)
+                    }
+                }
+                .accessibilityLabel("Editor font family")
+                Text("Pack my box with five dozen liquor jugs · 0123456789")
+                    .font(store.fontFamily.swiftUIFont(
+                        explicitSize: store.fontSize.map { CGFloat($0) }))
+                    .accessibilityLabel("Font preview")
             }
 
             Section("Theme") {
@@ -99,8 +111,12 @@ public struct EditorSettingsView: View {
         switch store.theme {
         case .automatic:
             return "Dracula normally; High Contrast follows the system Increase Contrast setting."
+        case .draculaColorful:
+            return "Vivid Dracula with a colour for every token — keywords pink, types cyan, functions green — plus the cursor line and line numbers. The default."
         case .dracula:
-            return "The Dracula palette, regardless of the system contrast setting."
+            return "The classic Dracula palette, regardless of the system contrast setting."
+        case .light:
+            return "Kestrel Day: saturated dark-on-light colours for reading in bright light."
         case .highContrast:
             return "Black background, white text, blue selection — regardless of the system contrast setting."
         }

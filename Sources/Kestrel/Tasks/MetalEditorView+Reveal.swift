@@ -62,7 +62,7 @@ extension MetalEditorView {
         // then nudge the scroll offset to bring it into view.
         let rect = builder.caretRect(
             text: text, caretCharIndex: caretCharIndex,
-            scrollOffset: .zero, metrics: currentFontMetrics)
+            scrollOffset: .zero, metrics: currentFontMetrics, theme: theme)
         let margin = currentFontMetrics.lineHeight
         var offset = scrollOffset
         if rect.minY < offset.y + margin {

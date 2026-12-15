@@ -35,15 +35,50 @@ public struct EditorWindowView: View {
     /// Dismissing only hides the banner; features stay paused.
     @State private var dismissedLargeFileBanners: Set<String> = []
 
-    /// Window chrome background (issue #5): the hard-coded night
-    /// colour normally, pure black under Increase Contrast — the
-    /// same swap the Metal editor makes via
+    /// Whether the explicit light theme is showing (issue #45).
+    /// An explicit choice wins over the system contrast trait
+    /// (the settings contract), so chrome follows it here too.
+    private var isLightEditorTheme: Bool {
+        editorSettings.theme == .light
+    }
+
+    /// Window chrome background (issue #5, light value issue
+    /// #45): the hard-coded night colour normally, pure black
+    /// under Increase Contrast, Kestrel Day under the explicit
+    /// light theme — the same swap the Metal editor makes via
     /// `EditorAccessibilityThemeResolver`, so chrome and canvas
-    /// change contrast together.
+    /// change together.
     private var chromeBackground: Color {
-        colorSchemeContrast == .increased
+        if isLightEditorTheme {
+            return Color(editorRGBA: KestrelDayPalette.background)
+        }
+        return colorSchemeContrast == .increased
             ? .black
             : Color(red: 0x28 / 255, green: 0x2a / 255, blue: 0x36 / 255)
+    }
+
+    /// Vim chrome surfaces (issue #45): translucent white over
+    /// dark chrome, translucent black over the light theme.
+    private var vimChromeSurface: Color {
+        isLightEditorTheme ? Color.black.opacity(0.07) : Color.white.opacity(0.07)
+    }
+
+    /// Which-Key popup surface + border for the active theme
+    /// (issue #45).
+    private var vimPopupBackground: Color {
+        isLightEditorTheme
+            ? Color(editorRGBA: KestrelDayPalette.gutterBackground)
+            : Color(red: 0x1e / 255, green: 0x1f / 255, blue: 0x29 / 255)
+    }
+
+    private var vimPopupBorder: Color {
+        isLightEditorTheme ? Color.black.opacity(0.14) : Color.white.opacity(0.14)
+    }
+
+    /// The current Vim mode's colour from the resolved theme's
+    /// palette (issue #45), for the status-bar indicator.
+    private var vimModeColor: Color {
+        Color(editorRGBA: resolvedEditorTheme.vimPalette.color(for: vimUI.mode))
     }
 
     /// System contrast trait for the theme resolver (issue #32):
@@ -60,9 +95,13 @@ public struct EditorWindowView: View {
         editorSettings.theme.resolvedTheme(accessibilityContrast: accessibilityContrast)
     }
 
-    /// Foreground for the plain-text fallbacks/preview (issue #5).
+    /// Foreground for the plain-text fallbacks/preview (issue
+    /// #5; light value issue #45).
     private var editorForeground: Color {
-        colorSchemeContrast == .increased
+        if isLightEditorTheme {
+            return Color(editorRGBA: KestrelDayPalette.foreground)
+        }
+        return colorSchemeContrast == .increased
             ? .white
             : Color(red: 0xf8 / 255, green: 0xf8 / 255, blue: 0xf2 / 255)
     }
@@ -169,13 +208,15 @@ public struct EditorWindowView: View {
                 if vimUI.isEnabled, !vimUI.outputLines.isEmpty,
                    let outputTitle = vimUI.outputTitle {
                     VimOutputPanelView(
-                        title: outputTitle, lines: vimUI.outputLines) {
+                        title: outputTitle, lines: vimUI.outputLines,
+                        backgroundColor: vimChromeSurface) {
                         vimUI.dismissOutput()
                     }
                     Divider()
                 }
                 if vimUI.isEnabled, let cmdline = vimUI.cmdlineDisplayText {
-                    VimExLineView(displayText: cmdline)
+                    VimExLineView(
+                        displayText: cmdline, backgroundColor: vimChromeSurface)
                     Divider()
                 }
                 if showRunPanel {
@@ -612,7 +653,11 @@ public struct EditorWindowView: View {
         } message: { message in
             Text(message)
         }
-        .preferredColorScheme(.dark)
+        // The window follows the editor theme's appearance
+        // (issue #45): light only under the explicit light theme;
+        // every dark choice (including `.automatic`, whose
+        // resolved themes are the dark set) stays dark as before.
+        .preferredColorScheme(isLightEditorTheme ? .light : .dark)
     }
 
     // MARK: - Panes
@@ -826,6 +871,11 @@ public struct EditorWindowView: View {
                     pendingFindReplace: findReplaceRequest,
                     onFindKeyCommand: handleFindKeyCommand,
                     fontSize: editorSettings.fontSize.map { CGFloat($0) },
+                    fontFamily: editorSettings.fontFamily,
+                    onPinchFontSize: { editorSettings.setFontSize($0) },
+                    onFontKeyCommand: { action, currentSize in
+                        handleFontSizeKeyCommand(action, currentSize: currentSize)
+                    },
                     theme: resolvedEditorTheme,
                     themeIsExplicit: editorSettings.theme.isExplicit,
                     smoothScrollingEnabled: editorSettings.smoothScrollingEnabled
@@ -837,9 +887,8 @@ public struct EditorWindowView: View {
                     get: { document.text },
                     set: { model.updateText($0, forPath: document.path) }
                 ))
-                .font(editorSettings.fontSize.map {
-                    Font.system(size: CGFloat($0), design: .monospaced)
-                } ?? .system(.body, design: .monospaced))
+                .font(editorSettings.fontFamily.swiftUIFont(
+                    explicitSize: editorSettings.fontSize.map { CGFloat($0) }))
                 .scrollContentBackground(.hidden)
                 .foregroundStyle(editorForeground)
                 .accessibilityLabel("\(document.displayName) editor")
@@ -861,7 +910,8 @@ public struct EditorWindowView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 Text(document.text)
-                    .font(.system(.body, design: .monospaced))
+                    .font(editorSettings.fontFamily.swiftUIFont(
+                        explicitSize: editorSettings.fontSize.map { CGFloat($0) }))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Text("Preview only — showing the first "
@@ -999,7 +1049,8 @@ public struct EditorWindowView: View {
                     if vimUI.isEnabled {
                         VimModeIndicatorView(
                             indicatorText: vimUI.modeIndicatorText,
-                            showcmdText: vimUI.showcmdText)
+                            showcmdText: vimUI.showcmdText,
+                            modeColor: vimModeColor)
                     }
                     Text("Ln \(model.cursorLine), Col \(model.cursorColumn)")
                     Text(mode.rawValue).foregroundStyle(.secondary)
@@ -1021,7 +1072,8 @@ public struct EditorWindowView: View {
                 if vimUI.isEnabled {
                     VimModeIndicatorView(
                         indicatorText: vimUI.modeIndicatorText,
-                        showcmdText: vimUI.showcmdText)
+                        showcmdText: vimUI.showcmdText,
+                        modeColor: vimModeColor)
                 }
                 if let document = model.selectedDocument {
                     Text(document.path)
@@ -1346,7 +1398,9 @@ public struct EditorWindowView: View {
             category: "Editor",
             action: {
                 editorSettings.adjustFontSize(
-                    by: 1, fallback: EditorSettings.defaultFontSize)
+                    by: 1,
+                    fallback: Double(metalEditorRef.view?.currentEditorPointSize
+                        ?? CGFloat(EditorSettings.defaultFontSize)))
             }))
         registry.register(EditorCommand(
             id: "font-decrease",
@@ -1357,7 +1411,9 @@ public struct EditorWindowView: View {
             category: "Editor",
             action: {
                 editorSettings.adjustFontSize(
-                    by: -1, fallback: EditorSettings.defaultFontSize)
+                    by: -1,
+                    fallback: Double(metalEditorRef.view?.currentEditorPointSize
+                        ?? CGFloat(EditorSettings.defaultFontSize)))
             }))
         if editorSettings.fontSize != nil {
             registry.register(EditorCommand(
@@ -1532,6 +1588,25 @@ public struct EditorWindowView: View {
         case .findPrevious: findPreviousOccurrence()
         case .projectSearch: showProjectSearch = true
         default: break
+        }
+    }
+
+    /// Entry point for font-size chords (⌘+ / ⌘− / ⌘0, issue
+    /// #45) arriving from the Metal view's keymap. Steps from the
+    /// size on screen (`currentSize`), exactly like a pinch
+    /// starting point; reset returns to Dynamic Type.
+    private func handleFontSizeKeyCommand(
+        _ action: EditorKeyAction, currentSize: CGFloat
+    ) {
+        switch action {
+        case .increaseFontSize:
+            editorSettings.adjustFontSize(by: 1, fallback: Double(currentSize))
+        case .decreaseFontSize:
+            editorSettings.adjustFontSize(by: -1, fallback: Double(currentSize))
+        case .resetFontSize:
+            editorSettings.resetFontSizeToDynamicType()
+        default:
+            break
         }
     }
 
@@ -1959,7 +2034,10 @@ public struct EditorWindowView: View {
     @ViewBuilder
     private var whichKeyPopup: some View {
         if vimUI.isEnabled, vimUI.showWhichKeyPopup, !vimUI.whichKeyHints.isEmpty {
-            VimWhichKeyPopupView(hints: vimUI.whichKeyHints) { hint in
+            VimWhichKeyPopupView(
+                hints: vimUI.whichKeyHints,
+                backgroundColor: vimPopupBackground,
+                borderColor: vimPopupBorder) { hint in
                 vimUI.dismissWhichKeyPopup()
                 if let key = Self.vimKey(forWhichKeyHint: hint) {
                     vimUI.feed(key)

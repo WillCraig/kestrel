@@ -267,6 +267,7 @@ extension MetalEditorView {
         }
         vimAdditionalSelectionRanges = additional.isEmpty ? nil : additional
         vimCaretShape = snapshot.mode.caretShape
+        vimCurrentMode = snapshot.mode
 
         if let unnamed = controllerUnnamedRegisterText(),
            unnamed != vimLastSyncedClipboardText {
