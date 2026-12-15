@@ -78,8 +78,11 @@ final class KeychainRemoteTokenStore: RemoteTokenStoring {
         query[kSecValueData as String] = data
         query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         // Deliberately no kSecAttrSynchronizable (see
-        // `KeychainSSHKeyStore.savePrivateKey`): naming it fails
-        // without the iCloud entitlement, and tokens must not sync.
+        // `KeychainSSHKeyStore.savePrivateKey`). Omitted means false,
+        // so daemon tokens stay off iCloud Keychain even with the
+        // Scratchpad CloudDocuments entitlement. Naming the attribute
+        // fails with errSecMissingEntitlement until the signed profile
+        // grants iCloud.
         let status = SecItemAdd(query as CFDictionary, nil)
         if status == errSecDuplicateItem {
             let update: [String: Any] = [
