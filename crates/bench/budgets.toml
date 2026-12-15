@@ -90,3 +90,8 @@ max_ns_per_iter = 1_500_000 # measured 157 µs; dominated by &str char<->byte co
 [[bench]]
 name = "movement/prev_grapheme_100k_doc_end"
 max_ns_per_iter = 25_000_000 # measured 3.05 ms; conversion-bound on &str (see movement.rs module docs)
+
+[[bench]]
+name = "render/encode_60_line_viewport"
+# Issue #25 acceptance: encode a 60-line viewport frame in < 0.5 ms.
+max_ns_per_iter = 500000

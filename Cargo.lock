@@ -332,6 +332,7 @@ dependencies = [
  "criterion",
  "kestrel-buffer",
  "kestrel-editor",
+ "kestrel-render",
  "kestrel-search",
  "kestrel-text",
 ]
@@ -397,6 +398,9 @@ dependencies = [
 [[package]]
 name = "kestrel-render"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "kestrel-search"

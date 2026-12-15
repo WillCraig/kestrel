@@ -15,6 +15,7 @@ criterion = { workspace = true }
 kestrel-editor = { path = "../editor" }
 kestrel-search = { path = "../search" }
 kestrel-text = { path = "../text" }
+kestrel-render = { path = "../render" }
 
 [[bench]]
 name = "core"
