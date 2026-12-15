@@ -697,6 +697,186 @@ final class VimUITests: XCTestCase {
         XCTAssertTrue(state.vimOptions.relativeNumber)
         XCTAssertEqual(state.vimOptions.scrolloff, 5)
     }
+
+    // MARK: - Issue #51: search match count + yank flash
+
+    func testSearchCountPlannerIncsearchAndLanding() {
+        let text = "hello world hello"
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "hello", text: text,
+                incsearchRange: 0..<5, cursorScalarOffset: 0),
+            VimSearchMatchCount(current: 1, total: 2))
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "hello", text: text,
+                incsearchRange: 12..<17, cursorScalarOffset: 0),
+            VimSearchMatchCount(current: 2, total: 2))
+        // After submit, `n`/`N` land the caret at a match start.
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "hello", text: text,
+                incsearchRange: nil, cursorScalarOffset: 12),
+            VimSearchMatchCount(current: 2, total: 2))
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "hello", text: text,
+                incsearchRange: nil, cursorScalarOffset: 0)?.displayText,
+            "1 of 2")
+        // Caret mid-match or off-match hides the count.
+        XCTAssertNil(VimSearchCountPlanner.matchCount(
+            pattern: "hello", text: text,
+            incsearchRange: nil, cursorScalarOffset: 5))
+        // Non-overlapping scan.
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "aa", text: "aaaa",
+                incsearchRange: 2..<4, cursorScalarOffset: 0),
+            VimSearchMatchCount(current: 2, total: 2))
+    }
+
+    func testSearchCountPlannerPlainPatternsOnly() {
+        XCTAssertTrue(VimSearchCountPlanner.isPlainPattern("hello"))
+        XCTAssertTrue(VimSearchCountPlanner.isPlainPattern("a/b"))
+        XCTAssertFalse(VimSearchCountPlanner.isPlainPattern(""))
+        XCTAssertFalse(VimSearchCountPlanner.isPlainPattern("h.llo"))
+        XCTAssertFalse(VimSearchCountPlanner.isPlainPattern("a+b"))
+        XCTAssertFalse(VimSearchCountPlanner.isPlainPattern("foo\\d"))
+        XCTAssertFalse(VimSearchCountPlanner.isPlainPattern("Day01.java"))
+        // A regex pattern hides the count even when the engine's
+        // preview range aligns with literal text.
+        XCTAssertNil(VimSearchCountPlanner.matchCount(
+            pattern: "h.llo", text: "hello world hello",
+            incsearchRange: 0..<5, cursorScalarOffset: 0))
+        // A preview that is not a literal occurrence (e.g. a
+        // case-insensitive engine match) hides rather than lies.
+        XCTAssertNil(VimSearchCountPlanner.matchCount(
+            pattern: "hello", text: "hello world hello",
+            incsearchRange: 6..<11, cursorScalarOffset: 0))
+        XCTAssertNil(VimSearchCountPlanner.matchCount(
+            pattern: "zzz", text: "hello",
+            incsearchRange: nil, cursorScalarOffset: 0))
+    }
+
+    func testSearchCountPlannerScalarConversion() {
+        // 😀 is one Unicode scalar: scalars a0 😀1 b2 😀3 c4.
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "\u{1F600}", text: "a\u{1F600}b\u{1F600}c",
+                incsearchRange: 3..<4, cursorScalarOffset: 0),
+            VimSearchMatchCount(current: 2, total: 2))
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "\u{1F600}", text: "a\u{1F600}b\u{1F600}c",
+                incsearchRange: nil, cursorScalarOffset: 3),
+            VimSearchMatchCount(current: 2, total: 2))
+    }
+
+    private func feedbackSnapshot(
+        text: String, cursor: Int, searchInput: VimSearchInput?,
+        incsearchRange: Range<Int>?
+    ) -> VimSnapshot {
+        VimSnapshot(
+            mode: .normal, text: text, cursor: cursor, modified: false,
+            showMode: true, showCmd: true, showcmdText: "",
+            pendingKeys: "", pendingOperator: nil, typedCount: nil,
+            exInput: nil, searchInput: searchInput,
+            incsearchRange: incsearchRange,
+            visualSelections: [], sneakEnabled: false,
+            whichKeyDelayMs: 200, whichKeyHints: [], registers: [],
+            effects: [])
+    }
+
+    func testUIStateSearchCountRemembersPattern() {
+        let suite = UserDefaults(suiteName: "VimUITests-\(UUID().uuidString)")!
+        let state = VimUIState(defaults: suite)
+        state.apply(snapshot: feedbackSnapshot(
+            text: "axbx", cursor: 0,
+            searchInput: VimSearchInput(isForward: true, text: "x"),
+            incsearchRange: 1..<2))
+        XCTAssertEqual(state.searchCountText, "1 of 2")
+        // Cmdline closed: `n` landed on the second match; the
+        // remembered pattern still reports the ordinal.
+        state.apply(snapshot: feedbackSnapshot(
+            text: "axbx", cursor: 3, searchInput: nil, incsearchRange: nil))
+        XCTAssertEqual(state.searchCountText, "2 of 2")
+        // Caret moved off any match: count hides again.
+        state.apply(snapshot: feedbackSnapshot(
+            text: "axbx", cursor: 0, searchInput: nil, incsearchRange: nil))
+        XCTAssertEqual(state.searchCountText, "")
+        // A freshly opened empty cmdline wins over the remembered
+        // pattern (no stale count while typing a new search).
+        state.apply(snapshot: feedbackSnapshot(
+            text: "axbx", cursor: 3,
+            searchInput: VimSearchInput(isForward: true, text: ""),
+            incsearchRange: nil))
+        XCTAssertEqual(state.searchCountText, "")
+    }
+
+    func testBridgeSearchCountLive() throws {
+        let bridge = VimBridge(text: "hello world hello")
+        let suite = UserDefaults(suiteName: "VimUITests-\(UUID().uuidString)")!
+        let state = VimUIState(defaults: suite)
+        let searching = try XCTUnwrap(feedChars(bridge, "/hello"))
+        state.apply(snapshot: searching)
+        XCTAssertEqual(state.searchCountText, "1 of 2")
+        let submitted = try XCTUnwrap(bridge.feedAndSnapshot(
+            .enter, atMilliseconds: VimBridge.nowMilliseconds()))
+        state.apply(snapshot: submitted)
+        XCTAssertEqual(state.searchCountText, "1 of 2")
+        let next = try XCTUnwrap(bridge.feedAndSnapshot(
+            .char("n"), atMilliseconds: VimBridge.nowMilliseconds()))
+        state.apply(snapshot: next)
+        XCTAssertEqual(state.searchCountText, "2 of 2")
+    }
+
+    func testDecodeEffectsYankHighlightFixture() {
+        // The exact core #471 wire shape (its C-API test asserts
+        // `[{"kind":"yank_highlight","ranges":[[0,5]]}]` for a
+        // yank of "hello"). The pinned core predates that merge,
+        // so the decoder is pinned here and lights up live on the
+        // next pin bump.
+        XCTAssertEqual(
+            VimBridge.decodeEffects(
+                "[{\"kind\":\"yank_highlight\",\"ranges\":[[0,5],[6,11]]}]"),
+            [.yankHighlight(ranges: [0..<5, 6..<11])])
+        // Malformed/reversed pairs drop; an all-invalid effect
+        // vanishes instead of flashing garbage.
+        XCTAssertEqual(
+            VimBridge.decodeEffects(
+                "[{\"kind\":\"yank_highlight\",\"ranges\":[[5,2],[7]]}]"),
+            [])
+        XCTAssertEqual(
+            VimBridge.decodeEffects(
+                "[{\"kind\":\"yank_highlight\",\"ranges\":[]}]"),
+            [])
+        // Additive alongside existing kinds, order preserved.
+        XCTAssertEqual(
+            VimBridge.decodeEffects(
+                "[{\"kind\":\"message\",\"text\":\"hi\"},"
+                + "{\"kind\":\"yank_highlight\",\"ranges\":[[0,1]]},"
+                + "{\"kind\":\"from-the-future\"}]"),
+            [.message("hi"), .yankHighlight(ranges: [0..<1])])
+    }
+
+    func testYankFlashPlannerConversionAndClamping() {
+        XCTAssertEqual(
+            VimYankFlashPlanner.characterRanges(
+                forScalarRanges: [0..<5, 6..<11], in: "hello world"),
+            [0..<5, 6..<11])
+        XCTAssertEqual(
+            VimYankFlashPlanner.characterRanges(
+                forScalarRanges: [8..<99, -5..<3, 3..<3],
+                in: "hello world"),
+            [8..<11, 0..<3])
+        // Combining sequence: scalars e0 ́1 x2, Characters é,x.
+        let combining = "e\u{0301}x"
+        XCTAssertEqual(
+            VimYankFlashPlanner.characterRanges(
+                forScalarRanges: [0..<2, 2..<3], in: combining),
+            [0..<1, 1..<2])
+        XCTAssertGreaterThan(VimYankFlashPlanner.durationMilliseconds, 0)
+    }
 }
 
 private extension VimRouteAction {

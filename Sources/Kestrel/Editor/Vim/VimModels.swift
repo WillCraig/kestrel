@@ -170,6 +170,12 @@ public enum VimEffect: Equatable {
     case edit(path: String?, force: Bool)
     case message(String)
     case command(String)
+    /// Completed yank to flash (`set highlightedyank`, core #471):
+    /// Unicode-scalar ranges the shell highlights briefly, then
+    /// clears. Additive in the effects JSON
+    /// (`{"kind":"yank_highlight","ranges":[[start,end],…]}`), so
+    /// older cores simply never emit it.
+    case yankHighlight(ranges: [Range<Int>])
 }
 
 /// The in-progress `/` or `?` cmdline, with its direction.

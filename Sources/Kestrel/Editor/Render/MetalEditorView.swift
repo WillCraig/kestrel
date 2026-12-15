@@ -183,6 +183,11 @@ public final class MetalEditorView: UIView {
     /// Extra painted selection ranges from the engine (visual
     /// block segments, incsearch preview); cleared by `setCaret`.
     var vimAdditionalSelectionRanges: [Range<Int>]?
+    /// Highlightedyank flash ranges (issue #51): Character ranges
+    /// lit briefly after a yank, cleared by `vimYankFlashWorkItem`
+    /// after `VimYankFlashPlanner.durationMilliseconds`.
+    var vimYankFlashRanges: [Range<Int>]?
+    var vimYankFlashWorkItem: DispatchWorkItem?
     /// Caret shape from the latest snapshot's mode.
     var vimCaretShape: VimCaretShape = .bar
     /// Latest snapshot's mode (issue #45: tints the caret from
@@ -385,7 +390,10 @@ public final class MetalEditorView: UIView {
     let touchSignposter = OSSignposter(
         subsystem: "com.willcraig.kestrel", category: "EditorTouch")
 
-    private enum RedrawRequest {
+    /// Internal (not private) so same-module extensions in other
+    /// files (`MetalEditorView+Vim`, issue #51 flash) can ask for
+    /// repaints.
+    enum RedrawRequest {
         case full
         case damage([DisplayListDamageRect])
     }
@@ -426,6 +434,7 @@ public final class MetalEditorView: UIView {
     deinit {
         NotificationCenter.default.removeObserver(self)
         displayLink?.invalidate()
+        vimYankFlashWorkItem?.cancel()
     }
 
     public override class var layerClass: AnyClass { CAMetalLayer.self }
@@ -538,7 +547,7 @@ public final class MetalEditorView: UIView {
             scrollOffset: scrollOffset,
             caretCharIndex: caretCharIndex,
             selection: columnSelectionRanges == nil ? selectedRange : nil,
-            additionalSelectionRanges: (columnSelectionRanges ?? vimAdditionalSelectionRanges ?? []) + findHighlightRanges,
+            additionalSelectionRanges: (columnSelectionRanges ?? vimAdditionalSelectionRanges ?? []) + findHighlightRanges + (vimYankFlashRanges ?? []),
             font: ctFont,
             metrics: fontMetrics,
             theme: theme,
@@ -568,7 +577,7 @@ public final class MetalEditorView: UIView {
         }
     }
 
-    private func requestRedraw(_ request: RedrawRequest) {
+    func requestRedraw(_ request: RedrawRequest) {
         switch request {
         case .full:
             fullRedrawPending = true
@@ -762,6 +771,12 @@ public final class MetalEditorView: UIView {
         // superseded by a direct caret move; the Vim snapshot
         // applier re-publishes them after its own `setCaret`.
         vimAdditionalSelectionRanges = nil
+        // Issue #51: a direct caret move also ends any yank flash
+        // (the snapshot applier re-lights it after its `setCaret`
+        // when the same snapshot carries a fresh yank effect).
+        vimYankFlashWorkItem?.cancel()
+        vimYankFlashWorkItem = nil
+        vimYankFlashRanges = nil
         requestRedraw(.damage([oldCaretDamage, caretDamageRect()] + oldSelectionDamage + selectionDamageRects()))
         updateAccessibility()
         refreshTouchOverlays()
