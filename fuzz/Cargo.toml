@@ -222,6 +222,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "vim_state"
+path = "fuzz_targets/vim_state.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "keymap_json"
 path = "targets/keymap_json.rs"
 
