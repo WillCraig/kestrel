@@ -64,6 +64,7 @@ extension MetalEditorView {
 
     /// Deletes the selection, or the word before the caret.
     func deleteWordBackward() {
+        if deleteColumnSelection() { return }
         let range = selectedRange
         if !range.isEmpty {
             performEdit(range: range, insertion: "")
@@ -74,6 +75,7 @@ extension MetalEditorView {
 
     /// Deletes the selection, or the word after the caret.
     func deleteWordForward() {
+        if deleteColumnSelection() { return }
         let range = selectedRange
         if !range.isEmpty {
             performEdit(range: range, insertion: "")
@@ -85,6 +87,7 @@ extension MetalEditorView {
     /// Deletes the selection, or everything from the line start to
     /// the caret (the Cmd+Backspace convention).
     func deleteToLineStart() {
+        if deleteColumnSelection() { return }
         let range = selectedRange
         if !range.isEmpty {
             performEdit(range: range, insertion: "")
