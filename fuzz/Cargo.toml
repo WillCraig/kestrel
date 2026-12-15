@@ -100,6 +100,13 @@ name = "replace_preview"
 path = "fuzz_targets/replace_preview.rs"
 
 [[bin]]
+name = "pty_output"
+path = "fuzz_targets/pty_output.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "finder"
 path = "fuzz_targets/finder.rs"
 test = false

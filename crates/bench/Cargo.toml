@@ -50,6 +50,10 @@ harness = false
 name = "remote"
 harness = false
 
+[[bench]]
+name = "pty"
+harness = false
+
 
 [[bench]]
 name = "workloads"
