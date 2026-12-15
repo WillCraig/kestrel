@@ -241,4 +241,33 @@ final class WorkspaceTests: XCTestCase {
     func testContentsOfMissingDirectoryIsEmpty() {
         XCTAssertTrue(FileBrowserLoader.contents(of: folder("NoSuchFolder")).isEmpty)
     }
+
+    // MARK: - Editor window model file IO (workspace integration)
+
+    func testOpenTextFileLoadsCleanAndSaveWritesBack() throws {
+        let file = folder("day1.py")
+        try "print(1)\n".write(to: file, atomically: true, encoding: .utf8)
+        let model = EditorWindowModel()
+
+        XCTAssertTrue(model.openTextFile(at: file))
+        XCTAssertEqual(model.selectedDocument?.path, file.path)
+        XCTAssertEqual(model.selectedDocument?.text, "print(1)\n")
+        XCTAssertEqual(model.selectedDocument?.isDirty, false)
+
+        model.updateText("print(2)\n", forPath: file.path)
+        XCTAssertEqual(model.selectedDocument?.isDirty, true)
+        XCTAssertTrue(model.saveDocument(forPath: file.path))
+        XCTAssertEqual(model.selectedDocument?.isDirty, false)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "print(2)\n")
+    }
+
+    func testOpenTextFileRejectsNonUTF8() throws {
+        let file = folder("blob.bin")
+        try Data([0xFF, 0xFE, 0x00]).write(to: file)
+        XCTAssertFalse(EditorWindowModel().openTextFile(at: file))
+    }
+
+    func testSaveDocumentRejectsRelativeSamplePaths() {
+        XCTAssertFalse(EditorWindowModel().saveDocument(forPath: SampleProject.solutionPath))
+    }
 }

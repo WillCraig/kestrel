@@ -21,12 +21,24 @@ targets:
         CFBundleDisplayName: Kestrel
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
+        UIApplicationSupportsMultipleScenes: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleSceneSessions: true
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleExternalDisplayNonInteractive:
+              - UISceneConfigurationName: External Display
+                UISceneDelegateClassName: Kestrel.ExternalDisplaySceneDelegate
         UIRequiresFullScreen: false
         UISupportedInterfaceOrientations~ipad:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+    dependencies:
+      # Built by scripts/build-core-xcframework.sh (gitignored; regenerate
+      # after cloning). Static library — linked into the app, not embedded.
+      - framework: Frameworks/KestrelCore.xcframework
+        embed: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.kestrel
@@ -42,11 +54,19 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.kestrel.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Kestrel.app/Kestrel"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        GENERATE_INFOPLIST_FILE: YES
+
 schemes:
   Kestrel:
     build:
       targets:
         Kestrel: all
+        KestrelTests: [test]
+    run:
+      config: Debug
     test:
+      config: Debug
       targets:
         - KestrelTests

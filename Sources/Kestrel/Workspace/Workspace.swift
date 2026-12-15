@@ -203,7 +203,8 @@ final class RecentWorkspacesStore {
 /// Owns the currently open workspace: security-scoped access lifetime,
 /// recents, launch restore with stale-bookmark recovery, and the file
 /// selected in the browser. Single source of truth for workspace UI.
-@MainActor
+/// Mutated from the main actor by views (like `EditorWindowModel`),
+/// hence not `@MainActor`-isolated itself.
 final class WorkspaceSession: ObservableObject {
     /// The folder currently open in the editor.
     struct OpenWorkspace: Equatable {

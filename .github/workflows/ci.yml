@@ -14,6 +14,10 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install Rust iOS targets
+        run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+      - name: Build kestrel-core XCFramework
+        run: scripts/build-core-xcframework.sh
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate project

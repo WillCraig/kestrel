@@ -53,129 +53,73 @@ enum FileBrowserLoader {
     }
 }
 
-/// Sidebar shown in the split view's leading column.
-///
-/// - No workspace open: empty state with an "Open Folder" action and the
-///   recent-workspaces list (reopen / remove, persisted across launches).
-/// - Workspace open: the folder's contents as an expandable file tree;
-///   tapping a file opens it in the editor pane. Folders are re-read from
-///   disk when expanded, so external changes appear on re-expand.
-struct FileBrowserSidebar: View {
+/// "Workspace" section for the window sidebar when no folder is open:
+/// the empty state with an "Open Folder" action. Embeds in the existing
+/// sidebar `List` (see `EditorWindowView`); recents render separately
+/// via `RecentWorkspacesSection`.
+struct WorkspaceEmptySection: View {
     @ObservedObject var session: WorkspaceSession
     var onOpenFolder: () -> Void
 
-    @State private var expandedDirectories: Set<String> = []
+    var body: some View {
+        Section("Workspace") {
+            VStack(alignment: .leading, spacing: 12) {
+                Label("Open a folder to get started", systemImage: "folder.badge.plus")
+                    .font(.headline)
+                Text("Open any folder from Files — iCloud Drive, On My iPad, Working Copy, or a document provider. Kestrel remembers it for next launch.")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+                Button(action: onOpenFolder) {
+                    Label("Open Folder…", systemImage: "folder.badge.plus")
+                }
+                .accessibilityLabel("Open folder")
+                .accessibilityHint("Choose a folder from Files to open as a workspace")
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(.vertical, 4)
+            .accessibilityElement(children: .contain)
+        }
+    }
+}
+
+/// "Recent Workspaces" section for the window sidebar: reopen a recent
+/// folder or remove it from recents. Persisted across launches by
+/// `RecentWorkspacesStore`. Renders nothing when there are no recents.
+struct RecentWorkspacesSection: View {
+    @ObservedObject var session: WorkspaceSession
 
     var body: some View {
-        Group {
-            if let workspace = session.openWorkspace {
-                workspaceBrowser(workspace)
-            } else {
-                emptyState
-            }
-        }
-        .navigationTitle(session.openWorkspace?.displayName ?? "Kestrel")
-    }
-
-    // MARK: - Empty state + recents
-
-    private var emptyState: some View {
-        List {
-            Section {
-                VStack(alignment: .leading, spacing: 12) {
-                    Label("Open a folder to get started", systemImage: "folder.badge.plus")
-                        .font(.headline)
-                    Text("Open any folder from Files — iCloud Drive, On My iPad, Working Copy, or a document provider. Kestrel remembers it for next launch.")
-                        .font(.body)
-                        .foregroundStyle(.secondary)
-                    Button(action: onOpenFolder) {
-                        Label("Open Folder…", systemImage: "folder.badge.plus")
+        if !session.recents.isEmpty {
+            Section("Recent Workspaces") {
+                ForEach(session.recents) { recent in
+                    Button {
+                        session.open(recent: recent)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "folder")
+                                .foregroundStyle(Color.accentColor)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(recent.displayName)
+                                    .font(.body)
+                                    .foregroundStyle(.primary)
+                                Text(relativeDate(recent.lastOpenedAt))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
-                    .accessibilityLabel("Open folder")
-                    .accessibilityHint("Choose a folder from Files to open as a workspace")
-                    .buttonStyle(.borderedProminent)
-                }
-                .padding(.vertical, 4)
-                .accessibilityElement(children: .contain)
-            }
-
-            if !session.recents.isEmpty {
-                Section("Recent Workspaces") {
-                    ForEach(session.recents) { recent in
-                        Button {
-                            session.open(recent: recent)
+                    .accessibilityLabel("Open \(recent.displayName)")
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button(role: .destructive) {
+                            session.removeRecent(id: recent.id)
                         } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "folder")
-                                    .foregroundStyle(Color.accentColor)
-                                    .accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(recent.displayName)
-                                        .font(.body)
-                                        .foregroundStyle(.primary)
-                                    Text(relativeDate(recent.lastOpenedAt))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
+                            Label("Remove", systemImage: "trash")
                         }
-                        .accessibilityLabel("Open \(recent.displayName)")
-                        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-                            Button(role: .destructive) {
-                                session.removeRecent(id: recent.id)
-                            } label: {
-                                Label("Remove", systemImage: "trash")
-                            }
-                            .accessibilityLabel("Remove \(recent.displayName) from recents")
-                        }
+                        .accessibilityLabel("Remove \(recent.displayName) from recents")
                     }
                 }
             }
-        }
-    }
-
-    // MARK: - Workspace browser
-
-    @ViewBuilder
-    private func workspaceBrowser(_ workspace: WorkspaceSession.OpenWorkspace) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "folder.fill")
-                    .foregroundStyle(Color.accentColor)
-                    .accessibilityHidden(true)
-                Text(workspace.displayName)
-                    .font(.headline)
-                    .lineLimit(1)
-                Spacer()
-                Button(action: onOpenFolder) {
-                    Label("Open Other Folder…", systemImage: "folder.badge.plus")
-                }
-                .labelStyle(.iconOnly)
-                .accessibilityLabel("Open another folder")
-                Button(role: .destructive, action: session.closeWorkspace) {
-                    Label("Close Workspace", systemImage: "xmark.circle")
-                }
-                .labelStyle(.iconOnly)
-                .accessibilityLabel("Close workspace")
-                .accessibilityHint("Returns to the start screen")
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-
-            Divider()
-
-            List {
-                ForEach(FileBrowserLoader.contents(of: workspace.url)) { entry in
-                    DirectoryRow(
-                        entry: entry,
-                        depth: 0,
-                        expandedIDs: $expandedDirectories,
-                        selectedFileURL: session.selectedFileURL,
-                        onSelectFile: { session.select(fileURL: $0) }
-                    )
-                }
-            }
-            .listStyle(.plain)
         }
     }
 
@@ -184,8 +128,50 @@ struct FileBrowserSidebar: View {
     }
 }
 
+/// Section showing the open workspace folder's contents as an expandable
+/// file tree, plus Close / Open-other actions. Folders are re-read from
+/// disk when expanded, so external changes appear on re-expand. Tapping
+/// a file reports it via `onSelectFile` (the window opens it as a
+/// document). Renders nothing when no workspace is open.
+struct WorkspaceTreeSection: View {
+    @ObservedObject var session: WorkspaceSession
+    var onOpenFolder: () -> Void
+    var onSelectFile: (URL) -> Void
+
+    @State private var expandedDirectories: Set<String> = []
+
+    var body: some View {
+        if let workspace = session.openWorkspace {
+            Section(workspace.displayName) {
+                ForEach(FileBrowserLoader.contents(of: workspace.url)) { entry in
+                    DirectoryRow(
+                        entry: entry,
+                        depth: 0,
+                        expandedIDs: $expandedDirectories,
+                        selectedFileURL: session.selectedFileURL,
+                        onSelectFile: onSelectFile
+                    )
+                }
+
+                HStack(spacing: 16) {
+                    Button(action: onOpenFolder) {
+                        Label("Open Other Folder…", systemImage: "folder.badge.plus")
+                    }
+                    .accessibilityLabel("Open another folder")
+                    Button(role: .destructive, action: session.closeWorkspace) {
+                        Label("Close Workspace", systemImage: "xmark.circle")
+                    }
+                    .accessibilityLabel("Close workspace")
+                    .accessibilityHint("Returns to the start screen")
+                }
+                .font(.body)
+            }
+        }
+    }
+}
+
 /// One recursive row of the file tree. Folders expand inline (re-reading
-/// their children from disk); files select themselves for the editor pane.
+/// their children from disk); files select themselves for the editor.
 private struct DirectoryRow: View {
     let entry: DirectoryEntry
     let depth: Int
