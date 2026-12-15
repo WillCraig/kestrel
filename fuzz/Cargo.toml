@@ -17,6 +17,7 @@ kestrel-buffer = { path = "../crates/buffer" }
 kestrel-theme = { path = "../crates/theme" }
 arbitrary = { version = "1", features = ["derive"] }
 kestrel-settings = { path = "../crates/settings" }
+kestrel-remote = { path = "../crates/remote" }
 
 # Standalone workspace so `cargo test --workspace` at the repo root ignores
 # the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
@@ -75,3 +76,11 @@ path = "fuzz_targets/jsonc_parse.rs"
 [[bin]]
 name = "settings_layers"
 path = "fuzz_targets/settings_layers.rs"
+
+[[bin]]
+name = "frame_stream"
+path = "fuzz_targets/frame_stream.rs"
+
+[[bin]]
+name = "host_info"
+path = "fuzz_targets/host_info.rs"

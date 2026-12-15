@@ -188,3 +188,42 @@ max_ns_per_iter = 1_000_000
 [[bench]]
 name = "settings/json_schema"
 max_ns_per_iter = 500_000
+
+[[bench]]
+name = "buffer/insert_middle_100k_lines"
+max_ns_per_iter = 10_000 # measured ~137 ns
+
+[[bench]]
+name = "buffer/load_100k_lines"
+max_ns_per_iter = 50_000_000 # measured ~4.41 ms
+
+[[bench]]
+name = "search/fuzzy_10k_paths"
+max_ns_per_iter = 10_000_000 # measured ~1.11 ms
+
+# Remote SSH client (issue #16), measured 2026-12-15, criterion
+# sample-size 30, linux x86_64 workstation.
+
+[[bench]]
+name = "remote/frame_decode_response"
+max_ns_per_iter = 10_000 # measured ~271 ns
+
+[[bench]]
+name = "remote/frame_decode_chunked"
+max_ns_per_iter = 10_000 # measured ~400 ns
+
+[[bench]]
+name = "remote/parse_uname_sm"
+max_ns_per_iter = 5_000 # measured ~28 ns
+
+[[bench]]
+name = "remote/shell_quote_path"
+max_ns_per_iter = 5_000 # measured ~62 ns
+
+[[bench]]
+name = "remote/backoff_delay"
+max_ns_per_iter = 5_000 # measured ~21 ns
+
+[[bench]]
+name = "remote/known_hosts_lookup_1k"
+max_ns_per_iter = 2_000_000 # measured ~73 µs (russh 0.66)

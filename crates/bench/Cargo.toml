@@ -21,6 +21,7 @@ kestrel-render = { path = "../render" }
 kestrel-remote-proto = { path = "../remote-proto" }
 kestrel-theme = { path = "../theme" }
 kestrel-settings = { path = "../settings" }
+kestrel-remote = { path = "../remote" }
 
 [[bench]]
 name = "core"
@@ -37,6 +38,11 @@ harness = false
 
 [[bench]]
 name = "remote_proto"
+harness = false
+
+
+[[bench]]
+name = "remote"
 harness = false
 
 [lints]
