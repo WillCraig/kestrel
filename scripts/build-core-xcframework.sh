@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Builds kestrel-capi from WillCraig/kestrel-core for iOS device and
+# iOS Simulator and packages Frameworks/KestrelCore.xcframework.
+#
+# Slices: ios-arm64 (device) and ios-arm64_x86_64-simulator (fat, so Xcode
+# simulator builds pass on both Apple Silicon and Intel Macs).
+#
+# Reproducible: the core revision is pinned in CORE_REF below. For local
+# development, point KESTREL_CORE_REF at another tag/SHA, or set
+# KESTREL_CORE_DIR to an existing kestrel-core checkout to build that tree
+# as-is (the pin is then not enforced).
+set -euo pipefail
+
+CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
+# Pinned kestrel-core revision (main, 2026-12-14). Bump deliberately, in its
+# own commit, together with any Swift bridge changes it requires.
+CORE_REF="${KESTREL_CORE_REF:-b8f704b45604091ca128cbdb5fe8126c56b2c906}"
+DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
+# x86_64-apple-ios is Rust's x86_64 *simulator* triple (there is no x86_64
+# iOS device); the -sim suffix exists only for aarch64.
+TARGETS=(aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios)
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CORE_DIR="${KESTREL_CORE_DIR:-$ROOT/.build/kestrel-core}"
+OUT="$ROOT/Frameworks/KestrelCore.xcframework"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/kestrel-xcframework.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+
+command -v xcodebuild >/dev/null 2>&1 || {
+  echo "error: xcodebuild not found; install Xcode." >&2
+  exit 1
+}
+command -v lipo >/dev/null 2>&1 || {
+  echo "error: lipo not found; install the Xcode command line tools." >&2
+  exit 1
+}
+
+# Prefer the rustup-managed toolchain when rustup is present: a Homebrew
+# cargo/rustc earlier in PATH cannot see rustup-installed targets (and vice
+# versa), and some rustup installs do not prepend the toolchain to PATH, so
+# resolve the toolchain binaries directly and pin RUSTC for cargo.
+# `rustup target add` is non-fatal — the cargo build below fails with a clear
+# message if a target really is missing.
+CARGO_BIN=cargo
+if command -v rustup >/dev/null 2>&1; then
+  rustup target add "${TARGETS[@]}" \
+    || echo "warning: rustup target add failed; continuing with installed targets" >&2
+  CARGO_BIN="$(rustup which cargo)"
+  export RUSTC="$(rustup which rustc)"
+elif ! command -v cargo >/dev/null 2>&1; then
+  echo "error: cargo/rustup not found; install Rust from https://rustup.rs" >&2
+  exit 1
+fi
+
+# --- Fetch / check out the pinned core --------------------------------------
+if [ ! -d "$CORE_DIR/.git" ]; then
+  if [ -n "${KESTREL_CORE_DIR:-}" ]; then
+    echo "error: KESTREL_CORE_DIR=$CORE_DIR is not a git checkout" >&2
+    exit 1
+  fi
+  echo "==> Cloning $CORE_REPO into $CORE_DIR"
+  mkdir -p "$(dirname "$CORE_DIR")"
+  git clone --filter=blob:none --no-checkout "$CORE_REPO" "$CORE_DIR"
+fi
+
+if [ -z "${KESTREL_CORE_DIR:-}" ]; then
+  # Pinned build (also when reusing a previous clone): fetch the exact
+  # revision, falling back to fetching all refs if the server will not
+  # serve a bare SHA fetch.
+  git -C "$CORE_DIR" fetch --depth 1 origin "$CORE_REF" 2>/dev/null \
+    || git -C "$CORE_DIR" fetch origin
+  git -C "$CORE_DIR" checkout --detach "$CORE_REF"
+fi
+echo "==> kestrel-core $(git -C "$CORE_DIR" rev-parse HEAD) (pin: $CORE_REF)"
+
+# --- Build the static libraries ----------------------------------------------
+export IPHONEOS_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET"
+for target in "${TARGETS[@]}"; do
+  echo "==> cargo build -p kestrel-capi --release --target $target"
+  "$CARGO_BIN" build --manifest-path "$CORE_DIR/Cargo.toml" \
+    -p kestrel-capi --release --target "$target"
+done
+
+# Fat simulator library (arm64 + x86_64) mirroring what Xcode builds for the
+# generic iOS Simulator destination.
+lipo -create \
+  "$CORE_DIR/target/aarch64-apple-ios-sim/release/libkestrel_capi.a" \
+  "$CORE_DIR/target/x86_64-apple-ios/release/libkestrel_capi.a" \
+  -output "$WORK/libKestrelCore-sim.a"
+
+# --- Package the XCFramework ---------------------------------------------------
+# Hand-assemble one KestrelCore.framework per slice (binary + Headers +
+# Modules/module.modulemap + Info.plist) and let xcodebuild wrap them. The
+# -library packaging mode leaves headers where Swift/clang module scanning
+# cannot resolve the umbrella header, so framework slices are used instead.
+HEADER_DIR="$WORK/headers"
+mkdir -p "$HEADER_DIR"
+cp "$CORE_DIR/crates/capi/include/kestrel.h" "$HEADER_DIR/kestrel.h"
+cat > "$HEADER_DIR/module.modulemap" <<'EOF'
+framework module KestrelCore {
+  umbrella header "kestrel.h"
+  export *
+  module * { export * }
+}
+EOF
+
+make_framework() { # $1 = slice name, $2 = static library to embed as the binary
+  local fw="$WORK/$1/KestrelCore.framework"
+  mkdir -p "$fw/Headers" "$fw/Modules"
+  cp "$2" "$fw/KestrelCore"
+  cp "$HEADER_DIR/kestrel.h" "$fw/Headers/kestrel.h"
+  cp "$HEADER_DIR/module.modulemap" "$fw/Modules/module.modulemap"
+  cat > "$fw/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>KestrelCore</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.willcraig.kestrel-core</string>
+  <key>CFBundleName</key>
+  <string>KestrelCore</string>
+  <key>CFBundlePackageType</key>
+  <string>FMWK</string>
+  <key>CFBundleShortVersionString</key>
+  <string>0.1.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+</dict>
+</plist>
+EOF
+}
+
+make_framework device "$CORE_DIR/target/aarch64-apple-ios/release/libkestrel_capi.a"
+make_framework simulator "$WORK/libKestrelCore-sim.a"
+
+rm -rf "$OUT"
+mkdir -p "$(dirname "$OUT")"
+xcodebuild -create-xcframework \
+  -framework "$WORK/device/KestrelCore.framework" \
+  -framework "$WORK/simulator/KestrelCore.framework" \
+  -output "$OUT"
+
+echo "==> Wrote $OUT"
+find "$OUT" -maxdepth 2 | sort
