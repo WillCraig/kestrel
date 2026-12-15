@@ -1467,6 +1467,46 @@ fn gq_operator_formats_via_lsp_command() {
 }
 
 #[test]
+fn sentence_motions_through_state() {
+    // Issue #522: `(` and `)` were silent no-ops (the `is`/`as`
+    // text objects existed, the motions did not).
+    let text = "One two. Three four! Five six? Seven eight";
+    let mut s = shipped(text);
+    s.feed(")");
+    assert_eq!(s.cursor(), 9);
+    s.feed(")");
+    assert_eq!(s.cursor(), 21);
+    s.feed("(");
+    assert_eq!(s.cursor(), 9);
+    assert_eq!(
+        s.jump_positions(),
+        &[0, 9, 21],
+        "sentence motions are jumps"
+    );
+    s.feed("<C-o>");
+    assert_eq!(s.cursor(), 21, "<C-o> returns along the jump list");
+
+    // Counts.
+    let mut s = shipped(text);
+    s.feed("2)");
+    assert_eq!(s.cursor(), 21);
+
+    // Operators: exclusive in both directions.
+    let mut s = shipped(text);
+    s.feed("d)");
+    assert_eq!(s.text(), "Three four! Five six? Seven eight");
+    let mut s = shipped(text);
+    s.set_cursor(22);
+    s.feed("d(");
+    assert_eq!(s.text(), "One two. Three four! ive six? Seven eight");
+
+    // Visual extension.
+    let mut s = shipped(text);
+    s.feed("v)");
+    assert_eq!(s.visual_selections(), vec![0..10]);
+}
+
+#[test]
 fn ideajoin_strips_trailing_blanks_on_join() {
     // Issue #527: the shipped config sets `ideajoin`, so J must
     // strip trailing blanks like IDEA instead of keeping them

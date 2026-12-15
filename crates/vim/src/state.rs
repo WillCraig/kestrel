@@ -5218,6 +5218,8 @@ impl VimState {
                 Motion::FirstLine
                     | Motion::LastLine
                     | Motion::Percent
+                    | Motion::SentenceForward
+                    | Motion::SentenceBackward
                     | Motion::MarkToLine(_)
                     | Motion::MarkToExact(_)
             ) {
@@ -7255,6 +7257,8 @@ fn motion_body_keys(motion: Motion) -> String {
         Motion::Percent => "%".into(),
         Motion::ParagraphForward => "}".into(),
         Motion::ParagraphBackward => "{".into(),
+        Motion::SentenceForward => ")".into(),
+        Motion::SentenceBackward => "(".into(),
         Motion::MarkToLine(c) => format!("'{}", notation_char(c)),
         Motion::MarkToExact(c) => format!("`{}", notation_char(c)),
     }
