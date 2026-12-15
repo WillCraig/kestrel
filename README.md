@@ -167,6 +167,44 @@ panel instead of faking a run (the same honest seam as
 tasks surface yet, so task config, defaults and matchers are Swift
 mirrors of the core logic (the `EditorKeyCommands` precedent), pinned
 by `TaskRunnerTests`.
+
+### Advent of Code end-to-end (Java/Gradle)
+
+`Sources/Kestrel/Tasks/RunConfig.swift` (issue #31) mirrors
+kestrel-core's `run_config`: ⌘R runs *what you're looking at*, not
+just the first task in a group. In a Gradle project (`gradlew` +
+`build.gradle[.kts]` at the workspace root) an open
+`…/day12/Day12.java` runs `./gradlew run -Pday=12` with the
+workspace as cwd — the project's own `Input` helper finds
+`inputs/day12.txt`, so no stdin is attached — and ⌘⇧R reruns
+exactly that. A day-less Java file still belongs to the Gradle
+project (plain `./gradlew run`). Without a project plan, the
+single-file defaults apply (`java Day01.java`, `python3 -u
+day01.py`, compiled `rustc`/`cc`/`c++` pairs), with the day's
+puzzle input resolved from the conventional candidates
+(`inputs/dayNN.txt`, `dayNN.txt`, `input.txt`, …) and fed to
+stdin. Multi-step plans run compile-then-run through the same
+runner, accumulating one scrollback and one problems list.
+
+Problems from a Gradle/JUnit run land in the Problems tab
+anchored at *your* line: `Day01Test > part1() FAILED` blocks
+(with the indented `AssertionFailedError: expected …` detail)
+skip JUnit/Gradle/`java.base` frames to the first user frame,
+and `Execution failed for task ':test'.` names the failed task.
+Tapping a problem whose file is a bare stack-frame name
+(`Day01.java:42`) resolves it by basename search under the
+workspace, preferring `src/main/java`, then `src/test/java`.
+The Symbols rotor knows Java declarations too — classes,
+constructors, methods, records, interfaces — without mistaking
+calls for declarations. Pinned by `RunConfigTests`,
+`TaskRunnerTests` and `AccessibilityTests`.
+
+Live remote execution still arrives with the remote-workspace
+channel (issue #24): until the SSH byte channel carries the
+core's exec frames, `PendingWireExecTransport` shows the exact
+command that would run instead of faking output. Syntax
+highlighting, folds and jdtls diagnostics come with the
+`kestrel_frame`/LSP engine swap on the same channel.
 ## Accessibility
 
 `Sources/Kestrel/Accessibility/` (issue #5) gives VoiceOver users
