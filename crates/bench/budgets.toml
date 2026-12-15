@@ -147,3 +147,15 @@ max_ns_per_iter = 200000 # restored from #65 (dropped in its merge-conflict reso
 [[bench]]
 name = "editor/undo_record_with_pruning_200"
 max_ns_per_iter = 5000000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "project/scan_100k_files"
+max_ns_per_iter = 2_000_000_000
+
+# Incremental rescan of one 100-file directory inside the same tree:
+# the work a filesystem event should cost, orders of magnitude below
+# a full scan. Measured locally at ~1.4ms when added.
+
+[[bench]]
+name = "project/rescan_one_dir_100_files"
+max_ns_per_iter = 100_000_000
