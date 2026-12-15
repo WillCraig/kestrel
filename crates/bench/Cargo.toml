@@ -24,5 +24,9 @@ harness = false
 name = "wrap"
 harness = false
 
+[[bench]]
+name = "movement"
+harness = false
+
 [lints]
 workspace = true
