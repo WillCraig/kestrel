@@ -27,10 +27,10 @@ public struct EditorWindowView: View {
     /// Dismissing only hides the banner; features stay paused.
     @State private var dismissedLargeFileBanners: Set<String> = []
 
-    @StateObject private var remoteStore = RemoteHostStore()
+    @StateObject private var remoteStore = RemoteHostStore(deferLoadUntilNeeded: true)
     @StateObject private var workspaceSession = WorkspaceSession()
     @State private var showFolderPicker = false
-    @State private var didRestoreWorkspace = false
+    @State private var didScheduleDeferredStartup = false
     private let core = KestrelCore()
 
     public init(initialFile: FileReference? = nil) {
@@ -146,12 +146,14 @@ public struct EditorWindowView: View {
                 }
             }
             .onAppear {
-                restoreIfNeeded()
-                restoreWorkspaceIfNeeded()
+                // Session restore is on the first-frame path (it
+                // picks the document the user sees), so it is
+                // signposted as such (issue #9).
+                LaunchProfiler.shared.withInterval(.sessionRestore) {
+                    restoreIfNeeded()
+                }
                 lastLayoutMode = mode
-                // Memory watchdog (issue #13): start the shared poller
-                // so large-file tiers can degrade before jetsam.
-                model.memoryWatchdog.startPolling()
+                scheduleDeferredStartupIfNeeded()
             }
             .onChange(of: mode) { _, newMode in
                 lastLayoutMode = newMode
@@ -423,10 +425,28 @@ public struct EditorWindowView: View {
         openWindow(id: SceneID.editor.rawValue, value: file)
     }
 
-    private func restoreWorkspaceIfNeeded() {
-        guard !didRestoreWorkspace else { return }
-        didRestoreWorkspace = true
-        workspaceSession.restoreMostRecent()
+    /// Defers work the first frame does not need until after it
+    /// (issue #9): resolving the workspace bookmark (security-scoped
+    /// access can stall on a slow provider) and starting the memory
+    /// watchdog's poll timer (issue #13). The Metal view runs these
+    /// the moment its first frame lands; the timed safety call
+    /// covers windows that never present a Metal frame (no document
+    /// open, TextEditor fallback), marking first appear as the
+    /// first frame in that case.
+    private func scheduleDeferredStartupIfNeeded() {
+        guard !didScheduleDeferredStartup else { return }
+        didScheduleDeferredStartup = true
+        let deferred = DeferredStartupTasks.shared
+        deferred.register(name: "RestoreWorkspace", priority: 10) { [workspaceSession] in
+            workspaceSession.restoreMostRecent()
+        }
+        deferred.register(name: "StartMemoryWatchdog", priority: 20) { [model] in
+            model.memoryWatchdog.startPolling()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            LaunchProfiler.shared.markFirstFrame()
+            DeferredStartupTasks.shared.runDeferredTasks()
+        }
     }
 
     private func openWorkspaceFile(_ url: URL) {
