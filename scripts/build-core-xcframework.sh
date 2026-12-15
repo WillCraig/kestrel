@@ -12,13 +12,21 @@
 set -euo pipefail
 
 CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
-# Pinned kestrel-core revision: main 72f81f5 (2026-12-15), containing the
-# remote-workspace C ABI (`kestrel_remote_workspace_*`, core #202) the
-# remote-folder surface (issue #24) bridges to, on top of the #249 vim /
-# editor-sync merge in 36fbc7f.
+# Pinned kestrel-core revision: main 12b484e (2026-12-15), the merge
+# commit of core PR #364 ("capi: highlight-install exports —
+# set_language + set_highlights", Closes core #329). It also contains
+# 72f81f5, the remote-workspace pin #40 merged with, so it satisfies
+# both bridges.
+# `kestrel_editor_set_language` / `kestrel_editor_set_highlights` are
+# wired into the shell by issue #39, on top of main's #249 vim merge,
+# #231 standalone Vim handle and #236 editor bridge. (Not the current
+# main tip: its generated kestrel.h has a doc comment containing a
+# literal "*/" — the commentstring example `"/* %s */"` — which clang
+# rejects when Xcode imports the module. Bump past the tip once core
+# landing that header fix becomes the pin.)
 # Bump deliberately, in its own commit, together with any Swift
 # bridge changes it requires.
-CORE_REF="${KESTREL_CORE_REF:-72f81f564deab1d2d78adc77ffbd98f3aa0e4100}"
+CORE_REF="${KESTREL_CORE_REF:-12b484e8342b68a5f5b4cebba967ff1ddfc18c6a}"
 DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 # x86_64-apple-ios is Rust's x86_64 *simulator* triple (there is no x86_64
 # iOS device); the -sim suffix exists only for aarch64.
