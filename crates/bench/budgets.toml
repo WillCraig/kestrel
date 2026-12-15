@@ -35,6 +35,22 @@ max_ns_per_iter = 1_000_000_000 # measured 239ms (~239 ns/conversion)
 name = "index/char_to_byte_1m"
 max_ns_per_iter = 700_000_000 # measured 159ms (~159 ns/conversion)
 
+# Theme benches (issue #24): style resolution is on the highlight path —
+# 1,000 lookups must stay well under one 120 Hz frame (8.3ms); the budget
+# leaves ~20x headroom over the locally measured ~0.46ms. Load (theme
+# switch) and the full WCAG audit are startup/dev-time costs.
+[[bench]]
+name = "theme/style_for_1k_scopes"
+max_ns_per_iter = 10_000_000 # 10ms; measured ~0.46ms per 1,000 lookups
+
+[[bench]]
+name = "theme/load_kestrel_night_json"
+max_ns_per_iter = 5_000_000 # 5ms; measured ~5us
+
+[[bench]]
+name = "theme/contrast_audit_high_contrast"
+max_ns_per_iter = 2_000_000 # 2ms; measured ~10us
+
 [[bench]]
 name = "buffer/anchor_resolve_10k_after_1k_edits"
 max_ns_per_iter = 100000000

@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+kestrel-buffer = { path = "../buffer" }
 
 [dev-dependencies]
 criterion = { workspace = true }
@@ -18,6 +19,7 @@ kestrel-search = { path = "../search" }
 kestrel-text = { path = "../text" }
 kestrel-render = { path = "../render" }
 kestrel-remote-proto = { path = "../remote-proto" }
+kestrel-theme = { path = "../theme" }
 
 [[bench]]
 name = "core"

@@ -401,6 +401,7 @@ dependencies = [
  "kestrel-render",
  "kestrel-search",
  "kestrel-text",
+ "kestrel-theme",
 ]
 
 [[package]]
@@ -509,6 +510,11 @@ dependencies = [
 [[package]]
 name = "kestrel-theme"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "kestrel-vim"
