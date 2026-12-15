@@ -21,6 +21,13 @@ targets:
         CFBundleDisplayName: Kestrel
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
+        UIApplicationSupportsMultipleScenes: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleSceneSessions: true
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleExternalDisplayNonInteractive:
+              - UISceneConfigurationName: External Display
+                UISceneDelegateClassName: Kestrel.ExternalDisplaySceneDelegate
         UIRequiresFullScreen: false
         UISupportedInterfaceOrientations~ipad:
           - UIInterfaceOrientationPortrait
@@ -32,4 +39,27 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.kestrel
         TARGETED_DEVICE_FAMILY: "2"
         ENABLE_PREVIEWS: YES
-    scheme: {}
+  KestrelTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/KestrelTests
+    dependencies:
+      - target: Kestrel
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.kestrel.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Kestrel.app/Kestrel"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+schemes:
+  Kestrel:
+    build:
+      targets:
+        Kestrel: all
+        KestrelTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - KestrelTests
