@@ -225,14 +225,32 @@ public struct EditorWindowView: View {
     @ViewBuilder
     private var editorPane: some View {
         if let document = model.selectedDocument {
-            TextEditor(text: Binding(
-                get: { document.text },
-                set: { model.updateText($0, forPath: document.path) }
-            ))
-            .font(.system(.body, design: .monospaced))
-            .scrollContentBackground(.hidden)
-            .foregroundStyle(Color(red: 0xf8 / 255, green: 0xf8 / 255, blue: 0xf2 / 255))
-            .accessibilityLabel("\(document.displayName) editor")
+            // Additive change for issue #3: the Metal editor (Sources/
+            // Kestrel/Editor/Render/) replaces TextEditor when Metal is
+            // available; TextEditor remains the no-Metal fallback.
+            if MetalEditorAvailability.isAvailable {
+                MetalEditorRepresentable(
+                    text: Binding(
+                        get: { document.text },
+                        set: { model.updateText($0, forPath: document.path) }
+                    ),
+                    onEdit: { _, _, line, column in
+                        model.cursorLine = line + 1
+                        model.cursorColumn = column + 1
+                    }
+                )
+                .id(document.path)
+                .accessibilityLabel("\(document.displayName) editor")
+            } else {
+                TextEditor(text: Binding(
+                    get: { document.text },
+                    set: { model.updateText($0, forPath: document.path) }
+                ))
+                .font(.system(.body, design: .monospaced))
+                .scrollContentBackground(.hidden)
+                .foregroundStyle(Color(red: 0xf8 / 255, green: 0xf8 / 255, blue: 0xf2 / 255))
+                .accessibilityLabel("\(document.displayName) editor")
+            }
         } else {
             ContentUnavailableView(
                 "No File Open",
