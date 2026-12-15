@@ -45,6 +45,10 @@ targets:
       - path: Tests/KestrelTests
     dependencies:
       - target: Kestrel
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.kestrel.tests
+        GENERATE_INFOPLIST_FILE: YES
 
 schemes:
   Kestrel:
