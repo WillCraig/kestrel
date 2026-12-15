@@ -38,6 +38,10 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
     public var onVimEffects: (([VimEffect], VimSnapshot?) -> Void)?
     /// Optional weak box receiving the live view (issue #16).
     public var viewRef: MetalEditorViewRef?
+    /// Jump-to-location request (issue #25): when its token
+    /// changes, the caret is placed at the 1-based line/column and
+    /// scrolled into view (see `MetalEditorView+Reveal`).
+    public var pendingReveal: EditorRevealRequest?
 
     public init(
         text: Binding<String>,
@@ -45,7 +49,8 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         vimUI: VimUIState,
         vimFilename: String? = nil,
         onVimEffects: (([VimEffect], VimSnapshot?) -> Void)? = nil,
-        viewRef: MetalEditorViewRef? = nil
+        viewRef: MetalEditorViewRef? = nil,
+        pendingReveal: EditorRevealRequest? = nil
     ) {
         _text = text
         self.onEdit = onEdit
@@ -53,6 +58,7 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         self.vimFilename = vimFilename
         self.onVimEffects = onVimEffects
         self.viewRef = viewRef
+        self.pendingReveal = pendingReveal
     }
 
     public func makeUIView(context: Context) -> MetalEditorView {
@@ -81,6 +87,10 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         context.coordinator.applyPendingVimrcIfNeeded(to: uiView)
         if uiView.text != text {
             uiView.text = text
+        }
+        if let pendingReveal, pendingReveal.token != context.coordinator.lastRevealToken {
+            context.coordinator.lastRevealToken = pendingReveal.token
+            uiView.reveal(line: pendingReveal.line, column: pendingReveal.column)
         }
     }
 
@@ -114,6 +124,9 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
     public final class Coordinator {
         var parent: MetalEditorRepresentable?
         var lastAppliedVimrcID: UUID?
+        /// Last reveal token acted on, so re-rendering with the
+        /// same request does not keep yanking the caret back.
+        var lastRevealToken: UUID?
 
         /// Applies a pending vimrc load/reset request from the
         /// SwiftUI chrome once per request (issue #16). Diagnostics

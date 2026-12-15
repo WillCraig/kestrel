@@ -116,6 +116,57 @@ banner says which features are paused, and the preview is read-only and
 unsavable so it cannot overwrite the file. See `LargeFileTests` for the
 threshold table.
 
+## Source control
+
+`Sources/Kestrel/SourceControl/` (issue #12) is the Git panel: the
+sidebar's **Source Control** item (badged with the change count)
+opens a panel with Staged / Changes / Untracked groups, status
+badges, tap-through unified diffs with per-hunk stage / unstage /
+discard, stage/unstage by file or swipe, commit with message and
+amend (reword included), and a branch picker (checkout, create,
+delete, ahead/behind against the configured upstream).
+
+The engine mirrors kestrel-core's `kestrel-git` contracts (status
+axes, exact-rename detection, hunk text transforms, commit-object
+construction) in Swift — loose + packed object reading, delta
+chains, index v2/v3/v4 parsing — because the C ABI does not export
+the git engine yet, the same swap-under arrangement as
+`EditorFrameBuilder`. When the exports land, `GitRepository` is
+replaced behind the same types. Push/pull/fetch hang off the
+`GitRemoteTransport` seam and stay disabled (with an explanation)
+until kestrel-core's transport export (#192) lands; no hooks,
+filters, or EOL conversion are applied — blobs are hashed raw,
+matching core staging semantics.
+## Run, build and test on a remote host
+
+`Sources/Kestrel/Tasks/` (issue #25) wires kestrel-core's task model
+(`kestrel_tasks`: spec, defaults, problem matchers, runner — core #50,
+PR #187) into the window. The toolbar **Run** menu runs the first
+build/run/test task (⌘B / ⌘R / ⌘U), **Rerun Last Task** (⌘⇧R) repeats
+the last expanded command with one key, ⌘J toggles the bottom run
+panel, and ⌘⇧P opens a command palette over every available task.
+Tasks come from `.kestrel/tasks.json` in the workspace folder
+(`{"version": 1, "tasks": [{"label", "command", "args", "cwd", "env",
+"group"}]}`, with `$FILE`/`$ROOT`/`$LINE` expansion) or, when no file
+is present, from built-in per-kind defaults detected from root
+marker files — `./gradlew build|run|test` for Gradle/Java projects,
+`swift`/`cargo`/`make`/`python3`/`npm` equivalents otherwise (plus a
+Python `$FILE` run task for Advent-of-Code-style folders with no
+marker). The panel's footer picks the remote host and the remote
+workspace folder tasks run in (`$ROOT`).
+
+Runs stream into the panel's **Output** tab and are parsed live into
+the **Problems** tab (Swift/clang/GCC/Rust/TypeScript/Python/Java
+diagnostic shapes, ANSI-stripped, chunk-split safe); tapping a
+problem opens its file at the reported line/column. The exec
+transport is a protocol seam (`RemoteExecTransport`): the live SSH
+implementation lands when the core exec client is linked through
+the C ABI — until then `PendingWireExecTransport` says so in the
+panel instead of faking a run (the same honest seam as
+`PlaceholderRemoteConnectionTester`). The C ABI does not export the
+tasks surface yet, so task config, defaults and matchers are Swift
+mirrors of the core logic (the `EditorKeyCommands` precedent), pinned
+by `TaskRunnerTests`.
 ## Accessibility
 
 `Sources/Kestrel/Accessibility/` (issue #5) gives VoiceOver users
