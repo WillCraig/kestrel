@@ -17,6 +17,9 @@ struct RunPanelView: View {
     var onConfigureHosts: () -> Void
 
     @State private var selectedTab: PanelTab = .output
+    /// Flat problem indices whose stack-trace view is expanded
+    /// (issue #47).
+    @State private var expandedTraces: Set<Int> = []
 
     private enum PanelTab: String, CaseIterable {
         case output = "Output"
@@ -175,10 +178,31 @@ struct RunPanelView: View {
                     description: Text("Compiler and test errors from task runs appear here."))
                     .frame(maxHeight: .infinity)
             } else {
+                // Grouped by file (issue #47): javac/Gradle output
+                // interleaves files, so sections keep one file's
+                // errors together; location-less problems last.
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(runner.problems.enumerated()), id: \.offset) { _, problem in
-                            problemRow(problem)
+                        ForEach(RunProblemDisplay.sections(problems: runner.problems)) { section in
+                            HStack(spacing: 6) {
+                                Text(section.file ?? "No location")
+                                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Text("\(section.problems.count)")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .background(Color.white.opacity(0.12), in: Capsule())
+                                Spacer()
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.top, 6)
+                            .padding(.bottom, 2)
+                            .accessibilityLabel("\(section.file ?? "No location"), \(section.problems.count) problems")
+                            ForEach(section.problems, id: \.index) { entry in
+                                problemRow(index: entry.index, problem: entry.problem)
+                            }
                         }
                     }
                 }
@@ -186,44 +210,150 @@ struct RunPanelView: View {
         }
         .accessibilityLabel("Problems")
         .accessibilityIdentifier("runPanel.problems")
+        // A new run's problems reuse flat indices; never carry
+        // expansions (or their absence) across runs (issue #47).
+        .onChange(of: runner.problems.count) { _, _ in
+            expandedTraces.removeAll()
+        }
     }
 
-    private func problemRow(_ problem: TaskProblem) -> some View {
-        Button {
-            onJumpToProblem(problem)
-        } label: {
+    private func problemRow(index: Int, problem: TaskProblem) -> some View {
+        let expanded = expandedTraces.contains(index)
+        return VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: severitySymbol(problem.severity))
                     .foregroundStyle(severityColor(problem.severity))
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(problem.message)
-                        .font(.caption)
-                        .multilineTextAlignment(.leading)
-                    if let location = problem.locationText {
-                        Text(location)
-                            .font(.system(.caption2, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    } else if let code = problem.code {
-                        Text(code)
-                            .font(.system(.caption2, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                Button {
+                    onJumpToProblem(problem)
+                } label: {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(problem.message)
+                            .font(.caption)
+                            .multilineTextAlignment(.leading)
+                        if let location = problem.locationText {
+                            Text(location)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        } else if let code = problem.code {
+                            Text(code)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                Spacer()
-                if problem.hasLocation {
+                .buttonStyle(.plain)
+                .disabled(!problem.hasLocation)
+                .accessibilityLabel(problemAccessibilityLabel(problem))
+                .accessibilityHint(problem.hasLocation ? "Opens the file at that location" : "")
+                if !problem.stackFrames.isEmpty {
+                    Button {
+                        if expanded {
+                            expandedTraces.remove(index)
+                        } else {
+                            expandedTraces.insert(index)
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                                .font(.caption2)
+                            Text("Stack trace (\(problem.stackFrames.count))")
+                                .font(.caption2)
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(expanded
+                        ? "Hide stack trace, \(problem.stackFrames.count) frames"
+                        : "Show stack trace, \(problem.stackFrames.count) frames")
+                    .accessibilityIdentifier("runPanel.problems.traceToggle")
+                } else if problem.hasLocation {
                     Image(systemName: "chevron.right")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .contentShape(Rectangle())
+            if expanded {
+                stackTraceView(frames: problem.stackFrames)
+            }
+            contextLinesView(context: problem.context)
         }
-        .buttonStyle(.plain)
-        .disabled(!problem.hasLocation)
-        .accessibilityLabel(problemAccessibilityLabel(problem))
-        .accessibilityHint(problem.hasLocation ? "Opens the file at that location" : "")
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+    }
+
+    /// Tappable stack-trace frames (issue #47): each row jumps
+    /// to its frame's file/line; framework frames are dimmed so
+    /// the user's own frames stand out.
+    private func stackTraceView(frames: [ProblemStackFrame]) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(frames.enumerated()), id: \.offset) { position, frame in
+                Button {
+                    onJumpToProblem(RunProblemDisplay.problem(forFrame: frame))
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(frame.name.isEmpty ? frame.file : frame.name)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(frame.isFramework ? Color.secondary : Color.primary)
+                            .lineLimit(1)
+                        if !frame.name.isEmpty {
+                            Text("(\(frame.file):\(frame.line))")
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        if frame.isFramework {
+                            Text("framework")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(stackFrameAccessibilityLabel(frame, position: position))
+                .accessibilityHint("Opens the file at that frame")
+                .accessibilityIdentifier("runPanel.problems.stackFrame")
+            }
+        }
+        .padding(.leading, 32)
+        .accessibilityLabel("Stack trace, \(frames.count) frames")
+    }
+
+    private func stackFrameAccessibilityLabel(
+        _ frame: ProblemStackFrame, position: Int
+    ) -> String {
+        var label = "Frame \(position + 1): "
+        label += frame.name.isEmpty ? frame.file : "\(frame.name) in \(frame.file)"
+        label += ", line \(frame.line)"
+        if frame.isFramework { label += ", framework frame" }
+        return label
+    }
+
+    /// The problem's captured context lines (rustc snippets,
+    /// Python traceback source, …), capped for display.
+    private func contextLinesView(context: [String]) -> some View {
+        Group {
+            if !context.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(context.prefix(6).enumerated()), id: \.offset) { _, line in
+                        Text(line.isEmpty ? " " : line)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    if context.count > 6 {
+                        Text("… \(context.count - 6) more lines")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .padding(.leading, 32)
+            }
+        }
     }
 
     private func severitySymbol(_ severity: ProblemSeverity) -> String {

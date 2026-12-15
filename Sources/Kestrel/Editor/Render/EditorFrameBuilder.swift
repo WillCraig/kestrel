@@ -154,6 +154,13 @@ public struct EditorFrameBuilder {
         /// Vim mode indicator/caret colours (issue #45).
         public var vimPalette: VimModePalette
 
+        /// Run-problem squiggle/gutter colours (issue #47), by
+        /// severity. Defaults are the Dracula red/yellow/cyan of
+        /// the shipped themes; explicit themes may override.
+        public var diagnosticError: UInt32
+        public var diagnosticWarning: UInt32
+        public var diagnosticNote: UInt32
+
         public init(
             background: UInt32, foreground: UInt32, caret: UInt32, selection: UInt32,
             currentLine: UInt32? = nil,
@@ -162,7 +169,10 @@ public struct EditorFrameBuilder {
             gutterBackground: UInt32 = 0,
             showLineNumbers: Bool = false,
             tokenRemap: [UInt32: UInt32] = [:],
-            vimPalette: VimModePalette = .dracula
+            vimPalette: VimModePalette = .dracula,
+            diagnosticError: UInt32 = 0xFF5555FF,
+            diagnosticWarning: UInt32 = 0xF1FA8CFF,
+            diagnosticNote: UInt32 = 0x8BE9FDFF
         ) {
             self.background = background
             self.foreground = foreground
@@ -175,6 +185,9 @@ public struct EditorFrameBuilder {
             self.showLineNumbers = showLineNumbers
             self.tokenRemap = tokenRemap
             self.vimPalette = vimPalette
+            self.diagnosticError = diagnosticError
+            self.diagnosticWarning = diagnosticWarning
+            self.diagnosticNote = diagnosticNote
         }
 
         /// Dracula-flavoured dark theme matching the window chrome in
@@ -260,8 +273,12 @@ public struct EditorFrameBuilder {
     ///     spans are applied in array order, so a later span wins
     ///     where spans overlap. Empty (the default) paints every
     ///     glyph in `theme.foreground`, exactly as before.
+    ///   - problemUnderlines: run-problem squiggles and gutter markers
+    ///     (issue #47, see `RunProblemDisplay`); empty (the default)
+    ///     paints none, exactly as before.
     /// - Returns: primitives in paint order: background rect, selection
-    ///   rects, visible glyph runs, caret.
+    ///   rects, problem underlines/gutter markers, visible glyph
+    ///   runs, caret.
     public func build(
         text: String,
         viewportSize: CGSize,
@@ -275,7 +292,8 @@ public struct EditorFrameBuilder {
         caretShape: VimCaretShape = .bar,
         caretColor: UInt32? = nil,
         damage: [DisplayListDamageRect] = [],
-        highlightSpans: [SyntaxHighlightSpan] = []
+        highlightSpans: [SyntaxHighlightSpan] = [],
+        problemUnderlines: [RunProblemUnderline] = []
     ) -> DisplayListFrame {
         let metrics = metrics ?? EditorFontMetrics.metrics(for: font)
         let lines = splitLines(text)
@@ -325,6 +343,47 @@ public struct EditorFrameBuilder {
                 primitives.append(.rect(x: Float(rect.minX), y: Float(rect.minY),
                                         w: Float(rect.width), h: Float(rect.height),
                                         rgba: theme.selection))
+            }
+        }
+
+        // Run-problem markers (issue #47): a gutter bar at the
+        // line's fixed left edge (independent of horizontal
+        // scroll, like a real gutter) and a stepped squiggle
+        // under the offending token. Painted over the selection
+        // and under the glyphs; only visible lines emit.
+        if !problemUnderlines.isEmpty {
+            var worstByLine: [Int: ProblemSeverity] = [:]
+            for underline in problemUnderlines {
+                let current = worstByLine[underline.lineIndex]
+                if current == nil || severityRank(underline.severity) > severityRank(current!) {
+                    worstByLine[underline.lineIndex] = underline.severity
+                }
+            }
+            for (lineIndex, severity) in worstByLine
+            where lineIndex >= firstVisible && lineIndex < lastVisible {
+                let top = contentInsetTop + CGFloat(lineIndex) * metrics.lineHeight - scrollOffset.y
+                primitives.append(.rect(
+                    x: 3, y: Float(top + 3),
+                    w: 4, h: Float(max(0, metrics.lineHeight - 6)),
+                    rgba: diagnosticColor(severity, theme: theme)))
+            }
+            for underline in problemUnderlines
+            where underline.length > 0
+                && underline.lineIndex >= firstVisible && underline.lineIndex < lastVisible {
+                let baseline = contentInsetTop + CGFloat(underline.lineIndex) * metrics.lineHeight
+                    + metrics.ascent - scrollOffset.y
+                let rgba = diagnosticColor(underline.severity, theme: theme)
+                for step in 0..<underline.length {
+                    let x = contentInsetLeft - scrollOffset.x
+                        + CGFloat(underline.columnIndex + step) * metrics.charAdvance
+                    // Alternate the segment drop so the row of
+                    // 1.6pt rects reads as one wavy squiggle.
+                    let y = baseline + 2 + (step % 2 == 0 ? 0 : 1.5)
+                    primitives.append(.rect(
+                        x: Float(x), y: Float(y),
+                        w: Float(metrics.charAdvance) + 0.5, h: 1.6,
+                        rgba: rgba))
+                }
             }
         }
 
@@ -645,6 +704,23 @@ public struct EditorFrameBuilder {
     }
 
     // MARK: - Internals
+
+    /// Gutter/squiggle colour for a problem severity (issue #47).
+    private func diagnosticColor(_ severity: ProblemSeverity, theme: Theme) -> UInt32 {
+        switch severity {
+        case .error: return theme.diagnosticError
+        case .warning: return theme.diagnosticWarning
+        case .note: return theme.diagnosticNote
+        }
+    }
+
+    private func severityRank(_ severity: ProblemSeverity) -> Int {
+        switch severity {
+        case .note: return 0
+        case .warning: return 1
+        case .error: return 2
+        }
+    }
 
     private func caretRect(lines: [TextLine], caretCharIndex: Int,
                            scrollOffset: CGPoint, metrics: EditorFontMetrics,

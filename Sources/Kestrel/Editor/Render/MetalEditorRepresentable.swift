@@ -45,6 +45,13 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
     /// Find-match highlight ranges (issue #37): painted in the
     /// selection colour alongside the selection itself.
     public var findHighlights: [Range<Int>] = []
+    /// Run-problem squiggles/gutter markers for the shown
+    /// document (issue #47) and their spoken-diagnostic
+    /// counterpart. The host maps the task runner's problems
+    /// per document; diagnostics stay empty while a run is in
+    /// flight so announcements fire once, at finish.
+    public var problemUnderlines: [RunProblemUnderline] = []
+    public var problemDiagnostics: [EditorDiagnostic] = []
     /// Find/replace edit request (issue #37): when its token
     /// changes, applied as one undoable edit.
     public var pendingFindReplace: EditorFindReplaceRequest?
@@ -81,6 +88,8 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         viewRef: MetalEditorViewRef? = nil,
         pendingReveal: EditorRevealRequest? = nil,
         findHighlights: [Range<Int>] = [],
+        problemUnderlines: [RunProblemUnderline] = [],
+        problemDiagnostics: [EditorDiagnostic] = [],
         pendingFindReplace: EditorFindReplaceRequest? = nil,
         onFindKeyCommand: ((EditorKeyAction) -> Void)? = nil,
         fontSize: CGFloat? = nil,
@@ -99,6 +108,8 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         self.viewRef = viewRef
         self.pendingReveal = pendingReveal
         self.findHighlights = findHighlights
+        self.problemUnderlines = problemUnderlines
+        self.problemDiagnostics = problemDiagnostics
         self.pendingFindReplace = pendingFindReplace
         self.onFindKeyCommand = onFindKeyCommand
         self.fontSize = fontSize
@@ -138,6 +149,8 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         context.coordinator.lastAppliedTheme = theme
         context.coordinator.lastThemeExplicit = themeIsExplicit
         view.smoothScrollingEnabled = smoothScrollingEnabled
+        view.problemUnderlines = problemUnderlines
+        view.diagnostics = problemDiagnostics
         return view
     }
 
@@ -154,6 +167,12 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         }
         if uiView.findHighlightRanges != findHighlights {
             uiView.findHighlightRanges = findHighlights
+        }
+        if uiView.problemUnderlines != problemUnderlines {
+            uiView.problemUnderlines = problemUnderlines
+        }
+        if uiView.diagnostics != problemDiagnostics {
+            uiView.diagnostics = problemDiagnostics
         }
         if uiView.preferredPointSize != fontSize {
             uiView.preferredPointSize = fontSize

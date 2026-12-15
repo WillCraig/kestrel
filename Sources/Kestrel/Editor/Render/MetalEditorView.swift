@@ -95,6 +95,21 @@ public final class MetalEditorView: UIView {
         didSet { handleEditorDiagnosticsChanged(oldValue: oldValue) }
     }
 
+    /// Run-problem squiggles/gutter markers for this document
+    /// (issue #47), mapped by the host from the task runner's
+    /// problems (`RunProblemDisplay.markers`). Purely visual —
+    /// the spoken counterpart is `diagnostics` above, which the
+    /// host updates only when a run finishes so VoiceOver is
+    /// not spammed mid-stream. Empty by default; setting a new
+    /// set repaints fully.
+    public var problemUnderlines: [RunProblemUnderline] = [] {
+        didSet {
+            if oldValue != problemUnderlines {
+                requestRedraw(.full)
+            }
+        }
+    }
+
     /// Symbols supplied from outside (the engine/LSP bridge) for
     /// the Symbols rotor; nil (the default) derives them from the
     /// text with `TextSymbolExtractor` until the C ABI exposes a
@@ -533,7 +548,8 @@ public final class MetalEditorView: UIView {
             caretColor: vimEnabled
                 ? theme.vimPalette.color(for: vimCurrentMode) : nil,
             damage: damage,
-            highlightSpans: highlightSpans)
+            highlightSpans: highlightSpans,
+            problemUnderlines: problemUnderlines)
         guard let blob = try? DisplayListCodec.encode(frame) else { return }
         let c = displayListColorComponents(theme.background)
         renderer.renderToDrawable(
