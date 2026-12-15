@@ -1,5 +1,6 @@
 import CoreTransferable
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// Root view for one editor window scene.
@@ -45,6 +46,20 @@ public struct EditorWindowView: View {
             : Color(red: 0x28 / 255, green: 0x2a / 255, blue: 0x36 / 255)
     }
 
+    /// System contrast trait for the theme resolver (issue #32):
+    /// SwiftUI's `colorSchemeContrast` mapped onto UIKit's enum so
+    /// `EditorThemeKind.resolvedTheme` stays a pure UIKit-level
+    /// function shared with the editor view's trait registration.
+    private var accessibilityContrast: UIAccessibilityContrast {
+        colorSchemeContrast == .increased ? .high : .normal
+    }
+
+    /// The concrete editor theme for the persisted choice
+    /// (issue #32): Dracula by default via `.automatic`.
+    private var resolvedEditorTheme: EditorFrameBuilder.Theme {
+        editorSettings.theme.resolvedTheme(accessibilityContrast: accessibilityContrast)
+    }
+
     /// Foreground for the plain-text fallbacks/preview (issue #5).
     private var editorForeground: Color {
         colorSchemeContrast == .increased
@@ -64,6 +79,16 @@ public struct EditorWindowView: View {
     @State private var showRunPanel = false
     @State private var showTaskPicker = false
     @State private var showCommandPalette = false
+    // Editor polish (issue #32): persisted settings (app-wide, so
+    // the shared store), Quick Open and Settings sheets, the
+    // dirty-tab close confirmation, and the workspace file cache
+    // Quick Open searches (refreshed each time it opens).
+    @StateObject private var editorSettings = EditorSettingsStore.shared
+    @State private var showQuickOpen = false
+    @State private var showSettings = false
+    @State private var showCloseConfirmation = false
+    @State private var pendingClosePath: String?
+    @State private var workspaceFileCache: [URL] = []
     @State private var showRemoteHosts = false
     @State private var availableTasks: [TaskSpec] = []
     @State private var availableTasksError: String?
@@ -284,12 +309,78 @@ public struct EditorWindowView: View {
                     .keyboardShortcut("p", modifiers: [.command, .shift])
                     .accessibilityLabel("Open command palette")
 
+                    // Quick Open (issue #32): ⌘P jumps to any recent
+                    // file, open tab, or workspace file.
+                    Button {
+                        openQuickOpen()
+                    } label: {
+                        Label("Go to File", systemImage: "doc.magnifyingglass")
+                    }
+                    .keyboardShortcut("p", modifiers: .command)
+                    .accessibilityLabel("Go to file")
+                    .accessibilityHint("Search recent files, open tabs, and workspace files")
+
+                    Button {
+                        showSettings = true
+                    } label: {
+                        Label("Settings", systemImage: "gearshape")
+                    }
+                    .keyboardShortcut(",", modifiers: .command)
+                    .accessibilityLabel("Editor settings")
+
                     Button {
                         showInspector.toggle()
                     } label: {
                         Label("Inspector", systemImage: "sidebar.right")
                     }
                     .accessibilityLabel("Toggle inspector")
+                }
+                // Tab keyboard shortcuts (issue #32): ⌘1–⌘9 select
+                // by position, ⌘]/⌘[ step through tabs (wrapping,
+                // in the model), ⌘W closes (confirming when dirty).
+                // Zero-size and transparent: they exist for the
+                // hardware keyboard and the hold-⌘ discoverability
+                // overlay, not for the toolbar.
+                ToolbarItemGroup(placement: .automatic) {
+                    ForEach(1...9, id: \.self) { tabNumber in
+                        Button {
+                            model.selectDocument(atIndex: tabNumber - 1)
+                        } label: {
+                            Label("Tab \(tabNumber)", systemImage: "\(tabNumber).circle")
+                        }
+                        .keyboardShortcut(
+                            KeyEquivalent(Character("\(tabNumber)")), modifiers: .command)
+                        .opacity(0)
+                        .frame(width: 0, height: 0)
+                        .accessibilityHidden(true)
+                    }
+                    Button {
+                        model.selectNextDocument()
+                    } label: {
+                        Label("Next Tab", systemImage: "chevron.right")
+                    }
+                    .keyboardShortcut("]", modifiers: .command)
+                    .opacity(0)
+                    .frame(width: 0, height: 0)
+                    .accessibilityHidden(true)
+                    Button {
+                        model.selectPreviousDocument()
+                    } label: {
+                        Label("Previous Tab", systemImage: "chevron.left")
+                    }
+                    .keyboardShortcut("[", modifiers: .command)
+                    .opacity(0)
+                    .frame(width: 0, height: 0)
+                    .accessibilityHidden(true)
+                    Button {
+                        requestCloseSelectedTab()
+                    } label: {
+                        Label("Close Tab", systemImage: "xmark")
+                    }
+                    .keyboardShortcut("w", modifiers: .command)
+                    .opacity(0)
+                    .frame(width: 0, height: 0)
+                    .accessibilityHidden(true)
                 }
             }
             .onAppear {
@@ -376,6 +467,40 @@ public struct EditorWindowView: View {
                 onDismiss: { showCommandPalette = false }
             )
         }
+        .sheet(isPresented: $showQuickOpen) {
+            QuickOpenView(
+                recents: model.recentFiles.recents,
+                openDocuments: model.documents,
+                workspaceFiles: workspaceFileCache,
+                onPick: openQuickOpenItem,
+                onDismiss: { showQuickOpen = false }
+            )
+        }
+        .sheet(isPresented: $showSettings) {
+            NavigationStack {
+                EditorSettingsView(store: editorSettings, vimUI: vimUI)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { showSettings = false }
+                        }
+                    }
+            }
+        }
+        .alert(
+            "Close Without Saving?",
+            isPresented: $showCloseConfirmation
+        ) {
+            Button("Close Without Saving", role: .destructive) {
+                confirmClosePendingTab()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            if let path = pendingClosePath,
+               let document = model.document(forPath: path) {
+                Text("“\(document.displayName)” has unsaved changes. "
+                    + "Closing the tab will discard them.")
+            }
+        }
         .sheet(isPresented: $showRemoteHosts) {
             NavigationStack {
                 RemoteHostsView()
@@ -389,6 +514,18 @@ public struct EditorWindowView: View {
         }
         .onChange(of: workspaceSession.openWorkspace?.url) { _, _ in
             refreshAvailableTasks()
+        }
+        // Keep the settings blob's vimEnabled mirror truthful
+        // (issue #32): VimUIState.isEnabled (issue #16) is the
+        // source of truth, toggled from the inspector, palette,
+        // or settings sheet — all paths converge here.
+        .onChange(of: vimUI.isEnabled) { _, newValue in
+            if editorSettings.vimEnabled != newValue {
+                editorSettings.vimEnabled = newValue
+            }
+        }
+        .onAppear {
+            editorSettings.vimEnabled = vimUI.isEnabled
         }
         .alert(
             "Workspace",
@@ -533,6 +670,11 @@ public struct EditorWindowView: View {
                         } label: {
                             Label("Open in New Window", systemImage: "macwindow.badge.plus")
                         }
+                        Button(role: .destructive) {
+                            requestCloseTab(path: document.path)
+                        } label: {
+                            Label("Close Tab", systemImage: "xmark")
+                        }
                     }
                     .accessibilityLabel("\(document.displayName) tab")
                     .accessibilityAddTraits(isSelected ? [.isSelected] : [])
@@ -593,7 +735,11 @@ public struct EditorWindowView: View {
                         handleVimEffects(effects, snapshot: snapshot)
                     },
                     viewRef: metalEditorRef,
-                    pendingReveal: revealRequest
+                    pendingReveal: revealRequest,
+                    fontSize: editorSettings.fontSize.map { CGFloat($0) },
+                    theme: resolvedEditorTheme,
+                    themeIsExplicit: editorSettings.theme.isExplicit,
+                    smoothScrollingEnabled: editorSettings.smoothScrollingEnabled
                 )
                 .id(document.path)
                 .accessibilityLabel("\(document.displayName) editor")
@@ -602,7 +748,9 @@ public struct EditorWindowView: View {
                     get: { document.text },
                     set: { model.updateText($0, forPath: document.path) }
                 ))
-                .font(.system(.body, design: .monospaced))
+                .font(editorSettings.fontSize.map {
+                    Font.system(size: CGFloat($0), design: .monospaced)
+                } ?? .system(.body, design: .monospaced))
                 .scrollContentBackground(.hidden)
                 .foregroundStyle(editorForeground)
                 .accessibilityLabel("\(document.displayName) editor")
@@ -968,43 +1116,211 @@ public struct EditorWindowView: View {
         revealRequest = EditorRevealRequest(line: line, column: column)
     }
 
+    /// Builds the ⌘⇧P palette from the window's `CommandRegistry`
+    /// (issue #32): discovered run tasks first (the order the
+    /// palette had before the registry), then the built-in editor
+    /// commands — Quick Open, settings, font size, tabs, Vim and
+    /// smooth-scrolling toggles — each carrying its shortcut hint.
     private func paletteCommands() -> [PaletteCommand] {
-        var commands: [PaletteCommand] = []
+        var registry = CommandRegistry()
         for task in availableTasks {
-            commands.append(PaletteCommand(
+            registry.register(EditorCommand(
                 id: "task:\(task.label)",
                 title: task.label,
                 subtitle: task.commandLinePreview,
                 systemImage: "play.fill",
+                category: "Tasks",
                 action: { runTask(task) }))
         }
         if taskRunner.canRerunLast, let label = taskRunner.currentLabel {
-            commands.append(PaletteCommand(
+            registry.register(EditorCommand(
                 id: "rerun-last",
                 title: "Rerun Last Task",
                 subtitle: label,
                 systemImage: "repeat",
+                shortcutDisplay: "⌘⇧R",
+                category: "Tasks",
                 action: { rerunLastTask() }))
         }
-        commands.append(PaletteCommand(
+        registry.register(EditorCommand(
+            id: "go-to-file",
+            title: "Go to File…",
+            systemImage: "doc.magnifyingglass",
+            shortcutDisplay: "⌘P",
+            category: "Editor",
+            action: { openQuickOpen() }))
+        registry.register(EditorCommand(
+            id: "settings",
+            title: "Settings…",
+            systemImage: "gearshape",
+            shortcutDisplay: "⌘,",
+            category: "Editor",
+            action: { showSettings = true }))
+        registry.register(EditorCommand(
+            id: "font-increase",
+            title: "Increase Font Size",
+            subtitle: (editorSettings.fontSize ?? EditorSettings.defaultFontSize).rounded()
+                .formatted() + " pt",
+            systemImage: "textformat.size.larger",
+            category: "Editor",
+            action: {
+                editorSettings.adjustFontSize(
+                    by: 1, fallback: EditorSettings.defaultFontSize)
+            }))
+        registry.register(EditorCommand(
+            id: "font-decrease",
+            title: "Decrease Font Size",
+            subtitle: (editorSettings.fontSize ?? EditorSettings.defaultFontSize).rounded()
+                .formatted() + " pt",
+            systemImage: "textformat.size.smaller",
+            category: "Editor",
+            action: {
+                editorSettings.adjustFontSize(
+                    by: -1, fallback: EditorSettings.defaultFontSize)
+            }))
+        if editorSettings.fontSize != nil {
+            registry.register(EditorCommand(
+                id: "font-reset",
+                title: "Reset Font Size to Dynamic Type",
+                systemImage: "textformat",
+                category: "Editor",
+                action: { editorSettings.resetFontSizeToDynamicType() }))
+        }
+        // VimUIState is the live source of truth for Vim on/off
+        // (issue #16, own persistence, default ON); the settings
+        // store's vimEnabled only mirrors it for the blob.
+        registry.register(EditorCommand(
+            id: "toggle-vim",
+            title: vimUI.isEnabled ? "Disable Vim Mode" : "Enable Vim Mode",
+            subtitle: vimUI.isEnabled ? "On" : "Off",
+            systemImage: "keyboard",
+            category: "Editor",
+            action: {
+                vimUI.isEnabled.toggle()
+                editorSettings.vimEnabled = vimUI.isEnabled
+            }))
+        registry.register(EditorCommand(
+            id: "toggle-smooth-scroll",
+            title: editorSettings.smoothScrollingEnabled
+                ? "Disable Smooth Scrolling" : "Enable Smooth Scrolling",
+            subtitle: editorSettings.smoothScrollingEnabled ? "On" : "Off",
+            systemImage: "scroll",
+            category: "Editor",
+            action: { editorSettings.smoothScrollingEnabled.toggle() }))
+        registry.register(EditorCommand(
+            id: "next-tab",
+            title: "Next Tab",
+            systemImage: "chevron.right",
+            shortcutDisplay: "⌘]",
+            category: "Tabs",
+            action: { model.selectNextDocument() }))
+        registry.register(EditorCommand(
+            id: "previous-tab",
+            title: "Previous Tab",
+            systemImage: "chevron.left",
+            shortcutDisplay: "⌘[",
+            category: "Tabs",
+            action: { model.selectPreviousDocument() }))
+        registry.register(EditorCommand(
+            id: "close-tab",
+            title: "Close Tab",
+            subtitle: model.selectedDocument?.displayName,
+            systemImage: "xmark",
+            shortcutDisplay: "⌘W",
+            category: "Tabs",
+            action: { requestCloseSelectedTab() }))
+        if let selected = model.selectedDocument,
+           selected.isDirty,
+           selected.path.hasPrefix("/") {
+            registry.register(EditorCommand(
+                id: "save-file",
+                title: "Save \(selected.displayName)",
+                systemImage: "square.and.arrow.down",
+                shortcutDisplay: "⌘S",
+                category: "Editor",
+                action: { saveSelectedDocument() }))
+        }
+        registry.register(EditorCommand(
             id: "toggle-panel",
             title: showRunPanel ? "Hide Run Panel" : "Show Run Panel",
             systemImage: "terminal",
+            shortcutDisplay: "⌘J",
+            category: "Run",
             action: { showRunPanel.toggle() }))
-        commands.append(PaletteCommand(
+        registry.register(EditorCommand(
             id: "all-tasks",
             title: "All Tasks…",
             systemImage: "list.bullet",
+            category: "Run",
             action: {
                 refreshAvailableTasks()
                 showTaskPicker = true
             }))
-        commands.append(PaletteCommand(
+        registry.register(EditorCommand(
             id: "remote-hosts",
             title: "Remote Hosts…",
             systemImage: "server.rack",
+            category: "Run",
             action: { showRemoteHosts = true }))
-        return commands
+        return registry.search("").map { command in
+            PaletteCommand(
+                id: command.id,
+                title: command.title,
+                subtitle: command.subtitle,
+                systemImage: command.systemImage,
+                action: command.action)
+        }
+    }
+
+    // MARK: - Quick Open & tab closing (issue #32)
+
+    /// Opens Quick Open, first refreshing the workspace file list
+    /// so ⌘P searches the folder as it is now.
+    private func openQuickOpen() {
+        if let root = workspaceSession.openWorkspace?.url {
+            workspaceFileCache = WorkspaceFileEnumerator.files(under: root)
+        } else {
+            workspaceFileCache = []
+        }
+        showQuickOpen = true
+    }
+
+    /// Opens (or focuses) the Quick Open pick in this window.
+    /// Successful opens record the file in recents via the model.
+    private func openQuickOpenItem(_ item: QuickOpenItem) {
+        if model.document(forPath: item.path) != nil {
+            model.select(path: item.path)
+            return
+        }
+        if !model.openTextFile(at: URL(fileURLWithPath: item.path)) {
+            workspaceSession.errorMessage =
+                "“\(item.displayName)” isn't readable UTF-8 text, so Kestrel can't edit it here."
+        }
+    }
+
+    /// Closes the selected tab (⌘W), confirming first when it has
+    /// unsaved changes.
+    private func requestCloseSelectedTab() {
+        guard let path = model.selectedDocument?.path else { return }
+        requestCloseTab(path: path)
+    }
+
+    /// Closes a tab by path, confirming first when dirty. The
+    /// confirmation alert acts on `pendingClosePath`.
+    private func requestCloseTab(path: String) {
+        guard let document = model.document(forPath: path) else { return }
+        if document.isDirty {
+            pendingClosePath = path
+            showCloseConfirmation = true
+        } else {
+            model.closeDocument(forPath: path)
+        }
+    }
+
+    private func confirmClosePendingTab() {
+        guard let path = pendingClosePath else { return }
+        pendingClosePath = nil
+        model.closeDocument(forPath: path)
     }
 
     // MARK: - Actions
