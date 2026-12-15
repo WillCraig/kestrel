@@ -64,6 +64,26 @@ keymap (`EditorKeyCommands`, in kestrel-core's keystroke grammar)
 that generates the `UIKeyCommand`s — including hold-Cmd
 discoverability titles — and their dispatch from one table.
 
+## Touch and Pencil selection
+
+`Sources/Kestrel/Editor/Touch/` (issue #6) owns selection
+ergonomics on top of the Metal view, planned by the pure
+`TouchSelectionPlanner` (point → nearest grapheme, identifier-aware
+word runs, line ranges, loupe snippets, handle-drag resolution,
+the multi-finger gesture map) and driven by UIKit glue in
+`MetalEditorView+Touch`: tap places the caret, double-tap selects
+a word, triple-tap a line, drag selects, and a tap-hold still then
+drag runs the loupe (a magnifier bubble offset above the finger so
+the caret is never occluded). Selections get draggable teardrop
+handles (VoiceOver-adjustable). Apple Pencil taps/drags place and
+select precisely (subpixel tip location), Pencil/pointer hover
+previews the caret before contact, and Scribble is suppressed in
+code (`UIScribbleInteraction` refusing every location). Two-finger
+tap undoes; three-finger tap redoes; three-finger swipe
+left/right/down/up undo/redo/cut/copy; three-finger pinch-out
+pastes. The edit menu (`UIEditMenuInteraction`) carries
+Undo/Redo alongside Copy/Cut/Paste/Select All.
+
 ## Large files and memory
 
 Opening a huge file must never get the app jetsammed. `MemoryWatchdog`
