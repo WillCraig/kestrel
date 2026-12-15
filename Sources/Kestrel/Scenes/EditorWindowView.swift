@@ -728,10 +728,9 @@ public struct EditorWindowView: View {
                 message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
             return
         }
-        let transport = PendingWireExecTransport(hostDisplayName: host.displayName, workspaceRoot: resolvedRemoteRoot())
         taskRunner.run(
             spec: spec, context: makeTaskContext(),
-            root: resolvedRemoteRoot(), transport: transport)
+            root: resolvedRemoteRoot(), transport: makeExecTransport(host: host))
     }
 
     /// Runs the first available task in `group` (menu order); with
@@ -754,8 +753,24 @@ public struct EditorWindowView: View {
                 message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
             return
         }
-        _ = taskRunner.rerunLast(
-            transport: PendingWireExecTransport(hostDisplayName: host.displayName, workspaceRoot: resolvedRemoteRoot()))
+        _ = taskRunner.rerunLast(transport: makeExecTransport(host: host))
+    }
+
+    /// Live task transport for `host` (issue #30): drives the core
+    /// task runner over a `RemoteFrameChannel` to the host's
+    /// `kestrel-remote` daemon. The SSH channel implementation
+    /// lands with the remote-connection layer (issue #24); until
+    /// `remoteFrameChannel(for:)` vends one, runs finish with an
+    /// honest `unavailable` naming the exact command.
+    private func makeExecTransport(host: RemoteHost) -> RemoteExecTransport {
+        CapiExecTransport(host: host, channelProvider: remoteFrameChannel(for:))
+    }
+
+    /// Frame channel factory for task runs. Returns `nil` until the
+    /// SSH connection layer (issue #24) can vend a channel to the
+    /// host's daemon; the transport treats `nil` as unavailable.
+    private func remoteFrameChannel(for host: RemoteHost) -> RemoteFrameChannel? {
+        nil
     }
 
     /// Jumps to a problem's location: opens (or focuses) the file

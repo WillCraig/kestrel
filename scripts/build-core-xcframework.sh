@@ -12,9 +12,10 @@
 set -euo pipefail
 
 CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
-# Pinned kestrel-core revision (main, 2026-12-14). Bump deliberately, in its
+# Pinned kestrel-core revision (main, 2026-12-15: remote tasks FFI #235,
+# remote workspace FFI #239, problem events #237). Bump deliberately, in its
 # own commit, together with any Swift bridge changes it requires.
-CORE_REF="${KESTREL_CORE_REF:-b8f704b45604091ca128cbdb5fe8126c56b2c906}"
+CORE_REF="${KESTREL_CORE_REF:-1c0a076f89aa487ccbc0edfa9b473f90d5881b8e}"
 DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 # x86_64-apple-ios is Rust's x86_64 *simulator* triple (there is no x86_64
 # iOS device); the -sim suffix exists only for aarch64.

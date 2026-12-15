@@ -158,15 +158,26 @@ workspace folder tasks run in (`$ROOT`).
 Runs stream into the panel's **Output** tab and are parsed live into
 the **Problems** tab (Swift/clang/GCC/Rust/TypeScript/Python/Java
 diagnostic shapes, ANSI-stripped, chunk-split safe); tapping a
-problem opens its file at the reported line/column. The exec
-transport is a protocol seam (`RemoteExecTransport`): the live SSH
-implementation lands when the core exec client is linked through
-the C ABI — until then `PendingWireExecTransport` says so in the
-panel instead of faking a run (the same honest seam as
-`PlaceholderRemoteConnectionTester`). The C ABI does not export the
-tasks surface yet, so task config, defaults and matchers are Swift
-mirrors of the core logic (the `EditorKeyCommands` precedent), pinned
-by `TaskRunnerTests`.
+problem opens its file at the reported line/column.
+
+Execution is live through kestrel-capi (issue #30):
+`CapiExecTransport` drives the core `KestrelTaskRunner`
+(`kestrel_task_runner_*` C ABI, rebuilt from current kestrel-core
+main) — the core expands the task, builds the daemon `Exec` frame,
+streams output and matched problems back as events, and finishes
+with a run summary; cancel sends the core `Cancel` frame. Frames
+travel over a `RemoteFrameChannel` to the `kestrel-remote` daemon
+on the selected host (4-byte length-prefixed JSON, `Hello`
+handshake advertising `exec`). The SSH channel implementation
+lands with the remote-connection layer (issue #24); until a
+provider vends a channel, runs finish with an honest
+`unavailable` naming the exact command that would run. Task
+config, defaults and the matcher mirror remain Swift-side
+(`Sources/Kestrel/Tasks/TaskSpec.swift` etc., the
+`EditorKeyCommands` precedent for discovery/UI), pinned by
+`TaskRunnerTests`; the core-ABI path is pinned by
+`CoreTaskRunnerTests` against `FakeDaemonChannel`, a fake daemon
+speaking the genuine wire format.
 ## Accessibility
 
 `Sources/Kestrel/Accessibility/` (issue #5) gives VoiceOver users

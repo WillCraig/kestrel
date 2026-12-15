@@ -1,18 +1,22 @@
 import Foundation
 
-/// Task execution: builds the remote `Exec` request for an expanded
-/// task, streams its output into the run panel, parses problems
-/// live, and supports cancel + rerun-last (issue #25).
+/// Task execution: streams an expanded task's output into the run
+/// panel, collects problems, and supports cancel + rerun-last
+/// (issues #25, #30).
 ///
-/// Swift mirror of `kestrel_tasks::run` + `run_session` in
-/// kestrel-core (PR #187), on the §-pattern this app already uses
-/// for the not-yet-exported C ABI surface (`RemoteConnectionTester`
-/// is the same seam for SSH reachability): the runner, capture and
-/// problem parsing are real and unit-tested here; the transport is
-/// a protocol whose live implementation arrives when the core
-/// exec/SSH client is linked through the C ABI. Until then
-/// `PendingWireExecTransport` reports that honestly — it never
-/// fakes a run.
+/// Live execution goes through the linked core: `CapiExecTransport`
+/// drives `CoreTaskRunner` (the `kestrel_task_runner_*` C ABI,
+/// kestrel-core PR #235 + #237), which turns the task into a daemon
+/// `Exec` frame, streams output back, matches problems in the
+/// core, and finishes with a run summary. Frames travel over a
+/// `RemoteFrameChannel` (see `RemoteFrameChannel.swift`); the SSH
+/// channel implementation lands with the remote-connection layer
+/// (issue #24), so until a provider vends a channel the transport
+/// reports `unavailable` honestly — it never fakes a run.
+/// `ScriptedExecTransport` remains the test/preview double. For
+/// scripted/replayed runs the view model falls back to the Swift
+/// `ProblemParser` mirror (`ProblemMatcher.swift`); runs whose
+/// transport reports core problems use those verbatim.
 
 /// Which output stream a chunk arrived on (mirrors the remote
 /// protocol's `Stream`).
@@ -132,70 +136,63 @@ public struct NullTaskCancellable: TaskCancellable {
 }
 
 /// The seam between the runner and the remote host. The live
-/// implementation sends `RemoteExecRequest` over the kestrel-core
-/// SSH/exec channel and forwards daemon `Output` frames to
-/// `onOutput` and the terminal frame to `onCompletion`.
-/// Callbacks may arrive on any thread; the runner hops to the
-/// main actor.
+/// implementation (`CapiExecTransport`) hands the expanded task to
+/// the core task runner, sends the resulting daemon `Exec` frame
+/// over the framed channel, and forwards streamed output to
+/// `onOutput`, core-matched problems to `onProblem`, and the
+/// terminal outcome to `onCompletion`. `file`/`line` carry the
+/// expansion context the task was expanded against (for transports
+/// that receive the unexpanded spec; the live transport receives
+/// pre-expanded tasks and does not re-forward them). Callbacks may
+/// arrive on any thread; the runner hops to the main actor.
 public protocol RemoteExecTransport {
     func execute(
-        _ request: RemoteExecRequest,
+        task: ExpandedTask,
+        root: String,
+        file: String?,
+        line: Int?,
         onOutput: @escaping (TaskOutputStream, String) -> Void,
+        onProblem: @escaping (TaskProblem) -> Void,
         onCompletion: @escaping (TaskRunOutcome) -> Void
     ) -> TaskCancellable
 }
 
-/// Placeholder transport used until the core SSH client is linked
-/// (the same honest seam as `PlaceholderRemoteConnectionTester`):
-/// performs no network traffic and finishes immediately with an
-/// `unavailable` failure explaining what is missing. The detail
-/// includes the exact command that would run, so the host can be
-/// prepared (key installed, folder present) today.
-public struct PendingWireExecTransport: RemoteExecTransport {
-    /// Display name of the selected host, for the message.
-    public var hostDisplayName: String
-    /// Remote workspace folder the task would run in, shown in
-    /// the message when the task itself sets no cwd (on the wire
-    /// a nil cwd means the daemon's workspace root).
-    public var workspaceRoot: String?
-
-    public init(hostDisplayName: String, workspaceRoot: String? = nil) {
-        self.hostDisplayName = hostDisplayName
-        self.workspaceRoot = workspaceRoot
-    }
-
-    public func execute(
-        _ request: RemoteExecRequest,
-        onOutput: @escaping (TaskOutputStream, String) -> Void,
-        onCompletion: @escaping (TaskRunOutcome) -> Void
-    ) -> TaskCancellable {
-        let cwd = (request.cwd ?? workspaceRoot).map { " in \($0)" } ?? ""
-        let command = ([request.program] + request.args).joined(separator: " ")
-        onOutput(.stderr, """
-        Kestrel can't run tasks on \(hostDisplayName) yet: live remote \
-        exec arrives when the kestrel-core SSH client is linked into \
-        the app. The task is ready to go — it would run \
-        `\(command)`\(cwd) over SSH once the link lands.
-        """)
-        onCompletion(.failed(
-            code: "unavailable",
-            message: "Live remote exec is not linked yet (see output)."))
-        return NullTaskCancellable()
-    }
-}
-
 /// Test/preview transport replaying a fixed script of output
-/// chunks followed by one outcome. Delivery is synchronous, which
-/// the runner tolerates (state is set to running before execute).
+/// chunks, problems and one outcome. Delivery is synchronous,
+/// which the runner tolerates (state is set to running before
+/// execute). When `problems` is empty the view model parses
+/// problems from the replayed output with the Swift mirror; set
+/// it to exercise the core-problems path instead.
 public final class ScriptedExecTransport: RemoteExecTransport {
+    /// One recorded `execute` call.
+    public struct Execution: Equatable {
+        public var task: ExpandedTask
+        public var root: String
+        public var file: String?
+        public var line: Int?
+
+        public init(task: ExpandedTask, root: String, file: String?, line: Int?) {
+            self.task = task
+            self.root = root
+            self.file = file
+            self.line = line
+        }
+    }
+
     public var chunks: [(TaskOutputStream, String)]
+    public var problems: [TaskProblem]
     public var outcome: TaskRunOutcome
-    public private(set) var requests: [RemoteExecRequest] = []
+    public private(set) var executions: [Execution] = []
     public private(set) var cancelCount = 0
 
-    public init(chunks: [(TaskOutputStream, String)], outcome: TaskRunOutcome) {
+    public init(
+        chunks: [(TaskOutputStream, String)],
+        outcome: TaskRunOutcome,
+        problems: [TaskProblem] = []
+    ) {
         self.chunks = chunks
         self.outcome = outcome
+        self.problems = problems
     }
 
     private final class Handle: TaskCancellable {
@@ -205,13 +202,20 @@ public final class ScriptedExecTransport: RemoteExecTransport {
     }
 
     public func execute(
-        _ request: RemoteExecRequest,
+        task: ExpandedTask,
+        root: String,
+        file: String?,
+        line: Int?,
         onOutput: @escaping (TaskOutputStream, String) -> Void,
+        onProblem: @escaping (TaskProblem) -> Void,
         onCompletion: @escaping (TaskRunOutcome) -> Void
     ) -> TaskCancellable {
-        requests.append(request)
+        executions.append(Execution(task: task, root: root, file: file, line: line))
         for (stream, text) in chunks {
             onOutput(stream, text)
+        }
+        for problem in problems {
+            onProblem(problem)
         }
         onCompletion(outcome)
         return Handle { [weak self] in
@@ -287,9 +291,13 @@ public final class TaskRunViewModel: ObservableObject {
     private var parser = ProblemParser()
     private var partials: [TaskOutputStream: String] = [:]
     private var cancellable: TaskCancellable?
-    private var nextRequestID: UInt64 = 1
+    /// Problems reported by the transport itself (core matchers on
+    /// the live path). Once any arrive they replace the Swift
+    /// mirror parser's results for this run.
+    private var coreProblems: [TaskProblem] = []
+    private var receivedCoreProblems = false
     private var startedAt: Date?
-    private var lastRun: (task: ExpandedTask, root: String)?
+    private var lastRun: (task: ExpandedTask, root: String, file: String?, line: Int?)?
     private var generation = 0
 
     public init(maxLines: Int = defaultMaxRunLines) {
@@ -321,7 +329,9 @@ public final class TaskRunViewModel: ObservableObject {
         root: String,
         transport: RemoteExecTransport
     ) {
-        run(expanded: spec.expand(context), root: root, transport: transport)
+        run(
+            expanded: spec.expand(context), root: root,
+            file: context.file, line: context.line, transport: transport)
     }
 
     /// Runs an already-expanded task. The expanded task + root are
@@ -333,28 +343,47 @@ public final class TaskRunViewModel: ObservableObject {
         root: String,
         transport: RemoteExecTransport
     ) {
+        run(expanded: expanded, root: root, file: nil, line: nil, transport: transport)
+    }
+
+    private func run(
+        expanded: ExpandedTask,
+        root: String,
+        file: String?,
+        line: Int?,
+        transport: RemoteExecTransport
+    ) {
         cancel()
         generation += 1
         let runGeneration = generation
-        lastRun = (expanded, root)
+        lastRun = (expanded, root, file, line)
         currentLabel = expanded.label
         outcome = nil
         statusText = nil
         outputLines = []
         partials = [:]
         problems = []
+        coreProblems = []
+        receivedCoreProblems = false
         parser = ProblemParser.forProgram(expanded.command)
         startedAt = Date()
         state = .running(label: expanded.label)
 
-        let request = execRequest(id: nextRequestID, task: expanded, root: root)
-        nextRequestID += 1
         cancellable = transport.execute(
-            request,
+            task: expanded,
+            root: root,
+            file: file,
+            line: line,
             onOutput: { [weak self] stream, chunk in
                 Task { @MainActor [weak self] in
                     guard let self, self.generation == runGeneration else { return }
                     self.appendOutput(stream: stream, chunk: chunk)
+                }
+            },
+            onProblem: { [weak self] problem in
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == runGeneration else { return }
+                    self.appendCoreProblem(problem)
                 }
             },
             onCompletion: { [weak self] outcome in
@@ -376,7 +405,9 @@ public final class TaskRunViewModel: ObservableObject {
     @discardableResult
     public func rerunLast(transport: RemoteExecTransport) -> Bool {
         guard let lastRun, !isRunning else { return false }
-        run(expanded: lastRun.task, root: lastRun.root, transport: transport)
+        run(
+            expanded: lastRun.task, root: lastRun.root,
+            file: lastRun.file, line: lastRun.line, transport: transport)
         return true
     }
 
@@ -398,6 +429,8 @@ public final class TaskRunViewModel: ObservableObject {
         generation += 1
         cancellable = nil
         partials = [:]
+        coreProblems = []
+        receivedCoreProblems = false
         outcome = .failed(code: "unavailable", message: message)
         state = .finished
         statusText = message
@@ -411,6 +444,8 @@ public final class TaskRunViewModel: ObservableObject {
         outputLines = []
         partials = [:]
         problems = []
+        coreProblems = []
+        receivedCoreProblems = false
         parser.reset()
         outcome = nil
         statusText = nil
@@ -429,9 +464,20 @@ public final class TaskRunViewModel: ObservableObject {
         formatElapsed(ms: elapsedMs())
     }
 
+    private func appendCoreProblem(_ problem: TaskProblem) {
+        receivedCoreProblems = true
+        coreProblems.append(problem)
+        problems = coreProblems
+    }
+
     private func appendOutput(stream: TaskOutputStream, chunk: String) {
-        _ = parser.feed(chunk)
-        problems = parser.problems
+        // Live runs report core-matched problems themselves; the
+        // Swift mirror parser only backs transports that stream
+        // output alone (scripted/replayed runs).
+        if !receivedCoreProblems {
+            _ = parser.feed(chunk)
+            problems = parser.problems
+        }
         var rest = (partials[stream] ?? "") + chunk
         while let newline = rest.firstIndex(of: "\n") {
             var line = String(rest[..<newline])
@@ -452,13 +498,18 @@ public final class TaskRunViewModel: ObservableObject {
     private func finish(outcome: TaskRunOutcome) {
         guard isRunning else { return }
         // Flush partial lines into the scrollback, then the parser
-        // (an unterminated diagnostic at EOF still counts).
+        // (an unterminated diagnostic at EOF still counts) — on
+        // the mirror path only; core problems are already final.
         for (stream, text) in partialLines {
             appendLine(stream: stream, text: text)
         }
         partials = [:]
-        _ = parser.finish()
-        problems = parser.problems
+        if receivedCoreProblems {
+            problems = coreProblems
+        } else {
+            _ = parser.finish()
+            problems = parser.problems
+        }
         self.outcome = outcome
         cancellable = nil
         state = .finished
