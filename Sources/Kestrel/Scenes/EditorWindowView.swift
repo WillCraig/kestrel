@@ -142,6 +142,19 @@ public struct EditorWindowView: View {
     @State private var showDeleteConfirmation = false
     @State private var pendingSaveConflictPath: String?
     @State private var showSaveConflictConfirmation = false
+    // Unsaved changes + crash recovery (issue #50): the
+    // external-change prompt (reload / keep mine / view diff) for
+    // dirty buffers whose files changed on disk, the disk-state
+    // tokens already prompted for (so a watcher burst asks once),
+    // and the launch restore/discard sheet's state.
+    @State private var pendingExternalConflictPath: String?
+    @State private var pendingExternalVerdict: ExternalChangeVerdict = .conflict
+    @State private var showExternalConflictConfirmation = false
+    @State private var promptedExternalTokens: [String: String] = [:]
+    @State private var externalDiffPath: String?
+    @State private var showRecoverySheet = false
+    @State private var recoverySheetEntries: [RecoveryEntry] = []
+    @State private var didPresentRecovery = false
 
     /// A workspace switch waiting on the unsaved-changes decision.
     private enum PendingWorkspaceOpen {
@@ -187,7 +200,11 @@ public struct EditorWindowView: View {
 
     public init(initialFile: FileReference? = nil) {
         self.initialFile = initialFile
-        _model = StateObject(wrappedValue: EditorWindowModel(initialFile: initialFile))
+        // Production windows get the real swap store (issue #50);
+        // tests/previews construct the model directly without one.
+        _model = StateObject(wrappedValue: EditorWindowModel(
+            initialFile: initialFile,
+            recoveryStore: CoreRecoveryStore.defaultStore()))
     }
 
     public var body: some View {
@@ -517,6 +534,10 @@ public struct EditorWindowView: View {
                 scheduleDeferredStartupIfNeeded()
                 wireRemoteSession()
                 wireDirectoryWatcher()
+                // Issue #50: offer crash-recovered buffers left by
+                // a previous run (after session restore, so a
+                // restored dirty buffer wins the refusal guard).
+                presentRecoveriesIfNeeded()
             }
             .onChange(of: mode) { _, newMode in
                 lastLayoutMode = newMode
@@ -543,6 +564,9 @@ public struct EditorWindowView: View {
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background || phase == .inactive {
                     persist()
+                    // Issue #50: pending debounced swap writes land
+                    // before the scene can be killed in background.
+                    model.flushRecoveryWrites()
                 }
                 // Issue #16: reload the vimrc when its file changed
                 // while the app was away.
@@ -557,6 +581,9 @@ public struct EditorWindowView: View {
                     treeStore.reloadLoadedDirectories()
                     _ = model.refreshCleanDocumentsFromDisk(
                         under: workspaceSession.openWorkspace?.url)
+                    // Issue #50: dirty buffers whose files changed
+                    // while away get the reload/keep/diff prompt.
+                    presentExternalConflictsIfNeeded()
                 }
             }
         }
@@ -715,6 +742,87 @@ public struct EditorWindowView: View {
                 Text("“\((path as NSString).lastPathComponent)” changed on disk "
                     + "since you opened it. Saving now would overwrite those changes.")
             }
+        }
+        // Issue #50: a dirty buffer's file changed on disk outside
+        // a save (watcher/foreground detection). The user picks
+        // reload (disk wins, edits discarded), keep mine (buffer
+        // wins; the save-time guard above still arbitrates), or
+        // view diff first. Deleted files offer discard instead of
+        // reload — there is nothing to reload.
+        .alert(
+            "File Changed on Disk",
+            isPresented: $showExternalConflictConfirmation
+        ) {
+            if pendingExternalVerdict != .deleted {
+                Button("Reload Disk Version") {
+                    if let path = pendingExternalConflictPath {
+                        _ = model.reloadDocumentFromDisk(forPath: path)
+                    }
+                    pendingExternalConflictPath = nil
+                }
+            }
+            Button("View Diff") {
+                externalDiffPath = pendingExternalConflictPath
+                pendingExternalConflictPath = nil
+            }
+            if pendingExternalVerdict == .deleted {
+                Button("Discard & Close Tab", role: .destructive) {
+                    if let path = pendingExternalConflictPath,
+                       !model.closeDocument(forPath: path) {
+                        workspaceSession.errorMessage =
+                            "Couldn't close “\((path as NSString).lastPathComponent)”."
+                    }
+                    pendingExternalConflictPath = nil
+                }
+            }
+            Button("Keep Mine", role: .cancel) {
+                pendingExternalConflictPath = nil
+            }
+        } message: {
+            if let path = pendingExternalConflictPath {
+                let name = (path as NSString).lastPathComponent
+                if pendingExternalVerdict == .deleted {
+                    Text("“\(name)” was deleted on disk. Your unsaved "
+                        + "edits are safe in the buffer — saving recreates the file.")
+                } else {
+                    Text("“\(name)” changed on disk since you saved, "
+                        + "and your buffer has unsaved edits too. Reloading "
+                        + "discards your edits; keeping yours asks again "
+                        + "before overwriting on save.")
+                }
+            }
+        }
+        .sheet(item: externalDiffItem) { item in
+            ExternalChangeDiffView(
+                path: item.path,
+                bufferText: model.document(forPath: item.path)?.text ?? "",
+                onReload: {
+                    _ = model.reloadDocumentFromDisk(forPath: item.path)
+                    externalDiffPath = nil
+                },
+                onClose: { externalDiffPath = nil }
+            )
+        }
+        .sheet(isPresented: $showRecoverySheet) {
+            RecoveryRestoreView(
+                entries: recoverySheetEntries,
+                onRestore: { entry in
+                    restoreRecoveryEntry(entry)
+                },
+                onDiscard: { entry in
+                    _ = model.recoveryStore?.discard(id: entry.id)
+                    recoverySheetEntries.removeAll { $0.id == entry.id }
+                    if recoverySheetEntries.isEmpty { showRecoverySheet = false }
+                },
+                onDiscardAll: {
+                    for entry in recoverySheetEntries {
+                        _ = model.recoveryStore?.discard(id: entry.id)
+                    }
+                    recoverySheetEntries = []
+                    showRecoverySheet = false
+                },
+                onClose: { showRecoverySheet = false }
+            )
         }
         .sheet(item: $pendingCreation) { request in
             FileNamePromptView(
@@ -898,8 +1006,19 @@ public struct EditorWindowView: View {
                     Button {
                         model.select(path: document.path)
                     } label: {
-                        Label(document.displayName, systemImage: document.reference.symbolName)
-                            .labelStyle(.titleAndIcon)
+                        HStack(spacing: 6) {
+                            // Unsaved-changes dot (issue #50): the
+                            // tab-level dirty indicator, driven by
+                            // the saved-baseline comparison.
+                            if document.isDirty {
+                                Circle()
+                                    .fill(Color.orange)
+                                    .frame(width: 8, height: 8)
+                                    .accessibilityHidden(true)
+                            }
+                            Label(document.displayName, systemImage: document.reference.symbolName)
+                                .labelStyle(.titleAndIcon)
+                        }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
                             // 44pt hit target (issue #5): the capsule
@@ -923,7 +1042,10 @@ public struct EditorWindowView: View {
                             Label("Close Tab", systemImage: "xmark")
                         }
                     }
-                    .accessibilityLabel("\(document.displayName) tab")
+                    .accessibilityLabel(
+                        document.isDirty
+                            ? "\(document.displayName) tab, unsaved changes"
+                            : "\(document.displayName) tab")
                     .accessibilityAddTraits(isSelected ? [.isSelected] : [])
                 }
             }
@@ -1774,10 +1896,14 @@ public struct EditorWindowView: View {
         let store = treeStore
         let windowModel = model
         let session = workspaceSession
-        directoryWatcher.onChange = {
+        directoryWatcher.onChange = { [self] in
             store.reloadLoadedDirectories()
             _ = windowModel.refreshCleanDocumentsFromDisk(
                 under: session.openWorkspace?.url)
+            // Issue #50: a dirty buffer whose file just changed on
+            // disk prompts reload / keep mine / view diff instead
+            // of waiting silently for the next save attempt.
+            presentExternalConflictsIfNeeded()
         }
         updateDirectoryWatch()
     }
@@ -2238,6 +2364,86 @@ public struct EditorWindowView: View {
         workspaceSession.select(fileURL: url)
         if !model.openTextFile(at: url) {
             workspaceSession.errorMessage = "“\(url.lastPathComponent)” isn't readable UTF-8 text, so Kestrel can't edit it here."
+        }
+    }
+
+    // MARK: - Unsaved changes + crash recovery (issue #50)
+
+    /// Sheet item wrapping the diff sheet's file path.
+    private struct ExternalDiffItem: Identifiable {
+        let path: String
+        var id: String { path }
+    }
+
+    private var externalDiffItem: Binding<ExternalDiffItem?> {
+        Binding(
+            get: { externalDiffPath.map { ExternalDiffItem(path: $0) } },
+            set: { externalDiffPath = $0?.path })
+    }
+
+    /// Disk-state token for prompt de-duplication: the same token
+    /// asked once stays asked until the file changes again (or is
+    /// deleted/recreated). `DiskFingerprint` itself is the token
+    /// source; this renders its absence (deleted) distinctly.
+    private func externalStateToken(forPath path: String) -> String {
+        guard let fingerprint = DiskFingerprint.current(
+            for: URL(fileURLWithPath: path))
+        else { return "deleted" }
+        return "\(fingerprint.modificationDate.timeIntervalSince1970)-\(fingerprint.sizeBytes)"
+    }
+
+    /// Prompts once per distinct disk state for the first dirty
+    /// document whose file changed under it (issue #50). Clean
+    /// documents auto-reloaded already; conflicts and deletions
+    /// wait here for reload / keep mine / view diff.
+    private func presentExternalConflictsIfNeeded() {
+        guard !showExternalConflictConfirmation,
+              pendingExternalConflictPath == nil,
+              externalDiffPath == nil
+        else { return }
+        for conflict in model.externalConflicts() {
+            let token = externalStateToken(forPath: conflict.path)
+            if promptedExternalTokens[conflict.path] == token { continue }
+            promptedExternalTokens[conflict.path] = token
+            pendingExternalConflictPath = conflict.path
+            pendingExternalVerdict = conflict.verdict
+            showExternalConflictConfirmation = true
+            let name = (conflict.path as NSString).lastPathComponent
+            EditorAccessibilityAnnouncer.announce(
+                conflict.verdict == .deleted
+                    ? "\(name) was deleted on disk. Your unsaved edits are in the buffer."
+                    : "\(name) changed on disk and has unsaved edits.")
+            return
+        }
+    }
+
+    /// Offers crash-recovered buffers from a previous run
+    /// (issue #50): prunes entries whose payload already equals
+    /// the file (save landed, app died before cleanup), then
+    /// presents the restore/discard sheet once per window.
+    private func presentRecoveriesIfNeeded() {
+        guard !didPresentRecovery else { return }
+        didPresentRecovery = true
+        _ = model.pruneObsoleteRecoveryEntries()
+        let entries = model.recoveryEntries()
+        guard !entries.isEmpty else { return }
+        recoverySheetEntries = entries
+        showRecoverySheet = true
+    }
+
+    /// Restores one entry from the recovery sheet; on refusal
+    /// (the document is already open with different unsaved
+    /// edits) the entry stays listed with the reason.
+    private func restoreRecoveryEntry(_ entry: RecoveryEntry) {
+        if model.restoreRecoveredEntry(entry) {
+            recoverySheetEntries.removeAll { $0.id == entry.id }
+            EditorAccessibilityAnnouncer.announce(
+                "Recovered \(entry.displayName).")
+            if recoverySheetEntries.isEmpty { showRecoverySheet = false }
+        } else {
+            workspaceSession.errorMessage =
+                "“\(entry.displayName)” is already open with unsaved changes, "
+                + "so the recovered copy can't replace it. Discard it, or close that tab first."
         }
     }
 

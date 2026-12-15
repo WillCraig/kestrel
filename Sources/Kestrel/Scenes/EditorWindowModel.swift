@@ -22,7 +22,16 @@ public enum DocumentOrigin: Equatable {
 public struct EditorDocument: Identifiable, Equatable {
     public var path: String
     public var text: String
-    public var isDirty: Bool = false
+    /// Content at load/last successful save — the baseline dirty
+    /// state compares against (issue #50). Nil means the buffer has
+    /// no saved baseline (imported, restored, or recovered edits),
+    /// so it reads dirty until a save establishes one. Editing
+    /// back to the exact saved content reads clean again, mirroring
+    /// kestrel-core's `kestrel_editor_is_dirty` contract (#450).
+    public var savedText: String?
+
+    /// Whether the live text diverges from the saved baseline.
+    public var isDirty: Bool { savedText != text }
     /// Backing store for this document (issue #24). Local by default;
     /// remote documents save through the host, never the local disk.
     public var origin: DocumentOrigin = .local
@@ -53,6 +62,7 @@ public struct EditorDocument: Identifiable, Equatable {
         path: String,
         text: String,
         isDirty: Bool = false,
+        savedText: String? = nil,
         origin: DocumentOrigin = .local,
         fileBytes: UInt64 = 0,
         degradation: LargeFileDegradation = .none,
@@ -62,7 +72,10 @@ public struct EditorDocument: Identifiable, Equatable {
     ) {
         self.path = path
         self.text = text
-        self.isDirty = isDirty
+        // An explicit baseline wins; otherwise the legacy `isDirty`
+        // flag maps onto it (dirty = no baseline, clean = the
+        // initial text is the baseline).
+        self.savedText = savedText ?? (isDirty ? nil : text)
         self.origin = origin
         self.fileBytes = fileBytes
         self.degradation = degradation
@@ -167,6 +180,15 @@ public final class EditorWindowModel: ObservableObject {
     /// cleanly instead of touching the local disk.
     public var remoteTextSaver: ((String, String) async -> Bool)?
 
+    /// Crash-recovery swap store (issue #50): debounced writes of
+    /// dirty buffers so a kill/crash loses nothing. Nil in tests
+    /// and previews (no files touched); the window view installs
+    /// `CoreRecoveryStore.defaultStore()`.
+    public let recoveryStore: CoreRecoveryStore?
+    /// Quiet period before an edit lands in the swap store.
+    public let recoveryDebounce: TimeInterval
+    private var recoveryTasks: [String: Task<Void, Never>] = [:]
+
     private var cancellables = Set<AnyCancellable>()
     private let signposter = OSSignposter(
         subsystem: "com.willcraig.kestrel", category: "LargeFile")
@@ -179,11 +201,15 @@ public final class EditorWindowModel: ObservableObject {
         initialFile: FileReference? = nil,
         memoryWatchdog: MemoryWatchdog = .shared,
         largeFileLimits: LargeFileLimits = .default,
-        recentFiles: RecentFilesStore = .shared
+        recentFiles: RecentFilesStore = .shared,
+        recoveryStore: CoreRecoveryStore? = nil,
+        recoveryDebounce: TimeInterval = 1.5
     ) {
         self.memoryWatchdog = memoryWatchdog
         self.largeFileLimits = largeFileLimits
         self.recentFiles = recentFiles
+        self.recoveryStore = recoveryStore
+        self.recoveryDebounce = recoveryDebounce
         let texts = restoration?.documentTexts ?? [:]
         documents = SampleProject.documents(documentTexts: texts)
         sidebarVisible = restoration?.sidebarVisible ?? true
@@ -318,6 +344,9 @@ public final class EditorWindowModel: ObservableObject {
         }
         let wasSelected = selectedFileID == path
         documents.remove(at: index)
+        // The buffer is gone (closing dirty confirms first, in the
+        // view): its swap entry must not resurrect it (issue #50).
+        discardRecovery(forPath: path)
         if previousFileID == path { previousFileID = nil }
         if wasSelected {
             let next = documents[min(index, documents.count - 1)]
@@ -342,7 +371,10 @@ public final class EditorWindowModel: ObservableObject {
         guard !documents[index].isPreviewOnly else { return }
         if documents[index].text != text {
             documents[index].text = text
-            documents[index].isDirty = true
+            // Dirty state derives from the saved baseline (issue
+            // #50): editing back to it reads clean without any
+            // flag bookkeeping here.
+            scheduleRecoveryWrite(forPath: path)
         }
     }
 
@@ -362,7 +394,9 @@ public final class EditorWindowModel: ObservableObject {
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard var document = loadDocument(at: url) else { return nil }
         if document.holdsFullText {
-            document.isDirty = true
+            // Arrives dirty by design (issue #50): no saved
+            // baseline until the first explicit save to its path.
+            document.savedText = nil
         }
         documents.append(document)
         selectedFileID = document.id
@@ -439,6 +473,7 @@ public final class EditorWindowModel: ObservableObject {
             return false
         }
         documents[index].text = text
+        documents[index].savedText = text
         return true
     }
 
@@ -526,6 +561,10 @@ public final class EditorWindowModel: ObservableObject {
                 documents[index].text,
                 maxBytes: assessment.previewByteLimit,
                 isTruncated: true)
+            // The trim is memory bookkeeping, not an edit: the
+            // baseline follows the excerpt so the document stays
+            // clean (issue #50's derived dirty state).
+            documents[index].savedText = documents[index].text
             documents[index].holdsFullText = false
         }
     }
@@ -566,7 +605,8 @@ public final class EditorWindowModel: ObservableObject {
         }
         do {
             try AtomicFileWriter.write(text: documents[index].text, to: url)
-            documents[index].isDirty = false
+            documents[index].savedText = documents[index].text
+            discardRecovery(forPath: path)
             if let fingerprint = DiskFingerprint.current(for: url) {
                 documents[index].diskFingerprint = fingerprint
                 documents[index].fileBytes = fingerprint.sizeBytes
@@ -610,7 +650,8 @@ public final class EditorWindowModel: ObservableObject {
               loaded.holdsFullText
         else { return false }
         documents[index].text = loaded.text
-        documents[index].isDirty = false
+        documents[index].savedText = loaded.text
+        discardRecovery(forPath: path)
         documents[index].fileBytes = loaded.fileBytes
         documents[index].degradation = loaded.degradation
         documents[index].largeFileAssessment = loaded.largeFileAssessment
@@ -643,6 +684,187 @@ public final class EditorWindowModel: ObservableObject {
             }
         }
         return reloaded
+    }
+
+    // MARK: - Unsaved changes, external changes, crash recovery (issue #50)
+
+    /// Largest on-disk file an external-change check will read
+    /// whole. Open full-text documents were loaded under the
+    /// large-file limits (8 MiB soft cap); a file that grew past
+    /// this since load classifies as `.conflict` (prompt) rather
+    /// than being read into memory whole.
+    public static let maximumExternalCheckBytes: UInt64 = 16 * 1024 * 1024
+
+    /// Classifies a local document's backing file against its
+    /// saved baseline and live buffer (issue #50), or nil for
+    /// documents that never classify here (remote, preview,
+    /// sample/relative paths). Core's `kestrel_editor_check_external`
+    /// is authoritative when it can run (saved baseline present);
+    /// `ExternalChangePlanner` covers the no-baseline cases and
+    /// any core failure, with identical truth-table semantics.
+    public func externalChangeVerdict(forPath path: String) -> ExternalChangeVerdict? {
+        guard path.hasPrefix("/"),
+              let document = document(forPath: path),
+              !document.isRemote,
+              document.holdsFullText,
+              !document.isPreviewOnly
+        else { return nil }
+        let url = URL(fileURLWithPath: path)
+        guard let size = LargeFileLoader.fileSize(at: url) else {
+            return .deleted
+        }
+        guard size <= Self.maximumExternalCheckBytes else { return .conflict }
+        guard let diskData = try? Data(contentsOf: url) else {
+            return .deleted
+        }
+        if let savedText = document.savedText,
+           let coreVerdict = CoreExternalClassifier.classify(
+                savedText: savedText,
+                bufferText: document.text,
+                diskBytes: [UInt8](diskData)) {
+            return coreVerdict
+        }
+        guard let diskText = String(data: diskData, encoding: .utf8) else {
+            return .conflict
+        }
+        return ExternalChangePlanner.classify(
+            savedText: document.savedText,
+            bufferText: document.text,
+            diskText: diskText)
+    }
+
+    /// Dirty documents whose files changed under them in ways the
+    /// user must arbitrate (issue #50): both sides moved
+    /// (`.conflict`) or the file vanished (`.deleted`). Clean
+    /// documents in the same situation auto-reload via
+    /// `refreshCleanDocumentsFromDisk` and never appear here.
+    public func externalConflicts() -> [(path: String, verdict: ExternalChangeVerdict)] {
+        documents.compactMap { document in
+            guard document.isDirty,
+                  let verdict = externalChangeVerdict(forPath: document.path),
+                  verdict == .conflict || verdict == .deleted
+            else { return nil }
+            return (path: document.path, verdict: verdict)
+        }
+    }
+
+    /// Debounces a crash-recovery write for a just-edited buffer
+    /// (issue #50). Dirty buffers land in the swap store after a
+    /// quiet interval; a buffer edited back to its saved content
+    /// cancels the write and drops any stored entry instead.
+    /// Remote and preview buffers never enter the local swap
+    /// store (remote bytes live on the host; previews are
+    /// excerpts, not edits).
+    private func scheduleRecoveryWrite(forPath path: String) {
+        guard let recoveryStore else { return }
+        recoveryTasks[path]?.cancel()
+        recoveryTasks.removeValue(forKey: path)
+        guard let document = document(forPath: path) else { return }
+        guard document.isDirty,
+              !document.isRemote,
+              document.holdsFullText,
+              !document.isPreviewOnly
+        else {
+            recoveryStore.discard(key: path)
+            return
+        }
+        let text = document.text
+        let debounce = recoveryDebounce
+        recoveryTasks[path] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(debounce * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            _ = recoveryStore.save(
+                key: path, targetPath: path, payload: Data(text.utf8))
+            self?.recoveryTasks.removeValue(forKey: path)
+        }
+    }
+
+    /// Writes every pending debounced recovery buffer now (the
+    /// window calls this when the scene backgrounds, issue #50).
+    public func flushRecoveryWrites() {
+        guard let recoveryStore else { return }
+        for path in Array(recoveryTasks.keys) {
+            recoveryTasks.removeValue(forKey: path)?.cancel()
+            guard let document = document(forPath: path),
+                  document.isDirty,
+                  !document.isRemote,
+                  document.holdsFullText,
+                  !document.isPreviewOnly
+            else { continue }
+            _ = recoveryStore.save(
+                key: path, targetPath: path,
+                payload: Data(document.text.utf8))
+        }
+    }
+
+    /// Cancels any pending recovery write for `path` and discards
+    /// its swap entry (after a successful save/reload, or when the
+    /// buffer closes or re-keys — issue #50).
+    public func discardRecovery(forPath path: String) {
+        recoveryTasks.removeValue(forKey: path)?.cancel()
+        _ = recoveryStore?.discard(key: path)
+    }
+
+    /// Recovery entries waiting for a restore/discard decision
+    /// (issue #50), oldest first; empty without a store.
+    public func recoveryEntries() -> [RecoveryEntry] {
+        recoveryStore?.entries() ?? []
+    }
+
+    /// Discards entries whose payload already equals the target
+    /// file byte-for-byte (issue #50): the save landed, then the
+    /// app died before the entry cleanup ran — nothing to
+    /// restore. Returns how many were pruned. Unreadable targets
+    /// keep their entries (the safe side, as in core).
+    @discardableResult
+    public func pruneObsoleteRecoveryEntries() -> Int {
+        guard let recoveryStore else { return 0 }
+        var pruned = 0
+        for entry in recoveryStore.entries() {
+            let target = entry.targetPath.isEmpty ? entry.key : entry.targetPath
+            guard target.hasPrefix("/"),
+                  let onDisk = try? Data(contentsOf: URL(fileURLWithPath: target)),
+                  ContentHash.hexDigest(of: onDisk) == entry.payloadHash
+            else { continue }
+            if recoveryStore.discard(id: entry.id) { pruned += 1 }
+        }
+        return pruned
+    }
+
+    /// Restores one recovered buffer into this window (issue #50):
+    /// opens it dirty against the file's current on-disk content
+    /// (or with no baseline when the file is gone/unreadable), or
+    /// replaces a clean open document's text. Refuses to clobber
+    /// a document that already holds different unsaved edits, and
+    /// preview-only documents entirely. The swap entry survives
+    /// until the restored buffer saves cleanly (or the user
+    /// discards it), per core's recovery flow.
+    @discardableResult
+    public func restoreRecoveredEntry(_ entry: RecoveryEntry) -> Bool {
+        guard let recoveryStore,
+              let payload = recoveryStore.restore(id: entry.id),
+              let text = String(data: payload, encoding: .utf8)
+        else { return false }
+        let path = entry.targetPath.isEmpty ? entry.key : entry.targetPath
+        guard !path.isEmpty else { return false }
+        let diskText: String? = path.hasPrefix("/")
+            ? try? String(contentsOf: URL(fileURLWithPath: path), encoding: .utf8)
+            : nil
+        if let index = documents.firstIndex(where: { $0.path == path }) {
+            guard !documents[index].isPreviewOnly,
+                  !documents[index].isRemote,
+                  !documents[index].isDirty
+            else { return false }
+            documents[index].text = text
+            documents[index].savedText = diskText
+        } else {
+            var restored = EditorDocument(path: path, text: text)
+            restored.savedText = diskText
+            documents.append(restored)
+        }
+        selectedFileID = path
+        scheduleRecoveryWrite(forPath: path)
+        return true
     }
 
     /// Saves every savable dirty local document. Returns the paths
@@ -697,6 +919,12 @@ public final class EditorWindowModel: ObservableObject {
         documents[index].path = newPath
         if selectedFileID == oldPath { selectedFileID = newPath }
         if previousFileID == oldPath { previousFileID = newPath }
+        // Recovery entries are keyed by path (issue #50): the old
+        // key is obsolete, a dirty buffer re-keys on next write.
+        discardRecovery(forPath: oldPath)
+        if documents[index].isDirty {
+            scheduleRecoveryWrite(forPath: newPath)
+        }
         return true
     }
 
@@ -717,6 +945,10 @@ public final class EditorWindowModel: ObservableObject {
             let newPath = newPrefix + String(path.dropFirst(oldPrefix.count))
             guard document(forPath: newPath) == nil else { continue }
             documents[index].path = newPath
+            discardRecovery(forPath: path)
+            if documents[index].isDirty {
+                scheduleRecoveryWrite(forPath: newPath)
+            }
             moved += 1
         }
         if let selectedFileID, selectedFileID.hasPrefix(oldPrefix) {
@@ -745,6 +977,9 @@ public final class EditorWindowModel: ObservableObject {
         let selectedIndex = selectedDocumentIndex
         let selectedRemoved = selectedFileID.map(removedPaths.contains) ?? false
         documents.removeAll(where: isAffected)
+        for removedPath in removedPaths {
+            discardRecovery(forPath: removedPath)
+        }
         if let previous = previousFileID, removedPaths.contains(previous) {
             self.previousFileID = nil
         }
@@ -779,10 +1014,11 @@ public final class EditorWindowModel: ObservableObject {
         let text = documents[index].text
         guard await saver(path, text) else { return false }
         // The buffer may have changed while the write was in flight;
-        // only clear dirty when what landed is still what's shown.
+        // only re-baseline dirty state when what landed is still
+        // what's shown.
         if let current = documents.firstIndex(where: { $0.path == path }),
            documents[current].text == text {
-            documents[current].isDirty = false
+            documents[current].savedText = text
         }
         return true
     }
@@ -810,7 +1046,14 @@ public final class EditorWindowModel: ObservableObject {
 
     public func apply(_ restoration: EditorSceneRestorationState) {
         for path in restoration.openFilePaths where document(forPath: path) == nil {
-            documents.append(EditorDocument(path: path, text: restoration.documentTexts[path] ?? ""))
+            var restored = EditorDocument(path: path, text: restoration.documentTexts[path] ?? "")
+            if restoration.documentTexts[path] != nil {
+                // Carried text is an unsaved edit (issue #50): no
+                // saved baseline, so it comes back dirty even
+                // though the initial text equals it.
+                restored.savedText = nil
+            }
+            documents.append(restored)
         }
         for (path, text) in restoration.documentTexts {
             if let imported = document(forPath: path) {
@@ -908,7 +1151,7 @@ public enum SampleProject {
         // Texts carried in a restoration state are edits the user made
         // before the scene was relaunched, so they come back dirty.
         for index in documents.indices where documentTexts[documents[index].path] != nil {
-            documents[index].isDirty = true
+            documents[index].savedText = nil
         }
         return documents
     }
