@@ -6,10 +6,13 @@ import KestrelCore
 /// `scripts/build-core-xcframework.sh` for how it is produced).
 ///
 /// Wraps the current C surface: `kestrel_version`, buffer create/free,
-/// insert-at-char-index, and character count. The C ABI has no text
-/// read-back or range edit yet, so the shell still owns the displayed
-/// string while this type owns the engine buffer's lifetime and reports
-/// its length.
+/// insert-at-char-index, and character count. Since the pinned core
+/// moved to `36fbc7f` (main's pin), `kestrel_buffer_insert` and
+/// `kestrel_buffer_free` report a `KestrelStatus` instead of
+/// bool/void; `insert` maps `.ok` back to the `Bool` its callers
+/// already use, and every failure leaves the buffer unchanged (core
+/// contract). The shell still owns the displayed string while this
+/// type owns the engine buffer's lifetime and reports its length.
 ///
 /// The engine buffer is created lazily on first use (issue #9):
 /// constructing `KestrelCore` — which every editor window does for
@@ -47,13 +50,14 @@ final class KestrelCore {
 
     deinit {
         if let bufferStorage {
-            kestrel_buffer_free(bufferStorage)
+            _ = kestrel_buffer_free(bufferStorage)
         }
     }
 
     /// Inserts `text` at `charIndex` (a character index, not a byte offset).
     /// Returns false without trapping on a missing buffer or an
-    /// out-of-range index, mirroring `kestrel_buffer_insert`.
+    /// out-of-range index, mirroring `kestrel_buffer_insert`'s
+    /// `KestrelStatus` reporting (any non-`.ok` status is false).
     @discardableResult
     func insert(_ text: String, atCharIndex charIndex: Int) -> Bool {
         guard let buffer, charIndex >= 0 else { return false }

@@ -344,4 +344,28 @@ sample, any other process start is cold).
 Unit coverage for the budget/baseline/deferred logic (fake-clock
 driven, no device needed) lives in `LaunchPerformanceTests`.
 
+## Editor polish: keyboard, files, settings
+
+`Sources/Kestrel/Commands/` and `Sources/Kestrel/Settings/`
+(issue #32) are the hardware-keyboard-first daily-use pass.
+**⌘P** opens Quick Open over recent files (`RecentFilesStore`,
+most-recent-first across launches), open tabs, and the open
+workspace folder (bounded `WorkspaceFileEnumerator`); ranking is
+pure `QuickOpenRanker` logic with file-name matches weighted
+double. **⌘⇧P** opens the command palette backed by
+`CommandRegistry` — built-in editor commands (go to file, settings,
+font size, tab navigation, Vim/smooth-scrolling toggles) plus the
+discovered run tasks, searched with the shared `FuzzyMatcher`
+subsequence scoring. Tabs switch by keyboard (**⌘1–⌘9**, **⌘[ /
+⌘]** wrapping) and close with **⌘W** (dirty tabs confirm first);
+the tab operations are pure `EditorWindowModel` helpers. Persisted
+settings (`EditorSettingsStore`, one JSON blob) cover font size
+(nil = follow Dynamic Type, clamped 11–28 pt), theme (`.automatic`
+= Dracula normally and high-contrast under Increase Contrast,
+explicit Dracula/High Contrast otherwise; the full token palette
+is `DraculaPalette`), Vim on/off (consumed by issue #16's input
+handling), and smooth scrolling — reveal jumps animate through
+`SmoothScrollPlanner` on the display link unless Reduce Motion
+is on. Coverage lives in `EditorPolishTests`; no XCUITests.
+
 License: MIT. See LICENSING.md.
