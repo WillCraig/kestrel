@@ -142,7 +142,17 @@ public final class MetalEditorView: UIView {
     }
 
     /// Document path handed to the engine for `%`/comment syntax.
-    public var vimFilename: String?
+    /// Also the document-open signal for syntax highlighting
+    /// (issue #39): a new path drops the shadow core editor so the
+    /// next frame reinstalls highlighting for the new document's
+    /// language.
+    public var vimFilename: String? {
+        didSet {
+            if oldValue != vimFilename {
+                syntaxHighlighter.invalidate()
+            }
+        }
+    }
 
     /// Called with every engine snapshot (SwiftUI chrome mirror).
     public var onVimSnapshot: ((VimSnapshot) -> Void)?
@@ -164,6 +174,9 @@ public final class MetalEditorView: UIView {
     var vimPollTimer: Timer?
     /// Last unnamed-register text mirrored to the pasteboard.
     var vimLastSyncedClipboardText: String?
+    /// Last viewport metrics pushed to the Vim engine (issue
+    /// #41); layout/font changes re-push when they differ.
+    var vimLastSyncedViewport: VimViewportMetrics?
 
     /// Whether a Metal device is available (the SwiftUI host falls
     /// back to `TextEditor` when it is not).
@@ -173,6 +186,13 @@ public final class MetalEditorView: UIView {
 
     /// The frame builder that turns text into display-list primitives.
     public let builder = EditorFrameBuilder()
+
+    /// Syntax-highlighting oracle (issue #39): mirrors the document
+    /// into a shadow kestrel-core editor, installs its language,
+    /// and vends per-glyph colours for the visible window. Empty
+    /// results (no filename, unsupported language, oversized
+    /// document) paint the plain theme foreground as before.
+    let syntaxHighlighter = SyntaxHighlighter()
     public var theme: EditorFrameBuilder.Theme = .kestrelNight {
         didSet {
             // A theme set from outside wins over the automatic
@@ -229,6 +249,11 @@ public final class MetalEditorView: UIView {
         cachedContentText = nil
         clampScrollOffset()
         refreshTouchOverlays()
+        // Issue #41: char advance/line height just changed, so
+        // the Vim page/wrap sizes must be recomputed now (the
+        // bounds may be unchanged, so layoutSubviews may not
+        // fire for this).
+        syncVimViewportIfNeeded(force: true)
         requestRedraw(.full)
     }
 
@@ -247,6 +272,12 @@ public final class MetalEditorView: UIView {
     private var caretBlinkVisible = true
     private var cachedContentSize: CGSize = .zero
     private var cachedContentText: String?
+    /// Line count for the current text, cached alongside the
+    /// content size so the per-frame visible-window computation
+    /// for highlighting (issue #39) does not re-split the document
+    /// on every vsync.
+    private var cachedLineCount = 0
+    private var cachedLineCountText: String?
     private var suppressTextRedraw = false
     var markedTextRange16: Range<Int>?
     /// Active IME composition (issue #4), mirrored into
@@ -390,6 +421,9 @@ public final class MetalEditorView: UIView {
         }
         clampScrollOffset()
         refreshTouchOverlays()
+        // Issue #41: keep the Vim engine's page/wrap sizes
+        // matched to the viewport (no-op when Vim is off).
+        syncVimViewportIfNeeded()
         requestRedraw(.full)
     }
 
@@ -434,6 +468,15 @@ public final class MetalEditorView: UIView {
         }
 
         let damage = fullRedrawPending ? [] : pendingDamage
+        // Syntax colours for exactly the rows being painted
+        // (issue #39); memoized inside the highlighter, so an
+        // unchanged window costs one cache-key comparison.
+        let visibleLines = builder.visibleLineRange(
+            scrollOffsetY: scrollOffset.y, viewportHeight: bounds.height,
+            lineCount: currentLineCount(), metrics: fontMetrics)
+        let highlightSpans = syntaxHighlighter.spans(
+            text: text, filename: vimFilename,
+            firstLine: visibleLines.lowerBound, rowCount: visibleLines.count)
         let frame = builder.build(
             text: text,
             viewportSize: bounds.size,
@@ -445,7 +488,8 @@ public final class MetalEditorView: UIView {
             metrics: fontMetrics,
             theme: theme,
             caretShape: vimCaretShape,
-            damage: damage)
+            damage: damage,
+            highlightSpans: highlightSpans)
         guard let blob = try? DisplayListCodec.encode(frame) else { return }
         let c = displayListColorComponents(theme.background)
         renderer.renderToDrawable(
@@ -485,6 +529,16 @@ public final class MetalEditorView: UIView {
             cachedContentSize = builder.contentSize(text: text, metrics: fontMetrics)
         }
         return cachedContentSize
+    }
+
+    /// Logical line count of the current text (highlight window
+    /// computation, issue #39), cached like the content size.
+    private func currentLineCount() -> Int {
+        if cachedLineCountText != text {
+            cachedLineCountText = text
+            cachedLineCount = builder.splitLines(text).count
+        }
+        return cachedLineCount
     }
 
     private func clampScrollOffset() {

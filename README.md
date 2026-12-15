@@ -47,7 +47,12 @@ backing texture) that walks the kestrel-core display-list wire format v1 (`KDL1`
 builder (`EditorFrameBuilder`) currently produces those blobs from the document text by
 shaping visible lines with CoreText — platform glue that swaps for the core call without
 touching the renderer when it lands. `TextEditor` remains as the fallback when Metal is
-unavailable. See kestrel-core's ARCHITECTURE.md and CONTRIBUTING.md —
+unavailable. Syntax highlighting (issue #39) mirrors the document into a shadow
+core editor (`Bridge/KestrelEditorHandle.swift`), installs its language via core's
+`kestrel_editor_set_language` highlight-install export on document open, and paints
+the colours decoded from `kestrel_frame` glyph runs (`Editor/Render/SyntaxHighlighting.swift`)
+in the Dracula-derived palette; languages without a core grammar (and very large
+files) stay in the plain foreground. See kestrel-core's ARCHITECTURE.md and CONTRIBUTING.md —
 the same agent rules (issue first, `gh issue develop`, `Closes #N`, no Zed code) apply here.
 UI changes need simulator screenshots in the PR and XCUITest coverage.
 
@@ -77,13 +82,11 @@ applies the returned text/status/effects to the Swift view. Swift
 owns only platform glue: key routing (`VimKeyPlanner`, pure and
 unit-tested), the status bar, Which-Key popup, ex line, output
 panel, and effect execution (`:w`/`:q`/`:e`, messages, listings).
-The editor-handle bridge names from core #236
-(`kestrel_editor_vim_feed`, `kestrel_editor_vim_mode`,
-`kestrel_editor_vim_enabled`) are intentionally not used yet: that
-bridge does not surface effects/status/which-key, and the Swift
-view still owns the buffer text — the #231 loop above is the
-documented shell contract until the view moves onto
-`kestrel_editor_open`.
+The editor-handle bridge (core #236, since extended with
+effects/status/which-key in #312/#368 and viewport setters in
+#365) is intentionally not used yet: the Swift view still owns
+the buffer text, so the #231 loop above remains the documented
+shell contract until the view moves onto `kestrel_editor_open`.
 
 Routing while Vim is on (default ON; toggle in the inspector):
 plain/Shift/Ctrl/Alt keys and multi-key sequences go to the engine;
@@ -101,17 +104,25 @@ core's configured delay with `g:WhichKeyDesc_*` descriptions.
 `:`/`/`/`?` open the ex line with incsearch highlighting,
 Up/Down history recall, and Tab completion of the command word;
 `:registers`/`:marks` output lands in a panel above the status
-bar. Yanks mirror to the pasteboard via the unnamed register.
+bar. With `clipboard=unnamedplus` (issue #41), core clipboard
+callbacks bridge yanks to `UIPasteboard` and puts read it back;
+yanks also mirror via the unnamed register as a fallback. The
+shell keeps the engine's page/wrap sizes matched to the viewport
+(`page_lines`/`wrap_width` on resize and font change), pushes a
+detected indent step as `shiftwidth` and a per-extension
+`commentstring`, and reads the status JSON `options` object
+(number/wrap/scrolloff/timeouts) for the chrome.
 Your vimrc loads from Files (security-scoped bookmark, reloads on
 change, diagnostics shown with line numbers); “Reset to Will's
 defaults” reloads the shipped ideavimrc.
 
 Known limits: marks/jumps are not tracked by the engine yet
 (the panel says so); the cmdline is append/pop only at the core
-(history recall rewrites the buffer shell-side); pasteboard
-callbacks exist in core but are not wired yet (Cmd-V paste syncs
-via `set_text`); core cursor offsets are Unicode scalars, bridged
-to the view's grapheme offsets by `VimOffsetConverter`.
+(history recall rewrites the buffer shell-side); Cmd-V paste
+syncs via `set_text` (a C-string export, so pasted text truncates
+at an interior NUL — vanishingly rare); core cursor offsets are
+Unicode scalars, bridged to the view's grapheme offsets by
+`VimOffsetConverter`.
 
 ## Touch and Pencil selection
 

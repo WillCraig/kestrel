@@ -31,4 +31,14 @@ final class KestrelCoreTests: XCTestCase {
         XCTAssertTrue(core.insert("X", atCharIndex: 1))
         XCTAssertEqual(core.characterCount, 3)
     }
+
+    func testInsertInteriorNulNotTruncated() {
+        // Issue #41 / core #373: length-prefixed insert bytes keep
+        // text past an interior NUL (a C string would truncate).
+        let core = KestrelCore()
+        XCTAssertTrue(core.insert("a\u{0}b", atCharIndex: 0))
+        XCTAssertEqual(core.characterCount, 3)
+        XCTAssertTrue(core.insert("c\u{0}", atCharIndex: 3))
+        XCTAssertEqual(core.characterCount, 5)
+    }
 }
