@@ -12,7 +12,7 @@
 set -euo pipefail
 
 CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
-# Pinned kestrel-core revision: main 94c4158 (2026-12-15), containing
+# Pinned kestrel-core revision: main fd9161c (2026-12-15), containing
 # the remote-workspace C ABI (`kestrel_remote_workspace_*`, core #202;
 # #40's pin 72f81f5 is an ancestor of this revision), the
 # length-prefixed insert/paste bytes (#373), the editor-path Vim
@@ -20,10 +20,16 @@ CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
 # additive `options` object (#368) on top of the #231 standalone Vim
 # handle the app drives. The editor-path clipboard export (#372) is
 # still open upstream; the app uses the standalone clipboard
-# callbacks, which this pin already carries.
+# callbacks, which this pin already carries. Issue #50 bumps the pin
+# from 94c4158 for the dirty-tracking / saved-fingerprint /
+# external-change exports (#484: `kestrel_editor_is_dirty`,
+# `kestrel_editor_mark_saved`, `kestrel_editor_check_external`), the
+# crash-recovery swap store (#480/#481: `kestrel_recovery_*`), and
+# atomic save-to-path + load-info (#495); the header diff against
+# 94c4158 is purely additive.
 # Bump deliberately, in its own commit, together with any Swift
 # bridge changes it requires.
-CORE_REF="${KESTREL_CORE_REF:-94c41580fc28954e902afa5315e92c203d8da3b6}"
+CORE_REF="${KESTREL_CORE_REF:-fd9161ca7f368b5a1f18d1c977bb997af882c65c}"
 DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 # x86_64-apple-ios is Rust's x86_64 *simulator* triple (there is no x86_64
 # iOS device); the -sim suffix exists only for aarch64.
