@@ -1,6 +1,6 @@
 //! LSP client: JSON-RPC framing, request routing and capability handling.
 //!
-//! Four layers:
+//! Five layers:
 //!
 //! * [`transport`] — hardened LSP base-protocol framing over any
 //!   `AsyncRead`/`AsyncWrite` pair, plus a streaming [`transport::FrameDecoder`].
@@ -12,6 +12,12 @@
 //!   by id with cancellation and timeouts, server-request and
 //!   notification handlers, and versioned document sync
 //!   (`didOpen`/`didChange`/`didSave`/`didClose`), built on `lsp-types`.
+//! * [`navigation`] — [`navigation::NavigationService`]: go-to
+//!   definition/declaration/typeDefinition/implementation, references,
+//!   hover (as markdown), signature help, document/workspace symbols,
+//!   and rename (`prepareRename` plus a validated
+//!   [`navigation::WorkspaceEditPlan`] application model), gated on
+//!   the server capabilities negotiated at `initialize`.
 //! * [`diagnostics`] — the per-document diagnostics store: push and
 //!   pull reports converted from UTF-16 ranges to buffer anchors, with
 //!   stale-version rejection, severity counts, and range/navigation
@@ -28,6 +34,7 @@
 
 pub mod client;
 pub mod diagnostics;
+pub mod navigation;
 pub mod registry;
 pub mod transport;
 
@@ -42,6 +49,13 @@ pub use client::{
 pub use diagnostics::{
     ApplyOutcome, DiagnosticsError, DiagnosticsStore, ResolvedDiagnostic, Severity, SeverityCounts,
     StoredDiagnostic, MAX_DIAGNOSTICS_PER_DOCUMENT, PUBLISH_DIAGNOSTICS_METHOD,
+};
+pub use navigation::{
+    active_parameter, active_signature, normalize_document_symbols, normalize_goto_response,
+    normalize_workspace_symbols, parameter_label_text, provider_supported, ClientNavigationService,
+    DocumentEditPlan, DocumentSymbolNode, HoverInfo, LspRequester, NavigationError,
+    NavigationFeature, NavigationService, NavigationTarget, PlannedOperation, PlannedTextEdit,
+    PrepareRenameInfo, WorkspaceEditPlan, WorkspaceSymbolInfo,
 };
 pub use registry::{
     find_root, LaunchPlan, RestartDecision, RestartPolicy, ServerAvailability, ServerDefinition,
