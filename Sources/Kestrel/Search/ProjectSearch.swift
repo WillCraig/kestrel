@@ -10,10 +10,9 @@ import Foundation
 /// project hits are line rows). The transport is a protocol seam
 /// (`ProjectSearchTransport`), the same shape as the run panel's
 /// exec transport (issue #25): the local transport walks the open
-/// workspace folder for real today; the remote transport builds
-/// its `Search` frame through kestrel-capi
-/// (`kestrel_remote_search`) and reports honestly that delivery
-/// over SSH lands with the remote-workspace link (issue #24).
+/// workspace folder; the remote transport runs the search on
+/// the host through the connected `RemoteWorkspaceSession`
+/// (issue #24) and maps the streamed hits onto the same model.
 
 /// One project-search match: where it is (1-based line/column,
 /// Character column) and the match's Character range within its
@@ -480,24 +479,56 @@ public final class LocalProjectSearchTransport: ProjectSearchTransport {
     }
 }
 
-// MARK: - Remote transport (pending wire)
+// MARK: - Remote transport (session)
 
-/// Remote project search until the kestrel-core SSH client is
-/// linked (the same honest seam as `PendingWireExecTransport`,
-/// issue #25): builds the host-side `Search` frame through
-/// kestrel-capi (`buildRemoteSearchFrame`) so the request is real
-/// and inspectable, then reports that delivery lands with the
-/// remote-workspace SSH channel (issue #24) instead of faking
-/// hits. Never touches the network.
-public struct PendingWireSearchTransport: ProjectSearchTransport {
-    /// Display name of the selected host, for the message.
-    public var hostDisplayName: String
-    /// Remote workspace folder the frame would search under.
-    public var workspaceRoot: String
+/// Cancellation flag + task for a session-backed search.
+private final class RemoteSearchHandle: ProjectSearchCancellable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var task: Task<Void, Never>?
 
-    public init(hostDisplayName: String, workspaceRoot: String) {
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func setTask(_ task: Task<Void, Never>) {
+        lock.lock()
+        self.task = task
+        let wasCancelled = cancelled
+        lock.unlock()
+        if wasCancelled { task.cancel() }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let task = self.task
+        lock.unlock()
+        task?.cancel()
+    }
+}
+
+/// Remote project search through the connected remote workspace
+/// session (issue #24): the daemon searches the host tree and
+/// streams hits back, mapped onto the panel's hit model. With
+/// no remote folder open the search fails with connect/open
+/// guidance instead of faking hits. The wire pattern carries
+/// regex + case sensitivity only — whole-word has no daemon
+/// field and is approximated by the daemon's plain pattern
+/// (the old frame builder noted the same); hit columns/ranges
+/// are recomputed locally from the returned line when the
+/// daemon reports none.
+public final class RemoteWorkspaceSearchTransport: ProjectSearchTransport {
+    private let session: RemoteWorkspaceSession
+    /// Display name of the selected host, for failure messages
+    /// when the session has no workspace to name.
+    private let hostDisplayName: String
+
+    init(session: RemoteWorkspaceSession, hostDisplayName: String) {
+        self.session = session
         self.hostDisplayName = hostDisplayName
-        self.workspaceRoot = workspaceRoot
     }
 
     public func search(
@@ -505,24 +536,142 @@ public struct PendingWireSearchTransport: ProjectSearchTransport {
         onHit: @escaping (ProjectSearchHit) -> Void,
         onCompletion: @escaping (ProjectSearchCompletion) -> Void
     ) -> ProjectSearchCancellable {
-        _ = onHit
-        let frameNote: String
-        switch buildRemoteSearchFrame(
-            root: workspaceRoot, pattern: request.query, options: request.options,
-            glob: request.glob, maxResults: request.maxResults)
-        {
-        case .success(let frame):
-            frameNote = "Built the core Search frame #\(frame.id) "
-                + "(\(frame.bytes.count) bytes) for \u{201C}\(request.query)\u{201D} "
-                + "under \(workspaceRoot); sending it over SSH lands when the "
-                + "remote workspace channel is linked."
-        case .failure(let error):
-            frameNote = "Couldn't build the core Search frame: \(error.message)"
+        let handle = RemoteSearchHandle()
+        // Fail fast on an invalid regex instead of after a
+        // round trip (mirrors the local transport).
+        do {
+            try FindReplaceEngine.validate(query: request.query, options: request.options)
+        } catch FindError.invalidRegex(let message) {
+            onCompletion(.failed("Invalid regular expression: \(message)"))
+            return handle
+        } catch {
+            onCompletion(.failed("Invalid search pattern"))
+            return handle
         }
-        onCompletion(.failed(
-            "Project search on \(hostDisplayName) isn't available yet: "
-            + "remote search arrives when the kestrel-core SSH client is "
-            + "linked into the app. \(frameNote)"))
-        return NullProjectSearchCancellable()
+        guard !request.query.isEmpty else {
+            onCompletion(.finished(ProjectSearchOutcome(
+                groups: [], totalMatches: 0, truncated: false, filesSearched: 0)))
+            return handle
+        }
+        let hostDisplayName = self.hostDisplayName
+        let task = Task { @MainActor [weak session] in
+            guard let session else {
+                onCompletion(.cancelled)
+                return
+            }
+            guard let workspace = session.openWorkspace else {
+                onCompletion(.failed(
+                    "Project search on \(hostDisplayName) needs a remote workspace: "
+                    + "connect to the host and open a folder first, "
+                    + "and the search runs on the host."))
+                return
+            }
+            do {
+                let remoteHits = try await session.performSearch(
+                    pattern: request.query,
+                    regex: request.options.useRegex,
+                    caseSensitive: request.options.caseSensitive,
+                    glob: request.glob,
+                    maxResults: request.maxResults)
+                if handle.isCancelled {
+                    onCompletion(.cancelled)
+                    return
+                }
+                var hits: [ProjectSearchHit] = []
+                for remoteHit in remoteHits {
+                    if handle.isCancelled {
+                        onCompletion(.cancelled)
+                        return
+                    }
+                    let hit = Self.projectHit(
+                        from: remoteHit, root: workspace.rootPath,
+                        query: request.query, options: request.options)
+                    hits.append(hit)
+                    onHit(hit)
+                }
+                onCompletion(.finished(ProjectSearchOutcome(
+                    groups: Self.groups(from: hits),
+                    totalMatches: hits.count,
+                    truncated: request.maxResults > 0
+                        && hits.count >= request.maxResults,
+                    // The daemon does not report a searched-file
+                    // count; 0 keeps the footer honest.
+                    filesSearched: 0)))
+            } catch {
+                if handle.isCancelled {
+                    onCompletion(.cancelled)
+                } else {
+                    onCompletion(.failed(
+                        "Search on \(hostDisplayName) failed. \(error.localizedDescription)"))
+                }
+            }
+        }
+        handle.setTask(task)
+        return handle
+    }
+
+    /// Maps one daemon hit onto the panel model: workspace-
+    /// relative path, trimmed line text, and the match's
+    /// column/range — the daemon's reported column when the
+    /// local engine finds the same match in the line, else the
+    /// engine's first match, else a clamped query-anchored
+    /// fallback (regex dialects can differ across the wire).
+    static func projectHit(
+        from hit: RemoteSearchHit, root: String,
+        query: String, options: FindOptions
+    ) -> ProjectSearchHit {
+        var lineText = hit.text
+        while lineText.hasSuffix("\n") || lineText.hasSuffix("\r") {
+            lineText.removeLast()
+        }
+        let matches = (try? FindReplaceEngine.findAll(
+            query: query, options: options, in: lineText)) ?? []
+        let column: Int
+        let range: Range<Int>
+        if let hitColumn = hit.column, hitColumn >= 1,
+           let match = matches.first(where: { $0.column + 1 == Int(hitColumn) }) {
+            column = Int(hitColumn)
+            range = match.range
+        } else if let match = matches.first {
+            column = match.column + 1
+            range = match.range
+        } else if let hitColumn = hit.column, hitColumn >= 1 {
+            column = Int(hitColumn)
+            let lower = min(column - 1, lineText.count)
+            range = lower..<min(lineText.count, lower + query.count)
+        } else {
+            column = 1
+            range = 0..<min(lineText.count, query.count)
+        }
+        return ProjectSearchHit(
+            filePath: hit.path,
+            relativePath: relativePath(of: hit.path, root: root),
+            line: Int(hit.line), column: column,
+            lineText: lineText, matchRangeInLine: range)
+    }
+
+    /// Hits grouped by file, sorted by relative path (the local
+    /// transport's outcome shape; the view model re-groups for
+    /// display regardless).
+    static func groups(from hits: [ProjectSearchHit]) -> [ProjectSearchFileGroup] {
+        var byPath: [String: (relative: String, hits: [ProjectSearchHit])] = [:]
+        for hit in hits {
+            byPath[hit.filePath, default: (hit.relativePath, [])].hits.append(hit)
+        }
+        return byPath
+            .sorted { $0.value.relative < $1.value.relative }
+            .map { ProjectSearchFileGroup(
+                filePath: $0.key, relativePath: $0.value.relative, hits: $0.value.hits) }
+    }
+
+    private static func relativePath(of path: String, root: String) -> String {
+        var trimmedRoot = root
+        while trimmedRoot.hasSuffix("/"), trimmedRoot.count > 1 {
+            trimmedRoot.removeLast()
+        }
+        if path.hasPrefix(trimmedRoot + "/") {
+            return String(path.dropFirst(trimmedRoot.count + 1))
+        }
+        return (path as NSString).lastPathComponent
     }
 }

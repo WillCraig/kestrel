@@ -3,9 +3,11 @@ import Foundation
 /// Live remote task execution through kestrel-capi (issue #30).
 ///
 /// Drives the core `KestrelTaskRunner` state machine
-/// (`CoreTaskRunner`): the expanded task becomes a spec the core
-/// expands/resolves itself, `start` yields the daemon `Exec` frame,
-/// daemon response frames are fed back as they stream in, output
+/// (`CoreTaskRunner`): the expanded task becomes a one-step run
+/// plan started through `start_plan`, so the step's stdin
+/// (puzzle input) and deadline reach the daemon `Exec` frame —
+/// the spec start (`start_task`) has neither field. Daemon
+/// response frames are fed back as they stream in, output
 /// chunks and core-matched problems flow to the run panel as
 /// events, and cancel sends the core's `Cancel` frame. The actual
 /// bytes travel over a `RemoteFrameChannel` to the
@@ -113,17 +115,10 @@ private final class CapiExecSession: TaskCancellable {
             self.channel.onClose = { [weak self] reason in
                 self?.queue.async { [weak self] in self?.handleClose(reason) }
             }
-            let spec = TaskSpec(
-                label: task.label,
-                command: task.command,
-                args: task.args,
-                cwd: task.cwd,
-                env: task.env,
-                group: task.group)
             do {
-                let started = try self.runner.start(
-                    specJSON: Self.specJSON(spec), root: root,
-                    file: nil, line: -1)
+                let started = try self.runner.startPlan(
+                    planJSON: Self.planJSON(task: task, root: root),
+                    stdin: task.stdin)
                 self.pendingExecFrame = started.frame
             } catch let error as CoreTaskRunnerError {
                 let code: String
@@ -276,18 +271,94 @@ private final class CapiExecSession: TaskCancellable {
         channel.close()
     }
 
-    // MARK: - Spec JSON
+    // MARK: - Run plan JSON
 
-    /// Encodes one (pre-expanded) task as the spec JSON the core
-    /// `start_task` export consumes — the same `TaskSpec` Codable
-    /// shape `.kestrel/tasks.json` entries use.
-    private static func specJSON(_ spec: TaskSpec) -> String {
+    /// Encodes one (pre-expanded) task as the one-step run-plan
+    /// JSON the core `start_plan` export consumes
+    /// (`{"compile":null,"run":{…}}`, steps in `RunConfig` shape).
+    ///
+    /// The plan step carries the task's stdin contents'
+    /// declaring file (`stdin_file`) exactly when contents are
+    /// present: the core accepts the `start_plan` stdin argument
+    /// only when the step names a `stdin_file`, and refuses a
+    /// named file with no contents. Contents were already read
+    /// by the shell (see `expandedTasks(for:…)`), so the path is
+    /// that local declaration — a marker when the caller inlined
+    /// contents without a file — and never reaches the daemon;
+    /// the text itself travels as the `stdin` argument. A task
+    /// whose input file was unreadable has contents `nil` and
+    /// runs bare, as before. `cwd` is resolved against `root`
+    /// here because plan steps carry a final working directory
+    /// (the spec start resolved relative `cwd` in the core).
+    private static func planJSON(task: ExpandedTask, root: String) -> String {
+        let stdinFile: String?
+        if task.stdin != nil {
+            stdinFile = task.stdinFile ?? "<stdin>"
+        } else {
+            stdinFile = nil
+        }
+        let step = RunPlanStepJSON(
+            label: task.label,
+            program: task.command,
+            args: task.args,
+            cwd: resolveExecCwd(root: root, cwd: task.cwd),
+            env: task.env.isEmpty ? nil : task.env,
+            stdinFile: stdinFile,
+            timeoutMs: task.timeoutMs)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(spec),
+        guard let data = try? encoder.encode(RunPlanJSON(run: step)),
               let text = String(data: data, encoding: .utf8) else {
             return "{}"
         }
         return text
+    }
+}
+
+/// One `RunConfig` step as the core `start_plan` export consumes
+/// it. `label`/`program`/`args` are always present; the optional
+/// fields encode only when set (empty `env` omitted, mirroring
+/// the core's serde `skip_serializing_if`).
+private struct RunPlanStepJSON: Encodable {
+    var label: String
+    var program: String
+    var args: [String]
+    var cwd: String?
+    var env: [String: String]?
+    var stdinFile: String?
+    var timeoutMs: UInt64?
+
+    private enum CodingKeys: String, CodingKey {
+        case label, program, args, cwd, env
+        case stdinFile = "stdin_file"
+        case timeoutMs = "timeout_ms"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(label, forKey: .label)
+        try container.encode(program, forKey: .program)
+        try container.encode(args, forKey: .args)
+        try container.encodeIfPresent(cwd, forKey: .cwd)
+        try container.encodeIfPresent(env, forKey: .env)
+        try container.encodeIfPresent(stdinFile, forKey: .stdinFile)
+        try container.encodeIfPresent(timeoutMs, forKey: .timeoutMs)
+    }
+}
+
+/// A serialized `RunPlan` with no compile step: this transport
+/// starts one expanded task per run (the view model sequences
+/// plan steps), so `compile` is always explicit `null`.
+private struct RunPlanJSON: Encodable {
+    var run: RunPlanStepJSON
+
+    private enum CodingKeys: String, CodingKey {
+        case compile, run
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeNil(forKey: .compile)
+        try container.encode(run, forKey: .run)
     }
 }

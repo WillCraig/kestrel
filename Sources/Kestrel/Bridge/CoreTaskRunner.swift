@@ -107,6 +107,46 @@ final class CoreTaskRunner {
         return (frameData, requestID)
     }
 
+    /// Starts a run plan and returns the first step's `Exec`
+    /// frame to send plus the frame's request id.
+    ///
+    /// `planJSON` is one serialized `RunPlan`
+    /// (`{"compile":{…}|null,"run":{…}}`, steps in `RunConfig`
+    /// shape: `label`/`program`/`args` required, `cwd`/`env`/
+    /// `stdin_file`/`timeout_ms` optional). Unlike `start`, the
+    /// plan path carries stdin and the per-step deadline into the
+    /// `Exec` frame: `stdin` is the puzzle-input contents the
+    /// shell read from the run step's `stdin_file`, and it must
+    /// be non-nil exactly when the plan names one (the core
+    /// refuses missing/unexpected stdin and leaves the runner
+    /// untouched). A compile step runs first; the run step's
+    /// `Exec` frame arrives as `feed(frame:)`'s `nextFrame` when
+    /// the compile exits 0. Throws `CoreTaskRunnerError` with the
+    /// core's message on failure.
+    func startPlan(
+        planJSON: String,
+        stdin: String?
+    ) throws -> (frame: Data, id: UInt64) {
+        let runner = try requireHandle()
+        var frame = KestrelString(ptr: nil, len: 0)
+        var requestID: UInt64 = 0
+        let status: KestrelStatus = planJSON.withCString { planPtr in
+            if let stdin {
+                return stdin.withCString { stdinPtr in
+                    kestrel_task_runner_start_plan(
+                        runner, planPtr, stdinPtr,
+                        kestrelNowMs(), &frame, &requestID)
+                }
+            }
+            return kestrel_task_runner_start_plan(
+                runner, planPtr, nil,
+                kestrelNowMs(), &frame, &requestID)
+        }
+        let frameData = Self.takeData(&frame)
+        try check(status)
+        return (frameData, requestID)
+    }
+
     /// Re-issues the last started run with a fresh request id.
     /// Returns `nil` when nothing has run yet (core answers `Ok`
     /// with an empty frame and a zeroed id).

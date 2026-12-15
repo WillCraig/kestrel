@@ -233,6 +233,7 @@ final class RunConfigTests: XCTestCase {
         XCTAssertEqual(gradleTasks.count, 1)
         XCTAssertNil(gradleTasks[0].cwd, "plan root becomes the runner's remote root")
         XCTAssertNil(gradleTasks[0].stdin, "Gradle reads inputs/ itself")
+        XCTAssertNil(gradleTasks[0].stdinFile)
         XCTAssertEqual(gradleTasks[0].args, ["run", "-Pday=1"])
         XCTAssertEqual(gradleTasks[0].timeoutMs, defaultRunTimeoutMs)
 
@@ -247,6 +248,7 @@ final class RunConfigTests: XCTestCase {
         XCTAssertEqual(pythonTasks.count, 1)
         XCTAssertEqual(pythonTasks[0].args, ["-u", "day01.py"])
         XCTAssertEqual(pythonTasks[0].stdin, "7\n8\n")
+        XCTAssertEqual(pythonTasks[0].stdinFile, "/w/inputs/day01.txt")
         XCTAssertEqual(pythonTasks[0].group, .run)
 
         // Compiled language: two steps, build group then run group,

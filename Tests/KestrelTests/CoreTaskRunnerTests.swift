@@ -111,6 +111,49 @@ final class CoreTaskRunnerTests: XCTestCase {
             try runner.start(specJSON: gradleSpecJSON("run"), root: "/w", file: nil, line: -1))
     }
 
+    // MARK: - CoreTaskRunner: start_plan (stdin + timeout)
+
+    func testStartPlanCarriesStdinAndTimeout() throws {
+        let runner = CoreTaskRunner()
+        let plan = """
+        {"compile":null,"run":{"label":"Python: Run day01.py",\
+        "program":"python3","args":["-u","day01.py"],"cwd":"/work/app",\
+        "stdin_file":"/work/app/inputs/day01.txt","timeout_ms":120000}}
+        """
+        let started = try runner.startPlan(planJSON: plan, stdin: "7\n8\n")
+        XCTAssertGreaterThan(started.id, 0)
+        let json = frameJSON(started.frame)
+        XCTAssertEqual(json["type"] as? String, "exec")
+        XCTAssertEqual(json["program"] as? String, "python3")
+        XCTAssertEqual(json["stdin"] as? String, "7\n8\n")
+        XCTAssertEqual(CoreTaskRunner.uint64(json["timeout_ms"]), 120_000)
+    }
+
+    func testStartPlanRejectsNamedStdinFileWithoutContents() throws {
+        let runner = CoreTaskRunner()
+        let plan = """
+        {"compile":null,"run":{"label":"Python: Run","program":"python3",\
+        "args":["-u","day01.py"],"stdin_file":"/w/inputs/day01.txt"}}
+        """
+        XCTAssertThrowsError(try runner.startPlan(planJSON: plan, stdin: nil)) { error in
+            guard case CoreTaskRunnerError.core(_, let message) = error else {
+                return XCTFail("expected core error, got \(error)")
+            }
+            XCTAssertTrue(
+                message.lowercased().contains("stdin"),
+                "message should name the missing stdin: \(message)")
+        }
+        // The refused start leaves the runner idle and reusable.
+        let bare = """
+        {"compile":null,"run":{"label":"Python: Run","program":"python3",\
+        "args":["-u","day01.py"]}}
+        """
+        let started = try runner.startPlan(planJSON: bare, stdin: nil)
+        let json = frameJSON(started.frame)
+        XCTAssertGreaterThan(started.id, 0)
+        XCTAssertNil(json["stdin"] as? String)
+    }
+
     // MARK: - CoreTaskRunner: feed / problems / summary
 
     func testFeedOutputProblemsAndExit() throws {
@@ -334,6 +377,9 @@ final class CoreTaskRunnerTests: XCTestCase {
         let exec = fake.sentJSON[1]
         XCTAssertEqual(exec["program"] as? String, "./gradlew")
         XCTAssertEqual(exec["args"] as? [String], ["test"])
+        // A named task carries no stdin or deadline.
+        XCTAssertNil(exec["stdin"] as? String)
+        XCTAssertNil(exec["timeout_ms"] as? NSNumber)
 
         XCTAssertEqual(
             viewModel.outputLines.map(\.text),
@@ -345,6 +391,40 @@ final class CoreTaskRunnerTests: XCTestCase {
         XCTAssertEqual(viewModel.outcome, .exited(1))
         XCTAssertTrue(viewModel.statusText?.hasPrefix("exit 1 ·") ?? false, viewModel.statusText ?? "nil")
         XCTAssertTrue(fake.isClosed) // transport closes the channel at the end
+    }
+
+    @MainActor
+    func testLiveRunCarriesStdinTimeoutAndRelativeCwdToDaemon() async {
+        // Single-file AoC shape (issue #31): the run step's puzzle
+        // input and deadline must reach the daemon Exec frame —
+        // the old spec conversion dropped both, so live runs read
+        // empty stdin.
+        let fake = FakeDaemonChannel()
+        fake.execSteps = [.exit(code: 0)]
+        let transport = CapiExecTransport(host: makeHost()) { _ in fake }
+        let viewModel = TaskRunViewModel()
+        viewModel.run(
+            expanded: ExpandedTask(
+                label: "Python: Run day01.py",
+                command: "python3",
+                args: ["-u", "day01.py"],
+                cwd: "sub",
+                stdin: "7\n8\n",
+                stdinFile: "/work/app/inputs/day01.txt",
+                timeoutMs: 120_000),
+            root: "/work/app",
+            transport: transport)
+        await awaitFinished(viewModel)
+
+        let exec = fake.sentJSON.first { $0["type"] as? String == "exec" }
+        XCTAssertNotNil(exec)
+        XCTAssertEqual(exec?["program"] as? String, "python3")
+        XCTAssertEqual(exec?["stdin"] as? String, "7\n8\n")
+        XCTAssertEqual(CoreTaskRunner.uint64(exec?["timeout_ms"]), 120_000)
+        // Relative cwd resolves against the run root, as the old
+        // spec start did in the core.
+        XCTAssertEqual(exec?["cwd"] as? String, "/work/app/sub")
+        XCTAssertEqual(viewModel.outcome, .exited(0))
     }
 
     @MainActor

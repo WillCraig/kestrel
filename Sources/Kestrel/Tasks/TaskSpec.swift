@@ -179,6 +179,13 @@ public struct ExpandedTask: Equatable, Hashable {
     /// `nil` for tasks from `.kestrel/tasks.json`, which carry no
     /// stdin in the v1 file format.
     public var stdin: String?
+    /// Local file the `stdin` contents were read from (the run
+    /// step's `stdin_file`). The live transport declares it in
+    /// the core run plan so the core accepts the inlined
+    /// contents as that file's stdin; the path itself never
+    /// reaches the daemon. `nil` when the contents came from
+    /// elsewhere (or there are none).
+    public var stdinFile: String?
     /// Per-step deadline in milliseconds; `nil` means no daemon
     /// deadline (the client can still cancel).
     public var timeoutMs: UInt64?
@@ -191,6 +198,7 @@ public struct ExpandedTask: Equatable, Hashable {
         env: [String: String] = [:],
         group: TaskGroup? = nil,
         stdin: String? = nil,
+        stdinFile: String? = nil,
         timeoutMs: UInt64? = nil
     ) {
         self.label = label
@@ -200,6 +208,7 @@ public struct ExpandedTask: Equatable, Hashable {
         self.env = env
         self.group = group
         self.stdin = stdin
+        self.stdinFile = stdinFile
         self.timeoutMs = timeoutMs
     }
 
