@@ -35,7 +35,9 @@ extension MetalEditorView {
         let metrics = currentFontMetrics
         guard metrics.lineHeight > 0, metrics.charAdvance > 0 else { return (0, 0) }
         let line = Int(floor((point.y + scrollOffset.y - builder.contentInsetTop) / metrics.lineHeight))
-        let rawColumn = (point.x + scrollOffset.x - builder.contentInsetLeft) / metrics.charAdvance
+        let leftInset = builder.textLeftInset(
+            lineCount: currentLineCount(), metrics: metrics, theme: theme)
+        let rawColumn = (point.x + scrollOffset.x - leftInset) / metrics.charAdvance
         return (max(0, line), max(0, Int(rawColumn.rounded())))
     }
 

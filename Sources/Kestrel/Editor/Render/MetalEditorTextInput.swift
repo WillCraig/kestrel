@@ -269,7 +269,8 @@ extension MetalEditorView: UITextInput {
         guard let pos = position as? EditorTextPosition else { return .zero }
         let charIndex = charIndex(forUTF16Offset: pos.offset16)
         return builder.caretRect(text: text, caretCharIndex: charIndex,
-                                 scrollOffset: scrollOffset, metrics: currentFontMetrics)
+                                 scrollOffset: scrollOffset,
+                                 metrics: currentFontMetrics, theme: theme)
     }
 
     public func selectionRects(for range: UITextRange) -> [UITextSelectionRect] {
@@ -290,7 +291,10 @@ extension MetalEditorView: UITextInput {
             let (_, startCol) = builder.lineAndDisplayColumn(forCharIndex: lo, in: text)
             let (_, endCol) = builder.lineAndDisplayColumn(forCharIndex: hi, in: text)
             let rect = CGRect(
-                x: builder.contentInsetLeft + CGFloat(startCol) * metrics.charAdvance - scrollOffset.x,
+                x: builder.textLeftInset(
+                    lineCount: builder.splitLines(text).count,
+                    metrics: metrics, theme: theme)
+                    + CGFloat(startCol) * metrics.charAdvance - scrollOffset.x,
                 y: builder.contentInsetTop + CGFloat(i) * metrics.lineHeight - scrollOffset.y,
                 width: max(metrics.charAdvance, CGFloat(endCol - startCol) * metrics.charAdvance),
                 height: metrics.lineHeight)
@@ -320,13 +324,16 @@ extension MetalEditorView: UITextInput {
             return builder.lineAndDisplayColumn(
                 forCharIndex: last.startCharIndex + last.text.count, in: text).column
         }()
-        let x = builder.contentInsetLeft + CGFloat(startCol) * metrics.charAdvance - scrollOffset.x
+        let x = builder.textLeftInset(
+            lineCount: lines.count, metrics: metrics, theme: theme)
+            + CGFloat(startCol) * metrics.charAdvance - scrollOffset.x
         let width: CGFloat
         if startLine == endLine {
             width = max(metrics.charAdvance, CGFloat(endCol - startCol) * metrics.charAdvance)
         } else {
             return CGRect(
-                x: builder.contentInsetLeft - scrollOffset.x,
+                x: builder.textLeftInset(
+                    lineCount: lines.count, metrics: metrics, theme: theme) - scrollOffset.x,
                 y: builder.contentInsetTop + CGFloat(startLine) * metrics.lineHeight - scrollOffset.y,
                 width: max(1, CGFloat(lastLineEndCol) * metrics.charAdvance),
                 height: CGFloat(endLine - startLine + 1) * metrics.lineHeight)

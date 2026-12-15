@@ -170,6 +170,9 @@ public final class MetalEditorView: UIView {
     var vimAdditionalSelectionRanges: [Range<Int>]?
     /// Caret shape from the latest snapshot's mode.
     var vimCaretShape: VimCaretShape = .bar
+    /// Latest snapshot's mode (issue #45: tints the caret from
+    /// the theme's Vim palette while Vim is on).
+    var vimCurrentMode: VimMode = .normal
     /// Mapping-timeout poll timer (Insert `jj` flush).
     var vimPollTimer: Timer?
     /// Last unnamed-register text mirrored to the pasteboard.
@@ -200,6 +203,10 @@ public final class MetalEditorView: UIView {
             // path sets `applyingSystemTheme` so it does not lock
             // itself out.
             if !applyingSystemTheme { themeSetExplicitly = true }
+            // A gutter-showing theme changes the text inset, so
+            // the cached content size (scroll range) must be
+            // recomputed under the new theme (issue #45).
+            cachedContentText = nil
             requestRedraw(.full)
         }
     }
@@ -213,6 +220,33 @@ public final class MetalEditorView: UIView {
             rebuildEditorFont()
         }
     }
+
+    /// Editor font family (issue #45: persisted settings).
+    /// Setting it rebuilds the font and metrics immediately, like
+    /// `preferredPointSize`.
+    public var preferredFontFamily: EditorFontFamily = .systemMono {
+        didSet {
+            guard oldValue != preferredFontFamily else { return }
+            rebuildEditorFont()
+        }
+    }
+
+    /// The font size actually on screen (the explicit setting, or
+    /// the Dynamic Type size when following it). The host uses it
+    /// as the ⌘+/⌘− base so the first adjustment starts from the
+    /// size the user sees (issue #45).
+    public var currentEditorPointSize: CGFloat { uiFont.pointSize }
+
+    /// Two-finger pinch font sizing (issue #45): called with the
+    /// new size in points while the user pinches. Set by
+    /// `MetalEditorRepresentable`; nil disables pinch sizing (the
+    /// gesture still suppresses scroll-pan while pinching).
+    public var onPinchFontSize: ((Double) -> Void)?
+
+    /// Font-size key commands (⌘+ / ⌘− / ⌘0, issue #45) forwarded
+    /// to the SwiftUI host with the size on screen, mirroring
+    /// `onFindKeyCommand`. Set by `MetalEditorRepresentable`.
+    public var onFontKeyCommand: ((EditorKeyAction, CGFloat) -> Void)?
 
     /// Whether reveal/page scrolls animate (issue #32). The
     /// planner still forces instant jumps under Reduce Motion.
@@ -239,10 +273,9 @@ public final class MetalEditorView: UIView {
     /// from it: metrics, glyph atlas, content size, overlays.
     private func rebuildEditorFont() {
         if let preferredPointSize {
-            uiFont = UIFont.monospacedSystemFont(
-                ofSize: preferredPointSize, weight: .regular)
+            uiFont = preferredFontFamily.uiFont(size: preferredPointSize)
         } else {
-            uiFont = Self.makeEditorFont()
+            uiFont = preferredFontFamily.scaledUIFont()
         }
         fontMetrics = EditorFontMetrics.metrics(for: ctFont)
         renderer?.atlas.reset()
@@ -327,6 +360,13 @@ public final class MetalEditorView: UIView {
     /// Set once a three-finger pinch-out has pasted, so one pinch
     /// pastes exactly once (see `handleMultiFingerPinch`).
     var pinchGestureFired = false
+    /// Two-finger font pinch state (issue #45, driven from
+    /// `MetalEditorView+Touch`): the size on screen when the
+    /// pinch began, the last size emitted to the host, and
+    /// whether scroll-pan must stand down while pinching.
+    var fontPinchBaseSize: Double?
+    var lastPinchEmittedSize: Double?
+    var isFontPinching = false
     let touchSignposter = OSSignposter(
         subsystem: "com.willcraig.kestrel", category: "EditorTouch")
 
@@ -392,8 +432,7 @@ public final class MetalEditorView: UIView {
     // paints the new colours — so this is Reduce-Motion safe.
 
     static func makeEditorFont() -> UIFont {
-        let base = UIFont.monospacedSystemFont(ofSize: 17, weight: .regular)
-        return UIFontMetrics(forTextStyle: .body).scaledFont(for: base)
+        EditorFontFamily.systemMono.scaledUIFont()
     }
 
     static func ctFont(from font: UIFont) -> CTFont {
@@ -476,7 +515,8 @@ public final class MetalEditorView: UIView {
             lineCount: currentLineCount(), metrics: fontMetrics)
         let highlightSpans = syntaxHighlighter.spans(
             text: text, filename: vimFilename,
-            firstLine: visibleLines.lowerBound, rowCount: visibleLines.count)
+            firstLine: visibleLines.lowerBound, rowCount: visibleLines.count,
+            theme: theme)
         let frame = builder.build(
             text: text,
             viewportSize: bounds.size,
@@ -488,6 +528,10 @@ public final class MetalEditorView: UIView {
             metrics: fontMetrics,
             theme: theme,
             caretShape: vimCaretShape,
+            // Vim mode tint (issue #45): the caret takes the
+            // current mode's palette colour while Vim is on.
+            caretColor: vimEnabled
+                ? theme.vimPalette.color(for: vimCurrentMode) : nil,
             damage: damage,
             highlightSpans: highlightSpans)
         guard let blob = try? DisplayListCodec.encode(frame) else { return }
@@ -526,14 +570,17 @@ public final class MetalEditorView: UIView {
     private func currentContentSize() -> CGSize {
         if cachedContentText != text {
             cachedContentText = text
-            cachedContentSize = builder.contentSize(text: text, metrics: fontMetrics)
+            cachedContentSize = builder.contentSize(
+                text: text, metrics: fontMetrics, theme: theme)
         }
         return cachedContentSize
     }
 
     /// Logical line count of the current text (highlight window
     /// computation, issue #39), cached like the content size.
-    private func currentLineCount() -> Int {
+    /// Internal (not private) since the Pointer extension's
+    /// gutter-aware hit-testing shares the cache (issue #45).
+    func currentLineCount() -> Int {
         if cachedLineCountText != text {
             cachedLineCountText = text
             cachedLineCount = builder.splitLines(text).count
@@ -551,6 +598,14 @@ public final class MetalEditorView: UIView {
     }
 
     @objc private func handleScrollPan(_ gesture: UIPanGestureRecognizer) {
+        // A two-finger font pinch owns the touches (issue #45):
+        // the pan recognizer still fires (simultaneous recognition
+        // is on for the productivity gestures), but scrolling
+        // under a pinch would fight the resize.
+        if isFontPinching {
+            gesture.setTranslation(.zero, in: self)
+            return
+        }
         if gesture.state == .ended || gesture.state == .cancelled {
             // Flick left momentum behind (issue #7): the display
             // link advances it at up to 120 Hz until it settles.
@@ -641,7 +696,7 @@ public final class MetalEditorView: UIView {
     func charIndex(forPoint point: CGPoint) -> Int {
         TouchSelectionPlanner.charIndex(
             forPoint: point, in: text, builder: builder,
-            metrics: fontMetrics, scrollOffset: scrollOffset)
+            metrics: fontMetrics, scrollOffset: scrollOffset, theme: theme)
     }
 
     // MARK: - Caret / selection mutation
@@ -655,7 +710,7 @@ public final class MetalEditorView: UIView {
 
     private func caretDamageRect() -> DisplayListDamageRect {
         let rect = builder.caretRect(text: text, caretCharIndex: caretCharIndex,
-                                     scrollOffset: scrollOffset, metrics: fontMetrics)
+                                     scrollOffset: scrollOffset, metrics: fontMetrics, theme: theme)
         // Pad horizontally so the previous caret pixels are repainted.
         let padded = rect.insetBy(dx: -2, dy: 0)
         return DisplayListDamageRect(x: Float(padded.minX), y: Float(padded.minY),
@@ -728,7 +783,7 @@ public final class MetalEditorView: UIView {
 
         let damage = builder.damageRects(oldText: oldText, newText: newText,
                                          viewportSize: bounds.size,
-                                         scrollOffset: scrollOffset, metrics: fontMetrics)
+                                         scrollOffset: scrollOffset, metrics: fontMetrics, theme: theme)
         if damage.isEmpty {
             requestRedraw(.full)
         } else {
@@ -1115,7 +1170,7 @@ extension MetalEditorView {
 
         let damage = builder.damageRects(oldText: oldText, newText: newText,
                                          viewportSize: bounds.size,
-                                         scrollOffset: scrollOffset, metrics: fontMetrics)
+                                         scrollOffset: scrollOffset, metrics: fontMetrics, theme: theme)
         if damage.isEmpty {
             requestRedraw(.full)
         } else {
