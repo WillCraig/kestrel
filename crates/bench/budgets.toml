@@ -481,3 +481,9 @@ max_ns_per_iter = 500000
 [[bench]]
 name = "tasks/detect_10k_paths"
 max_ns_per_iter = 5000000
+
+[[bench]]
+name = "terminal/ingest_10mb_cargo_output"
+# One iteration ingests ~10 MB of cargo build output into the styled grid.
+# Measured 118ms (~81 MiB/s) on a linux x86_64 VM (see PR #86).
+max_ns_per_iter = 2_000_000_000
