@@ -47,7 +47,9 @@ extension MetalEditorView {
             offset.x = max(0, rect.maxX - bounds.width + margin)
         }
         if offset != scrollOffset {
-            applyPointerScrollOffset(offset)
+            // Smooth-scrolls when enabled (issue #32), jumps
+            // instantly under Reduce Motion or when disabled.
+            beginSmoothScroll(to: offset)
         }
         becomeFirstResponder()
     }

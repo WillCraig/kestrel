@@ -167,10 +167,12 @@ extension MetalEditorView {
     }
 
     /// Stops momentum (new pointer press cancels a glide, like
-    /// grabbing a scrolling view).
+    /// grabbing a scrolling view). Also cancels any smooth-scroll
+    /// animation (issue #32) — a grab always wins.
     func cancelMomentum() {
         momentumScroller.cancel()
         momentumLastTimestamp = 0
+        cancelSmoothScroll()
     }
 
     /// Advances momentum for one display-link frame and applies the
