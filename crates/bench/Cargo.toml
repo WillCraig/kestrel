@@ -24,6 +24,7 @@ kestrel-settings = { path = "../settings" }
 kestrel-remote = { path = "../remote" }
 proptest = { workspace = true }
 kestrel-syntax = { path = "../syntax" }
+kestrel-lsp = { path = "../lsp" }
 
 [[bench]]
 name = "core"
