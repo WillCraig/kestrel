@@ -32,4 +32,21 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.kestrel
         TARGETED_DEVICE_FAMILY: "2"
         ENABLE_PREVIEWS: YES
-    scheme: {}
+  KestrelTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests/KestrelTests
+    dependencies:
+      - target: Kestrel
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.kestrel.tests
+schemes:
+  Kestrel:
+    build:
+      targets:
+        Kestrel: all
+    test:
+      targets:
+        - KestrelTests

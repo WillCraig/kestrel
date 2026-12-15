@@ -22,7 +22,10 @@ CI builds for the iOS Simulator on GitHub-hosted `macos-latest` with `CODE_SIGNI
 ## Status
 
 Scaffold. The bridge (`Sources/Kestrel/Bridge`) is a Swift placeholder; linking the Rust
-xcframework is tracked in the issues. See kestrel-core's ARCHITECTURE.md and CONTRIBUTING.md —
+xcframework is tracked in the issues. Workspaces (`Sources/Kestrel/Workspace`) open any
+folder from Files via the document picker, persist security-scoped bookmarks with stale
+recovery and a recents list, browse real folder contents, and edit/save text files in the
+opened folder. See kestrel-core's ARCHITECTURE.md and CONTRIBUTING.md —
 the same agent rules (issue first, `gh issue develop`, `Closes #N`, no Zed code) apply here.
 UI changes need simulator screenshots in the PR and XCUITest coverage.
 
