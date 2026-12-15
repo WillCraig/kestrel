@@ -18,7 +18,9 @@ Most work here is done by parallel coding agents. These rules keep 50 of them fr
    adds or updates a criterion bench in `crates/bench` and reports before/after numbers in the PR.
 8. **No Zed code.** Zed is GPL/AGPL; Kestrel is MIT. Read LICENSING.md. Ideas yes, code no.
 9. **Permissive dependencies only.** MIT/Apache/BSD/ISC/Zlib. Justify every new dependency in the PR.
-10. **Respect blockers.** If an issue says "Blocked by #N", don't start until #N is merged.
+10. **Fuzz untrusted input.** Any parser of external bytes (LSP, remote protocol, terminal output, files) gets a cargo-fuzz target in fuzz/.
+11. **Document it.** rustdoc on every public item; update ARCHITECTURE.md when a design or contract changes.
+12. **Respect blockers.** If an issue says "Blocked by #N", don't start until #N is merged.
 
 ## Before pushing
 
