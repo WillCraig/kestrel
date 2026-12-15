@@ -134,6 +134,23 @@ public struct EditorFrameBuilder {
     public var contentInsetTop: CGFloat
     public var contentInsetLeft: CGFloat
 
+    /// Last-split memo (wave-2C S3): shaped frames ask for the
+    /// split several times per `build` (caret, selection, content
+    /// size, damage) and the display link re-renders unchanged
+    /// text at 120 Hz, so re-splitting the whole document every
+    /// ask was O(n) per frame for the same answer. Reference-boxed
+    /// so the value-type builder can memoize across calls on one
+    /// instance (`MetalEditorView.builder`); struct copies share
+    /// the box, which is transparent — the cache is keyed by the
+    /// exact text and `splitLines` is pure. Main-thread use only,
+    /// like the rest of the builder.
+    private final class LineSplitCache {
+        var text: String?
+        var lines: [TextLine] = []
+    }
+
+    private let lineSplitCache = LineSplitCache()
+
     public init(tabWidth: Int = 4, contentInsetTop: CGFloat = 10, contentInsetLeft: CGFloat = 14) {
         self.tabWidth = max(1, tabWidth)
         self.contentInsetTop = contentInsetTop
@@ -295,6 +312,9 @@ public struct EditorFrameBuilder {
     ///     #550, issue #54); each label's Characters paint over the
     ///     glyphs at its `characterOffset` on a selection-colour
     ///     cell. Empty (the default) paints the text unchanged.
+    ///   - precomputedLines: the `splitLines(text)` result, when the
+    ///     caller already split this frame's text (wave-2C S3);
+    ///     nil (the default) splits here, memoized per instance.
     /// - Returns: primitives in paint order: background rect, selection
     ///   rects, problem underlines/gutter markers, visible glyph
     ///   runs, caret.
@@ -313,10 +333,11 @@ public struct EditorFrameBuilder {
         damage: [DisplayListDamageRect] = [],
         highlightSpans: [SyntaxHighlightSpan] = [],
         problemUnderlines: [RunProblemUnderline] = [],
-        easymotionLabels: [EasymotionLabelOverlay] = []
+        easymotionLabels: [EasymotionLabelOverlay] = [],
+        precomputedLines: [TextLine]? = nil
     ) -> DisplayListFrame {
         let metrics = metrics ?? EditorFontMetrics.metrics(for: font)
-        let lines = splitLines(text)
+        let lines = precomputedLines ?? splitLines(text)
         let leftInset = textLeftInset(lineCount: lines.count, metrics: metrics, theme: theme)
         let gutterW = leftInset - contentInsetLeft
         let caretColor = caretColor ?? theme.caret
@@ -694,8 +715,19 @@ public struct EditorFrameBuilder {
     /// (grapheme clusters), the same unit the view's caret uses; note
     /// Swift treats `"\r\n"` as a single `Character`, so it is matched
     /// as one break here. A trailing newline yields a final empty
-    /// line, like `TextEditor`.
+    /// line, like `TextEditor`. Memoized per instance by exact text
+    /// (wave-2C S3 — see `LineSplitCache`); an edited text re-splits.
     public func splitLines(_ text: String) -> [TextLine] {
+        if lineSplitCache.text == text {
+            return lineSplitCache.lines
+        }
+        let lines = splitLinesUncached(text)
+        lineSplitCache.text = text
+        lineSplitCache.lines = lines
+        return lines
+    }
+
+    private func splitLinesUncached(_ text: String) -> [TextLine] {
         var lines: [TextLine] = []
         var lineStart = 0
         var offset = 0

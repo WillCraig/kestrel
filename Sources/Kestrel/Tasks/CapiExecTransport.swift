@@ -26,13 +26,20 @@ import Foundation
 final class CapiExecTransport: RemoteExecTransport {
     private let host: RemoteHost
     private let channelProvider: (RemoteHost) -> RemoteFrameChannel?
+    private let authTokenProvider: (RemoteHost) -> String?
 
+    /// - Parameter authTokenProvider: resolves the host's daemon
+    ///   token (Keychain) for the task Hello. Declared before
+    ///   `channelProvider` so existing trailing-closure call sites
+    ///   keep binding the channel factory. Defaults to no token.
     init(
         host: RemoteHost,
+        authTokenProvider: @escaping (RemoteHost) -> String? = { _ in nil },
         channelProvider: @escaping (RemoteHost) -> RemoteFrameChannel?
     ) {
         self.host = host
         self.channelProvider = channelProvider
+        self.authTokenProvider = authTokenProvider
     }
 
     func execute(
@@ -61,6 +68,7 @@ final class CapiExecTransport: RemoteExecTransport {
         let session = CapiExecSession(
             channel: channel,
             hostDisplayName: host.displayName,
+            authToken: authTokenProvider(host),
             onOutput: onOutput,
             onProblem: onProblem,
             onCompletion: onCompletion)
@@ -81,6 +89,7 @@ private final class CapiExecSession: TaskCancellable {
     private let channel: RemoteFrameChannel
     private let runner = CoreTaskRunner()
     private let hostDisplayName: String
+    private let authToken: String?
     private let onOutput: (TaskOutputStream, String) -> Void
     private let onProblem: (TaskProblem) -> Void
     private let onCompletion: (TaskRunOutcome) -> Void
@@ -94,12 +103,14 @@ private final class CapiExecSession: TaskCancellable {
     init(
         channel: RemoteFrameChannel,
         hostDisplayName: String,
+        authToken: String? = nil,
         onOutput: @escaping (TaskOutputStream, String) -> Void,
         onProblem: @escaping (TaskProblem) -> Void,
         onCompletion: @escaping (TaskRunOutcome) -> Void
     ) {
         self.channel = channel
         self.hostDisplayName = hostDisplayName
+        self.authToken = authToken
         self.onOutput = onOutput
         self.onProblem = onProblem
         self.onCompletion = onCompletion
@@ -138,7 +149,7 @@ private final class CapiExecSession: TaskCancellable {
                     outputLine: "Couldn't start \(task.label): \(error)")
                 return
             }
-            self.channel.sendFrame(RemoteHelloFrame.make())
+            self.channel.sendFrame(RemoteHelloFrame.make(authToken: self.authToken))
         }
     }
 
@@ -199,10 +210,20 @@ private final class CapiExecSession: TaskCancellable {
                 return
             }
             if type == "error" {
-                fail(
-                    code: json["code"] as? String ?? "unavailable",
-                    message: json["message"] as? String
-                        ?? "The remote host refused the connection handshake.")
+                let code = json["code"] as? String ?? "unavailable"
+                let message = json["message"] as? String
+                    ?? "The remote host refused the connection handshake."
+                // A `--require-token` refusal is its own failure kind,
+                // not a generic handshake error: say what to fix.
+                if code == "forbidden",
+                   message.range(of: "authentication", options: .caseInsensitive) != nil {
+                    fail(
+                        code: "authentication_failed",
+                        message: "Authentication failed: the daemon token was missing or incorrect. Set the same shared-secret token on \(hostDisplayName) (KESTREL_REMOTE_TOKEN, with --require-token) and in this host's settings in Remote Hosts.",
+                        outputLine: "Authentication failed — the daemon refused this session's token before granting exec. Check the host's daemon token in Remote Hosts against KESTREL_REMOTE_TOKEN on \(hostDisplayName).")
+                    return
+                }
+                fail(code: code, message: message)
                 return
             }
             // Any other frame before the pong (an ack, a stray

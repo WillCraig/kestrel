@@ -9,13 +9,18 @@ enum ConnectionTestResult: Equatable {
     case connected(detail: String)
     /// The daemon endpoint could not be reached or refused the session.
     case unreachable(detail: String)
+    /// The daemon answered but refused the session's token
+    /// (`--require-token`): the endpoint is reachable, the shared
+    /// secret is wrong or missing. Distinct from `unreachable` so
+    /// the fix (Remote Hosts token vs host-side exposure) is clear.
+    case authFailed(detail: String)
     /// Settings failed local validation; nothing was contacted.
     case invalid([String])
 
     var isValid: Bool {
         switch self {
         case .validPendingWire, .connected: return true
-        case .unreachable, .invalid: return false
+        case .unreachable, .authFailed, .invalid: return false
         }
     }
 
@@ -23,9 +28,11 @@ enum ConnectionTestResult: Equatable {
     var headline: String {
         switch self {
         case .validPendingWire:
-            return "Settings valid — live test coming with core"
+            return "Settings valid — no network test run"
         case .connected:
             return "Connected to kestrel-remote"
+        case .authFailed:
+            return "Authentication failed — check the daemon token"
         case .unreachable:
             return "Couldn't reach the daemon"
         case .invalid(let messages):
@@ -35,7 +42,8 @@ enum ConnectionTestResult: Equatable {
 
     var detail: String? {
         switch self {
-        case .validPendingWire(let detail), .connected(let detail), .unreachable(let detail):
+        case .validPendingWire(let detail), .connected(let detail),
+             .unreachable(let detail), .authFailed(let detail):
             return detail
         case .invalid(let messages):
             return messages.count > 1 ? messages.joined(separator: "\n") : nil
@@ -72,9 +80,11 @@ struct PlaceholderRemoteConnectionTester: RemoteConnectionTesting {
         let portFlag = host.port == 22 ? "" : "-p \(host.port) "
         let fingerprint = key.map { "SHA256:\($0.fingerprint)" } ?? "unknown"
         let detail = """
-        No network traffic yet: the live SSH test runs through \
-        kestrel-core once the engine is linked. To prepare this host \
-        now, add this iPad's public key (\(fingerprint)) to \
+        No network traffic yet: this placeholder checks the settings \
+        locally only. The live Test button dials the daemon endpoint \
+        over TCP and completes the handshake (an SSH-carried test \
+        arrives with the SSH channel). To prepare this host now, add \
+        this iPad's public key (\(fingerprint)) to \
         ~/.ssh/authorized_keys on \(host.displayName), then you will be \
         able to check it with: ssh \(portFlag)\(host.sshTarget)
         """
@@ -89,22 +99,33 @@ struct PlaceholderRemoteConnectionTester: RemoteConnectionTesting {
 /// button; an SSH-carried channel drops in behind the same
 /// `RemoteFrameChannel` seam without changing the handshake.
 struct LiveRemoteConnectionTester: RemoteConnectionTesting {
+    /// Resolves a host's daemon token (Keychain) for the handshake.
+    /// Declared before `channelFactory` so existing trailing-closure
+    /// call sites keep binding the channel factory. Defaults to no
+    /// token (tokenless daemon setups keep working unchanged).
+    var authTokenProvider: (RemoteHost) -> String? = { _ in nil }
+
     /// Builds the frame channel for one host. Injected in tests with
     /// a scripted fake daemon channel.
     var channelFactory: (RemoteHost) -> RemoteFrameChannel =
         { TCPRemoteFrameChannel(host: $0.host, port: $0.effectiveDaemonPort) }
 
     func test(host: RemoteHost, key: SSHKeyMetadata?) async -> ConnectionTestResult {
-        // Field validation only: the live wire test needs no key (a
-        // forwarded daemon channel is already authenticated by whoever
-        // forwarded it), so `key` is intentionally unused here.
+        // Field validation only: the live wire test dials the daemon
+        // endpoint over TCP today, so the SSH key is not used on this
+        // carrier yet — say so in the UI rather than implying it
+        // authenticated anything. The daemon token, when configured,
+        // IS sent in the Hello and checked by a `--require-token`
+        // daemon before any capability is granted.
         _ = key
         let errors = RemoteHostValidation.errors(
             host: host.host, port: host.port, username: host.username, roots: host.roots)
         guard errors.isEmpty else { return .invalid(errors) }
         let client = RemoteDaemonClient()
         do {
-            try await client.connect(channel: channelFactory(host))
+            try await client.connect(
+                channel: channelFactory(host),
+                authToken: authTokenProvider(host))
             let version = await client.daemonVersion ?? "unknown version"
             let capabilities = await client.negotiatedCapabilities
             await client.disconnect()
@@ -112,15 +133,38 @@ struct LiveRemoteConnectionTester: RemoteConnectionTesting {
                 kestrel-remote \(version) at \(host.host):\(host.effectiveDaemonPort). \
                 Enabled: \(Self.capabilitySummary(capabilities)).
                 """)
+        } catch let error as RemoteClientError {
+            if case .authenticationFailed = error {
+                return .authFailed(detail: """
+                    The daemon at \(host.host):\(host.effectiveDaemonPort) \
+                    answered but refused this session's token. It is \
+                    running with --require-token: set this host's daemon \
+                    token in Remote Hosts to the same shared secret as \
+                    KESTREL_REMOTE_TOKEN on the host. \
+                    \(error.localizedDescription)
+                    """)
+            }
+            return .unreachable(detail: Self.unreachableDetail(host: host, error: error))
         } catch {
-            return .unreachable(detail: """
-                Nothing answered at \(host.host):\(host.effectiveDaemonPort). \
-                On the host, expose the daemon (for example: \
-                socat TCP-LISTEN:\(host.effectiveDaemonPort),fork EXEC:"kestrel-remote --stdio --root <folder>"), \
-                or forward its stdio through SSH. \
-                \(error.localizedDescription)
-                """)
+            return .unreachable(detail: Self.unreachableDetail(host: host, error: error))
         }
+    }
+
+    /// Loopback-by-default exposure guidance for a silent endpoint.
+    /// The address named is the exact one just dialed.
+    static func unreachableDetail(host: RemoteHost, error: Error) -> String {
+        """
+        Nothing answered at \(host.host):\(host.effectiveDaemonPort). \
+        On the host, expose the daemon bound to loopback only, for \
+        example: socat TCP-LISTEN:\(host.effectiveDaemonPort),bind=127.0.0.1,fork,reuseaddr \
+        EXEC:"KESTREL_REMOTE_TOKEN=… kestrel-remote --stdio --require-token --root <folder>" \
+        — then reach that loopback port with an SSH forward run by \
+        another Mac you control (ssh -L \(host.effectiveDaemonPort):127.0.0.1:\(host.effectiveDaemonPort) \(host.sshTarget)); \
+        this iPad cannot run ssh or forward to itself. Binding a LAN \
+        address directly is an explicit opt-in: do it only with \
+        --require-token, on a private network. \
+        \(error.localizedDescription)
+        """
     }
 
     static func capabilitySummary(_ capabilities: RemoteCapabilities?) -> String {

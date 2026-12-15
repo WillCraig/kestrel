@@ -339,11 +339,129 @@ final class SyntaxHighlightTests: XCTestCase {
         XCTAssertEqual(spanCovering("class A {}", "class", in: before)?.rgba,
                        DraculaPalette.pink)
         let edited = "class A { String s = \"x\"; }"
-        let after = highlighter.spans(
-            text: edited, filename: "A.java", firstLine: 0, rowCount: 1)
+        // Wave-2C S3: edits now sync incrementally into the live
+        // shadow editor, and core reparses those in the background
+        // (issue #411 — frames serve the invalidated cache while
+        // the job is pending), so poll like the display loop does
+        // until the inserted string colours. Each poll re-requests
+        // the core frame during the highlighter's settle window.
+        var after: [SyntaxHighlightSpan] = []
+        for _ in 0..<400 {
+            after = highlighter.spans(
+                text: edited, filename: "A.java", firstLine: 0, rowCount: 1)
+            if spanCovering(edited, "\"x\"", in: after)?.rgba == DraculaPalette.yellow {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.005)
+        }
         XCTAssertEqual(spanCovering(edited, "\"x\"", in: after)?.rgba,
                        DraculaPalette.yellow,
-                       "edited text re-highlights (cache invalidated by text)")
+                       "edited text re-highlights after incremental sync")
+    }
+
+    /// Polls `spans` until it equals `expected` (the background
+    /// reparse settle, see `testHighlighterRefreshesAfterEdit`).
+    private func pollSpans(
+        _ highlighter: SyntaxHighlighter, text: String, filename: String?,
+        firstLine: Int, rowCount: Int, until expected: [SyntaxHighlightSpan]
+    ) -> [SyntaxHighlightSpan] {
+        var result: [SyntaxHighlightSpan] = []
+        for _ in 0..<400 {
+            result = highlighter.spans(
+                text: text, filename: filename,
+                firstLine: firstLine, rowCount: rowCount)
+            if result == expected { break }
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        return result
+    }
+
+    func testHighlighterIncrementalEditMatchesFreshInstall() {
+        // Wave-2C S3: a keystroke synced into the live shadow
+        // editor must end up coloured exactly like a fresh
+        // install of the edited text (no reseed regression).
+        let edited = "class A { String s = \"x\"; }"
+        let fresh = SyntaxHighlighter().spans(
+            text: edited, filename: "A.java", firstLine: 0, rowCount: 1)
+        XCTAssertFalse(fresh.isEmpty)
+
+        let highlighter = SyntaxHighlighter()
+        _ = highlighter.spans(
+            text: "class A {}", filename: "A.java", firstLine: 0, rowCount: 1)
+        let synced = pollSpans(
+            highlighter, text: edited, filename: "A.java",
+            firstLine: 0, rowCount: 1, until: fresh)
+        XCTAssertEqual(synced, fresh,
+                       "incrementally synced edit colours identically to a fresh install")
+
+        // A second incremental edit (deletion) on the same
+        // long-lived shadow editor converges the same way.
+        let trimmed = "class A { String s = \"y\"; }"
+        let freshTrimmed = SyntaxHighlighter().spans(
+            text: trimmed, filename: "A.java", firstLine: 0, rowCount: 1)
+        let syncedTrimmed = pollSpans(
+            highlighter, text: trimmed, filename: "A.java",
+            firstLine: 0, rowCount: 1, until: freshTrimmed)
+        XCTAssertEqual(syncedTrimmed, freshTrimmed)
+    }
+
+    // MARK: - Wave-2C S4 (relative/sample highlight designator)
+
+    func testHighlighterColorsSeededPythonSampleViaRelativePath() {
+        // The seeded sample's path is relative
+        // ("advent-of-code/day-01/solution.py"); passed as the
+        // highlight designator it must install Python colours.
+        let sample = SampleProject.documents(documentTexts: [:])
+            .first { $0.path == SampleProject.solutionPath }?.text ?? ""
+        XCTAssertFalse(sample.isEmpty)
+        XCTAssertFalse(SampleProject.solutionPath.hasPrefix("/"),
+                       "the seeded sample really is a relative path")
+        let spans = SyntaxHighlighter().spans(
+            text: sample, filename: SampleProject.solutionPath,
+            firstLine: 0, rowCount: 20)
+        XCTAssertFalse(spans.isEmpty, "relative sample path installs Python")
+        XCTAssertEqual(
+            spanCovering(sample, "# Advent of Code — Day 1", in: spans)?.rgba,
+            DraculaPalette.comment, "sample comment is coloured")
+        XCTAssertEqual(
+            spanCovering(sample, "\"__main__\"", in: spans)?.rgba,
+            DraculaPalette.yellow, "sample string is coloured")
+    }
+
+    func testMetalViewHighlightFilenameColorsRelativePathWhileVimFilenameNil() {
+        // S4 regression at the seam the display link uses: the
+        // host passes vimFilename=nil for relative paths (Vim `%`
+        // rule) but highlightFilename=<path>; colours must flow.
+        let sample = SampleProject.documents(documentTexts: [:])
+            .first { $0.path == SampleProject.solutionPath }?.text ?? ""
+        let view = MetalEditorView(text: sample)
+        view.vimFilename = nil
+        view.highlightFilename = SampleProject.solutionPath
+        let spans = view.highlightSpans(forText: sample, firstLine: 0, rowCount: 20)
+        XCTAssertFalse(spans.isEmpty,
+                       "relative path colours via highlightFilename")
+        XCTAssertEqual(
+            spanCovering(sample, "# Advent of Code — Day 1", in: spans)?.rgba,
+            DraculaPalette.comment)
+
+        // Fallback: with no highlightFilename, an absolute
+        // vimFilename still drives highlighting (pre-S4 callers).
+        let fallback = MetalEditorView(text: sample)
+        fallback.highlightFilename = nil
+        fallback.vimFilename = "/tmp/solution.py"
+        XCTAssertFalse(
+            fallback.highlightSpans(forText: sample, firstLine: 0, rowCount: 20).isEmpty,
+            "absolute vimFilename remains the highlight fallback")
+
+        // highlightFilename wins over vimFilename when both set.
+        let precedence = MetalEditorView(text: "class A {}")
+        precedence.vimFilename = "/tmp/A.java"
+        precedence.highlightFilename = "notes.txt"
+        XCTAssertEqual(
+            precedence.highlightSpans(
+                forText: "class A {}", firstLine: 0, rowCount: 1),
+            [],
+            "highlightFilename (no grammar) wins over vimFilename")
     }
 
     func testHighlighterWindowLimitsSpansToVisibleRows() {
@@ -434,6 +552,37 @@ final class SyntaxHighlightTests: XCTestCase {
         XCTAssertFalse(runs.contains { $0.rgba == DraculaPalette.pink })
         XCTAssertEqual(runs.map { $0.glyphs.count }.reduce(0, +), 6)
         XCTAssertTrue(runs.allSatisfy { $0.rgba == DraculaPalette.red })
+    }
+
+    func testFrameBuilderSplitLinesMemoizedByExactText() {
+        // Wave-2C S3: the shared builder instance memoizes its
+        // split by exact text; edits must never serve stale lines.
+        let text = "a\nb\n\nc"
+        let first = builder.splitLines(text)
+        let second = builder.splitLines(text)
+        XCTAssertEqual(first, second)
+        XCTAssertEqual(first.map(\.text), ["a", "b", "", "c"])
+        XCTAssertEqual(builder.splitLines("a\nx").map(\.text), ["a", "x"],
+                       "edited text re-splits instead of serving the memo")
+        XCTAssertEqual(builder.splitLines(text), first,
+                       "switching back re-splits to the same answer")
+    }
+
+    func testFrameBuilderPrecomputedLinesMatchSplitPath() {
+        // A frame built from caller-supplied lines (the display
+        // link's one-split-per-frame path) paints identically to
+        // the split-inside path.
+        let text = "public class Foo {}"
+        let plain = builder.build(
+            text: text, viewportSize: CGSize(width: 400, height: 100),
+            scrollOffset: .zero, caretCharIndex: 0, selection: nil,
+            font: font, metrics: metrics)
+        let precomputed = builder.build(
+            text: text, viewportSize: CGSize(width: 400, height: 100),
+            scrollOffset: .zero, caretCharIndex: 0, selection: nil,
+            font: font, metrics: metrics,
+            precomputedLines: builder.splitLines(text))
+        XCTAssertEqual(precomputed.primitives, plain.primitives)
     }
 
     func testFrameBuilderPaintsEasymotionLabelsOverGlyphs() {

@@ -47,6 +47,30 @@ public final class FindReplaceViewModel: ObservableObject {
 
     public static let maxHighlightRanges = 2_000
 
+    /// Documents larger than this are not searched (wave-2C S3):
+    /// the cap matches the syntax-highlight cap
+    /// (`SyntaxHighlighter.maximumHighlightBytes`), so find can
+    /// never reseed/reparse a document the highlighter already
+    /// refuses to touch. `refresh` reports
+    /// `documentTooLargeMessage` instead of matches.
+    public static let maximumFindBytes = SyntaxHighlighter.maximumHighlightBytes
+
+    /// Status text for an oversized document (pinned by tests).
+    public static let documentTooLargeMessage = "Document too large to search"
+
+    /// Trailing-debounce delay for `scheduleRefresh` (wave-2C
+    /// S3): document edits while typing coalesce into one search
+    /// after this much quiet instead of a synchronous whole-
+    /// document scan per keystroke. Tests shorten it.
+    public var debounceInterval: TimeInterval = 0.15
+
+    private var pendingRefreshItem: DispatchWorkItem?
+    private var pendingRefreshGeneration = 0
+
+    deinit {
+        pendingRefreshItem?.cancel()
+    }
+
     public var currentMatch: FindMatch? {
         guard let currentIndex, matches.indices.contains(currentIndex) else { return nil }
         return matches[currentIndex]
@@ -61,16 +85,52 @@ public final class FindReplaceViewModel: ObservableObject {
         return "\((currentIndex ?? 0) + 1) of \(matches.count)"
     }
 
+    /// Schedules a debounced `refresh` (wave-2C S3): each call
+    /// cancels the previous pending refresh, so a burst of
+    /// document edits (typing with the find bar open) runs one
+    /// search after `debounceInterval` of quiet. The latest
+    /// captured text/caret wins; a synchronous `refresh`
+    /// supersedes a pending one. Explicit navigation/open paths
+    /// keep calling `refresh` synchronously.
+    public func scheduleRefresh(text: String, caretCharIndex: Int) {
+        pendingRefreshGeneration += 1
+        let generation = pendingRefreshGeneration
+        pendingRefreshItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, pendingRefreshGeneration == generation else { return }
+            pendingRefreshItem = nil
+            refresh(text: text, caretCharIndex: caretCharIndex)
+        }
+        pendingRefreshItem = item
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + debounceInterval, execute: item)
+    }
+
+    /// Cancels any pending debounced refresh (also done by a
+    /// synchronous `refresh`).
+    public func cancelPendingRefresh() {
+        pendingRefreshGeneration += 1
+        pendingRefreshItem?.cancel()
+        pendingRefreshItem = nil
+    }
+
     /// Recomputes matches from `text` and reselects the current
     /// match at `caretCharIndex` (the containing/after match, the
     /// same rule the engine's navigation helpers use). Called on
     /// query/option edits, document edits and caret moves while
     /// the bar is open, so highlights never lag the text.
     public func refresh(text: String, caretCharIndex: Int) {
+        cancelPendingRefresh()
         guard !query.isEmpty else {
             matches = []
             currentIndex = nil
             errorMessage = nil
+            return
+        }
+        guard text.utf8.count <= Self.maximumFindBytes else {
+            matches = []
+            currentIndex = nil
+            errorMessage = Self.documentTooLargeMessage
             return
         }
         do {

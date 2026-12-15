@@ -6,6 +6,12 @@ enum RemoteClientError: Error, Equatable, LocalizedError {
     case alreadyConnected
     case capabilityNotNegotiated(RemoteCapability)
     case daemon(code: RemoteErrorCode, message: String)
+    /// The daemon refused the session's token during the handshake
+    /// (`Forbidden` + an authentication message): no token was
+    /// presented, or it did not match the daemon's
+    /// `KESTREL_REMOTE_TOKEN`. Kept distinct from a generic daemon
+    /// error so connection failures can say exactly what is wrong.
+    case authenticationFailed(String)
     case closed(String?)
     case transport(String)
     case protocolViolation(String)
@@ -21,6 +27,8 @@ enum RemoteClientError: Error, Equatable, LocalizedError {
             return "\(capability.displayName) isn't available on this host. Update kestrel-remote on the host, or pick another host."
         case .daemon(_, let message):
             return message.isEmpty ? "The remote host reported an error." : message
+        case .authenticationFailed:
+            return "Authentication failed: the daemon token was missing or incorrect. Set the same shared-secret token on this host (KESTREL_REMOTE_TOKEN, with --require-token) and in this host's settings in Remote Hosts."
         case .closed(let detail):
             return detail ?? "The remote connection closed."
         case .transport(let detail):
@@ -58,9 +66,11 @@ enum RemoteLspEvent: Equatable {
 /// state is actor-isolated, which also serialises every call into
 /// the (not thread-safe) core handle.
 actor RemoteDaemonClient {
-    /// Port a directly reachable daemon endpoint listens on by default
-    /// (the host-side forwarder the picker documents; SSH-carried
-    /// sessions ignore it).
+    /// Port a directly reachable daemon endpoint listens on by default.
+    /// Interim carrier only: today that endpoint is a host-side socat
+    /// forwarder (see the loopback-by-default guidance in Remote Hosts /
+    /// the README — never bind it on all interfaces without
+    /// `--require-token`); SSH-carried sessions ignore it.
     static let defaultPort = 7899
 
     private var channel: RemoteFrameChannel?
@@ -90,7 +100,8 @@ actor RemoteDaemonClient {
     /// through the core workspace. Throws without leaving
     /// half-open state behind on any failure.
     func connect(channel: RemoteFrameChannel,
-                 capabilities: RemoteCapabilities = .workspace) async throws {
+                 capabilities: RemoteCapabilities = .workspace,
+                 authToken: String? = nil) async throws {
         guard !isConnected else { throw RemoteClientError.alreadyConnected }
         let workspace = CoreRemoteWorkspace()
         guard workspace.isValid else {
@@ -110,7 +121,8 @@ actor RemoteDaemonClient {
             let hello = try build {
                 try workspace.hello(
                     version: Self.appVersion,
-                    capabilitiesJSON: Self.capabilitiesJSON(capabilities))
+                    capabilitiesJSON: Self.capabilitiesJSON(capabilities),
+                    authToken: authToken)
             }
             let event = try await callUnary(id: hello.id) { [channel] in
                 channel.sendFrame(hello.frame)
@@ -122,6 +134,10 @@ actor RemoteDaemonClient {
             daemonVersion = version
             negotiatedCapabilities = negotiated
         } catch {
+            // A token refusal at the handshake is its own failure
+            // kind, distinct from every other daemon error: the
+            // session was closed before any capability was granted.
+            let error = Self.authenticationError(from: error) ?? error
             failAllSessions(with: error)
             tearDownConnection()
             throw error
@@ -324,6 +340,19 @@ actor RemoteDaemonClient {
         } catch {
             throw RemoteClientError.transport(error.localizedDescription)
         }
+    }
+
+    /// Maps a handshake refusal to ``RemoteClientError/authenticationFailed``
+    /// when the daemon said so (`Forbidden` + an authentication
+    /// message — the `--require-token` gate's exact wording); any
+    /// other error passes through unchanged (returns `nil`).
+    private static func authenticationError(from error: Error) -> Error? {
+        guard let clientError = error as? RemoteClientError,
+              case .daemon(let code, let message) = clientError,
+              code == .forbidden,
+              message.range(of: "authentication", options: .caseInsensitive) != nil
+        else { return nil }
+        return RemoteClientError.authenticationFailed(message)
     }
 
     private static func clientError(from error: CoreRemoteWorkspaceError) -> RemoteClientError {

@@ -411,6 +411,21 @@ final class KestrelEditorHandle {
             handle, 0, length).rawValue == 0
     }
 
+    /// Inserts `bytes` over every selection
+    /// (`kestrel_editor_insert_text_bytes`, length-prefixed so
+    /// interior NULs survive): the typing-path counterpart of
+    /// `pasteBytes`, for text that may contain interior NULs. Null
+    /// data with length 0 inserts empty text (deletes the
+    /// selection), matching core's contract.
+    @discardableResult
+    func insertBytes(_ bytes: [UInt8]) -> Bool {
+        guard let handle else { return false }
+        return bytes.withUnsafeBufferPointer { buffer in
+            kestrel_editor_insert_text_bytes(
+                handle, buffer.baseAddress, bytes.count).rawValue == 0
+        }
+    }
+
     /// Pastes `bytes` over the current selection
     /// (`kestrel_editor_paste_bytes`, length-prefixed so interior
     /// NULs survive). Paste is an edit: it dirties the buffer
@@ -422,6 +437,36 @@ final class KestrelEditorHandle {
             kestrel_editor_paste_bytes(
                 handle, buffer.baseAddress, bytes.count).rawValue == 0
         }
+    }
+
+    /// Incrementally brings this editor's buffer from `oldText` to
+    /// `newText` with one selection-scoped insert (wave-2C S3):
+    /// the single `Character` diff (`VimTextDiff`, the same edit
+    /// the view applies for one undo group) is converted to the
+    /// UTF-16 range in `oldText` that
+    /// `kestrel_editor_set_selection_utf16` speaks and inserted over.
+    /// Keeps the handle — and, for the highlighting oracle, its
+    /// installed language and tree — alive across keystrokes, so
+    /// core applies an incremental reparse on the next frame
+    /// instead of the shell closing/reopening the editor (whole
+    /// document reseed + language reinstall) per edit. Returns
+    /// true when the texts already agree; false leaves the buffer
+    /// state unknown to the caller, which falls back to a reseed.
+    @discardableResult
+    func syncText(from oldText: String, to newText: String) -> Bool {
+        guard let diff = VimTextDiff.edit(old: oldText, new: newText) else {
+            return true
+        }
+        let map = UTF16OffsetMap(oldText)
+        let utf16Range = map.utf16Offset(forCharIndex: diff.range.lowerBound)
+            ..< map.utf16Offset(forCharIndex: diff.range.upperBound)
+        guard setSelectionUTF16(utf16Range) else { return false }
+        // Insert-text (the typing path), not paste: after a frame
+        // has coloured the viewport, a paste edit leaves core's
+        // committed spans stale for the edited range, while the
+        // insert path applies the incremental reparse the
+        // `kestrel_editor_set_language` contract promises.
+        return insertBytes([UInt8](diff.insertion.utf8))
     }
 }
 

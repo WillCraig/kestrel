@@ -103,6 +103,24 @@ final class CoreTaskRunnerTests: XCTestCase {
             try runner.start(specJSON: gradleSpecJSON("test"), root: "/w", file: nil, line: -1))
     }
 
+    func testLastErrorMessageReportsCoreFailureAndIsRepeatable() {
+        // Wave-2C S5: `lastErrorMessage` frees its out-string on
+        // every path (the non-Ok leak is not directly observable,
+        // so this pins the behaviour around it): empty before any
+        // failure, the core's message after, stable across repeats.
+        let runner = CoreTaskRunner()
+        XCTAssertEqual(runner.lastErrorMessage(), "")
+        XCTAssertThrowsError(
+            try runner.start(
+                specJSON: #"{"label":"Empty","command":""}"#,
+                root: "/w", file: nil, line: -1))
+        let message = runner.lastErrorMessage()
+        XCTAssertTrue(message.lowercased().contains("empty"),
+                      "core message surfaces verbatim: \(message)")
+        XCTAssertEqual(runner.lastErrorMessage(), message,
+                       "repeated reads are stable")
+    }
+
     func testStartWhileRunningIsRejected() throws {
         let runner = CoreTaskRunner()
         _ = try runner.start(
@@ -322,6 +340,19 @@ final class CoreTaskRunnerTests: XCTestCase {
         XCTAssertEqual(CoreTaskRunner.int(json["protocol"]), 2)
         let capabilities = json["capabilities"] as? [String: Any]
         XCTAssertEqual(capabilities?["exec"] as? Bool, true)
+        // No token configured: the additive field stays off the wire.
+        XCTAssertNil(json["auth_token"] as? String)
+    }
+
+    func testHelloFrameWithAuthTokenAddsFieldOnlyWhenPresent() throws {
+        let withToken = frameJSON(RemoteHelloFrame.make(authToken: "test-token-0123456789"))
+        XCTAssertEqual(withToken["auth_token"] as? String, "test-token-0123456789")
+        XCTAssertEqual(CoreTaskRunner.uint64(withToken["id"]), 0)
+        // An empty token is "no token", never an empty bearer string.
+        let empty = frameJSON(RemoteHelloFrame.make(authToken: ""))
+        XCTAssertNil(empty["auth_token"] as? String)
+        let none = frameJSON(RemoteHelloFrame.make(authToken: nil))
+        XCTAssertNil(none["auth_token"] as? String)
     }
 
     // MARK: - Live transport end to end (fake daemon)
@@ -494,6 +525,52 @@ final class CoreTaskRunnerTests: XCTestCase {
         }
         XCTAssertEqual(code, "unsupported_protocol")
         XCTAssertEqual(message, "protocol 2 required")
+    }
+
+    @MainActor
+    func testLiveRunSendsDaemonTokenInTaskHello() async {
+        let fake = FakeDaemonChannel()
+        fake.execSteps = [.exit(code: 0)]
+        let transport = CapiExecTransport(
+            host: makeHost(),
+            authTokenProvider: { _ in "test-token-0123456789" },
+            channelProvider: { _ in fake })
+        let viewModel = TaskRunViewModel()
+        viewModel.run(
+            expanded: ExpandedTask(label: "Java: Build (Gradle)", command: "./gradlew", args: ["build"]),
+            root: "/w", transport: transport)
+        await awaitFinished(viewModel)
+        XCTAssertEqual(viewModel.outcome, .exited(0))
+        let hello = fake.sentJSON.first { $0["type"] as? String == "hello" }
+        XCTAssertEqual(hello?["auth_token"] as? String, "test-token-0123456789")
+    }
+
+    @MainActor
+    func testLiveRunAuthenticationRefusedIsDistinctFailure() async {
+        let fake = FakeDaemonChannel()
+        fake.helloReply = .error(
+            code: "forbidden",
+            message: "authentication required: missing or incorrect daemon token")
+        let transport = CapiExecTransport(
+            host: makeHost(),
+            authTokenProvider: { _ in "wrong-token-0123456789" },
+            channelProvider: { _ in fake })
+        let viewModel = TaskRunViewModel()
+        viewModel.run(
+            expanded: ExpandedTask(label: "Java: Test (Gradle)", command: "./gradlew", args: ["test"]),
+            root: "/w", transport: transport)
+        await awaitFinished(viewModel)
+        // The exec is never sent after an auth refusal...
+        XCTAssertEqual(fake.sentJSON.compactMap { $0["type"] as? String }, ["hello"])
+        // ...and the failure names authentication, not a generic error.
+        guard case .failed(let code, let message) = viewModel.outcome else {
+            return XCTFail("expected failed(authentication_failed), got \(String(describing: viewModel.outcome))")
+        }
+        XCTAssertEqual(code, "authentication_failed")
+        XCTAssertTrue(message.contains("Authentication failed"), message)
+        XCTAssertTrue(
+            viewModel.outputLines.contains { $0.text.contains("Authentication failed") },
+            "\(viewModel.outputLines.map(\.text))")
     }
 
     @MainActor

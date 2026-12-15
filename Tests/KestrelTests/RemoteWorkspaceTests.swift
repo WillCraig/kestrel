@@ -64,6 +64,24 @@ final class CoreRemoteWorkspaceBridgeTests: XCTestCase {
         XCTAssertEqual((caps["pty"] as? NSNumber)?.boolValue, false)
     }
 
+    func testHelloWithAuthTokenSendsTokenAndOmitsWhenAbsent() throws {
+        let workspace = CoreRemoteWorkspace()
+        // No token: field absent (byte-identical to the plain hello).
+        let plain = try workspace.hello(version: "0.1.0", capabilitiesJSON: nil)
+        let plainJSON = try self.json(of: plain.frame)
+        XCTAssertNil(plainJSON["auth_token"] as? String)
+        // An empty token is also "no token".
+        let empty = try workspace.hello(version: "0.1.0", capabilitiesJSON: nil, authToken: "")
+        XCTAssertNil(try self.json(of: empty.frame)["auth_token"] as? String)
+
+        // With a token: the additive field carries it verbatim.
+        let authed = try workspace.hello(
+            version: "0.1.0", capabilitiesJSON: nil, authToken: "test-token-0123456789")
+        let authedJSON = try self.json(of: authed.frame)
+        XCTAssertEqual(authedJSON["auth_token"] as? String, "test-token-0123456789")
+        XCTAssertEqual((authedJSON["protocol"] as? NSNumber)?.intValue, 2)
+    }
+
     func testFsWriteFrameShape() throws {
         let workspace = CoreRemoteWorkspace()
         let built = try workspace.fsWrite(path: "/w/a.txt", data: "héllo", atomic: true)
@@ -1049,6 +1067,54 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
         }
         XCTAssertTrue(detail.contains("0.9.9-fake"), detail)
         XCTAssertTrue(connected.isValid)
+    }
+
+    func testLiveTesterReportsAuthenticationFailureDistinctly() async {
+        // A --require-token daemon refusing the token: reachable,
+        // authenticated handshake attempted, refused — reported as
+        // its own failure kind, not "unreachable".
+        let host = RemoteHost(name: "Guarded", host: "macbook.local", username: "will",
+                              roots: [root])
+        let fake = FakeDaemonChannel()
+        fake.helloReply = .error(
+            code: "forbidden",
+            message: "authentication required: missing or incorrect daemon token")
+        let tester = LiveRemoteConnectionTester(
+            authTokenProvider: { _ in "wrong-token-0123456789" },
+            channelFactory: { _ in fake })
+        let refused = await tester.test(host: host, key: nil)
+        guard case .authFailed(let detail) = refused else {
+            return XCTFail("expected authFailed, got \(refused)")
+        }
+        XCTAssertFalse(refused.isValid)
+        XCTAssertEqual(refused.headline, "Authentication failed — check the daemon token")
+        XCTAssertTrue(detail.contains("KESTREL_REMOTE_TOKEN"), detail)
+        XCTAssertTrue(detail.contains("macbook.local"), detail)
+        // The attempted token really went out in the Hello.
+        let hello = fake.sentJSON.first { $0["type"] as? String == "hello" }
+        XCTAssertEqual(hello?["auth_token"] as? String, "wrong-token-0123456789")
+    }
+
+    func testDaemonClientMapsHandshakeAuthRefusalToAuthenticationFailed() async {
+        let fake = FakeDaemonChannel()
+        fake.helloReply = .error(
+            code: "forbidden",
+            message: "authentication required: missing or incorrect daemon token")
+        let client = RemoteDaemonClient()
+        do {
+            try await client.connect(channel: fake, authToken: "wrong-token-0123456789")
+            XCTFail("connect must throw on an authentication refusal")
+        } catch let error as RemoteClientError {
+            guard case .authenticationFailed(let message) = error else {
+                return XCTFail("expected authenticationFailed, got \(error)")
+            }
+            XCTAssertTrue(message.contains("authentication required"), message)
+            XCTAssertTrue(
+                (error.localizedDescription).contains("Authentication failed"),
+                error.localizedDescription)
+        } catch {
+            XCTFail("expected RemoteClientError, got \(error)")
+        }
     }
 }
 

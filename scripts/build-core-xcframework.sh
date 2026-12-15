@@ -12,7 +12,14 @@
 set -euo pipefail
 
 CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
-# Pinned kestrel-core revision: main 2951209 (2026-12-15). Issue #57
+# Pinned kestrel-core revision: wave-2A token floor (core PR #829,
+# squash-merged to main @ 808f552; pin re-pointed from the PR branch
+# tip 27f4485 at the merged main SHA during the merge pass).
+# Bumps the pin from 2951209; the header diff is purely additive: the
+# `kestrel_remote_hello_with_options` export carrying the daemon
+# token in the Hello handshake's additive `auth_token` field
+# (docs/remote-security-design.md section 3.1).
+# Previous pin note: main 2951209 (2026-12-15). Issue #57
 # bumps the pin from 6dd7272 (eight commits); the header diff is
 # comment-only (the load-metadata doc gains utf32le/be), no C-ABI
 # signature changes. Engine-side Vim gains `:w`/`:wq` ranges with
@@ -54,7 +61,7 @@ CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
 # highlightedyank effect #471) is unchanged.
 # Bump deliberately, in its own commit, together with any Swift
 # bridge changes it requires.
-CORE_REF="${KESTREL_CORE_REF:-295120965005c93f69e2f6caa76a0523521e0b8f}"
+CORE_REF="${KESTREL_CORE_REF:-808f552850942854bdda8bc1167b86979bfa450e}"
 DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 # x86_64-apple-ios is Rust's x86_64 *simulator* triple (there is no x86_64
 # iOS device); the -sim suffix exists only for aarch64.
