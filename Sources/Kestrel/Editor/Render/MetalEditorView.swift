@@ -17,8 +17,11 @@ import os
 /// Editing surface: `UITextInput` + `UIKeyInput` (software keyboard,
 /// dictation, predictive text), hardware-keyboard commands (arrows,
 /// shift-extend, Cmd+↑/↓, Home/End, Cmd+A), tap-to-place caret,
-/// drag-to-select, two-finger pan scrolling, and Copy/Cut/Paste via
-/// the edit menu. Engine semantics (rope, selections, undo tree) stay
+/// double-tap word / triple-tap line, tap-hold loupe drags,
+/// draggable selection handles, Pencil hover caret preview
+/// (`Editor/Touch/`, issue #6), two-finger pan scrolling,
+/// two-/three-finger undo/redo/cut/copy/paste gestures, and
+/// Copy/Cut/Paste/Undo/Redo via the edit menu. Engine semantics (rope, selections, undo tree) stay
 /// in kestrel-core; this view owns the current text until the C ABI
 /// grows a read-back/edit surface, and reports every change through
 /// `onTextChange` for the SwiftUI model to persist.
@@ -43,6 +46,7 @@ public final class MetalEditorView: UIView {
                 selectionAnchor = min(anchor, text.count)
             }
             clampScrollOffset()
+            refreshTouchOverlays()
             // Edit transactions set `text` too, but request their own
             // line-band damage below; only external sets force full.
             if !suppressTextRedraw {
@@ -104,6 +108,22 @@ public final class MetalEditorView: UIView {
     /// `UITextInput` position queries stay off the O(n) rescan path.
     var cachedUTF16Map: UTF16OffsetMap?
     var cachedUTF16Text: String?
+    /// Touch/Pencil selection chrome and state (issue #6, see
+    /// `Editor/Touch/`): loupe, handles, hover preview, and the
+    /// press/tap-sequence planners. Internal like the #4 input
+    /// state so the sibling touch extension can drive them.
+    let touchLoupeView = TouchLoupeView()
+    let selectionStartHandleView = SelectionHandleView(kind: .start)
+    let selectionEndHandleView = SelectionHandleView(kind: .end)
+    let pencilHoverPreviewView = PencilHoverPreviewView()
+    var touchPressState = TouchPressState()
+    var tapSequenceTracker = TapSequenceTracker()
+    var loupeTimer: Timer?
+    /// Set once a three-finger pinch-out has pasted, so one pinch
+    /// pastes exactly once (see `handleMultiFingerPinch`).
+    var pinchGestureFired = false
+    let touchSignposter = OSSignposter(
+        subsystem: "com.willcraig.kestrel", category: "EditorTouch")
 
     private enum RedrawRequest {
         case full
@@ -129,6 +149,7 @@ public final class MetalEditorView: UIView {
         if #available(iOS 16.0, *) {
             addInteraction(UIEditMenuInteraction(delegate: self))
         }
+        installTouchSupport()
         installPointerSupport()
         NotificationCenter.default.addObserver(
             self, selector: #selector(contentSizeCategoryChanged),
@@ -181,6 +202,7 @@ public final class MetalEditorView: UIView {
                 height: max(1, bounds.height * displayScale))
         }
         clampScrollOffset()
+        refreshTouchOverlays()
         requestRedraw(.full)
     }
 
@@ -292,15 +314,17 @@ public final class MetalEditorView: UIView {
                                y: scrollOffset.y - translation.y)
         clampScrollOffset()
         gesture.setTranslation(.zero, in: self)
+        refreshTouchOverlays()
         requestRedraw(.full)
     }
 
-    // MARK: - Touch: tap-to-place, drag-to-select
+    // MARK: - Touch: tap-to-place, drag-to-select, loupe
 
-    private var dragSelectionStart: Int?
-    private var touchSequence: [UITouch: Void] = [:]
+    /// Touches currently down (issue #6: internal so the touch
+    /// extension can drive the press state machine).
+    var touchSequence: [UITouch: Void] = [:]
     // Pointer-drag and momentum state (issue #7), written by the
-    // Pointer extension in `Editor/Pointer/`.
+    // Pointer extension in Editor/Pointer/.
     var columnDragAnchorLine = 0
     var columnDragAnchorColumn = 0
     var isColumnPointerDrag = false
@@ -310,17 +334,15 @@ public final class MetalEditorView: UIView {
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
-        for touch in touches { touchSequence[touch] = () }
-        becomeFirstResponder()
-        if touchSequence.count == 1, let touch = touches.first,
-           touch.type == .indirectPointer {
-            handlePointerTouchBegan(touch, modifiers: event?.modifierFlags ?? [])
+        if touches.first?.type == .indirectPointer {
+            for touch in touches { touchSequence[touch] = () }
+            becomeFirstResponder()
+            if touchSequence.count == 1, let touch = touches.first {
+                handlePointerTouchBegan(touch, modifiers: event?.modifierFlags ?? [])
+            }
             return
         }
-        guard touchSequence.count == 1, let touch = touches.first else { return }
-        let index = charIndex(forPoint: touch.location(in: self))
-        dragSelectionStart = index
-        setCaret(index, anchor: index)
+        handleTouchBegan(touches)
     }
 
     public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -329,46 +351,33 @@ public final class MetalEditorView: UIView {
             handlePointerTouchMoved(to: touch.location(in: self))
             return
         }
-        // A second finger means the user is pan-scrolling, not selecting.
-        guard touchSequence.count == 1, let touch = touches.first,
-              let anchor = dragSelectionStart
-        else { return }
-        let index = charIndex(forPoint: touch.location(in: self))
-        setCaret(index, anchor: anchor)
+        handleTouchMoved(touches)
     }
 
     public override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)
-        for touch in touches { touchSequence.removeValue(forKey: touch) }
         if touches.contains(where: { $0.type == .indirectPointer }) {
+            for touch in touches { touchSequence.removeValue(forKey: touch) }
             handlePointerTouchEnded()
-            if touchSequence.isEmpty { dragSelectionStart = nil }
             return
         }
-        if touchSequence.isEmpty {
-            dragSelectionStart = nil
-            // A plain tap collapses the selection to the caret.
-            if let anchor = selectionAnchor, anchor == caretCharIndex {
-                selectionAnchor = nil
-                setCaret(caretCharIndex, anchor: nil, alreadyReported: true)
-            }
-        }
+        handleTouchEnded(touches)
     }
 
     public override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesCancelled(touches, with: event)
-        for touch in touches { touchSequence.removeValue(forKey: touch) }
         if touches.contains(where: { $0.type == .indirectPointer }) {
+            for touch in touches { touchSequence.removeValue(forKey: touch) }
             handlePointerTouchEnded()
+            return
         }
-        if touchSequence.isEmpty { dragSelectionStart = nil }
+        handleTouchCancelled(touches)
     }
 
     func charIndex(forPoint point: CGPoint) -> Int {
-        let metrics = fontMetrics
-        let line = Int(floor((point.y + scrollOffset.y - builder.contentInsetTop) / metrics.lineHeight))
-        let column = Double(point.x + scrollOffset.x - builder.contentInsetLeft) / metrics.charAdvance
-        return builder.charIndex(forLine: line, displayColumn: column, in: text)
+        TouchSelectionPlanner.charIndex(
+            forPoint: point, in: text, builder: builder,
+            metrics: fontMetrics, scrollOffset: scrollOffset)
     }
 
     // MARK: - Caret / selection mutation
@@ -416,6 +425,7 @@ public final class MetalEditorView: UIView {
         columnSelectionRanges = nil
         requestRedraw(.damage([oldCaretDamage, caretDamageRect()] + oldSelectionDamage + selectionDamageRects()))
         updateAccessibility()
+        refreshTouchOverlays()
         if !alreadyReported {
             onTextChange?(text, caretCharIndex)
         }
@@ -453,6 +463,7 @@ public final class MetalEditorView: UIView {
             requestRedraw(.damage(damage))
         }
         updateAccessibility()
+        refreshTouchOverlays()
         onTextChange?(newText, newCaret)
         notifyTextInputDelegateTextDidChange()
 
@@ -485,6 +496,7 @@ public final class MetalEditorView: UIView {
         clampScrollOffset()
         requestRedraw(.full)
         updateAccessibility()
+        refreshTouchOverlays()
         onTextChange?(text, caretCharIndex)
         registerUndoable(from: inverse, to: snapshot)
     }
@@ -503,7 +515,7 @@ public final class MetalEditorView: UIView {
         let (line, column) = builder.lineAndCharacterColumn(forCharIndex: caretCharIndex, in: text)
         accessibilityLabel = "Editor"
         accessibilityValue = "Line \(line + 1), column \(column + 1)"
-        accessibilityHint = "Double-tap to edit. Drag to select text. Trackpad: click, double-click a word, triple-click a line; Shift-click extends; Option-drag selects columns."
+        accessibilityHint = "Tap to place cursor. Double-tap to select word. Drag to select text. Trackpad: click, double-click a word, triple-click a line; Shift-click extends; Option-drag selects columns."
     }
 
     // MARK: - UIKeyInput
@@ -666,6 +678,8 @@ public final class MetalEditorView: UIView {
             || (columnSelectionRanges?.contains { !$0.isEmpty } ?? false)
         case #selector(paste(_:)): return UIPasteboard.general.hasStrings
         case #selector(selectAll(_:)): return true
+        case #selector(touchUndo(_:)): return undoManager?.canUndo == true
+        case #selector(touchRedo(_:)): return undoManager?.canRedo == true
         case #selector(deleteForward(_:)): return true
         default: return super.canPerformAction(action, withSender: sender)
         }
@@ -836,6 +850,14 @@ extension MetalEditorView: UIEditMenuInteractionDelegate {
         let cut = UICommand(title: "Cut", image: nil, action: #selector(cut(_:)), propertyList: nil)
         let paste = UICommand(title: "Paste", image: nil, action: #selector(paste(_:)), propertyList: nil)
         let selectAllItem = UICommand(title: "Select All", image: nil, action: #selector(selectAll(_:)), propertyList: nil)
-        return UIMenu(children: [copy, cut, paste, selectAllItem])
+        let undoItem = UICommand(
+            title: "Undo", image: nil, action: #selector(touchUndo(_:)), propertyList: nil,
+            alternates: [], attributes: undoManager?.canUndo == true ? [] : .disabled,
+            state: .off)
+        let redoItem = UICommand(
+            title: "Redo", image: nil, action: #selector(touchRedo(_:)), propertyList: nil,
+            alternates: [], attributes: undoManager?.canRedo == true ? [] : .disabled,
+            state: .off)
+        return UIMenu(children: [undoItem, redoItem, copy, cut, paste, selectAllItem])
     }
 }
