@@ -177,18 +177,25 @@ public struct VimOutputPanelView: View {
     }
 }
 
-/// Status-bar mode indicator + `showcmd` (issue #16). Renders
-/// nothing when Vim/`showmode` is off.
+/// Status-bar mode indicator + `showcmd` (issue #16), plus the
+/// search match count (issue #51). Renders nothing when
+/// Vim/`showmode` is off.
 public struct VimModeIndicatorView: View {
     public var indicatorText: String
     public var showcmdText: String
+    /// Search match position (`1 of 12`); empty hides it.
+    public var searchCountText: String
     /// Mode colour (issue #45): the theme palette colour for the
     /// current mode; nil keeps the default primary colour.
     public var modeColor: Color?
 
-    public init(indicatorText: String, showcmdText: String, modeColor: Color? = nil) {
+    public init(
+        indicatorText: String, showcmdText: String,
+        searchCountText: String = "", modeColor: Color? = nil
+    ) {
         self.indicatorText = indicatorText
         self.showcmdText = showcmdText
+        self.searchCountText = searchCountText
         self.modeColor = modeColor
     }
 
@@ -205,6 +212,12 @@ public struct VimModeIndicatorView: View {
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .accessibilityLabel("Pending keys: \(showcmdText)")
+            }
+            if !searchCountText.isEmpty {
+                Text(searchCountText)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Search match \(searchCountText)")
             }
         }
     }

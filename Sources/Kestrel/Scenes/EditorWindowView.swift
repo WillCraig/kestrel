@@ -1307,6 +1307,7 @@ public struct EditorWindowView: View {
                         VimModeIndicatorView(
                             indicatorText: vimUI.modeIndicatorText,
                             showcmdText: vimUI.showcmdText,
+                            searchCountText: vimUI.searchCountText,
                             modeColor: vimModeColor)
                     }
                     Text("Ln \(model.cursorLine), Col \(model.cursorColumn)")
@@ -1330,6 +1331,7 @@ public struct EditorWindowView: View {
                     VimModeIndicatorView(
                         indicatorText: vimUI.modeIndicatorText,
                         showcmdText: vimUI.showcmdText,
+                        searchCountText: vimUI.searchCountText,
                         modeColor: vimModeColor)
                 }
                 if let document = model.selectedDocument {
@@ -2703,6 +2705,10 @@ public struct EditorWindowView: View {
                 openDocumentForVimEdit(path: path)
             case .command(let identifier):
                 handleVimCommand(identifier, snapshot: snapshot)
+            case .yankHighlight:
+                // Painted by the editor view itself (issue #51
+                // flash); nothing for the window model to do.
+                break
             }
         }
     }

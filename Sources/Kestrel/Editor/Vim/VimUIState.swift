@@ -41,6 +41,9 @@ public final class VimUIState: ObservableObject {
     @Published public private(set) var modeIndicatorText: String = ""
     /// Pending count/operator/keys (`showcmd`), trimmed for display.
     @Published public private(set) var showcmdText: String = ""
+    /// Search match position (`1 of 12`, issue #51) for the status
+    /// bar; empty when there is no countable current match.
+    @Published public private(set) var searchCountText: String = ""
     /// Full cmdline display (`:wq`, `/pat`) while ex/search is open.
     @Published public private(set) var cmdlineDisplayText: String?
     @Published public private(set) var modified: Bool = false
@@ -57,6 +60,10 @@ public final class VimUIState: ObservableObject {
 
     private let defaults: UserDefaults
     private var whichKeyWorkItem: DispatchWorkItem?
+    /// Last non-empty search pattern seen (the `/` register's
+    /// shell mirror): after the cmdline closes, `n`/`N` landings
+    /// still report their match ordinal against it (issue #51).
+    private var lastSearchPattern: String?
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -76,6 +83,32 @@ public final class VimUIState: ObservableObject {
         !pendingKeys.isEmpty && !hints.isEmpty
     }
 
+    /// Status-bar search count text for one snapshot (issue #51):
+    /// the live cmdline pattern when present, otherwise the last
+    /// submitted pattern (remembered in `lastSearchPattern`, which
+    /// this updates from any non-empty live pattern). Pure apart
+    /// from that documented remember step.
+    public static func searchCountText(
+        lastSearchPattern: inout String?,
+        snapshot: VimSnapshot
+    ) -> String {
+        let pattern: String
+        if let live = snapshot.searchInput?.text {
+            // A live (even empty) cmdline pattern wins over the
+            // remembered one; only non-empty text replaces it.
+            if !live.isEmpty { lastSearchPattern = live }
+            pattern = live
+        } else {
+            pattern = lastSearchPattern ?? ""
+        }
+        guard !pattern.isEmpty else { return "" }
+        return VimSearchCountPlanner.matchCount(
+            pattern: pattern,
+            text: snapshot.text,
+            incsearchRange: snapshot.incsearchRange,
+            cursorScalarOffset: snapshot.cursor)?.displayText ?? ""
+    }
+
     /// Applies a fresh engine snapshot to the chrome. Which-Key is
     /// scheduled after the core's delay (200 ms in Will's config)
     /// and dismissed as soon as the prefix resolves or Esc leaves
@@ -89,6 +122,10 @@ public final class VimUIState: ObservableObject {
             ? snapshot.showcmdText.trimmingCharacters(in: .whitespaces)
             : ""
         cmdlineDisplayText = snapshot.cmdline?.displayText
+        searchCountText = isEnabled
+            ? Self.searchCountText(
+                lastSearchPattern: &lastSearchPattern, snapshot: snapshot)
+            : ""
 
         whichKeyHints = snapshot.whichKeyHints
         let shouldShow = isEnabled

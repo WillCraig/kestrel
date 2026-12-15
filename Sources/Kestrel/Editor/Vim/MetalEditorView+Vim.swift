@@ -278,9 +278,11 @@ extension MetalEditorView {
         applyingVimSync = true
         defer { applyingVimSync = false }
 
+        var appliedTextEdit = false
         if snapshot.text != text,
            let diff = VimTextDiff.edit(old: text, new: snapshot.text) {
             performEdit(range: diff.range, insertion: diff.insertion)
+            appliedTextEdit = true
         }
 
         let caret = VimOffsetConverter.characterOffset(
@@ -324,10 +326,56 @@ extension MetalEditorView {
         if !accumulatedEffects.isEmpty || !snapshot.effects.isEmpty {
             published.effects = accumulatedEffects + snapshot.effects
         }
+        // Issue #51: light any highlightedyank ranges (core #471
+        // effect; absent on older cores) for the planner's
+        // duration. Runs after `applyCaretSelection` above, whose
+        // `setCaret` clears a previous flash.
+        updateVimYankFlash(
+            effects: published.effects, text: snapshot.text,
+            textDidChange: appliedTextEdit)
         onVimSnapshot?(published)
         if !published.effects.isEmpty {
             onVimEffects?(published.effects, published)
         }
+    }
+
+    /// Lights (or clears) the highlightedyank flash for this
+    /// snapshot's effects (issue #51). A fresh yank replaces any
+    /// live flash and restarts its timer; a text-changing snapshot
+    /// without a yank clears it (stale ranges); any other snapshot
+    /// leaves a live flash and its timer untouched.
+    private func updateVimYankFlash(
+        effects: [VimEffect], text: String, textDidChange: Bool
+    ) {
+        let scalarRanges = effects.flatMap { effect -> [Range<Int>] in
+            if case .yankHighlight(let ranges) = effect { return ranges }
+            return []
+        }
+        let flash = VimYankFlashPlanner.characterRanges(
+            forScalarRanges: scalarRanges, in: text)
+        if flash.isEmpty {
+            guard textDidChange else { return }
+            vimYankFlashWorkItem?.cancel()
+            vimYankFlashWorkItem = nil
+            if vimYankFlashRanges != nil {
+                vimYankFlashRanges = nil
+                requestRedraw(.full)
+            }
+            return
+        }
+        vimYankFlashWorkItem?.cancel()
+        vimYankFlashRanges = flash
+        requestRedraw(.full)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            vimYankFlashRanges = nil
+            vimYankFlashWorkItem = nil
+            requestRedraw(.full)
+        }
+        vimYankFlashWorkItem = work
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + .milliseconds(VimYankFlashPlanner.durationMilliseconds),
+            execute: work)
     }
 
     private func controllerUnnamedRegisterText() -> String? {
