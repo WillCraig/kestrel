@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// Owns the core Vim engine for one editor view (issue #16):
 /// feeds keys through `VimBridge`, caches the last snapshot, and
@@ -18,6 +19,13 @@ public final class VimController {
 
     public init(text: String, filename: String? = nil) {
         bridge = VimBridge(text: text, filename: filename)
+        // Clipboard bridge (issue #41): with
+        // `clipboard=unnamedplus` (Will's shipped config) the
+        // engine reads/writes UIPasteboard directly, so puts see
+        // text copied anywhere on the iPad. Dormant otherwise.
+        bridge.installClipboard(
+            get: { UIPasteboard.general.string },
+            set: { UIPasteboard.general.string = $0.isEmpty ? nil : $0 })
         lastSnapshot = bridge.snapshot()
         lastUnnamedRegisterText = unnamedRegisterText(in: lastSnapshot)
     }
@@ -104,6 +112,30 @@ public final class VimController {
         let scalarCursor = VimOffsetConverter.scalarOffset(
             forCharacterOffset: caretCharacterIndex, in: text)
         return bridge.setCursor(scalarOffset: scalarCursor)
+    }
+
+    /// Pushes shell viewport metrics into the engine
+    /// (`page_lines`/`wrap_width`, issue #41). Safe to call on
+    /// every layout/font change; the setters are cheap and the
+    /// view de-duplicates unchanged values.
+    @discardableResult
+    public func syncViewport(_ metrics: VimViewportMetrics) -> Bool {
+        let paged = bridge.setPageLines(metrics.pageLines)
+        let wrapped = bridge.setWrapWidthColumns(metrics.wrapWidthColumns)
+        return paged && wrapped
+    }
+
+    /// Pushes the `>`/`<` shift width (detected from the file or
+    /// from settings, issue #41).
+    @discardableResult
+    public func syncShiftwidth(_ columns: Int) -> Bool {
+        bridge.setShiftwidth(columns)
+    }
+
+    /// Pushes an explicit commentary `commentstring` (issue #41).
+    @discardableResult
+    public func syncCommentstring(_ value: String) -> Bool {
+        bridge.setCommentstring(value)
     }
 
     /// Loads a user ideavimrc; returns parse diagnostics. The next

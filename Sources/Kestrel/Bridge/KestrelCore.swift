@@ -56,15 +56,19 @@ final class KestrelCore {
 
     /// Inserts `text` at `charIndex` (a character index, not a byte offset).
     /// Returns false without trapping on a missing buffer or an
-    /// out-of-range index, mirroring `kestrel_buffer_insert`'s
+    /// out-of-range index, mirroring the insert export's
     /// `KestrelStatus` reporting (any non-`.ok` status is false).
     @discardableResult
     func insert(_ text: String, atCharIndex charIndex: Int) -> Bool {
         guard let buffer, charIndex >= 0 else { return false }
-        // The pinned core now returns a `KestrelStatus` (was Bool in
-        // the originally pinned header); map Ok to the Bool API.
-        return text.withCString {
-            kestrel_buffer_insert(buffer, charIndex, $0).rawValue == 0
+        // Length-prefixed bytes (core #373): text may contain
+        // interior NULs, which the C-string insert would
+        // truncate at. Ok maps to the Bool API callers use.
+        let bytes = [UInt8](text.utf8)
+        return bytes.withUnsafeBufferPointer { bufferPointer in
+            kestrel_buffer_insert_bytes(
+                buffer, charIndex, bufferPointer.baseAddress, bytes.count
+            ).rawValue == 0
         }
     }
 

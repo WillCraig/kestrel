@@ -22,6 +22,15 @@ import os
 /// Feed and snapshot intervals are signposted (`VimFeed` /
 /// `VimSnapshot`, subsystem `com.willcraig.kestrel`, category
 /// `Vim`) — this is the frame-adjacent hot path.
+///
+/// Issue #41 wiring on the standalone handle (the editor handle
+/// gained the same exports in core #365/#368; its clipboard
+/// export is core #372, still open): the additive `options`
+/// object of the status JSON is decoded into every snapshot,
+/// the viewport setters (`page_lines`/`wrap_width`/
+/// `shiftwidth`/`commentstring`) forward the shell's layout
+/// values, and pasteboard callbacks bridge
+/// `clipboard=unnamedplus` to `UIPasteboard` in both directions.
 public final class VimBridge {
     private var handle: OpaquePointer?
     private let signposter = OSSignposter(
@@ -29,6 +38,11 @@ public final class VimBridge {
     /// Effects decoded from the last feed/poll, drained by the
     /// next `snapshot()` call.
     private var pendingEffects: [VimEffect] = []
+    /// Retained clipboard backend while callbacks are installed;
+    /// the C callbacks reach it through the user-data pointer
+    /// (unretained — this property is the sole owner, and the
+    /// callbacks are cleared before it is released).
+    private var clipboardBox: VimClipboardBox?
 
     /// Whether the engine handle was created.
     public var isAlive: Bool { handle != nil }
@@ -49,6 +63,13 @@ public final class VimBridge {
 
     deinit {
         if let handle {
+            if clipboardBox != nil {
+                // Uninstall before releasing the box the C
+                // callbacks point at, and before closing.
+                _ = kestrel_vim_set_clipboard_callbacks(
+                    handle, nil, nil, nil, nil)
+                clipboardBox = nil
+            }
             kestrel_vim_close(handle)
         }
     }
@@ -127,7 +148,8 @@ public final class VimBridge {
             whichKeyDelayMs: status.whichKeyDelayMs ?? 200,
             whichKeyHints: Self.decodeHints(hintsJSON),
             registers: register(named: "\"").map { [$0] } ?? [],
-            effects: effects)
+            effects: effects,
+            options: status.options?.vimOptions ?? VimOptions())
     }
 
     /// Feeds one key and returns the resulting snapshot.
@@ -197,6 +219,79 @@ public final class VimBridge {
     public func markModified() {
         guard let handle else { return }
         kestrel_vim_mark_modified(handle)
+    }
+
+    /// Sets the `<C-f>`/`<C-b>` full-page line count from the
+    /// shell viewport (`kestrel_vim_set_page_lines`; the engine
+    /// clamps to ≥ 2, half pages use half of it). Call on layout
+    /// and font changes; the value survives bridge reseeds.
+    @discardableResult
+    public func setPageLines(_ lines: Int) -> Bool {
+        guard let handle, lines > 0 else { return false }
+        return kestrel_vim_set_page_lines(handle, lines).rawValue == 0
+    }
+
+    /// Sets the soft-wrap width in columns for `gj`/`gk`
+    /// (`kestrel_vim_set_wrap_width`; 0 = lines not wrapped).
+    /// The engine only honours it while `wrap` is on.
+    @discardableResult
+    public func setWrapWidthColumns(_ columns: Int) -> Bool {
+        guard let handle, columns >= 0 else { return false }
+        return kestrel_vim_set_wrap_width(handle, columns).rawValue == 0
+    }
+
+    /// Sets the `>`/`<` shift width in columns
+    /// (`kestrel_vim_set_shiftwidth`). Note a later ideavimrc
+    /// load re-syncs this from its `shiftwidth` option, so the
+    /// shell calls it after loading a config when it wants its
+    /// detected/settings value to stand.
+    @discardableResult
+    public func setShiftwidth(_ columns: Int) -> Bool {
+        guard let handle, columns > 0 else { return false }
+        return kestrel_vim_set_shiftwidth(handle, columns).rawValue == 0
+    }
+
+    /// Sets the commentary `commentstring` (`gcc`/`gc{motion}`),
+    /// e.g. `"// %s"`. An explicit value wins over the
+    /// filename-derived one from `setFilename`.
+    @discardableResult
+    public func setCommentstring(_ value: String) -> Bool {
+        guard let handle else { return false }
+        return value.withCString {
+            kestrel_vim_set_commentstring(handle, $0).rawValue == 0
+        }
+    }
+
+    /// Installs system-clipboard callbacks for
+    /// `clipboard=unnamedplus` routing
+    /// (`kestrel_vim_set_clipboard_callbacks`): `get` supplies the
+    /// current pasteboard text for puts (nil = empty/unavailable),
+    /// `set` receives yanked/deleted register text. Dormant
+    /// unless the loaded config sets `unnamedplus`; null
+    /// callbacks (see `clearClipboardCallbacks`) restore the
+    /// engine's in-memory clipboard. Callbacks run on the
+    /// feeding thread (the main thread by contract above).
+    @discardableResult
+    public func installClipboard(
+        get: @escaping () -> String?,
+        set: @escaping (String) -> Void
+    ) -> Bool {
+        guard let handle else { return false }
+        let box = VimClipboardBox(get: get, set: set)
+        let userData = Unmanaged.passUnretained(box).toOpaque()
+        let status = kestrel_vim_set_clipboard_callbacks(
+            handle, vimClipboardGet, userData, vimClipboardSet, userData)
+        guard status.rawValue == 0 else { return false }
+        clipboardBox = box
+        return true
+    }
+
+    /// Removes the clipboard callbacks, restoring the engine's
+    /// in-memory clipboard.
+    public func clearClipboardCallbacks() {
+        guard let handle, clipboardBox != nil else { return }
+        _ = kestrel_vim_set_clipboard_callbacks(handle, nil, nil, nil, nil)
+        clipboardBox = nil
     }
 
     /// Loads a user ideavimrc, returning parse diagnostics with
@@ -300,6 +395,8 @@ private struct StatusDTO: Decodable {
     var showCmd: Bool
     var sneakEnabled: Bool
     var whichKeyDelayMs: Int?
+    /// Additive `options` object (core #368); nil on older cores.
+    var options: OptionsDTO?
 
     enum CodingKeys: String, CodingKey {
         case mode, cursor, modified, exInput = "ex_input"
@@ -313,6 +410,40 @@ private struct StatusDTO: Decodable {
         case showCmd = "show_cmd"
         case sneakEnabled = "sneak_enabled"
         case whichKeyDelayMs = "which_key_delay_ms"
+        case options
+    }
+}
+
+/// Wire mirror of the status JSON `options` object (core
+/// #368/#349). Every field optional so a partial/older object
+/// still decodes; missing fields fall back to Vim defaults.
+private struct OptionsDTO: Decodable {
+    var number: Bool?
+    var relativenumber: Bool?
+    var wrap: Bool?
+    var scrolloff: Int?
+    var sidescrolloff: Int?
+    var timeout: Bool?
+    var timeoutlen: Int?
+    var whichKey: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case number, relativenumber, wrap, scrolloff, sidescrolloff
+        case timeout, timeoutlen
+        case whichKey = "which_key"
+    }
+
+    var vimOptions: VimOptions {
+        let fallback = VimOptions()
+        return VimOptions(
+            number: number ?? fallback.number,
+            relativeNumber: relativenumber ?? fallback.relativeNumber,
+            wrap: wrap ?? fallback.wrap,
+            scrolloff: scrolloff ?? fallback.scrolloff,
+            sidescrolloff: sidescrolloff ?? fallback.sidescrolloff,
+            timeout: timeout ?? fallback.timeout,
+            timeoutlen: timeoutlen ?? fallback.timeoutlen,
+            whichKey: whichKey ?? fallback.whichKey)
     }
 }
 
@@ -371,4 +502,55 @@ private struct EffectDTO: Decodable {
         default: return nil
         }
     }
+}
+
+// MARK: - Clipboard callbacks (issue #41)
+
+/// Retained owner of the clipboard closures; the C callbacks
+/// recover it from the user-data pointer. The owning `VimBridge`
+/// clears the callbacks before releasing the box, so the
+/// unretained pointer is valid for every call.
+private final class VimClipboardBox {
+    let get: () -> String?
+    let set: (String) -> Void
+
+    init(get: @escaping () -> String?, set: @escaping (String) -> Void) {
+        self.get = get
+        self.set = set
+    }
+}
+
+/// `KestrelVimClipboardGetCallback`: supply the current
+/// pasteboard text as a core-owned string (via
+/// `kestrel_string_clone`, freed by the core after the call).
+/// Returns 0 when no text is available.
+private func vimClipboardGet(
+    _ userData: UnsafeMutableRawPointer?,
+    _ out: UnsafeMutablePointer<KestrelString>?
+) -> Int32 {
+    guard let userData, let out else { return 0 }
+    let box = Unmanaged<VimClipboardBox>.fromOpaque(userData).takeUnretainedValue()
+    guard let text = box.get() else { return 0 }
+    let bytes = [UInt8](text.utf8)
+    let status = bytes.withUnsafeBufferPointer { buffer in
+        kestrel_string_clone(buffer.baseAddress, bytes.count, out)
+    }
+    return status.rawValue == 0 ? 1 : 0
+}
+
+/// `KestrelVimClipboardSetCallback`: record yanked/deleted
+/// register text on the pasteboard. The kind code/block width
+/// are ignored — the pasteboard carries plain text (blockwise
+/// registers lose their rectangle, as with any system-clipboard
+/// yank). Interior-NUL text never reaches here (the core skips
+/// it rather than truncating).
+private func vimClipboardSet(
+    _ userData: UnsafeMutableRawPointer?,
+    _ text: UnsafePointer<CChar>?,
+    _ kind: Int32,
+    _ width: Int
+) {
+    guard let userData, let text else { return }
+    let box = Unmanaged<VimClipboardBox>.fromOpaque(userData).takeUnretainedValue()
+    box.set(String(cString: text))
 }
