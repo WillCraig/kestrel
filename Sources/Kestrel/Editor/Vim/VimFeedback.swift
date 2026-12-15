@@ -232,6 +232,134 @@ public enum VimOpenFilePlanner {
     }
 }
 
+/// Plans `gf`/`gF` and `:e` open-file resolution inside a remote
+/// workspace (wave 2d): candidates are host paths the caller tries
+/// in order through `RemoteWorkspaceSession` (`fs_read`). A
+/// relative name resolves against the remote document's directory
+/// first — the folder the mention lives in — then the remote
+/// workspace root; absolute names (and `~/…` host paths, which are
+/// never expanded against the *device* home) stand alone. Every
+/// candidate is normalized lexically (`./`, `../`, duplicate
+/// slashes) so the daemon sees canonical paths that dedupe
+/// against documents opened from the sidebar.
+public enum RemoteVimOpenFilePlanner {
+    /// Ordered `gf`/`gF` candidates: the engine-resolved `path`
+    /// joins first, then the name as written (`raw`).
+    public static func gotoFileCandidates(
+        path: String,
+        raw: String,
+        remoteWorkspaceRoot: String?,
+        currentFilePath: String?
+    ) -> [String] {
+        var ordered: [String] = []
+        appendJoins(of: path, into: &ordered,
+                    remoteWorkspaceRoot: remoteWorkspaceRoot,
+                    currentFilePath: currentFilePath)
+        appendJoins(of: raw, into: &ordered,
+                    remoteWorkspaceRoot: remoteWorkspaceRoot,
+                    currentFilePath: currentFilePath)
+        return ordered
+    }
+
+    /// Ordered `:e <path>` candidates (mirrors `resolveVimPath`'s
+    /// local order: the selected file's folder, then the
+    /// workspace root).
+    public static func editCandidates(
+        path: String,
+        remoteWorkspaceRoot: String?,
+        currentFilePath: String?
+    ) -> [String] {
+        var ordered: [String] = []
+        appendJoins(of: path, into: &ordered,
+                    remoteWorkspaceRoot: remoteWorkspaceRoot,
+                    currentFilePath: currentFilePath)
+        return ordered
+    }
+
+    private static func appendJoins(
+        of name: String,
+        into ordered: inout [String],
+        remoteWorkspaceRoot: String?,
+        currentFilePath: String?
+    ) {
+        func append(_ candidate: String) {
+            let normalized = normalized(candidate)
+            guard !normalized.isEmpty, !ordered.contains(normalized) else { return }
+            ordered.append(normalized)
+        }
+        guard !name.isEmpty else { return }
+        if isStandaloneHostPath(name) {
+            append(name)
+            return
+        }
+        if let directory = directory(of: currentFilePath) {
+            append(join(directory, name))
+        }
+        if let remoteWorkspaceRoot, !remoteWorkspaceRoot.isEmpty {
+            append(join(remoteWorkspaceRoot, name))
+        }
+        append(name)
+    }
+
+    /// Lexically normalizes a host path: collapses duplicate
+    /// slashes and `.` segments, resolves `..` against preceding
+    /// segments (never above the `/` or `~` anchor), and drops a
+    /// trailing slash. Relative leading `..` segments survive.
+    public static func normalized(_ path: String) -> String {
+        guard !path.isEmpty else { return "" }
+        let isAbsolute = path.hasPrefix("/")
+        let isTildeRooted = path == "~" || path.hasPrefix("~/")
+        var segments: [String] = []
+        for segment in path.split(separator: "/", omittingEmptySubsequences: true) {
+            switch segment {
+            case ".":
+                continue
+            case "..":
+                if let last = segments.last,
+                   last != "..",
+                   !(isTildeRooted && segments.count == 1) {
+                    segments.removeLast()
+                } else if !isAbsolute, !isTildeRooted {
+                    segments.append("..")
+                }
+            default:
+                segments.append(String(segment))
+            }
+        }
+        guard !segments.isEmpty else {
+            if isAbsolute { return "/" }
+            return isTildeRooted ? "~" : "."
+        }
+        let joined = segments.joined(separator: "/")
+        return isAbsolute ? "/" + joined : joined
+    }
+
+    /// Absolute host paths and `~`-rooted host paths are complete
+    /// as written (the daemon resolves `~` on the host).
+    static func isStandaloneHostPath(_ name: String) -> Bool {
+        name.hasPrefix("/") || name == "~" || name.hasPrefix("~/")
+    }
+
+    /// Directory component of a host path, or nil when `path` is
+    /// relative (bare names have no anchor to resolve against).
+    static func directory(of path: String?) -> String? {
+        guard let path, isStandaloneHostPath(path) else { return nil }
+        let directory = (path as NSString).deletingLastPathComponent
+        return directory.isEmpty ? "/" : directory
+    }
+
+    /// Joins with single slashes (either side may carry them).
+    static func join(_ directory: String, _ name: String) -> String {
+        let base = directory.hasSuffix("/")
+            ? String(directory.dropLast())
+            : directory
+        let leaf = name.hasPrefix("/")
+            ? String(name.dropFirst())
+            : name
+        return base + "/" + leaf
+    }
+}
+
 /// Recovers the `gF` jump target (issue #56): the engine's
 /// file-name scan stops at `:` (core #617), so a `file:line`
 /// mention under the cursor arrives as a bare `open_file`

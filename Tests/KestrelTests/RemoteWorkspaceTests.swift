@@ -906,6 +906,130 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
         session.disconnect()
     }
 
+    // MARK: - Remote gf / :e (wave 2d)
+
+    /// Wires a model's remote saver to `session` exactly as
+    /// `EditorWindowView.wireRemoteSession` does, so a save in
+    /// these tests really round-trips through the fake daemon.
+    private func wireSaver(_ model: EditorWindowModel,
+                           _ session: RemoteWorkspaceSession) {
+        model.remoteTextSaver = { path, text in
+            do {
+                try await session.writeText(text, at: path)
+                return true
+            } catch {
+                return false
+            }
+        }
+    }
+
+    func testRemoteGotoFileOpensTargetThroughSessionAndSavesBack() async throws {
+        let (session, fake) = makeSession(files: [
+            "/remote/ws/lib/Day01.java": "class Day01 { Util u; }\n",
+            "/remote/ws/lib/Util.java": "final class Util {}\n",
+        ])
+        await connectSession(session, fake: fake)
+        await session.openFolder(at: root)
+
+        let model = EditorWindowModel(memoryWatchdog: MemoryWatchdog())
+        wireSaver(model, session)
+        model.openRemoteTextFile(
+            atRemotePath: "/remote/ws/lib/Day01.java",
+            text: "class Day01 { Util u; }\n",
+            hostID: host.id, hostName: host.displayName)
+
+        // `gf` on `Util` in Day01.java: resolved relative to the
+        // remote document's directory (/remote/ws/lib), read
+        // through the session, opened as a remote document.
+        let candidates = RemoteVimOpenFilePlanner.gotoFileCandidates(
+            path: "Util.java", raw: "Util.java",
+            remoteWorkspaceRoot: session.openWorkspace?.rootPath,
+            currentFilePath: model.selectedDocument?.path)
+        XCTAssertEqual(candidates.first, "/remote/ws/lib/Util.java")
+
+        let opened = await session.openFirstReadableRemoteFile(
+            candidates: candidates, into: model)
+        XCTAssertEqual(opened, "/remote/ws/lib/Util.java")
+        let document = try XCTUnwrap(model.selectedDocument)
+        XCTAssertEqual(document.path, "/remote/ws/lib/Util.java")
+        XCTAssertEqual(document.text, "final class Util {}\n")
+        XCTAssertEqual(document.origin,
+                       .remote(hostID: host.id, hostName: host.displayName))
+        XCTAssertFalse(document.isDirty)
+
+        // Edits save back to the host through the session — the
+        // fake daemon's copy changes, and no local file appears
+        // at the host path.
+        model.updateText("final class Util { /* edited */ }\n",
+                         forPath: "/remote/ws/lib/Util.java")
+        let saved = await model.saveDocumentAsync(forPath: "/remote/ws/lib/Util.java")
+        XCTAssertTrue(saved)
+        XCTAssertEqual(fake.fileContents("/remote/ws/lib/Util.java"),
+                       "final class Util { /* edited */ }\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: "/remote/ws/lib/Util.java"))
+        XCTAssertEqual(model.document(forPath: "/remote/ws/lib/Util.java")?.isDirty, false)
+        session.disconnect()
+    }
+
+    func testRemoteGotoFileMissingTargetReturnsNilAndKeepsSelection() async throws {
+        let (session, fake) = makeSession(files: [
+            "/remote/ws/Day01.java": "class Day01 { Missing m; }\n",
+        ])
+        await connectSession(session, fake: fake)
+        await session.openFolder(at: root)
+
+        let model = EditorWindowModel(memoryWatchdog: MemoryWatchdog())
+        model.openRemoteTextFile(
+            atRemotePath: "/remote/ws/Day01.java",
+            text: "class Day01 { Missing m; }\n",
+            hostID: host.id, hostName: host.displayName)
+        let documentCount = model.documents.count
+
+        // No candidate reads back, so the opener reports nil
+        // (the view surface shows the same "Cannot open …"
+        // message as the local path) and nothing opens locally.
+        let candidates = RemoteVimOpenFilePlanner.gotoFileCandidates(
+            path: "Missing.java", raw: "Missing.java",
+            remoteWorkspaceRoot: session.openWorkspace?.rootPath,
+            currentFilePath: model.selectedDocument?.path)
+        let opened = await session.openFirstReadableRemoteFile(
+            candidates: candidates, into: model)
+        XCTAssertNil(opened)
+        XCTAssertEqual(model.documents.count, documentCount)
+        XCTAssertEqual(model.selectedDocument?.path, "/remote/ws/Day01.java")
+        XCTAssertNil(model.document(forPath: "/remote/ws/Missing.java"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: "/remote/ws/Missing.java"))
+        session.disconnect()
+    }
+
+    func testRemoteEditRelativePathOpensThroughSession() async throws {
+        let (session, fake) = makeSession(files: [
+            "/remote/ws/Day01.java": "class Day01 {}\n",
+            "/remote/ws/lib/Util.java": "final class Util {}\n",
+        ])
+        await connectSession(session, fake: fake)
+        await session.openFolder(at: root)
+
+        let model = EditorWindowModel(memoryWatchdog: MemoryWatchdog())
+        model.openRemoteTextFile(
+            atRemotePath: "/remote/ws/Day01.java",
+            text: "class Day01 {}\n",
+            hostID: host.id, hostName: host.displayName)
+
+        // `:e lib/Util.java` from the workspace-root document.
+        let candidates = RemoteVimOpenFilePlanner.editCandidates(
+            path: "lib/Util.java",
+            remoteWorkspaceRoot: session.openWorkspace?.rootPath,
+            currentFilePath: model.selectedDocument?.path)
+        let opened = await session.openFirstReadableRemoteFile(
+            candidates: candidates, into: model)
+        XCTAssertEqual(opened, "/remote/ws/lib/Util.java")
+        XCTAssertEqual(model.selectedDocument?.text, "final class Util {}\n")
+        XCTAssertEqual(model.selectedDocument?.origin,
+                       .remote(hostID: host.id, hostName: host.displayName))
+        session.disconnect()
+    }
+
     func testLiveTesterReportsConnectedAndUnreachable() async {
         let deadHost = RemoteHost(name: "Dead", host: "macbook.local", username: "will",
                                   roots: [root])

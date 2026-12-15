@@ -1134,6 +1134,52 @@ final class VimUITests: XCTestCase {
         XCTAssertEqual(tilde.first, "/Users/w/aoc/Day01.java")
     }
 
+    func testRemoteOpenFilePlannerCandidates() {
+        // Remote `gf`: the remote document's directory wins, then
+        // the remote workspace root, then the bare name.
+        let candidates = RemoteVimOpenFilePlanner.gotoFileCandidates(
+            path: "Util.java", raw: "Util.java",
+            remoteWorkspaceRoot: "/remote/ws",
+            currentFilePath: "/remote/ws/lib/Day01.java")
+        XCTAssertEqual(candidates, [
+            "/remote/ws/lib/Util.java",
+            "/remote/ws/Util.java",
+            "Util.java",
+        ])
+        // An absolute engine-resolved path stands alone, first.
+        let absolute = RemoteVimOpenFilePlanner.gotoFileCandidates(
+            path: "/remote/ws/lib/Util.java", raw: "Util.java",
+            remoteWorkspaceRoot: "/remote/ws",
+            currentFilePath: "/remote/ws/lib/Day01.java")
+        XCTAssertEqual(absolute.first, "/remote/ws/lib/Util.java")
+        // `../` resolves lexically against the document's folder.
+        let dotdot = RemoteVimOpenFilePlanner.gotoFileCandidates(
+            path: "../Day02.java", raw: "../Day02.java",
+            remoteWorkspaceRoot: "/remote/ws",
+            currentFilePath: "/remote/ws/lib/Day01.java")
+        XCTAssertEqual(dotdot.first, "/remote/ws/Day02.java")
+    }
+
+    func testRemoteEditPlannerCandidatesAndNormalization() {
+        let edit = RemoteVimOpenFilePlanner.editCandidates(
+            path: "lib/Util.java",
+            remoteWorkspaceRoot: "/remote/ws",
+            currentFilePath: "/remote/ws/Day01.java")
+        XCTAssertEqual(edit, ["/remote/ws/lib/Util.java", "lib/Util.java"])
+        // A `~` host path is never expanded against the device home.
+        let tilde = RemoteVimOpenFilePlanner.editCandidates(
+            path: "~/code/Day01.java",
+            remoteWorkspaceRoot: "/remote/ws",
+            currentFilePath: "/remote/ws/Day01.java")
+        XCTAssertEqual(tilde, ["~/code/Day01.java"])
+        XCTAssertEqual(
+            RemoteVimOpenFilePlanner.normalized("/remote//ws/./lib/../Day02.java"),
+            "/remote/ws/Day02.java")
+        XCTAssertEqual(RemoteVimOpenFilePlanner.normalized("/../a.java"), "/a.java")
+        XCTAssertEqual(
+            RemoteVimOpenFilePlanner.normalized("~/code/../x.java"), "~/x.java")
+    }
+
     func testBufferClosePlannerResolution() {
         typealias Doc = VimBufferClosePlanner.Descriptor
         let docs = [

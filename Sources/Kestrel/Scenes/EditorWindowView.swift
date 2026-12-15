@@ -1117,7 +1117,12 @@ public struct EditorWindowView: View {
                     },
                     vimUI: vimUI,
                     vimFilename: document.path.hasPrefix("/") ? document.path : nil,
-                    vimWorkspaceRoot: workspaceSession.openWorkspace?.url.path,
+                    // Wave 2d: a remote document's `gf` resolves
+                    // against the remote workspace root on the
+                    // host; local documents keep the local folder.
+                    vimWorkspaceRoot: document.isRemote
+                        ? remoteSession.openWorkspace?.rootPath
+                        : workspaceSession.openWorkspace?.url.path,
                     onVimEffects: { effects, snapshot in
                         handleVimEffects(effects, snapshot: snapshot)
                     },
@@ -2780,6 +2785,10 @@ public struct EditorWindowView: View {
             vimUI.showMessage("Nothing to reload for this buffer.")
             return
         }
+        if model.selectedDocument?.isRemote == true {
+            openRemoteDocumentForVimEdit(path: path)
+            return
+        }
         guard let url = resolveVimPath(path), model.openTextFile(at: url) else {
             vimUI.showMessage("Cannot open “\(path)” — not a readable UTF-8 file here.")
             return
@@ -2796,6 +2805,10 @@ public struct EditorWindowView: View {
     private func openDocumentForVimGotoFile(
         path: String, raw: String, snapshot: VimSnapshot?
     ) {
+        if model.selectedDocument?.isRemote == true {
+            openRemoteDocumentForVimGotoFile(path: path, raw: raw, snapshot: snapshot)
+            return
+        }
         let candidates = VimOpenFilePlanner.candidates(
             path: path,
             raw: raw,
@@ -2819,6 +2832,60 @@ public struct EditorWindowView: View {
             return
         }
         vimUI.showMessage("Cannot open “\(raw)” — not a readable UTF-8 file here.")
+    }
+
+    /// `gf`/`gF` inside a remote workspace (wave 2d): the target
+    /// resolves against the remote document's directory (then the
+    /// remote workspace root, `RemoteVimOpenFilePlanner`), reads
+    /// through the daemon, and opens as a remote document whose
+    /// saves go back to the host. No local fallback — opening the
+    /// same-looking path on this device would silently detach the
+    /// buffer from the host file. Failure surfaces the same
+    /// message as the local path.
+    private func openRemoteDocumentForVimGotoFile(
+        path: String, raw: String, snapshot: VimSnapshot?
+    ) {
+        let candidates = RemoteVimOpenFilePlanner.gotoFileCandidates(
+            path: path,
+            raw: raw,
+            remoteWorkspaceRoot: remoteSession.openWorkspace?.rootPath,
+            currentFilePath: model.selectedDocument?.path)
+        Task { @MainActor in
+            guard let opened = await remoteSession.openFirstReadableRemoteFile(
+                candidates: candidates, into: model) else {
+                vimUI.showMessage("Cannot open “\(raw)” — not a readable UTF-8 file here.")
+                return
+            }
+            EditorAccessibilityAnnouncer.announce(
+                "Opened \((opened as NSString).lastPathComponent).")
+            if let snapshot,
+               let jump = VimGotoFilePlanner.lineSuffix(
+                   in: snapshot.text, cursorScalarOffset: snapshot.cursor) {
+                let column = jump.column ?? 1
+                model.cursorLine = jump.line
+                model.cursorColumn = column
+                revealRequest = EditorRevealRequest(line: jump.line, column: column)
+            }
+        }
+    }
+
+    /// `:e <path>` inside a remote workspace (wave 2d): same
+    /// routing as remote `gf` — relative paths resolve against
+    /// the remote document's directory, then the remote root.
+    private func openRemoteDocumentForVimEdit(path: String) {
+        let candidates = RemoteVimOpenFilePlanner.editCandidates(
+            path: path,
+            remoteWorkspaceRoot: remoteSession.openWorkspace?.rootPath,
+            currentFilePath: model.selectedDocument?.path)
+        Task { @MainActor in
+            guard let opened = await remoteSession.openFirstReadableRemoteFile(
+                candidates: candidates, into: model) else {
+                vimUI.showMessage("Cannot open “\(path)” — not a readable UTF-8 file here.")
+                return
+            }
+            EditorAccessibilityAnnouncer.announce(
+                "Opened \((opened as NSString).lastPathComponent).")
+        }
     }
 
     /// `:bd[elete]` (core #613, issue #56): closes the targeted
