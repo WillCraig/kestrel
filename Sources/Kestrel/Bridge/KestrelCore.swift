@@ -47,19 +47,21 @@ final class KestrelCore {
 
     deinit {
         if let bufferStorage {
-            _ = kestrel_buffer_free(bufferStorage)
+            kestrel_buffer_free(bufferStorage)
         }
     }
 
     /// Inserts `text` at `charIndex` (a character index, not a byte offset).
     /// Returns false without trapping on a missing buffer or an
-    /// out-of-range index, mirroring `kestrel_buffer_insert`
-    /// (`Ok` status = true).
+    /// out-of-range index, mirroring `kestrel_buffer_insert`.
     @discardableResult
     func insert(_ text: String, atCharIndex charIndex: Int) -> Bool {
         guard let buffer, charIndex >= 0 else { return false }
-        let status = text.withCString { kestrel_buffer_insert(buffer, charIndex, $0) }
-        return status.rawValue == 0
+        // The pinned core now returns a `KestrelStatus` (was Bool in
+        // the originally pinned header); map Ok to the Bool API.
+        return text.withCString {
+            kestrel_buffer_insert(buffer, charIndex, $0).rawValue == 0
+        }
     }
 
     /// Number of characters in the engine buffer.
