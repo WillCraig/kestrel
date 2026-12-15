@@ -287,6 +287,126 @@ final class FindReplaceTests: XCTestCase {
         XCTAssertEqual(model.highlightRanges.count, FindReplaceViewModel.maxHighlightRanges)
     }
 
+    // MARK: - Core find engine (core #530, live core, issue #54)
+
+    func testCoreFindAllLiteralCaseAndWholeWord() throws {
+        let text = "Foo foo FOO food"
+        let sensitive = try CoreFindEngine.findAll(
+            query: "foo", options: FindOptions(caseSensitive: true), in: text)
+        XCTAssertEqual(sensitive.map(\.range), [4..<7, 12..<15],
+                       "the foo inside food matches case-sensitively")
+        let insensitive = try CoreFindEngine.findAll(
+            query: "foo", options: FindOptions(caseSensitive: false), in: text)
+        XCTAssertEqual(insensitive.map(\.range), [0..<3, 4..<7, 8..<11, 12..<15])
+        let whole = try CoreFindEngine.findAll(
+            query: "foo",
+            options: FindOptions(caseSensitive: false, wholeWord: true),
+            in: text)
+        XCTAssertEqual(whole.map(\.range), [0..<3, 4..<7, 8..<11],
+                       "the foo inside food is not a whole-word match")
+    }
+
+    func testCoreFindAllLinesColumnsAndRegex() throws {
+        let text = "ab\ncd ab\nab"
+        let matches = try CoreFindEngine.findAll(
+            query: "ab", options: FindOptions(caseSensitive: true), in: text)
+        XCTAssertEqual(matches.map(\.range), [0..<2, 6..<8, 9..<11])
+        XCTAssertEqual(matches.map(\.line), [0, 1, 2])
+        XCTAssertEqual(matches.map(\.column), [0, 3, 0])
+        XCTAssertEqual(matches.map(\.matchedText), ["ab", "ab", "ab"])
+
+        let regex = try CoreFindEngine.findAll(
+            query: "a.",
+            options: FindOptions(caseSensitive: true, useRegex: true),
+            in: text)
+        XCTAssertEqual(regex.map(\.range), [0..<2, 6..<8, 9..<11])
+    }
+
+    func testCoreFindZeroLengthRegexMatchesTerminate() throws {
+        // `x*` matches empty at every position; enumeration must
+        // advance past each empty match instead of looping.
+        let matches = try CoreFindEngine.findAll(
+            query: "x*",
+            options: FindOptions(caseSensitive: true, useRegex: true),
+            in: "ab")
+        XCTAssertEqual(matches.map(\.range), [0..<0, 1..<1, 2..<2])
+    }
+
+    func testCoreFindInvalidRegexThrowsInvalidPattern() {
+        XCTAssertThrowsError(
+            try CoreFindEngine.findAll(
+                query: "[",
+                options: FindOptions(useRegex: true), in: "abc")
+        ) { error in
+            XCTAssertEqual(error as? CoreFindError, .invalidPattern)
+        }
+    }
+
+    func testCoreReplaceAllCaptureExpansionAndNoMatch() throws {
+        let literal = try CoreFindEngine.replaceAll(
+            in: "foo foo", query: "foo", replacement: "bar",
+            options: FindOptions(caseSensitive: true))
+        XCTAssertEqual(literal.text, "bar bar")
+        XCTAssertEqual(literal.count, 2)
+
+        let none = try CoreFindEngine.replaceAll(
+            in: "foo", query: "z", replacement: "bar",
+            options: FindOptions(caseSensitive: true))
+        XCTAssertEqual(none.text, "foo")
+        XCTAssertEqual(none.count, 0)
+
+        let swapped = try CoreFindEngine.replaceAll(
+            in: "a1 b2", query: "([a-z])([0-9])", replacement: "$2$1",
+            options: FindOptions(useRegex: true))
+        XCTAssertEqual(swapped.text, "1a 2b")
+        XCTAssertEqual(swapped.count, 2)
+    }
+
+    func testCoreReplacementEditDiffsToSingleEdit() throws {
+        let match = FindMatch(
+            range: 4..<7, matchedText: "foo", line: 0, column: 4)
+        let edit = try CoreFindEngine.replacementEdit(
+            for: match, in: "foo foo", query: "foo", replacement: "barbar",
+            options: FindOptions(caseSensitive: true))
+        XCTAssertEqual(edit?.range, 4..<7)
+        XCTAssertEqual(edit?.insertion, "barbar")
+    }
+
+    func testCoreBridgeFindCountAndStepping() {
+        let handle = KestrelEditorHandle(text: "a a a")
+        let options = FindOptions(caseSensitive: true)
+        XCTAssertEqual(
+            handle.findCount(pattern: "a", options: options), 3)
+        XCTAssertTrue(handle.setSelectionUTF16(0..<0))
+        XCTAssertEqual(
+            handle.findNext(pattern: "a", options: options, wrap: false),
+            .match(utf16Range: 0..<1))
+        XCTAssertEqual(
+            handle.findNext(pattern: "a", options: options, wrap: false),
+            .match(utf16Range: 2..<3))
+        XCTAssertEqual(
+            handle.findNext(pattern: "a", options: options, wrap: false),
+            .match(utf16Range: 4..<5))
+        XCTAssertEqual(
+            handle.findNext(pattern: "a", options: options, wrap: false),
+            .noMatch)
+        XCTAssertEqual(
+            handle.findNext(pattern: "a", options: options, wrap: true),
+            .match(utf16Range: 0..<1), "wrap restarts from the top")
+        XCTAssertEqual(
+            handle.findPrev(pattern: "a", options: options, wrap: false),
+            .noMatch, "already at the first match")
+        XCTAssertTrue(handle.setSelectionUTF16(5..<5))
+        XCTAssertEqual(
+            handle.findPrev(pattern: "a", options: options, wrap: false),
+            .match(utf16Range: 4..<5))
+        XCTAssertEqual(
+            handle.findNext(
+                pattern: "[", options: FindOptions(useRegex: true),
+                wrap: false),
+            .invalidPattern)
+    }
+
     // MARK: - Keymap
 
     func testFindKeyBindingsExistAndAreUnique() {

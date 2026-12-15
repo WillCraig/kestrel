@@ -195,6 +195,31 @@ public struct VimSearchInput: Equatable {
 /// The core cmdline currently open for input, if any. The core owns
 /// the buffer; the shell only displays it (keys keep flowing to the
 /// editor view, which feeds them to the engine).
+/// Which easymotion gesture produced a label session (core #550):
+/// the stable codes crossing the C boundary for
+/// `kestrel_vim_easymotion_begin` — 0 for a two-character target
+/// (`(easymotion-s)`), 1 for a one-character target
+/// (`(easymotion-f)`).
+public enum VimEasymotionKind: Int, Equatable {
+    case twoChar = 0
+    case oneChar = 1
+}
+
+/// One pending easymotion jump target (core #550): when the user
+/// types `label`, the engine lands (or operates to)
+/// `scalarOffset`, a Unicode-scalar char offset into the buffer
+/// text. Labels are 1 char normally, 2 chars once the candidate
+/// pool overflows the single-char key pool.
+public struct VimEasymotionLabel: Equatable {
+    public var label: String
+    public var scalarOffset: Int
+
+    public init(label: String, scalarOffset: Int) {
+        self.label = label
+        self.scalarOffset = scalarOffset
+    }
+}
+
 public enum VimCmdline: Equatable {
     case ex(String)
     case search(VimSearchInput)
@@ -283,6 +308,12 @@ public struct VimSnapshot: Equatable {
     /// Options in force (`options` object of the status JSON);
     /// defaults when the linked core predates it.
     public var options: VimOptions
+    /// Pending easymotion jump labels (`easymotion_labels` field
+    /// of the status JSON, core #550): empty unless a label
+    /// session is pending, in which case the view draws each
+    /// label at its buffer offset and the next keypress fed to
+    /// the engine resolves it. Empty on pre-#550 cores.
+    public var easymotionLabels: [VimEasymotionLabel]
 
     public init(
         mode: VimMode, text: String, cursor: Int, modified: Bool,
@@ -292,7 +323,8 @@ public struct VimSnapshot: Equatable {
         incsearchRange: Range<Int>?, visualSelections: [Range<Int>],
         sneakEnabled: Bool, whichKeyDelayMs: Int,
         whichKeyHints: [VimWhichKeyHint], registers: [VimRegisterInfo],
-        effects: [VimEffect], options: VimOptions = VimOptions()
+        effects: [VimEffect], options: VimOptions = VimOptions(),
+        easymotionLabels: [VimEasymotionLabel] = []
     ) {
         self.mode = mode
         self.text = text
@@ -314,6 +346,7 @@ public struct VimSnapshot: Equatable {
         self.registers = registers
         self.effects = effects
         self.options = options
+        self.easymotionLabels = easymotionLabels
     }
 
     /// The cmdline currently open, if any (ex wins: the engine never

@@ -435,6 +435,42 @@ final class SyntaxHighlightTests: XCTestCase {
         XCTAssertEqual(runs.map { $0.glyphs.count }.reduce(0, +), 6)
         XCTAssertTrue(runs.allSatisfy { $0.rgba == DraculaPalette.red })
     }
+
+    func testFrameBuilderPaintsEasymotionLabelsOverGlyphs() {
+        // Core #550 labels (issue #54): the label character
+        // replaces the target glyph 1:1 over a selection-colour
+        // cell, so glyph counts and highlight offsets stay aligned.
+        let text = "one two one"
+        let plain = builder.build(
+            text: text, viewportSize: CGSize(width: 400, height: 100),
+            scrollOffset: .zero, caretCharIndex: 0, selection: nil,
+            font: font, metrics: metrics)
+        let labeled = builder.build(
+            text: text, viewportSize: CGSize(width: 400, height: 100),
+            scrollOffset: .zero, caretCharIndex: 0, selection: nil,
+            font: font, metrics: metrics,
+            easymotionLabels: [
+                EasymotionLabelOverlay(characterOffset: 8, label: "a"),
+            ])
+        let plainGlyphs = glyphRuns(plain)
+        let labeledRuns = glyphRuns(labeled)
+        XCTAssertEqual(
+            plainGlyphs.map { $0.glyphs.count }.reduce(0, +),
+            labeledRuns.map { $0.glyphs.count }.reduce(0, +),
+            "label substitution preserves glyph count")
+        XCTAssertNotEqual(
+            plainGlyphs.flatMap { $0.glyphs.map { $0.glyphID } },
+            labeledRuns.flatMap { $0.glyphs.map { $0.glyphID } },
+            "the label character replaces the target glyph")
+        let selectionRects = labeled.primitives.filter { primitive in
+            if case let .rect(_, _, _, _, rgba) = primitive {
+                return rgba == EditorFrameBuilder.Theme.kestrelNight.selection
+            }
+            return false
+        }
+        XCTAssertEqual(selectionRects.count, 1,
+                       "one selection-colour cell backs the label")
+    }
 }
 
 /// End-to-end pixel check (issue #39): a span-coloured run must

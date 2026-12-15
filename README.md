@@ -139,10 +139,16 @@ defaults” reloads the shipped ideavimrc.
 
 Known limits: the highlightedyank flash (issue #51) decodes
 core #471's `yank_highlight` effect and paints it for ~400 ms;
-it lights up live once the pinned core passes that merge
-(the current pin predates it). Easymotion jump labels await
-core exports (core #473: candidates + label resolution; the
-engine lands on the first match today). The search count is
+it fires live at the current pin (the shell opts in with
+`:set highlightedyank` after loading the shipped config —
+core defaults the option off — and a user vimrc that omits it
+turns the flash back off). Easymotion jump labels render from
+core #550's exports (issue #54): the snapshot's
+`easymotion_labels` paint over their matches and the next
+keypress resolves the jump; the shell enables the label
+overlay at install, so sneak gestures (with `set sneak`) and
+`<Plug>(easymotion-s/f)` mappings label their candidates
+instead of landing on the first match. The search count is
 literal for plain patterns — regex patterns show no count
 until the core exports one. Marks/jumps are not tracked by the
 engine yet
@@ -354,9 +360,12 @@ Syntax highlighting, folds and jdtls diagnostics come with the
 ## Find and project search
 
 `Sources/Kestrel/Search/` (issue #37) is the find UI over
-kestrel-core's find engine (core PR #92; the C ABI does not export
-it yet, so `FindReplaceEngine` is a Swift mirror on the same
-swap-under pattern as the keymap and task model). **⌘F** opens the
+kestrel-core's find engine (core PR #92). The in-file bar runs
+on the core's find/replace C ABI (core #530) through
+`CoreFindEngine` — a shadow-editor oracle like the syntax
+highlighter — falling back to the `FindReplaceEngine` Swift
+mirror when core cannot run; project search still uses the
+mirror, which walks files rather than a buffer. **⌘F** opens the
 in-file find bar: query and replace fields with match-case,
 whole-word (Unicode alphanumeric + `_` boundaries) and regex
 (`^`/`$` line anchors, `$1`/`${name}`/`$$` capture expansion)

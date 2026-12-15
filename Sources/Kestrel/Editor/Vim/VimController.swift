@@ -132,6 +132,21 @@ public final class VimController {
         bridge.setShiftwidth(columns)
     }
 
+    /// Begins an easymotion label session for `target` ahead of
+    /// the cursor (core #550, issue #54) and returns the refreshed
+    /// snapshot (pending labels ride `easymotionLabels`; a
+    /// single-match jump has already landed in it). Nil when the
+    /// engine refused (wrong-length target, dead handle).
+    @discardableResult
+    public func beginEasymotion(
+        kind: VimEasymotionKind, target: String
+    ) -> VimSnapshot? {
+        guard bridge.beginEasymotion(kind: kind, target: target) != nil else {
+            return nil
+        }
+        return refresh()
+    }
+
     /// Pushes an explicit commentary `commentstring` (issue #41).
     @discardableResult
     public func syncCommentstring(_ value: String) -> Bool {
@@ -243,6 +258,7 @@ public final class VimController {
             || before.cmdline != after.cmdline
             || before.visualSelections != after.visualSelections
             || before.incsearchRange != after.incsearchRange
+            || before.easymotionLabels != after.easymotionLabels
             || !after.effects.isEmpty
     }
 }

@@ -877,6 +877,85 @@ final class VimUITests: XCTestCase {
             [0..<1, 1..<2])
         XCTAssertGreaterThan(VimYankFlashPlanner.durationMilliseconds, 0)
     }
+
+    // MARK: - Live yank flash + easymotion labels (issue #54 pin)
+
+    func testBridgeYankHighlightFiresLive() throws {
+        // The shipped config loads with `highlightedyank` opted in
+        // by the shell (core defaults it off), so a live `ye`
+        // yank emits core #471's effect through the decoder.
+        let bridge = VimBridge(text: "hello world")
+        let snapshot = try XCTUnwrap(feedChars(bridge, "ye"))
+        XCTAssertTrue(
+            snapshot.effects.contains(.yankHighlight(ranges: [0..<5])),
+            "ye yanks 'hello' and flashes it live, got \(snapshot.effects)")
+    }
+
+    func testBridgeYankHighlightOffWhenUserVimrcOmitsOption() throws {
+        // A user vimrc load replaces shipped options with the
+        // file's own values (core default: highlightedyank off),
+        // so the flash stays off — the user's config wins.
+        let bridge = VimBridge(text: "hello world")
+        _ = bridge.loadIdeavimrc("set number\n")
+        let snapshot = try XCTUnwrap(feedChars(bridge, "ye"))
+        XCTAssertFalse(
+            snapshot.effects.contains(where: {
+                if case .yankHighlight = $0 { return true }
+                return false
+            }),
+            "no flash when the user config leaves the option off")
+    }
+
+    func testBridgeEasymotionBeginLabelsAndJumpLive() throws {
+        // Core #550 (easymotion-s, two-char target "on"): matches
+        // ahead of the cursor get labels a/s and typing the label
+        // lands on that match. The offsets/labels are core's own
+        // documented example shape.
+        let bridge = VimBridge(text: "one two one two one")
+        let offered = try XCTUnwrap(
+            bridge.beginEasymotion(kind: .twoChar, target: "on"))
+        XCTAssertEqual(offered, [
+            VimEasymotionLabel(label: "a", scalarOffset: 8),
+            VimEasymotionLabel(label: "s", scalarOffset: 16),
+        ])
+        // The same labels ride the status snapshot the view paints.
+        let pending = try XCTUnwrap(bridge.snapshot())
+        XCTAssertEqual(pending.easymotionLabels, offered)
+        // Typing the "s" label jumps to the second match and
+        // clears the session.
+        let jumped = try XCTUnwrap(bridge.feedAndSnapshot(
+            .char("s"), atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertEqual(jumped.cursor, 16)
+        XCTAssertTrue(jumped.easymotionLabels.isEmpty)
+    }
+
+    func testDecodeEasymotionLabelsFixture() {
+        XCTAssertEqual(
+            VimBridge.decodeEasymotionLabels(
+                "[{\"label\":\"a\",\"offset\":8},{\"label\":\"sd\",\"offset\":16}]"),
+            [
+                VimEasymotionLabel(label: "a", scalarOffset: 8),
+                VimEasymotionLabel(label: "sd", scalarOffset: 16),
+            ])
+        XCTAssertEqual(VimBridge.decodeEasymotionLabels("[]"), [])
+        XCTAssertEqual(VimBridge.decodeEasymotionLabels("garbage"), [])
+    }
+
+    func testEasymotionLabelPlannerConversion() {
+        // "éx one": é is 1 Character / 2 scalars; "one" starts at
+        // scalar 4, Character 3.
+        let text = "e\u{0301}x one"
+        let overlays = EasymotionLabelPlanner.overlays(
+            for: [
+                VimEasymotionLabel(label: "a", scalarOffset: 4),
+                VimEasymotionLabel(label: "", scalarOffset: 0),
+                VimEasymotionLabel(label: "z", scalarOffset: 999),
+            ],
+            in: text)
+        XCTAssertEqual(overlays, [
+            EasymotionLabelOverlay(characterOffset: 3, label: "a"),
+        ])
+    }
 }
 
 private extension VimRouteAction {

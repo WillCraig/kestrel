@@ -6,8 +6,13 @@ import Foundation
 /// `refresh(text:caretCharIndex:)` whenever the document text, the
 /// caret, or the find parameters change, and drives the editor
 /// (reveal-selection for navigation, one token edit for replace)
-/// from the results. Pure logic over `FindReplaceEngine`, so the
-/// navigation/wrap/status rules are unit-tested without views.
+/// from the results.
+///
+/// Matching runs on the core find C ABI (core #530) through
+/// `CoreFindEngine` (issue #54), falling back to the Swift
+/// `FindReplaceEngine` mirror only when core cannot run; the
+/// navigation/wrap/status rules stay here and are unit-tested
+/// without views.
 @MainActor
 public final class FindReplaceViewModel: ObservableObject {
     /// Find field contents. Empty means "no search" (no matches,
@@ -69,6 +74,22 @@ public final class FindReplaceViewModel: ObservableObject {
             return
         }
         do {
+            matches = try CoreFindEngine.findAll(query: query, options: options, in: text)
+            errorMessage = nil
+            currentIndex = FindReplaceEngine.indexOfMatch(
+                containingOrAfter: caretCharIndex, in: matches)
+        } catch CoreFindError.invalidPattern {
+            matches = []
+            currentIndex = nil
+            errorMessage = "Invalid regular expression"
+        } catch {
+            // Core unavailable: the Swift mirror answers instead.
+            refreshWithMirror(text: text, caretCharIndex: caretCharIndex)
+        }
+    }
+
+    private func refreshWithMirror(text: String, caretCharIndex: Int) {
+        do {
             matches = try FindReplaceEngine.findAll(query: query, options: options, in: text)
             errorMessage = nil
             currentIndex = FindReplaceEngine.indexOfMatch(
@@ -109,6 +130,20 @@ public final class FindReplaceViewModel: ObservableObject {
     public func replacementEdit(in text: String) -> (range: Range<Int>, insertion: String)? {
         guard let match = currentMatch, match.range.upperBound <= text.count else { return nil }
         guard match.range.lowerBound >= 0 else { return nil }
+        // Core first (#530): it expands captures itself and the
+        // read-back diff yields the one-edit range/insertion.
+        do {
+            if let edit = try CoreFindEngine.replacementEdit(
+                for: match, in: text, query: query,
+                replacement: replacement, options: options) {
+                return edit
+            }
+        } catch CoreFindError.invalidPattern {
+            // Fall through: the mirror expands (or falls back to
+            // the matched text) exactly as before.
+        } catch {
+            // Core unavailable: mirror fallback below.
+        }
         let insertion = (try? FindReplaceEngine.expandedReplacement(
             for: match, in: text, query: query, replacement: replacement, options: options))
             ?? match.matchedText
@@ -120,16 +155,27 @@ public final class FindReplaceViewModel: ObservableObject {
     public func replaceAllResult(in text: String) -> (text: String, count: Int)? {
         guard !query.isEmpty else { return nil }
         do {
-            let result = try FindReplaceEngine.replaceAll(
+            let result = try CoreFindEngine.replaceAll(
                 in: text, query: query, replacement: replacement, options: options)
             errorMessage = nil
             return result
-        } catch FindError.invalidRegex {
+        } catch CoreFindError.invalidPattern {
             errorMessage = "Invalid regular expression"
             return nil
         } catch {
-            errorMessage = "Replace failed"
-            return nil
+            // Core unavailable: the Swift mirror answers instead.
+            do {
+                let result = try FindReplaceEngine.replaceAll(
+                    in: text, query: query, replacement: replacement, options: options)
+                errorMessage = nil
+                return result
+            } catch FindError.invalidRegex {
+                errorMessage = "Invalid regular expression"
+                return nil
+            } catch {
+                errorMessage = "Replace failed"
+                return nil
+            }
         }
     }
 }
