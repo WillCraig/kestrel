@@ -201,14 +201,19 @@ private struct DirectoryRow: View {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 20, height: 20)
+                            // 44pt hit target (issue #5): a 20pt
+                            // chevron is untappable for switch/motor
+                            // users and fails the hit-region audit.
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(isExpanded ? "Collapse \(entry.name)" : "Expand \(entry.name)")
                     .accessibilityAddTraits(.isButton)
                 } else {
+                    // Matches the 44pt chevron column beside it.
                     Color.clear
-                        .frame(width: 20, height: 20)
+                        .frame(width: 44, height: 44)
                         .accessibilityHidden(true)
                 }
 
@@ -218,10 +223,13 @@ private struct DirectoryRow: View {
                     Button {
                         onSelectFile(entry.url)
                     } label: {
+                        // No lineLimit (issue #5): at accessibility
+                        // Dynamic Type sizes a one-line cap truncates
+                        // file names; the row wraps and grows instead.
                         Label(entry.name, systemImage: fileIconName(for: entry.url))
                             .font(.body)
                             .foregroundStyle(.primary)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Open file \(entry.name)")
@@ -260,7 +268,7 @@ private struct DirectoryRow: View {
             Label(entry.name, systemImage: isExpanded ? "folder.fill" : "folder")
                 .font(.body)
                 .foregroundStyle(.primary)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(isExpanded ? "Collapse" : "Expand") folder \(entry.name)")

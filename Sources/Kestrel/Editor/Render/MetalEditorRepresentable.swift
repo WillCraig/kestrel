@@ -19,13 +19,19 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
     /// `(newText, caretCharacterIndex, line, column)` — line/column
     /// are 0-based character coordinates for the status bar.
     public var onEdit: ((String, Int, Int, Int) -> Void)?
+    /// Jump-to-location request (issue #25): when its token
+    /// changes, the caret is placed at the 1-based line/column and
+    /// scrolled into view (see `MetalEditorView+Reveal`).
+    public var pendingReveal: EditorRevealRequest?
 
     public init(
         text: Binding<String>,
-        onEdit: ((String, Int, Int, Int) -> Void)? = nil
+        onEdit: ((String, Int, Int, Int) -> Void)? = nil,
+        pendingReveal: EditorRevealRequest? = nil
     ) {
         _text = text
         self.onEdit = onEdit
+        self.pendingReveal = pendingReveal
     }
 
     public func makeUIView(context: Context) -> MetalEditorView {
@@ -43,6 +49,10 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         if uiView.text != text {
             uiView.text = text
         }
+        if let pendingReveal, pendingReveal.token != context.coordinator.lastRevealToken {
+            context.coordinator.lastRevealToken = pendingReveal.token
+            uiView.reveal(line: pendingReveal.line, column: pendingReveal.column)
+        }
     }
 
     public static func dismantleUIView(_ uiView: MetalEditorView, coordinator: Coordinator) {}
@@ -51,6 +61,9 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
 
     public final class Coordinator {
         var parent: MetalEditorRepresentable?
+        /// Last reveal token acted on, so re-rendering with the
+        /// same request does not keep yanking the caret back.
+        var lastRevealToken: UUID?
 
         func handleEdit(newText: String, caret: Int, view: MetalEditorView?) {
             guard let parent else { return }

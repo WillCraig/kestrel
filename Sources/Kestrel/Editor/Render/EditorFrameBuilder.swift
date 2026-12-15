@@ -80,8 +80,9 @@ public struct EditorFrameBuilder {
     // MARK: - Theme
 
     /// The editor theme currently shipped with the app shell. Colours are
-    /// wire-packed `0xRRGGBBAA`.
-    public struct Theme {
+    /// wire-packed `0xRRGGBBAA`. Equatable (issue #5) so tests and the
+    /// contrast resolver can compare themes directly.
+    public struct Theme: Equatable {
         public var background: UInt32
         public var foreground: UInt32
         public var caret: UInt32
