@@ -1,0 +1,431 @@
+import CoreText
+import Foundation
+import UIKit
+
+/// Vertical/layout metrics derived from the editor font. Line height is
+/// ascent + descent + leading; `charAdvance` is the monospace advance of
+/// `M` (falling back to `x`, then a fraction of the point size).
+public struct EditorFontMetrics: Equatable {
+    public var lineHeight: CGFloat
+    public var ascent: CGFloat
+    public var descent: CGFloat
+    public var charAdvance: CGFloat
+    public var pointSize: CGFloat
+
+    public init(lineHeight: CGFloat, ascent: CGFloat, descent: CGFloat,
+                charAdvance: CGFloat, pointSize: CGFloat) {
+        self.lineHeight = lineHeight
+        self.ascent = ascent
+        self.descent = descent
+        self.charAdvance = charAdvance
+        self.pointSize = pointSize
+    }
+
+    /// Metrics for a CoreText font (the editor always uses a monospace
+    /// font, so a single advance describes every column).
+    public static func metrics(for font: CTFont) -> EditorFontMetrics {
+        let size = CTFontGetSize(font)
+        let ascent = CTFontGetAscent(font)
+        let descent = CTFontGetDescent(font)
+        let leading = CTFontGetLeading(font)
+        var lineHeight = ascent + descent + leading
+        if lineHeight <= 0 { lineHeight = size * 1.3 }
+
+        var advance: CGFloat = 0
+        for scalar in ["M", "x"] as [String] {
+            var ch = CGGlyph(0)
+            let scalars = Array(scalar.utf16)
+            if CTFontGetGlyphsForCharacters(font, scalars, &ch, 1), ch != 0 {
+                var adv = CGSize.zero
+                CTFontGetAdvancesForGlyphs(font, .horizontal, [ch], &adv, 1)
+                if adv.width > 0 {
+                    advance = adv.width
+                    break
+                }
+            }
+        }
+        if advance <= 0 { advance = size * 0.6 }
+        return EditorFontMetrics(lineHeight: lineHeight, ascent: ascent, descent: descent,
+                                 charAdvance: advance, pointSize: size)
+    }
+}
+
+/// Builds display-list frames for the Metal editor view from the
+/// document text.
+///
+/// This is the Swift-side producer that stands in for the
+/// `kestrel_frame(viewport, scale)` C ABI call described in
+/// kestrel-core's ARCHITECTURE.md: the C ABI does not export a frame
+/// function yet (PR #15 linked only the buffer surface), so until it
+/// lands the app shell shapes the visible lines with CoreText and
+/// encodes the identical KDL1 wire format. Shaping is platform glue
+/// (CoreText is iOS-only); rope/edit/selection semantics stay in
+/// kestrel-core. `MetalEditorView` depends only on the encoded blob,
+/// so swapping in the core call later touches only the frame source.
+///
+/// Coordinates are points in *viewport* space (scroll offset already
+/// applied), origin top-left, y down. Glyph-run `y` is the baseline;
+/// per-glyph `dx`/`dy` are offsets from the run origin.
+public struct EditorFrameBuilder {
+    public var tabWidth: Int
+    public var contentInsetTop: CGFloat
+    public var contentInsetLeft: CGFloat
+
+    public init(tabWidth: Int = 4, contentInsetTop: CGFloat = 10, contentInsetLeft: CGFloat = 14) {
+        self.tabWidth = max(1, tabWidth)
+        self.contentInsetTop = contentInsetTop
+        self.contentInsetLeft = contentInsetLeft
+    }
+
+    // MARK: - Theme
+
+    /// The editor theme currently shipped with the app shell. Colours are
+    /// wire-packed `0xRRGGBBAA`.
+    public struct Theme {
+        public var background: UInt32
+        public var foreground: UInt32
+        public var caret: UInt32
+        public var selection: UInt32
+
+        public init(background: UInt32, foreground: UInt32, caret: UInt32, selection: UInt32) {
+            self.background = background
+            self.foreground = foreground
+            self.caret = caret
+            self.selection = selection
+        }
+
+        /// Dracula-flavoured dark theme matching the window chrome in
+        /// `EditorWindowView` (background `#282A36`).
+        public static let kestrelNight = Theme(
+            background: displayListRGBA(r: 0x28, g: 0x2A, b: 0x36, a: 0xFF),
+            foreground: displayListRGBA(r: 0xF8, g: 0xF8, b: 0xF2, a: 0xFF),
+            caret: displayListRGBA(r: 0xF8, g: 0xF8, b: 0xF2, a: 0xFF),
+            selection: displayListRGBA(r: 0x44, g: 0x47, b: 0x5A, a: 0xD9)
+        )
+    }
+
+    // MARK: - Frame building
+
+    /// Builds one viewport frame.
+    ///
+    /// - Parameters:
+    ///   - caretCharIndex: caret position as a `Character` index into `text`.
+    ///   - selection: selected character range, or nil for a collapsed caret.
+    ///   - damage: damage rects (viewport points) to stamp on the frame;
+    ///     empty (the default) means full redraw.
+    /// - Returns: primitives in paint order: background rect, selection
+    ///   rects, visible glyph runs, caret.
+    public func build(
+        text: String,
+        viewportSize: CGSize,
+        scrollOffset: CGPoint,
+        caretCharIndex: Int,
+        selection: Range<Int>?,
+        font: CTFont,
+        metrics: EditorFontMetrics? = nil,
+        theme: Theme = .kestrelNight,
+        damage: [DisplayListDamageRect] = []
+    ) -> DisplayListFrame {
+        let metrics = metrics ?? EditorFontMetrics.metrics(for: font)
+        let lines = splitLines(text)
+        var primitives: [DisplayListPrimitive] = []
+        primitives.append(.rect(x: 0, y: 0, w: Float(viewportSize.width),
+                                h: Float(viewportSize.height), rgba: theme.background))
+
+        let visible = visibleLineRange(
+            scrollOffsetY: scrollOffset.y, viewportHeight: viewportSize.height,
+            lineCount: lines.count, metrics: metrics)
+        let firstVisible = visible.lowerBound
+        let lastVisible = visible.upperBound
+
+        // Selection rects first (painted under the glyphs).
+        if let selection, selection.lowerBound < selection.upperBound {
+            for rect in selectionRects(text: text, lines: lines, selection: selection,
+                                       scrollOffset: scrollOffset, metrics: metrics) {
+                primitives.append(.rect(x: Float(rect.minX), y: Float(rect.minY),
+                                        w: Float(rect.width), h: Float(rect.height),
+                                        rgba: theme.selection))
+            }
+        }
+
+        for lineIndex in firstVisible..<lastVisible {
+            let line = lines[lineIndex].text
+            if line.isEmpty { continue }
+            let expanded = expandedLine(line)
+            let baselineY = contentInsetTop + CGFloat(lineIndex) * metrics.lineHeight
+                + metrics.ascent - scrollOffset.y
+            guard let runs = shapedRuns(expandedText: expanded, font: font) else { continue }
+            for run in runs {
+                primitives.append(.glyphRun(
+                    x: Float(contentInsetLeft - scrollOffset.x),
+                    y: Float(baselineY),
+                    rgba: theme.foreground,
+                    glyphs: run
+                ))
+            }
+        }
+
+        // Caret last, on top of everything.
+        let caretRect = caretRect(text: text, lines: lines, caretCharIndex: caretCharIndex,
+                                  scrollOffset: scrollOffset, metrics: metrics)
+        primitives.append(.caret(x: Float(caretRect.minX), y: Float(caretRect.minY),
+                                 h: Float(caretRect.height), rgba: theme.caret))
+
+        return DisplayListFrame(damage: damage, primitives: primitives)
+    }
+
+    // MARK: - Layout queries
+
+    /// The caret rectangle (viewport coordinates) for `caretCharIndex`.
+    public func caretRect(text: String, caretCharIndex: Int, scrollOffset: CGPoint,
+                          metrics: EditorFontMetrics) -> CGRect {
+        caretRect(text: text, lines: splitLines(text), caretCharIndex: caretCharIndex,
+                  scrollOffset: scrollOffset, metrics: metrics)
+    }
+
+    /// Full content size for scrolling: longest expanded line × advance
+    /// plus insets, and line count × line height plus insets.
+    public func contentSize(text: String, metrics: EditorFontMetrics) -> CGSize {
+        let lines = splitLines(text)
+        var widest = 0
+        for line in lines {
+            widest = max(widest, expandedLine(line.text).count)
+        }
+        return CGSize(
+            width: contentInsetLeft * 2 + CGFloat(widest) * metrics.charAdvance,
+            height: contentInsetTop * 2 + CGFloat(lines.count) * metrics.lineHeight
+        )
+    }
+
+    /// Lines intersecting the viewport, padded by one line on each side
+    /// so partially scrolled lines still shape (and are clipped by the
+    /// renderer, not by layout).
+    public func visibleLineRange(scrollOffsetY: CGFloat, viewportHeight: CGFloat,
+                                 lineCount: Int, metrics: EditorFontMetrics) -> Range<Int> {
+        guard lineCount > 0, metrics.lineHeight > 0 else { return 0..<0 }
+        let first = Int(floor((scrollOffsetY - contentInsetTop) / metrics.lineHeight)) - 1
+        let last = Int(ceil((scrollOffsetY + viewportHeight - contentInsetTop) / metrics.lineHeight)) + 1
+        let lower = max(0, min(first, lineCount))
+        let upper = max(lower, min(lineCount, max(0, last)))
+        return lower..<upper
+    }
+
+    /// Damage rects covering the lines that differ between `oldText` and
+    /// `newText`, in viewport coordinates. If the line count changed,
+    /// everything from the first differing line to the bottom of the
+    /// viewport is damaged (lines below shift). Pure function of the two
+    /// texts plus scroll/metrics, so it is unit-testable without a view.
+    public func damageRects(oldText: String, newText: String, viewportSize: CGSize,
+                            scrollOffset: CGPoint, metrics: EditorFontMetrics) -> [DisplayListDamageRect] {
+        let oldLines = splitLines(oldText).map(\.text)
+        let newLines = splitLines(newText).map(\.text)
+        guard oldLines != newLines else { return [] }
+        let shared = min(oldLines.count, newLines.count)
+        var firstDiff = shared
+        for i in 0..<shared where oldLines[i] != newLines[i] {
+            firstDiff = i
+            break
+        }
+        if firstDiff == shared {
+            // One text is a prefix of the other: damage starts at the
+            // first line that only exists on one side.
+            firstDiff = shared
+        }
+        let topY = contentInsetTop + CGFloat(firstDiff) * metrics.lineHeight - scrollOffset.y
+        let height: CGFloat
+        if oldLines.count != newLines.count {
+            height = viewportSize.height - topY
+        } else {
+            var lastDiff = firstDiff
+            for i in stride(from: oldLines.count - 1, through: firstDiff, by: -1) where oldLines[i] != newLines[i] {
+                lastDiff = i
+                break
+            }
+            height = CGFloat(lastDiff - firstDiff + 1) * metrics.lineHeight
+        }
+        let rectY = max(0, topY)
+        let rectH = max(0, height)
+        guard rectH > 0, rectY < viewportSize.height else { return [] }
+        return [DisplayListDamageRect(x: 0, y: Float(rectY), w: Float(viewportSize.width), h: Float(rectH))]
+    }
+
+    // MARK: - Line / column math (pure)
+
+    /// A line of text plus the `Character` index where it starts.
+    public struct TextLine: Equatable {
+        public var text: String
+        public var startCharIndex: Int
+
+        public init(text: String, startCharIndex: Int) {
+            self.text = text
+            self.startCharIndex = startCharIndex
+        }
+    }
+
+    /// Splits on line breaks (`\n`, `\r\n`, or lone `\r` — matching
+    /// core's `cr_lines` rope behaviour). Indices count `Character`s
+    /// (grapheme clusters), the same unit the view's caret uses; note
+    /// Swift treats `"\r\n"` as a single `Character`, so it is matched
+    /// as one break here. A trailing newline yields a final empty
+    /// line, like `TextEditor`.
+    public func splitLines(_ text: String) -> [TextLine] {
+        var lines: [TextLine] = []
+        var lineStart = 0
+        var offset = 0
+        var current = ""
+        for ch in text {
+            if ch == "\n" || ch == "\r\n" || ch == "\r" {
+                lines.append(TextLine(text: current, startCharIndex: lineStart))
+                current = ""
+                offset += 1
+                lineStart = offset
+            } else {
+                current.append(ch)
+                offset += 1
+            }
+        }
+        lines.append(TextLine(text: current, startCharIndex: lineStart))
+        return lines
+    }
+
+    /// Expands tabs to spaces up to the next tab stop.
+    public func expandedLine(_ line: String) -> String {
+        var result = ""
+        var column = 0
+        for ch in line {
+            if ch == "\t" {
+                let count = tabWidth - (column % tabWidth)
+                result += String(repeating: " ", count: count)
+                column += count
+            } else {
+                result.append(ch)
+                column += 1
+            }
+        }
+        return result
+    }
+
+    /// Display column (tab-expanded) of the caret/character at
+    /// `charIndex`, plus its 0-based line.
+    public func lineAndDisplayColumn(forCharIndex charIndex: Int, in text: String) -> (line: Int, column: Int) {
+        let lines = splitLines(text)
+        return lineAndDisplayColumn(forCharIndex: charIndex, lines: lines)
+    }
+
+    func lineAndDisplayColumn(forCharIndex charIndex: Int, lines: [TextLine]) -> (line: Int, column: Int) {
+        let clamped = max(0, min(charIndex, lines.last.map { $0.startCharIndex + $0.text.count } ?? 0))
+        var lineIndex = lines.count - 1
+        for (i, line) in lines.enumerated() where clamped >= line.startCharIndex {
+            lineIndex = i
+        }
+        let line = lines[lineIndex]
+        var column = 0
+        for ch in line.text.prefix(max(0, clamped - line.startCharIndex)) {
+            if ch == "\t" {
+                column += tabWidth - (column % tabWidth)
+            } else {
+                column += 1
+            }
+        }
+        return (lineIndex, column)
+    }
+
+    /// 0-based line and 0-based character column (unexpanded) for the
+    /// status bar / VoiceOver announcements.
+    public func lineAndCharacterColumn(forCharIndex charIndex: Int, in text: String) -> (line: Int, column: Int) {
+        let lines = splitLines(text)
+        let clamped = max(0, charIndex)
+        var lineIndex = lines.count - 1
+        for (i, line) in lines.enumerated() where clamped >= line.startCharIndex {
+            lineIndex = i
+        }
+        let line = lines[lineIndex]
+        return (lineIndex, max(0, clamped - line.startCharIndex))
+    }
+
+    /// Character index for a tap at (`displayLine`, `displayColumn`).
+    /// A column inside a tab's span snaps to the nearer edge, mirroring
+    /// core's `column_for_x` cluster-midpoint rule.
+    public func charIndex(forLine displayLine: Int, displayColumn: Double, in text: String) -> Int {
+        let lines = splitLines(text)
+        let lineIndex = max(0, min(displayLine, lines.count - 1))
+        let line = lines[lineIndex]
+        var column = 0.0
+        var charOffset = 0
+        for ch in line.text {
+            let width: Double = ch == "\t" ? Double(tabWidth - (Int(column) % tabWidth)) : 1
+            if displayColumn < column + width / 2 {
+                break
+            }
+            column += width
+            charOffset += 1
+        }
+        return line.startCharIndex + charOffset
+    }
+
+    // MARK: - Internals
+
+    private func caretRect(text: String, lines: [TextLine], caretCharIndex: Int,
+                           scrollOffset: CGPoint, metrics: EditorFontMetrics) -> CGRect {
+        let (line, column) = lineAndDisplayColumn(forCharIndex: caretCharIndex, lines: lines)
+        return CGRect(
+            x: contentInsetLeft + CGFloat(column) * metrics.charAdvance - scrollOffset.x,
+            y: contentInsetTop + CGFloat(line) * metrics.lineHeight - scrollOffset.y,
+            width: metrics.charAdvance,
+            height: metrics.lineHeight
+        )
+    }
+
+    private func selectionRects(text: String, lines: [TextLine], selection: Range<Int>,
+                                scrollOffset: CGPoint, metrics: EditorFontMetrics) -> [CGRect] {
+        var rects: [CGRect] = []
+        for (i, line) in lines.enumerated() {
+            let lineStart = line.startCharIndex
+            let lineEnd = lineStart + line.text.count
+            // Selections covering the newline itself highlight to line end.
+            let lo = max(selection.lowerBound, lineStart)
+            let hi = min(selection.upperBound, lineEnd)
+            guard lo < hi || (selection.upperBound == lineEnd + 1 && lo == lineEnd && hi == lineEnd) else { continue }
+            let (_, startCol) = lineAndDisplayColumn(forCharIndex: lo, lines: lines)
+            let (_, endCol) = lineAndDisplayColumn(forCharIndex: hi, lines: lines)
+            let startX = contentInsetLeft + CGFloat(startCol) * metrics.charAdvance - scrollOffset.x
+            let width = max(metrics.charAdvance, CGFloat(endCol - startCol) * metrics.charAdvance)
+            rects.append(CGRect(
+                x: startX,
+                y: contentInsetTop + CGFloat(i) * metrics.lineHeight - scrollOffset.y,
+                width: width,
+                height: metrics.lineHeight
+            ))
+        }
+        return rects
+    }
+
+    /// Shapes one expanded line with CoreText; returns one glyph array
+    /// per `CTRun` with positions relative to the line origin (run x is
+    /// applied by the caller, `dy` flips CoreText's y-up offsets to the
+    /// display list's y-down convention).
+    private func shapedRuns(expandedText: String, font: CTFont) -> [[EncodedGlyph]]? {
+        guard !expandedText.isEmpty else { return [] }
+        let attributes: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+        ]
+        let attributed = NSAttributedString(string: expandedText, attributes: attributes)
+        let line = CTLineCreateWithAttributedString(attributed as CFAttributedString)
+        guard let runs = CTLineGetGlyphRuns(line) as? [CTRun] else { return nil }
+        var result: [[EncodedGlyph]] = []
+        for run in runs {
+            let count = CTRunGetGlyphCount(run)
+            if count == 0 { continue }
+            var glyphs = [CGGlyph](repeating: 0, count: count)
+            var positions = [CGPoint](repeating: .zero, count: count)
+            CTRunGetGlyphs(run, CFRange(location: 0, length: count), &glyphs)
+            CTRunGetPositions(run, CFRange(location: 0, length: count), &positions)
+            result.append(positions.enumerated().map { index, pos in
+                EncodedGlyph(glyphID: UInt32(glyphs[index]),
+                             dx: Float(pos.x), dy: Float(-pos.y))
+            })
+            _ = result
+        }
+        return result
+    }
+}

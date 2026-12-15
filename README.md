@@ -32,12 +32,22 @@ CI builds for the iOS Simulator on GitHub-hosted `macos-latest` with `CODE_SIGNI
 
 ## Status
 
-Scaffold. The bridge (`Sources/Kestrel/Bridge`) calls the real kestrel-capi C ABI
+Scaffold, plus a working Metal editor surface (issue #3). The bridge
+(`Sources/Kestrel/Bridge`) calls the real kestrel-capi C ABI
 (version, buffer insert/count) from the linked XCFramework; text read-back lands when the
 C ABI grows it. Workspaces (`Sources/Kestrel/Workspace`) open any folder from Files via
 the document picker, persist security-scoped bookmarks with stale recovery and a recents
-list, browse real folder contents, and edit/save text files in the opened folder. See
-kestrel-core's ARCHITECTURE.md and CONTRIBUTING.md —
+list, browse real folder contents, and edit/save text files in the opened folder.
+
+The editor pane is drawn by `Sources/Kestrel/Editor/Render/`: a `CAMetalLayer` view
+(`MetalEditorView`, 120 Hz `CADisplayLink`, damage-rect partial redraw into a retained
+backing texture) that walks the kestrel-core display-list wire format v1 (`KDL1`, see
+`DisplayListCodec`) and rasterizes glyphs with CoreText into a glyph atlas
+(`GlyphAtlas`). Because the C ABI does not export `kestrel_frame` yet, a Swift frame
+builder (`EditorFrameBuilder`) currently produces those blobs from the document text by
+shaping visible lines with CoreText — platform glue that swaps for the core call without
+touching the renderer when it lands. `TextEditor` remains as the fallback when Metal is
+unavailable. See kestrel-core's ARCHITECTURE.md and CONTRIBUTING.md —
 the same agent rules (issue first, `gh issue develop`, `Closes #N`, no Zed code) apply here.
 UI changes need simulator screenshots in the PR and XCUITest coverage.
 
