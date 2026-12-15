@@ -89,6 +89,7 @@ public final class MetalEditorView: UIView {
     private var uiFont: UIFont
     private var fontMetrics: EditorFontMetrics
     private var needsFrame = true
+    private var didRenderFirstFrame = false
     private var pendingDamage: [DisplayListDamageRect] = []
     private var fullRedrawPending = true
     private var caretBlinkVisible = true
@@ -266,6 +267,13 @@ public final class MetalEditorView: UIView {
             scale: displayScale,
             clearColor: MTLClearColor(red: Double(c.r), green: Double(c.g),
                                       blue: Double(c.b), alpha: Double(c.a)))
+        if !didRenderFirstFrame {
+            // First editable frame presented (issue #9): end the
+            // launch clock and release work deferred until now.
+            didRenderFirstFrame = true
+            LaunchProfiler.shared.markFirstFrame()
+            DeferredStartupTasks.shared.runDeferredTasks()
+        }
     }
 
     private func requestRedraw(_ request: RedrawRequest) {
