@@ -239,3 +239,15 @@ max_ns_per_iter = 16_000_000
 [[bench]]
 name = "search/fuzzy_match_src/main.rs"
 max_ns_per_iter = 100_000
+
+[[bench]]
+name = "search/project_50k_files/literal/50000"
+max_ns_per_iter = 3_000_000_000
+
+[[bench]]
+name = "search/project_50k_files/regex/50000"
+max_ns_per_iter = 3_000_000_000
+
+[[bench]]
+name = "search/project_50k_files/streaming_parallel/50000"
+max_ns_per_iter = 3_000_000_000

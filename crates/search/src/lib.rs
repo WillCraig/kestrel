@@ -15,6 +15,10 @@
 //! assert_eq!(fuzzy_match("main", "src/main.rs").unwrap().indices, vec![4, 5, 6, 7]);
 //! ```
 
+/// Project-wide text search: literal/regex search over a worktree with
+/// streaming results, cancellation, and a replace-preview model.
+pub mod project;
+
 pub mod fuzzy;
 
 pub use fuzzy::{fuzzy_match, fuzzy_score, fuzzy_top_k, FuzzyMatch, ScoredCandidate};
