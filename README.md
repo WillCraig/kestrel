@@ -64,6 +64,24 @@ keymap (`EditorKeyCommands`, in kestrel-core's keystroke grammar)
 that generates the `UIKeyCommand`s — including hold-Cmd
 discoverability titles — and their dispatch from one table.
 
+## Trackpad and pointer
+
+`Sources/Kestrel/Editor/Pointer/` (issue #7) adds Mac-grade pointer
+behaviour on top of the Metal view: an I-beam `UIPointerInteraction`
+over the text (primary chrome such as sidebar rows highlights on
+hover), click / double-click word / triple-click line /
+Shift-click extend / drag select, option-drag column (rectangular)
+selection — typing, deleting, copying, cutting and pasting then act
+on every column segment, one undo step for the edit — momentum
+scrolling along both axes at up to 120 Hz, and a right-click
+`UIContextMenuInteraction` (clicking outside the selection selects
+the word first). Pointer touches (`UITouch.type == .indirectPointer`)
+take this path; direct touches keep the original tap/drag and
+two-finger pan behaviour, which now also ends in a momentum glide.
+The click/column/momentum decisions are pure planners
+(`PointerSelectionPlanner`, `MomentumScroller`) covered by
+`PointerSupportTests` without pointer hardware.
+
 ## Large files and memory
 
 Opening a huge file must never get the app jetsammed. `MemoryWatchdog`

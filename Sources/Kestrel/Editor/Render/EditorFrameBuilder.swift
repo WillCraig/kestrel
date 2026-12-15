@@ -111,6 +111,9 @@ public struct EditorFrameBuilder {
     /// - Parameters:
     ///   - caretCharIndex: caret position as a `Character` index into `text`.
     ///   - selection: selected character range, or nil for a collapsed caret.
+    ///   - additionalSelectionRanges: extra selection segments painted
+    ///     in the same selection colour (issue #7 column selection);
+    ///     empty ranges paint nothing.
     ///   - damage: damage rects (viewport points) to stamp on the frame;
     ///     empty (the default) means full redraw.
     /// - Returns: primitives in paint order: background rect, selection
@@ -121,6 +124,7 @@ public struct EditorFrameBuilder {
         scrollOffset: CGPoint,
         caretCharIndex: Int,
         selection: Range<Int>?,
+        additionalSelectionRanges: [Range<Int>] = [],
         font: CTFont,
         metrics: EditorFontMetrics? = nil,
         theme: Theme = .kestrelNight,
@@ -141,6 +145,14 @@ public struct EditorFrameBuilder {
         // Selection rects first (painted under the glyphs).
         if let selection, selection.lowerBound < selection.upperBound {
             for rect in selectionRects(text: text, lines: lines, selection: selection,
+                                       scrollOffset: scrollOffset, metrics: metrics) {
+                primitives.append(.rect(x: Float(rect.minX), y: Float(rect.minY),
+                                        w: Float(rect.width), h: Float(rect.height),
+                                        rgba: theme.selection))
+            }
+        }
+        for range in additionalSelectionRanges where range.lowerBound < range.upperBound {
+            for rect in selectionRects(text: text, lines: lines, selection: range,
                                        scrollOffset: scrollOffset, metrics: metrics) {
                 primitives.append(.rect(x: Float(rect.minX), y: Float(rect.minY),
                                         w: Float(rect.width), h: Float(rect.height),
