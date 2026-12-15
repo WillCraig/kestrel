@@ -12,16 +12,19 @@
 set -euo pipefail
 
 CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
-# Pinned kestrel-core revision: 7149e94 (2026-12-15), the head of core
-# PR #364 (cursor/editor-highlight-install-af45, "capi: highlight-install
-# exports — set_language + set_highlights", Closes core #329), based on
-# main 50df6f1. It adds `kestrel_editor_set_language` /
-# `kestrel_editor_set_highlights` (issue #39 wires them into the shell)
-# on top of main's #249 vim merge, #231 standalone Vim handle and #236
-# editor bridge. Bump to the merged main SHA once #364 lands.
+# Pinned kestrel-core revision: main 12b484e (2026-12-15), the merge
+# commit of core PR #364 ("capi: highlight-install exports —
+# set_language + set_highlights", Closes core #329).
+# `kestrel_editor_set_language` / `kestrel_editor_set_highlights` are
+# wired into the shell by issue #39, on top of main's #249 vim merge,
+# #231 standalone Vim handle and #236 editor bridge. (Not the current
+# main tip: its generated kestrel.h has a doc comment containing a
+# literal "*/" — the commentstring example `"/* %s */"` — which clang
+# rejects when Xcode imports the module. Bump past the tip once core
+# landing that header fix becomes the pin.)
 # Bump deliberately, in its own commit, together with any Swift
 # bridge changes it requires.
-CORE_REF="${KESTREL_CORE_REF:-7149e94c4c33e4b789b92091e4584d657a9da3bc}"
+CORE_REF="${KESTREL_CORE_REF:-12b484e8342b68a5f5b4cebba967ff1ddfc18c6a}"
 DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 # x86_64-apple-ios is Rust's x86_64 *simulator* triple (there is no x86_64
 # iOS device); the -sim suffix exists only for aarch64.
