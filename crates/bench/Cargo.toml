@@ -20,6 +20,7 @@ kestrel-text = { path = "../text" }
 kestrel-render = { path = "../render" }
 kestrel-remote-proto = { path = "../remote-proto" }
 kestrel-theme = { path = "../theme" }
+kestrel-settings = { path = "../settings" }
 
 [[bench]]
 name = "core"

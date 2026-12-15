@@ -400,6 +400,7 @@ dependencies = [
  "kestrel-remote-proto",
  "kestrel-render",
  "kestrel-search",
+ "kestrel-settings",
  "kestrel-text",
  "kestrel-theme",
 ]
@@ -482,6 +483,7 @@ version = "0.1.0"
 name = "kestrel-settings"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "serde",
  "serde_json",
 ]
