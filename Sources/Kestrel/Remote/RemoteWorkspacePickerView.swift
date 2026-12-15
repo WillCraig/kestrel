@@ -3,9 +3,11 @@ import SwiftUI
 /// "Open Remote Folder" sheet: pick a host configured in Remote Hosts,
 /// choose a folder inside one of its workspace roots, and connect.
 ///
-/// The connection itself is real (TCP to the host's `kestrel-remote`
-/// endpoint + protocol handshake, issue #24); the sheet only collects
-/// the host, path, and optional daemon port, then hands off to
+/// The connection itself is real: SSH (with a first-use host-key
+/// trust prompt owned by this sheet) for hosts with a key, plaintext
+/// TCP to the host's `kestrel-remote` endpoint for hosts configured
+/// without one (issue #24, wave 2B). The sheet only collects the
+/// host, path, and optional daemon port, then hands off to
 /// ``RemoteWorkspaceSession``.
 struct RemoteWorkspacePickerView: View {
     @ObservedObject var session: RemoteWorkspaceSession
@@ -19,6 +21,9 @@ struct RemoteWorkspacePickerView: View {
     @State private var daemonPortText = ""
     @State private var isConnecting = false
     @State private var didSeedDefaults = false
+    /// Trust prompts for SSH connects started from this sheet must
+    /// present here, above the picker.
+    @StateObject private var hostKeyPrompts = RemoteHostKeyPromptCoordinator()
 
     private var selectedHost: RemoteHost? {
         if let selectedHostID, let host = hostStore.hosts.first(where: { $0.id == selectedHostID }) {
@@ -78,6 +83,7 @@ struct RemoteWorkspacePickerView: View {
             }
             .onAppear(perform: seedDefaults)
         }
+        .remoteHostKeyPromptSheet(coordinator: hostKeyPrompts)
     }
 
     private var cleanedPath: String {
@@ -103,23 +109,35 @@ struct RemoteWorkspacePickerView: View {
             .accessibilityIdentifier("remote.openFolder.host")
 
             if let host = selectedHost {
-                LabeledContent("Daemon", value: "\(host.host):\(daemonPortOverride ?? host.effectiveDaemonPort)")
-                    .font(.system(.subheadline, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                if RemoteFrameChannelFactory.usesSSH(host) {
+                    LabeledContent("Connection", value: "SSH · \(host.sshTarget)")
+                        .font(.system(.subheadline, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                } else {
+                    LabeledContent("Daemon", value: "\(host.host):\(daemonPortOverride ?? host.effectiveDaemonPort)")
+                        .font(.system(.subheadline, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
             }
-            HStack {
-                Text("Daemon Port")
-                Spacer()
-                TextField("\(RemoteDaemonClient.defaultPort)", text: $daemonPortText)
-                    .keyboardType(.numberPad)
-                    .multilineTextAlignment(.trailing)
-                    .accessibilityLabel("Daemon port (blank for the host's saved port)")
-                    .accessibilityIdentifier("remote.openFolder.daemonPort")
+            if selectedHost.map(RemoteFrameChannelFactory.usesSSH) != true {
+                HStack {
+                    Text("Daemon Port")
+                    Spacer()
+                    TextField("\(RemoteDaemonClient.defaultPort)", text: $daemonPortText)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .accessibilityLabel("Daemon port (blank for the host's saved port)")
+                        .accessibilityIdentifier("remote.openFolder.daemonPort")
+                }
             }
         } header: {
             Text("Host")
         } footer: {
-            Text("The daemon endpoint on the host. Leave the port blank to use the host's saved setting. This connection is plaintext TCP unless an SSH forward carries it: anyone who can reach the endpoint and knows the daemon token can run commands on the host. Prefer the loopback + SSH-forward setup (see Remote Hosts) — the token comes from the host's settings there.")
+            if selectedHost.map(RemoteFrameChannelFactory.usesSSH) == true {
+                Text("This host connects over SSH (encrypted, key-authenticated); you may be asked to trust its host key on first connection. The TCP daemon port does not apply to SSH connections.")
+            } else {
+                Text("This host has no SSH key configured, so it connects over plaintext TCP to its daemon endpoint: anyone who can reach the endpoint and knows the daemon token can run commands on the host. Prefer adding an SSH key in Remote Hosts, or the loopback + SSH-forward setup — the token comes from the host's settings there.")
+            }
         }
     }
 
@@ -168,7 +186,11 @@ struct RemoteWorkspacePickerView: View {
         await session.connect(
             host: host,
             daemonPort: daemonPortOverride,
-            authToken: hostStore.daemonToken(for: host))
+            authToken: hostStore.daemonToken(for: host),
+            channelContext: RemoteFrameChannelContext(
+                knownHosts: hostStore.knownHostsStore,
+                promptCoordinator: hostKeyPrompts,
+                pemProvider: { hostStore.sshPrivateKeyPEM(for: $0) }))
         guard session.isConnected else { return }
         await session.openFolder(at: cleanedPath)
         guard session.openWorkspace != nil else { return }

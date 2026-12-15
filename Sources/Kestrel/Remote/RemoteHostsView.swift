@@ -18,11 +18,24 @@ struct RemoteHostsView: View {
     @State private var testingIDs: Set<UUID> = []
     @State private var copiedKeyID: UUID?
     @State private var copiedTokenHostID: UUID?
+    @State private var pendingForgetHost: RemoteHost?
+    /// First-use SSH trust prompts from the Test button present here.
+    @StateObject private var hostKeyPrompts = RemoteHostKeyPromptCoordinator()
 
     /// The live tester, wired to each host's Keychain daemon token
-    /// (rebuilt per use so a just-entered token is picked up).
+    /// and SSH context (rebuilt per use so a just-entered token or a
+    /// just-trusted pin is picked up). Keyed hosts test over SSH —
+    /// including the trust prompt — keyless hosts over TCP.
     private var tester: LiveRemoteConnectionTester {
-        LiveRemoteConnectionTester(authTokenProvider: { store.daemonToken(for: $0) })
+        let context = RemoteFrameChannelContext(
+            knownHosts: store.knownHostsStore,
+            promptCoordinator: hostKeyPrompts,
+            pemProvider: { store.sshPrivateKeyPEM(for: $0) })
+        return LiveRemoteConnectionTester(
+            authTokenProvider: { store.daemonToken(for: $0) },
+            channelFactory: {
+                RemoteFrameChannelFactory.makeChannel(host: $0, context: context)
+            })
     }
 
     var body: some View {
@@ -62,7 +75,7 @@ struct RemoteHostsView: View {
                 } header: {
                     Text("Hosts")
                 } footer: {
-                    Text("Hosts run builds, tests, and language servers for Kestrel. Test dials the host's daemon endpoint and completes the handshake; it does not use the SSH key yet. If the host daemon runs with --require-token, Test sends this host's daemon token and reports an authentication failure distinctly when the daemon refuses it.")
+                    Text("Hosts run builds, tests, and language servers for Kestrel. Test connects over SSH for hosts with a key (you may be asked to trust the host key on first connection; a changed key is refused until you Forget it below) and over plaintext TCP for hosts without one. If the host daemon runs with --require-token, Test sends this host's daemon token and reports an authentication failure distinctly when the daemon refuses it.")
                 }
 
                 Section {
@@ -129,7 +142,27 @@ struct RemoteHostsView: View {
             } message: { host in
                 Text("This removes \(host.sshTarget) from Kestrel on this iPad. Its SSH key is not deleted; its daemon token is removed from the Keychain.")
             }
+            .confirmationDialog(
+                "Forget this host's pinned key?",
+                isPresented: Binding(
+                    get: { pendingForgetHost != nil },
+                    set: { if !$0 { pendingForgetHost = nil } }),
+                presenting: pendingForgetHost
+            ) { host in
+                Button("Forget Host Key", role: .destructive) {
+                    store.knownHostsStore.forget(host: host.host, port: host.port)
+                    if case .hostKeyChanged = testResults[host.id] {
+                        testResults.removeValue(forKey: host.id)
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { host in
+                if let pin = store.knownHostsStore.pin(host: host.host, port: host.port) {
+                    Text("This removes the pinned host key (SHA256:\(pin.fingerprint)) for \(host.sshTarget). The next SSH connection will ask you to trust the host's key again. Do this only if the host was reinstalled or its key rotated — or if its key changed unexpectedly, check with the host's owner first. Your SSH identity key is not affected.")
+                }
+            }
         }
+        .remoteHostKeyPromptSheet(coordinator: hostKeyPrompts)
     }
 
     @ViewBuilder
@@ -155,6 +188,21 @@ struct RemoteHostsView: View {
                         Text("Daemon token set")
                             .font(.caption)
                             .foregroundStyle(.tertiary)
+                    }
+                    if RemoteFrameChannelFactory.usesSSH(host) {
+                        Text("Connects over SSH")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    } else {
+                        Text("Plaintext TCP (no SSH key configured)")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    if let pin = store.knownHostsStore.pin(host: host.host, port: host.port) {
+                        Text("Host key SHA256:\(pin.fingerprint)")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                            .textSelection(.enabled)
                     }
                 }
                 Spacer()
@@ -227,6 +275,16 @@ struct RemoteHostsView: View {
                     Label("Edit", systemImage: "pencil")
                 }
                 .accessibilityIdentifier("remote.edit.\(host.id.uuidString)")
+
+                if store.knownHostsStore.pin(host: host.host, port: host.port) != nil {
+                    Button(role: .destructive) {
+                        pendingForgetHost = host
+                    } label: {
+                        Label("Forget Host Key", systemImage: "key.slash")
+                    }
+                    .accessibilityLabel("Forget pinned host key for \(host.displayName)")
+                    .accessibilityIdentifier("remote.forgetHostKey.\(host.id.uuidString)")
+                }
             }
             .font(.subheadline)
             .buttonStyle(.borderless)

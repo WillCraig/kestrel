@@ -12,7 +12,15 @@
 set -euo pipefail
 
 CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
-# Pinned kestrel-core revision: wave-2A token floor (core PR #829,
+# Pinned kestrel-core revision: wave-2B SSH carrier (core PR #830,
+# squash-merged to main @ c258500; pin re-pointed from the PR branch
+# tip 9404431 at the merged main SHA during the merge pass, as with
+# wave 2A below). Bumps the pin from 808f552;
+# the header diff is purely additive: the `kestrel_remote_ssh_*`
+# carrier ABI (open/send/host-key-decide/close/last-error/
+# failure-kind) plus `KestrelStatus.WouldBlock = 14`
+# (docs/remote-security-design.md section 2).
+# Previous pin: wave-2A token floor (core PR #829,
 # squash-merged to main @ 808f552; pin re-pointed from the PR branch
 # tip 27f4485 at the merged main SHA during the merge pass).
 # Bumps the pin from 2951209; the header diff is purely additive: the
@@ -61,7 +69,7 @@ CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
 # highlightedyank effect #471) is unchanged.
 # Bump deliberately, in its own commit, together with any Swift
 # bridge changes it requires.
-CORE_REF="${KESTREL_CORE_REF:-808f552850942854bdda8bc1167b86979bfa450e}"
+CORE_REF="${KESTREL_CORE_REF:-c258500f44cb45cbabc0a052bf165c55207d625c}"
 DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 # x86_64-apple-ios is Rust's x86_64 *simulator* triple (there is no x86_64
 # iOS device); the -sim suffix exists only for aarch64.

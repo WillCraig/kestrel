@@ -19,8 +19,9 @@ struct RemoteHost: Codable, Identifiable, Hashable {
     var roots: [String]
     /// TCP port of a directly reachable `kestrel-remote` daemon
     /// endpoint on this host. Nil means the default
-    /// (``RemoteDaemonClient/defaultPort``); SSH-carried sessions
-    /// (the core russh client) ignore it.
+    /// (``RemoteDaemonClient/defaultPort``). Only load-bearing for
+    /// hosts configured WITHOUT an SSH key (plaintext TCP, wave
+    /// 2B): SSH-carried sessions dial `port` instead and ignore it.
     var daemonPort: Int?
     /// Identity used for public-key authentication, if chosen.
     var keyID: UUID?
@@ -95,12 +96,16 @@ enum RemoteHostValidation {
     }
 
     /// Convenience validation over a built ``RemoteHost``.
+    ///
+    /// Wave 2B transport derivation (design §4.1): `keyID != nil`
+    /// connects over SSH; `keyID == nil` is the explicit plaintext
+    /// TCP configuration (daemon endpoint + token floor). A key is
+    /// therefore no longer required to save a host — leaving it
+    /// unset is the visible, deliberate legacy-TCP choice, and the
+    /// settings UI labels it as such. (Wave 2A required a key while
+    /// SSH was not yet wired.)
     static func errors(for host: RemoteHost) -> [String] {
-        var result = errors(host: host.host, port: host.port, username: host.username, roots: host.roots)
-        if host.keyID == nil {
-            result.append("Choose an SSH key for this host.")
-        }
-        return result
+        errors(host: host.host, port: host.port, username: host.username, roots: host.roots)
     }
 
     static func isAbsoluteRoot(_ root: String) -> Bool {
