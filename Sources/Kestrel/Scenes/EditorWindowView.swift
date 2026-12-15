@@ -23,6 +23,9 @@ public struct EditorWindowView: View {
     @State private var showSidebarSheet = false
     @State private var didRestore = false
     @State private var lastLayoutMode: AdaptiveLayoutMode = .regular
+    /// Large-file banners the user dismissed, keyed by file path.
+    /// Dismissing only hides the banner; features stay paused.
+    @State private var dismissedLargeFileBanners: Set<String> = []
 
     @StateObject private var remoteStore = RemoteHostStore()
     @StateObject private var workspaceSession = WorkspaceSession()
@@ -146,6 +149,9 @@ public struct EditorWindowView: View {
                 restoreIfNeeded()
                 restoreWorkspaceIfNeeded()
                 lastLayoutMode = mode
+                // Memory watchdog (issue #13): start the shared poller
+                // so large-file tiers can degrade before jetsam.
+                model.memoryWatchdog.startPolling()
             }
             .onChange(of: mode) { _, newMode in
                 lastLayoutMode = newMode
@@ -282,15 +288,35 @@ public struct EditorWindowView: View {
 
     @ViewBuilder
     private var editorPane: some View {
+        VStack(spacing: 0) {
+            if let document = model.selectedDocument,
+               document.degradation != .none,
+               let assessment = document.largeFileAssessment,
+               !dismissedLargeFileBanners.contains(document.path) {
+                LargeFileBannerView(assessment: assessment) {
+                    dismissedLargeFileBanners.insert(document.path)
+                }
+                Divider()
+            }
+            editorContent
+        }
+    }
+
+    @ViewBuilder
+    private var editorContent: some View {
         if let document = model.selectedDocument {
-            TextEditor(text: Binding(
-                get: { document.text },
-                set: { model.updateText($0, forPath: document.path) }
-            ))
-            .font(.system(.body, design: .monospaced))
-            .scrollContentBackground(.hidden)
-            .foregroundStyle(Color(red: 0xf8 / 255, green: 0xf8 / 255, blue: 0xf2 / 255))
-            .accessibilityLabel("\(document.displayName) editor")
+            if document.isPreviewOnly {
+                previewPane(document: document)
+            } else {
+                TextEditor(text: Binding(
+                    get: { document.text },
+                    set: { model.updateText($0, forPath: document.path) }
+                ))
+                .font(.system(.body, design: .monospaced))
+                .scrollContentBackground(.hidden)
+                .foregroundStyle(Color(red: 0xf8 / 255, green: 0xf8 / 255, blue: 0xf2 / 255))
+                .accessibilityLabel("\(document.displayName) editor")
+            }
         } else {
             ContentUnavailableView(
                 "No File Open",
@@ -300,14 +326,49 @@ public struct EditorWindowView: View {
         }
     }
 
+    /// Read-only bounded preview for preview-only documents (issue
+    /// #13). Deliberately a plain `Text` in a scroll view, not a
+    /// `TextEditor`: no full-text layout or editing state is created
+    /// for a file whose text mostly stays on disk.
+    private func previewPane(document: EditorDocument) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(document.text)
+                    .font(.system(.body, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text("Preview only — showing the first "
+                    + "\(LargeFileAssessment.formattedBytes(UInt64(document.text.utf8.count))) "
+                    + "of \(LargeFileAssessment.formattedBytes(document.fileBytes)). "
+                    + "The rest of the file stays on disk.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding()
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .foregroundStyle(Color(red: 0xf8 / 255, green: 0xf8 / 255, blue: 0xf2 / 255))
+        .accessibilityLabel("\(document.displayName) preview, read-only. "
+            + "Large files open as a bounded preview so they cannot run out of memory.")
+        .accessibilityIdentifier("largeFilePreview")
+    }
+
     private func inspector(mode: AdaptiveLayoutMode) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Inspector").font(.headline)
             if let document = model.selectedDocument {
                 LabeledContent("File", value: document.path)
-                LabeledContent("Lines", value: "\(document.text.components(separatedBy: "\n").count)")
+                LabeledContent(document.isPreviewOnly ? "Lines (preview)" : "Lines",
+                               value: "\(document.text.components(separatedBy: "\n").count)")
                 LabeledContent("Characters", value: "\(document.text.count)")
                 LabeledContent("State", value: document.isDirty ? "Edited" : "Unchanged")
+                if document.fileBytes > 0 {
+                    LabeledContent("File size",
+                                   value: LargeFileAssessment.formattedBytes(document.fileBytes))
+                    if document.degradation != .none {
+                        LabeledContent("Editor mode", value: document.degradation.displayName)
+                    }
+                }
             }
             LabeledContent("Layout", value: mode.rawValue)
             LabeledContent("Core", value: core.version)
