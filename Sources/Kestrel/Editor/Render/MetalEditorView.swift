@@ -227,6 +227,24 @@ public final class MetalEditorView: UIView {
     /// The frame builder that turns text into display-list primitives.
     public let builder = EditorFrameBuilder()
 
+    /// Backing storage for `accessibilityValue` (see the override
+    /// below). `updateAccessibility()` is the only writer.
+    private var storedAccessibilityValue: String?
+
+    /// The editor's spoken value ("Line 2, column 3. 1 warning on
+    /// this line", from `EditorAccessibilityPlanner`).
+    ///
+    /// Overridden because UIKit derives `accessibilityValue` from
+    /// the document text for `UITextInput` views: the stored value
+    /// `updateAccessibility()` sets is shadowed on read-back, so
+    /// VoiceOver would speak the whole document instead of the
+    /// caret position (and the Vim-mode suffix appended in
+    /// `updateAccessibility()` would never be spoken either).
+    public override var accessibilityValue: String? {
+        get { storedAccessibilityValue }
+        set { storedAccessibilityValue = newValue }
+    }
+
     /// Syntax-highlighting oracle (issue #39): mirrors the document
     /// into a shadow kestrel-core editor, installs its language,
     /// and vends per-glyph colours for the visible window. Empty
@@ -1180,9 +1198,8 @@ extension MetalEditorView {
     /// Publishes column-selection ranges and damages the viewport.
     /// The accessibility hint gains a column-selection note on top
     /// of the caret line/column the drag already tracks. (The hint,
-    /// not the value: UIKit derives `accessibilityValue` from this
-    /// view's `text` as a UITextInput, so a stored value is not
-    /// what VoiceOver reads back.)
+    /// not the value: the value is reserved for the planner's
+    /// line/column string — see the `accessibilityValue` override.)
     func setColumnSelectionRanges(_ ranges: [Range<Int>]?) {
         columnSelectionRanges = ranges
         if ranges != nil {

@@ -404,14 +404,31 @@ final class AccessibilityTests: XCTestCase {
         XCTAssertNil(view.accessibilityContent(forLineNumber: 99))
     }
 
-    func testReadingContentFramesAndPage() {
+    func testReadingContentFramesAndPage() throws {
         let view = makeView(text: readingText)
+        // `accessibilityFrame` converts to screen coordinates,
+        // which is `.zero` for a view outside any window hierarchy;
+        // host the view in the test host's window (at origin zero,
+        // so screen coordinates equal the view's bounds
+        // coordinates) so the assertion exercises the real
+        // conversion instead of the windowless artifact.
+        let window = try XCTUnwrap(hostWindow(), "test host app must have a window")
+        window.addSubview(view)
+        window.layoutIfNeeded()
+        defer { view.removeFromSuperview() }
         let metrics = view.currentFontMetrics
 
         let frame = view.accessibilityFrame(forLineNumber: 1)
         XCTAssertEqual(frame.origin.y, view.builder.contentInsetTop + metrics.lineHeight, accuracy: 0.001)
         XCTAssertEqual(frame.height, metrics.lineHeight, accuracy: 0.001)
-        XCTAssertEqual(frame.origin.x, view.builder.contentInsetLeft, accuracy: 0.001)
+        // Column 0 sits at the text left inset — the base inset
+        // plus the line-number gutter strip (issue #45), via the
+        // builder's single-source inset query.
+        XCTAssertEqual(
+            frame.origin.x,
+            view.builder.textLeftInset(
+                lineCount: view.accessibilityLines().count, metrics: metrics, theme: view.theme),
+            accuracy: 0.001)
         XCTAssertEqual(view.accessibilityFrame(forLineNumber: 99), .zero)
 
         let page = view.accessibilityPageContent()
@@ -621,6 +638,15 @@ final class AccessibilityTests: XCTestCase {
         let view = MetalEditorView(text: text)
         view.frame = CGRect(x: 0, y: 0, width: 400, height: 400)
         return view
+    }
+
+    /// The test host app's key window (or any of its windows), for
+    /// tests that need a real window hierarchy — screen-coordinate
+    /// conversion returns `.zero` outside one.
+    private func hostWindow() -> UIWindow? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let windows = scenes.flatMap(\.windows)
+        return windows.first { $0.isKeyWindow } ?? windows.first
     }
 
     /// Char range of an ASCII needle (tests use ASCII text, where

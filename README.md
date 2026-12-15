@@ -466,9 +466,11 @@ sample, any other process start is cold).
    prints the same in-app totals (`launch complete: total=…ms …`)
    after a `simctl launch`. Treat simulator times as an upper bound
    (the simulator shares the host), never as the gate.
-5. `UITests/LaunchTests.swift` holds the
-   `XCTApplicationLaunchMetric` gate and its baseline procedure; it
-   is not wired into a UI-test target yet (see the file header).
+5. There is deliberately no `XCTApplicationLaunchMetric` UI test:
+   a baseline-less measure test enforces nothing on a fresh CI
+   checkout, and the 400/150 ms budgets above are device numbers,
+   not simulator ones. The in-app gate is `StartupBudgetEvaluator`
+   over `LaunchProfiler`'s signposted intervals.
 
 Unit coverage for the budget/baseline/deferred logic (fake-clock
 driven, no device needed) lives in `LaunchPerformanceTests`.
