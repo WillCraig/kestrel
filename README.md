@@ -309,6 +309,40 @@ Pinned by `RunConfigTests`, `TaskRunnerTests` and
 
 Syntax highlighting, folds and jdtls diagnostics come with the
 `kestrel_frame`/LSP engine swap on the remote channel (#24).
+
+
+## Find and project search
+
+`Sources/Kestrel/Search/` (issue #37) is the find UI over
+kestrel-core's find engine (core PR #92; the C ABI does not export
+it yet, so `FindReplaceEngine` is a Swift mirror on the same
+swap-under pattern as the keymap and task model). **⌘F** opens the
+in-file find bar: query and replace fields with match-case,
+whole-word (Unicode alphanumeric + `_` boundaries) and regex
+(`^`/`$` line anchors, `$1`/`${name}`/`$$` capture expansion)
+toggles, an `N of M` counter, previous/next (**⌘G** / **⌘⇧G**),
+Replace and Replace All — every match is painted as a highlight
+in the Metal editor, the current one selected, and each replace
+lands as one undoable edit. **⌘⇧F** opens the project search
+panel: results grouped by file with the match highlighted in its
+line, tap to jump (file opens with the match selected), an
+optional include glob (`*.py`, `src/**/*.py`), and Replace All
+with a per-file preview (before/after lines) driven by the same
+planner that applies the edits — open documents are replaced in
+the editor, other files on disk atomically.
+
+Local search walks the open workspace folder (hidden and
+generated directories skipped, binary/oversized files skipped,
+cancellable, capped at 1,000 matches with a truncation note) and
+is line-oriented: project hits never span lines, though in-file
+find accepts multiline needles. Remote workspaces go through
+`PendingWireSearchTransport`, which builds the real `Search`
+frame via kestrel-capi (`kestrel_remote_search`, see
+`Bridge/KestrelRemoteSearch.swift`) and says so in the panel
+until a frame-channel provider is vended (issue #24) — the same
+seam pattern as the run panel's exec transport. Pure logic
+(engine, glob, planner, view models) is covered by
+`FindReplaceTests` and `ProjectSearchTests`.
 ## Accessibility
 
 `Sources/Kestrel/Accessibility/` (issue #5) gives VoiceOver users

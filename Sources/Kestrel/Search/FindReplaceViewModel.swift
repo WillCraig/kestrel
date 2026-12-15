@@ -1,0 +1,135 @@
+import Foundation
+
+/// Find-bar state (issue #37): the query, replacement and options
+/// the user typed, the matches in the current document, and which
+/// one is current. The view model owns no text — the window calls
+/// `refresh(text:caretCharIndex:)` whenever the document text, the
+/// caret, or the find parameters change, and drives the editor
+/// (reveal-selection for navigation, one token edit for replace)
+/// from the results. Pure logic over `FindReplaceEngine`, so the
+/// navigation/wrap/status rules are unit-tested without views.
+@MainActor
+public final class FindReplaceViewModel: ObservableObject {
+    /// Find field contents. Empty means "no search" (no matches,
+    /// no error state).
+    @Published public var query: String = ""
+    /// Replace field contents (verbatim in literal mode, a
+    /// capture template in regex mode).
+    @Published public var replacement: String = ""
+    /// Match-case / whole-word / regex toggles.
+    @Published public var options: FindOptions = FindOptions()
+    /// Whether the replace row is expanded in the find bar.
+    @Published public var isReplaceExpanded: Bool = false
+
+    /// Matches in the last refreshed text, ascending.
+    @Published public private(set) var matches: [FindMatch] = []
+    /// The match navigation considers current (highlighted as the
+    /// editor selection when arrived at via Next/Previous).
+    @Published public private(set) var currentIndex: Int?
+    /// Set when the query cannot run (invalid regex); cleared by
+    /// the next successful refresh.
+    @Published public private(set) var errorMessage: String?
+
+    public init() {}
+
+    /// Matches to paint as find highlights in the editor. Capped
+    /// so a document with a hundred thousand occurrences does not
+    /// build a hundred thousand paint rects per frame (the match
+    /// count in the bar still reports the true total).
+    public var highlightRanges: [Range<Int>] {
+        matches.prefix(Self.maxHighlightRanges).map(\.range)
+    }
+
+    public static let maxHighlightRanges = 2_000
+
+    public var currentMatch: FindMatch? {
+        guard let currentIndex, matches.indices.contains(currentIndex) else { return nil }
+        return matches[currentIndex]
+    }
+
+    /// Bar status: `3 of 12`, `No results`, the regex error, or
+    /// empty while the field is blank.
+    public var statusText: String {
+        if let errorMessage { return errorMessage }
+        if query.isEmpty { return "" }
+        guard !matches.isEmpty else { return "No results" }
+        return "\((currentIndex ?? 0) + 1) of \(matches.count)"
+    }
+
+    /// Recomputes matches from `text` and reselects the current
+    /// match at `caretCharIndex` (the containing/after match, the
+    /// same rule the engine's navigation helpers use). Called on
+    /// query/option edits, document edits and caret moves while
+    /// the bar is open, so highlights never lag the text.
+    public func refresh(text: String, caretCharIndex: Int) {
+        guard !query.isEmpty else {
+            matches = []
+            currentIndex = nil
+            errorMessage = nil
+            return
+        }
+        do {
+            matches = try FindReplaceEngine.findAll(query: query, options: options, in: text)
+            errorMessage = nil
+            currentIndex = FindReplaceEngine.indexOfMatch(
+                containingOrAfter: caretCharIndex, in: matches)
+        } catch FindError.invalidRegex {
+            matches = []
+            currentIndex = nil
+            errorMessage = "Invalid regular expression"
+        } catch {
+            matches = []
+            currentIndex = nil
+            errorMessage = "Search failed"
+        }
+    }
+
+    /// Advances to the next match (wrapping) and returns it for
+    /// the window to reveal; nil when there are no matches.
+    @discardableResult
+    public func next() -> FindMatch? {
+        guard let index = FindReplaceEngine.indexOfMatch(after: currentIndex, in: matches) else { return nil }
+        currentIndex = index
+        return matches[index]
+    }
+
+    /// Retreats to the previous match (wrapping) and returns it;
+    /// nil when there are no matches.
+    @discardableResult
+    public func previous() -> FindMatch? {
+        guard let index = FindReplaceEngine.indexOfMatch(before: currentIndex, in: matches) else { return nil }
+        currentIndex = index
+        return matches[index]
+    }
+
+    /// The edit for replacing the current match in `text` (range
+    /// plus capture-expanded insertion), or nil with no current
+    /// match / a stale range. The caller applies it as a single
+    /// undoable editor edit.
+    public func replacementEdit(in text: String) -> (range: Range<Int>, insertion: String)? {
+        guard let match = currentMatch, match.range.upperBound <= text.count else { return nil }
+        guard match.range.lowerBound >= 0 else { return nil }
+        let insertion = (try? FindReplaceEngine.expandedReplacement(
+            for: match, in: text, query: query, replacement: replacement, options: options))
+            ?? match.matchedText
+        return (match.range, insertion)
+    }
+
+    /// The whole-document replacement for Replace All, or nil when
+    /// the query is empty/invalid (the error is published).
+    public func replaceAllResult(in text: String) -> (text: String, count: Int)? {
+        guard !query.isEmpty else { return nil }
+        do {
+            let result = try FindReplaceEngine.replaceAll(
+                in: text, query: query, replacement: replacement, options: options)
+            errorMessage = nil
+            return result
+        } catch FindError.invalidRegex {
+            errorMessage = "Invalid regular expression"
+            return nil
+        } catch {
+            errorMessage = "Replace failed"
+            return nil
+        }
+    }
+}

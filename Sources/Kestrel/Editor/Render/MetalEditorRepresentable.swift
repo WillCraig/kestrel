@@ -42,6 +42,14 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
     /// changes, the caret is placed at the 1-based line/column and
     /// scrolled into view (see `MetalEditorView+Reveal`).
     public var pendingReveal: EditorRevealRequest?
+    /// Find-match highlight ranges (issue #37): painted in the
+    /// selection colour alongside the selection itself.
+    public var findHighlights: [Range<Int>] = []
+    /// Find/replace edit request (issue #37): when its token
+    /// changes, applied as one undoable edit.
+    public var pendingFindReplace: EditorFindReplaceRequest?
+    /// Find-key commands forwarded from the view (issue #37).
+    public var onFindKeyCommand: ((EditorKeyAction) -> Void)?
     /// Fixed editor font size in points (issue #32); nil follows
     /// Dynamic Type. Pushed into the view when it changes.
     public var fontSize: CGFloat?
@@ -62,6 +70,9 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         onVimEffects: (([VimEffect], VimSnapshot?) -> Void)? = nil,
         viewRef: MetalEditorViewRef? = nil,
         pendingReveal: EditorRevealRequest? = nil,
+        findHighlights: [Range<Int>] = [],
+        pendingFindReplace: EditorFindReplaceRequest? = nil,
+        onFindKeyCommand: ((EditorKeyAction) -> Void)? = nil,
         fontSize: CGFloat? = nil,
         theme: EditorFrameBuilder.Theme = .kestrelNight,
         themeIsExplicit: Bool = false,
@@ -74,6 +85,9 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         self.onVimEffects = onVimEffects
         self.viewRef = viewRef
         self.pendingReveal = pendingReveal
+        self.findHighlights = findHighlights
+        self.pendingFindReplace = pendingFindReplace
+        self.onFindKeyCommand = onFindKeyCommand
         self.fontSize = fontSize
         self.theme = theme
         self.themeIsExplicit = themeIsExplicit
@@ -86,6 +100,9 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         view.onTextChange = { [weak view] newText, caret in
             context.coordinator.parent = self
             context.coordinator.handleEdit(newText: newText, caret: caret, view: view)
+        }
+        view.onFindKeyCommand = { action in
+            context.coordinator.parent?.onFindKeyCommand?(action)
         }
         wireVimCallbacks(to: view, context: context)
         context.coordinator.parent = self
@@ -112,6 +129,9 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         if uiView.text != text {
             uiView.text = text
         }
+        if uiView.findHighlightRanges != findHighlights {
+            uiView.findHighlightRanges = findHighlights
+        }
         if uiView.preferredPointSize != fontSize {
             uiView.preferredPointSize = fontSize
         }
@@ -129,7 +149,13 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         }
         if let pendingReveal, pendingReveal.token != context.coordinator.lastRevealToken {
             context.coordinator.lastRevealToken = pendingReveal.token
-            uiView.reveal(line: pendingReveal.line, column: pendingReveal.column)
+            uiView.reveal(
+                line: pendingReveal.line, column: pendingReveal.column,
+                selectionRange: pendingReveal.selectionRange)
+        }
+        if let pendingFindReplace, pendingFindReplace.token != context.coordinator.lastFindReplaceToken {
+            context.coordinator.lastFindReplaceToken = pendingFindReplace.token
+            uiView.applyFindReplace(pendingFindReplace)
         }
     }
 
@@ -166,6 +192,9 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         /// Last reveal token acted on, so re-rendering with the
         /// same request does not keep yanking the caret back.
         var lastRevealToken: UUID?
+        /// Last find/replace token applied (issue #37), same
+        /// one-shot rule as reveals.
+        var lastFindReplaceToken: UUID?
         /// Last settings theme pushed into the view (issue #32).
         var lastAppliedTheme: EditorFrameBuilder.Theme?
         var lastThemeExplicit = false
