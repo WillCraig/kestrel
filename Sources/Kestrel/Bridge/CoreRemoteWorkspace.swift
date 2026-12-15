@@ -71,8 +71,8 @@ final class CoreRemoteWorkspace {
 
     /// Builds the session-opening `Hello` frame. `capabilitiesJSON`
     /// is a capabilities object (`exec`, `pty`, `lsp`, `fs_read`,
-    /// `fs_write`, `fs_watch`, `search`), or `nil` for the core's
-    /// workspace surface set (everything except `pty`).
+    /// `fs_write`, `fs_watch`, `search`, `fs_mutate`), or `nil` for
+    /// the core's workspace surface set (everything except `pty`).
     func hello(version: String, capabilitiesJSON: String?) throws -> (frame: Data, id: UInt64) {
         let ws = try requireHandle()
         var frame = KestrelString(ptr: nil, len: 0)
@@ -434,7 +434,8 @@ final class CoreRemoteWorkspace {
         return RemoteCapabilities(
             exec: flag("exec"), pty: flag("pty"), lsp: flag("lsp"),
             fsRead: flag("fs_read"), fsWrite: flag("fs_write"),
-            fsWatch: flag("fs_watch"), search: flag("search"))
+            fsWatch: flag("fs_watch"), search: flag("search"),
+            fsMutate: flag("fs_mutate"))
     }
 
     private static func optionalUInt64(_ value: Any?) -> UInt64? {

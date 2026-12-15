@@ -143,19 +143,27 @@ final class VimUITests: XCTestCase {
     }
 
     func testKeyBindingCmdlineHistoryAndSwallow() {
+        // Since core #665 the engine owns cmdline recall: the
+        // planner feeds the arrows (and <C-U>/<C-W> arrive
+        // unbound) instead of rewriting the buffer Swift-side.
         let open = ctx(cmdline: .ex("w"))
         XCTAssertEqual(
             VimKeyPlanner.routeKeyBinding(
                 action: .moveUp, modifiers: [], context: open),
-            .historyPrevious)
+            .feed([.up]))
         XCTAssertEqual(
             VimKeyPlanner.routeKeyBinding(
                 action: .moveDown, modifiers: [], context: open),
-            .historyNext)
+            .feed([.down]))
+        XCTAssertEqual(
+            VimKeyPlanner.routeKeyBinding(
+                action: .moveLeft, modifiers: [], context: open),
+            .feed([.left]), "fed as a no-op in the append-at-end prompt")
         XCTAssertEqual(
             VimKeyPlanner.routeKeyBinding(
                 action: .deleteWordBackward, modifiers: [], context: open),
-            .ignore(message: nil))
+            .ignore(message: nil),
+            "never fed as chars — that would type into the prompt")
     }
 
     func testKeyBindingArrowsAndWordMotionsByMode() {
@@ -243,7 +251,15 @@ final class VimUITests: XCTestCase {
         XCTAssertEqual(
             VimKeyPlanner.routeUnboundCommand(
                 input: "p", modifiers: [.control], context: ctx(cmdline: .ex("w"))),
-            .historyPrevious)
+            .feed([.up]), "cmdline <C-P> is previous-history (core #665 recall)")
+        XCTAssertEqual(
+            VimKeyPlanner.routeUnboundCommand(
+                input: "n", modifiers: [.control], context: ctx(cmdline: .ex("w"))),
+            .feed([.down]))
+        XCTAssertEqual(
+            VimKeyPlanner.routeUnboundCommand(
+                input: "u", modifiers: [.control], context: ctx(cmdline: .ex("w"))),
+            .feed([.ctrl("u")]), "<C-U> clears the prompt engine-side")
         XCTAssertEqual(
             VimKeyPlanner.routeUnboundCommand(
                 input: "d", modifiers: [.control, .command], context: ctx()),
@@ -955,6 +971,227 @@ final class VimUITests: XCTestCase {
         XCTAssertEqual(overlays, [
             EasymotionLabelOverlay(characterOffset: 3, label: "a"),
         ])
+    }
+
+    // MARK: - gf open-file, :bd payload, ZZ/ZQ, cmdline history (issue #56 pin)
+
+    func testDecodeEffectsOpenFileAndBufferCloseFixtures() {
+        // Exact wire shapes from the core capi tests (#617/#613).
+        XCTAssertEqual(
+            VimBridge.decodeEffects(
+                "[{\"kind\":\"open_file\",\"path\":\"/aoc/src/Main.java\","
+                + "\"raw\":\"Main.java\"}]"),
+            [.openFile(path: "/aoc/src/Main.java", raw: "Main.java")])
+        // Payload-less open_file (skew) drops instead of opening "".
+        XCTAssertEqual(
+            VimBridge.decodeEffects("[{\"kind\":\"open_file\"}]"), [])
+        XCTAssertEqual(
+            VimBridge.decodeEffects(
+                "[{\"kind\":\"command\",\"id\":\"buffer.close\"}]"),
+            [.bufferClose(buffer: nil, range: nil, name: nil, force: false)])
+        XCTAssertEqual(
+            VimBridge.decodeEffects(
+                "[{\"kind\":\"command\",\"id\":\"buffer.close\",\"buffer\":2}]"),
+            [.bufferClose(buffer: 2, range: nil, name: nil, force: false)])
+        XCTAssertEqual(
+            VimBridge.decodeEffects(
+                "[{\"kind\":\"command\",\"id\":\"buffer.close\",\"force\":true}]"),
+            [.bufferClose(buffer: nil, range: nil, name: nil, force: true)])
+        XCTAssertEqual(
+            VimBridge.decodeEffects(
+                "[{\"kind\":\"command\",\"id\":\"buffer.close\",\"buffer\":2,"
+                + "\"name\":\"foo.txt\",\"force\":true}]"),
+            [.bufferClose(buffer: 2, range: nil, name: "foo.txt", force: true)])
+        XCTAssertEqual(
+            VimBridge.decodeEffects(
+                "[{\"kind\":\"command\",\"id\":\"buffer.close\","
+                + "\"range\":{\"start\":{\"absolute\":1,\"offset\":0},"
+                + "\"end\":{\"absolute\":3,\"offset\":0}}}]"),
+            [.bufferClose(
+                buffer: nil,
+                range: VimBufferRange(startLine: 1, endLine: 3),
+                name: nil, force: false)])
+        // Other command ids stay plain commands.
+        XCTAssertEqual(
+            VimBridge.decodeEffects(
+                "[{\"kind\":\"command\",\"id\":\"vim.showRegisters\"}]"),
+            [.command("vim.showRegisters")])
+    }
+
+    func testBridgeGfEmitsOpenFileEffectLive() throws {
+        // Core #617 example shape: `gf` on the file name under
+        // the cursor resolves against the current file's folder.
+        let bridge = VimBridge(
+            text: "see Main.java here", filename: "/aoc/src/Day01.java")
+        _ = try XCTUnwrap(feedChars(bridge, "w"))
+        let snapshot = try XCTUnwrap(feedChars(bridge, "gf"))
+        XCTAssertEqual(
+            snapshot.effects,
+            [.openFile(path: "/aoc/src/Main.java", raw: "Main.java")])
+    }
+
+    func testBridgeGfFallsBackToWorkspaceRootLive() throws {
+        // No directory in the buffer filename: the workspace
+        // root setter (core #617) is the resolution base.
+        let bridge = VimBridge(text: "see Main.java here", filename: "Day01.java")
+        XCTAssertTrue(bridge.setWorkspaceRoot("/aoc"))
+        _ = try XCTUnwrap(feedChars(bridge, "w"))
+        let snapshot = try XCTUnwrap(feedChars(bridge, "gf"))
+        XCTAssertEqual(
+            snapshot.effects,
+            [.openFile(path: "/aoc/Main.java", raw: "Main.java")])
+    }
+
+    func testBridgeZZAndZQEmitWriteQuitAndQuitLive() throws {
+        // Core #660: ZZ writes-if-modified then quits; ZQ quits
+        // discarding (the shell must not veto it as dirty).
+        let zzBridge = VimBridge(text: "hello")
+        let zz = try XCTUnwrap(feedChars(zzBridge, "ZZ"))
+        XCTAssertEqual(
+            zz.effects,
+            [.writeQuit(onlyIfModified: true, force: false, path: nil)])
+        let zqBridge = VimBridge(text: "hello")
+        let zq = try XCTUnwrap(feedChars(zqBridge, "ZQ"))
+        XCTAssertEqual(zq.effects, [.quit])
+    }
+
+    func testBridgeBdEmitsBufferClosePayloadLive() throws {
+        // Core #613: `:bd` payloads ride the buffer.close command.
+        let bridge = VimBridge(text: "hello")
+        _ = try XCTUnwrap(feedChars(bridge, ":2bd"))
+        let numbered = try XCTUnwrap(bridge.feedAndSnapshot(
+            .enter, atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertEqual(
+            numbered.effects,
+            [.bufferClose(buffer: 2, range: nil, name: nil, force: false)])
+        _ = try XCTUnwrap(feedChars(bridge, ":bdelete!"))
+        let forced = try XCTUnwrap(bridge.feedAndSnapshot(
+            .enter, atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertEqual(
+            forced.effects,
+            [.bufferClose(buffer: nil, range: nil, name: nil, force: true)])
+    }
+
+    func testBridgeCmdlineHistoryRecallAndEditingLive() throws {
+        // Core #665: <Up>/<Down> recall, <C-U> clears, <C-W>
+        // deletes a word — all engine-side in the prompt.
+        let bridge = VimBridge(text: "hello")
+        _ = try XCTUnwrap(feedChars(bridge, ":wq"))
+        _ = try XCTUnwrap(bridge.feedAndSnapshot(
+            .enter, atMilliseconds: VimBridge.nowMilliseconds()))
+        _ = try XCTUnwrap(feedChars(bridge, ":"))
+        let recalled = try XCTUnwrap(bridge.feedAndSnapshot(
+            .up, atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertEqual(recalled.exInput, "wq")
+        let cleared = try XCTUnwrap(bridge.feedAndSnapshot(
+            .ctrl("u"), atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertEqual(cleared.exInput, "")
+        _ = try XCTUnwrap(feedChars(bridge, "wq"))
+        let wordDeleted = try XCTUnwrap(bridge.feedAndSnapshot(
+            .ctrl("w"), atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertEqual(wordDeleted.exInput, "")
+    }
+
+    func testGotoFilePlannerLineSuffix() {
+        // "see Main.java:42 here": caret on 'M' (scalar 4).
+        let jump = VimGotoFilePlanner.lineSuffix(
+            in: "see Main.java:42 here", cursorScalarOffset: 4)
+        XCTAssertEqual(jump?.line, 42)
+        XCTAssertNil(jump?.column)
+        let jumpColumn = VimGotoFilePlanner.lineSuffix(
+            in: "see Main.java:42:7 here", cursorScalarOffset: 4)
+        XCTAssertEqual(jumpColumn?.line, 42)
+        XCTAssertEqual(jumpColumn?.column, 7)
+        // No colon suffix (plain gf), caret off a name, and :0
+        // all stay plain opens.
+        XCTAssertNil(VimGotoFilePlanner.lineSuffix(
+            in: "see Main.java here", cursorScalarOffset: 4))
+        XCTAssertNil(VimGotoFilePlanner.lineSuffix(
+            in: "see Main.java:42 here", cursorScalarOffset: 3))
+        XCTAssertNil(VimGotoFilePlanner.lineSuffix(
+            in: "see Main.java:0 here", cursorScalarOffset: 4))
+    }
+
+    func testOpenFilePlannerCandidates() {
+        let candidates = VimOpenFilePlanner.candidates(
+            path: "/aoc/src/Main.java", raw: "Main.java",
+            workspaceRoot: "/aoc", currentFilePath: "/aoc/src/Day01.java",
+            homeDirectory: "/Users/w")
+        XCTAssertEqual(candidates.first, "/aoc/src/Main.java")
+        XCTAssertTrue(candidates.contains("/aoc/Main.java"))
+        // Relative resolved path joins workspace root, then the
+        // current folder; tilde expands against the home param.
+        let relative = VimOpenFilePlanner.candidates(
+            path: "inputs/day01.txt", raw: "inputs/day01.txt",
+            workspaceRoot: "/aoc", currentFilePath: "/aoc/src/Day01.java",
+            homeDirectory: "/Users/w")
+        XCTAssertEqual(relative.first, "/aoc/inputs/day01.txt")
+        XCTAssertTrue(relative.contains("/aoc/src/inputs/day01.txt"))
+        let tilde = VimOpenFilePlanner.candidates(
+            path: "~/aoc/Day01.java", raw: "~/aoc/Day01.java",
+            workspaceRoot: nil, currentFilePath: nil,
+            homeDirectory: "/Users/w")
+        XCTAssertEqual(tilde.first, "/Users/w/aoc/Day01.java")
+    }
+
+    func testBufferClosePlannerResolution() {
+        typealias Doc = VimBufferClosePlanner.Descriptor
+        let docs = [
+            Doc(path: "/a/Day01.java", displayName: "Day01.java", isDirty: false),
+            Doc(path: "/a/Day02.java", displayName: "Day02.java", isDirty: true),
+            Doc(path: "/a/Day03.java", displayName: "Day03.java", isDirty: false),
+        ]
+        // Bare :bd closes the selected buffer; dirty refuses
+        // without force (the pre-#613 shell wording).
+        XCTAssertEqual(
+            VimBufferClosePlanner.resolve(
+                buffer: nil, range: nil, name: nil, force: false,
+                selectedIndex: 0, documents: docs),
+            .close(["/a/Day01.java"]))
+        XCTAssertEqual(
+            VimBufferClosePlanner.resolve(
+                buffer: 2, range: nil, name: nil, force: false,
+                selectedIndex: 0, documents: docs),
+            .message("Buffer has unsaved changes (:bd!)."))
+        XCTAssertEqual(
+            VimBufferClosePlanner.resolve(
+                buffer: 2, range: nil, name: nil, force: true,
+                selectedIndex: 0, documents: docs),
+            .close(["/a/Day02.java"]))
+        // Buffer numbers are 1-based tab positions (E94 past the end).
+        XCTAssertEqual(
+            VimBufferClosePlanner.resolve(
+                buffer: 9, range: nil, name: nil, force: true,
+                selectedIndex: 0, documents: docs),
+            .message("E94: No matching buffer for 9"))
+        // Names match by display name; ranges close their span
+        // but never the final remaining tab.
+        XCTAssertEqual(
+            VimBufferClosePlanner.resolve(
+                buffer: nil, range: nil, name: "Day03.java", force: false,
+                selectedIndex: 0, documents: docs),
+            .close(["/a/Day03.java"]))
+        XCTAssertEqual(
+            VimBufferClosePlanner.resolve(
+                buffer: nil, range: nil, name: "Nope.java", force: false,
+                selectedIndex: 0, documents: docs),
+            .message("E94: No matching buffer for Nope.java"))
+        XCTAssertEqual(
+            VimBufferClosePlanner.resolve(
+                buffer: nil,
+                range: VimBufferRange(startLine: 1, endLine: 3),
+                name: nil, force: true, selectedIndex: 0, documents: docs),
+            .close(["/a/Day01.java", "/a/Day02.java"]))
+        XCTAssertEqual(
+            VimBufferClosePlanner.resolve(
+                buffer: nil, range: nil, name: nil, force: true,
+                selectedIndex: nil, documents: [docs[0]]),
+            .message("No current buffer."))
+        XCTAssertEqual(
+            VimBufferClosePlanner.resolve(
+                buffer: 1, range: nil, name: nil, force: true,
+                selectedIndex: 0, documents: [docs[0]]),
+            .message("Cannot close the last buffer."))
     }
 }
 

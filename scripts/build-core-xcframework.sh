@@ -12,7 +12,31 @@
 set -euo pipefail
 
 CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
-# Pinned kestrel-core revision: main d2a4c06 (2026-12-15). Issue #54
+# Pinned kestrel-core revision: main 2951209 (2026-12-15). Issue #57
+# bumps the pin from 6dd7272 (eight commits); the header diff is
+# comment-only (the load-metadata doc gains utf32le/be), no C-ABI
+# signature changes. Engine-side Vim gains `:w`/`:wq` ranges with
+# E481 for ranged `:noh`/`:q`/`:e` (#711), gp/gP put with the
+# cursor after the pasted text (#706), and plain decimal
+# <C-a>/<C-x> results (#709); buffer load decodes UTF-32 BOM files
+# as UTF-32 (#685); syntax serves committed spans cache-free while
+# an edit is pending under a session epoch on incremental jobs
+# (#692/#689); project recovery prunes claims by save sequence via
+# rename-and-verify (#710/#712). Remote protocol stays v2; the
+# Swift side now requests `fs_mutate` in the workspace handshake
+# and mirrors protocol 2 in the task-channel hello (RemoteProto).
+# Issue #56's pin note follows: it bumps the pin from d2a4c06 to
+# main 6dd7272; the header diff is purely additive:
+# `kestrel_editor_line_col_for_offset_utf16` (#677),
+# `kestrel_editor_set_filename` (#669, editor-owned name; the vim
+# filename setter now also succeeds with Vim disabled),
+# `kestrel_editor_vim_set_workspace_root` / `kestrel_vim_set_workspace_root`
+# (#617, `gf` resolution), and the protocol-v2 remote fs_mutate frame
+# builders (`kestrel_remote_fs_copy/rename/create_dir/remove`, #582).
+# Engine-side Vim gains the `open_file` effect for gf/gF (#617), the
+# `:bd` buffer/range/name/force payload on `buffer.close` (#613),
+# ZZ/ZQ (#660), and cmdline <C-U>/<C-W>/<Up>/<Down> history (#665).
+# Issue #54's pin note follows: main d2a4c06 (2026-12-15).
 # bumps the pin from fd9161c for the additive C-ABI surface that
 # landed after it: `kestrel_editor_set_language` clearing to plain
 # text for no-grammar path designators (#498, so the shell can call
@@ -30,7 +54,7 @@ CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
 # highlightedyank effect #471) is unchanged.
 # Bump deliberately, in its own commit, together with any Swift
 # bridge changes it requires.
-CORE_REF="${KESTREL_CORE_REF:-d2a4c0634412f33352f2bc081a52d2e4e078422e}"
+CORE_REF="${KESTREL_CORE_REF:-295120965005c93f69e2f6caa76a0523521e0b8f}"
 DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 # x86_64-apple-ios is Rust's x86_64 *simulator* triple (there is no x86_64
 # iOS device); the -sim suffix exists only for aarch64.

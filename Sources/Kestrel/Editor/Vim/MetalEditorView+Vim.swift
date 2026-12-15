@@ -53,6 +53,10 @@ extension MetalEditorView {
             return
         }
         applyVimSnapshot(snapshot)
+        // Issue #56: seed the workspace root for `gf`
+        // resolution (core #617); later changes arrive via the
+        // `vimWorkspaceRoot` didSet.
+        controller.syncWorkspaceRoot(vimWorkspaceRoot)
         // Issue #41 viewport sync: page/wrap sizes from the
         // current bounds (layout re-syncs once sized), the
         // file's detected indent step for `>>`, and an explicit
@@ -209,16 +213,6 @@ extension MetalEditorView {
             return true
         case .swiftEdit(let edit):
             performVimSwiftEdit(edit)
-            return true
-        case .historyPrevious:
-            if let snapshot = vimController?.cmdlineHistory(previous: true) {
-                applyVimSnapshot(snapshot)
-            }
-            return true
-        case .historyNext:
-            if let snapshot = vimController?.cmdlineHistory(previous: false) {
-                applyVimSnapshot(snapshot)
-            }
             return true
         case .completeCmdline:
             if let snapshot = vimController?.completeCmdline() {

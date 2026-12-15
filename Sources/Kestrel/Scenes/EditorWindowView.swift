@@ -1117,6 +1117,7 @@ public struct EditorWindowView: View {
                     },
                     vimUI: vimUI,
                     vimFilename: document.path.hasPrefix("/") ? document.path : nil,
+                    vimWorkspaceRoot: workspaceSession.openWorkspace?.url.path,
                     onVimEffects: { effects, snapshot in
                         handleVimEffects(effects, snapshot: snapshot)
                     },
@@ -2696,13 +2697,20 @@ public struct EditorWindowView: View {
                 metalEditorRef.view?.markVimSaved()
                 dismissWindow()
             case .quit:
-                if model.selectedDocument?.isDirty == true {
-                    vimUI.showMessage("No write since last change (:q!).")
-                } else {
-                    dismissWindow()
-                }
+                // The engine already vetted the quit: plain
+                // `:q` on a modified buffer stops at E37 in
+                // the core, so a `quit` effect means `:q!`
+                // or `ZQ` — discard and close (issue #56).
+                // The old shell-side dirty refusal would
+                // wrongly veto ZQ's discard semantics.
+                dismissWindow()
             case .edit(let path, _):
                 openDocumentForVimEdit(path: path)
+            case .openFile(let path, let raw):
+                openDocumentForVimGotoFile(path: path, raw: raw, snapshot: snapshot)
+            case .bufferClose(let buffer, let range, let name, let force):
+                closeBuffersForVimBufferDelete(
+                    buffer: buffer, range: range, name: name, force: force)
             case .command(let identifier):
                 handleVimCommand(identifier, snapshot: snapshot)
             case .yankHighlight:
@@ -2749,6 +2757,63 @@ public struct EditorWindowView: View {
             return
         }
         EditorAccessibilityAnnouncer.announce("Opened \(url.lastPathComponent).")
+    }
+
+    /// `gf`/`gF` (core #617, issue #56): opens the file named
+    /// under the cursor. Tries the engine-resolved path first,
+    /// then the raw name against the workspace root and the
+    /// current file's folder (`VimOpenFilePlanner`); a `:line`
+    /// suffix after the name in the source line jumps there
+    /// (`VimGotoFilePlanner`, the `gF` half).
+    private func openDocumentForVimGotoFile(
+        path: String, raw: String, snapshot: VimSnapshot?
+    ) {
+        let candidates = VimOpenFilePlanner.candidates(
+            path: path,
+            raw: raw,
+            workspaceRoot: workspaceSession.openWorkspace?.url.path,
+            currentFilePath: model.selectedDocument?.path,
+            homeDirectory: NSHomeDirectory())
+        for candidate in candidates {
+            guard candidate.hasPrefix("/"),
+                  model.openTextFile(at: URL(fileURLWithPath: candidate))
+            else { continue }
+            EditorAccessibilityAnnouncer.announce(
+                "Opened \(URL(fileURLWithPath: candidate).lastPathComponent).")
+            if let snapshot,
+               let jump = VimGotoFilePlanner.lineSuffix(
+                   in: snapshot.text, cursorScalarOffset: snapshot.cursor) {
+                let column = jump.column ?? 1
+                model.cursorLine = jump.line
+                model.cursorColumn = column
+                revealRequest = EditorRevealRequest(line: jump.line, column: column)
+            }
+            return
+        }
+        vimUI.showMessage("Cannot open “\(raw)” — not a readable UTF-8 file here.")
+    }
+
+    /// `:bd[elete]` (core #613, issue #56): closes the targeted
+    /// tab(s) — buffer number, absolute range, name, or the
+    /// current buffer — refusing dirty buffers unless forced.
+    /// Target resolution is `VimBufferClosePlanner`'s.
+    private func closeBuffersForVimBufferDelete(
+        buffer: Int?, range: VimBufferRange?, name: String?, force: Bool
+    ) {
+        let descriptors = model.documents.map {
+            VimBufferClosePlanner.Descriptor(
+                path: $0.path, displayName: $0.displayName, isDirty: $0.isDirty)
+        }
+        switch VimBufferClosePlanner.resolve(
+            buffer: buffer, range: range, name: name, force: force,
+            selectedIndex: model.selectedDocumentIndex, documents: descriptors) {
+        case .close(let paths):
+            for path in paths {
+                model.closeDocument(forPath: path)
+            }
+        case .message(let message):
+            vimUI.showMessage(message)
+        }
     }
 
     /// Resolves an ex-command path: absolute as-is, relative to the
@@ -2809,14 +2874,8 @@ public struct EditorWindowView: View {
                 lines: historyLines(metalEditorRef.view?.vimController?.searchHistory.entries ?? []))
         case "vim.clearSearchHighlight":
             break
-        case "buffer.close":
-            if let selected = model.selectedDocument {
-                if selected.isDirty {
-                    vimUI.showMessage("Buffer has unsaved changes (:bd!).")
-                } else {
-                    model.closeDocument(forPath: selected.path)
-                }
-            }
+        // `buffer.close` never reaches here: the bridge decodes
+        // it (with its :bd payload, core #613) to `.bufferClose`.
         case "buffer.alternate":
             if let previous = model.previousFileID, model.document(forPath: previous) != nil {
                 model.select(path: previous)

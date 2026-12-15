@@ -53,7 +53,10 @@ final class CoreRemoteWorkspaceBridgeTests: XCTestCase {
         let json = try self.json(of: hello.frame)
         XCTAssertEqual(json["type"] as? String, "hello")
         XCTAssertEqual((json["id"] as? NSNumber)?.uint64Value, hello.id)
-        XCTAssertEqual((json["protocol"] as? NSNumber)?.intValue, 1)
+        // Core hello asks protocol 2 since the #56 pin bump
+        // (remote-proto v2, core #582); a v2 daemon answers a
+        // v1 hello at protocol 1, ours asks 2.
+        XCTAssertEqual((json["protocol"] as? NSNumber)?.intValue, 2)
         let caps = try XCTUnwrap(json["capabilities"] as? [String: Any])
         // Nil capabilities advertises the core workspace surface set.
         XCTAssertEqual((caps["fs_read"] as? NSNumber)?.boolValue, true)
@@ -281,7 +284,10 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
         switch type {
         case "hello":
             let proto = (json["protocol"] as? NSNumber)?.intValue ?? 0
-            guard proto == 1 else {
+            // Protocol 2 since the #56 core pin (remote-proto
+            // v2): answer at the client's major, like the real
+            // daemon; anything newer is refused loudly.
+            guard proto == 1 || proto == 2 else {
                 sendError(id: id, code: "unsupported_protocol", message: "unsupported protocol \(proto)")
                 return
             }
@@ -289,11 +295,12 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
             // with what the client asked for (mirrors the real daemon).
             let caps = json["capabilities"] as? [String: Any] ?? [:]
             func asked(_ key: String) -> Bool { (caps[key] as? NSNumber)?.boolValue ?? false }
-            send(["type": "pong", "id": id, "protocol": 1, "version": "0.9.9-fake",
+            send(["type": "pong", "id": id, "protocol": proto, "version": "0.9.9-fake",
                   "capabilities": [
                     "exec": asked("exec"), "pty": asked("pty"), "lsp": asked("lsp"),
                     "fs_read": asked("fs_read"), "fs_write": asked("fs_write"),
                     "fs_watch": asked("fs_watch"), "search": asked("search"),
+                    "fs_mutate": asked("fs_mutate"),
                   ]])
         case "cancel":
             let target = (json["target"] as? NSNumber)?.uint64Value ?? 0
@@ -650,6 +657,9 @@ final class RemoteDaemonClientTests: XCTestCase {
         XCTAssertEqual(caps?.pty, false)
         XCTAssertEqual(caps?.fsRead, true)
         XCTAssertEqual(caps?.lsp, true)
+        // The workspace client requests protocol-v2 fs_mutate (#57);
+        // the fake negotiates the intersection, like the real daemon.
+        XCTAssertEqual(caps?.fsMutate, true)
         await client.disconnect()
     }
 

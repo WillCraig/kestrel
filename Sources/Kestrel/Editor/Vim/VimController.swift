@@ -3,7 +3,9 @@ import UIKit
 
 /// Owns the core Vim engine for one editor view (issue #16):
 /// feeds keys through `VimBridge`, caches the last snapshot, and
-/// tracks cmdline history. The view applies snapshots to itself
+/// mirrors cmdline submissions for the `:history` listing (the
+/// engine owns recall since core #665). The view applies
+/// snapshots to itself
 /// (`MetalEditorView+Vim`); this type holds no UIKit state so the
 /// routing/history logic stays unit-testable.
 public final class VimController {
@@ -147,6 +149,15 @@ public final class VimController {
         return refresh()
     }
 
+    /// Pushes the workspace root for `gf` resolution (core
+    /// #617, issue #56): when a folder opens (or the workspace
+    /// changes), relative file names under the cursor resolve
+    /// against it. Nil clears the root.
+    @discardableResult
+    public func syncWorkspaceRoot(_ root: String?) -> Bool {
+        bridge.setWorkspaceRoot(root)
+    }
+
     /// Pushes an explicit commentary `commentstring` (issue #41).
     @discardableResult
     public func syncCommentstring(_ value: String) -> Bool {
@@ -201,26 +212,6 @@ public final class VimController {
         for _ in current { keys.append(.backspace) }
         for character in newText { keys.append(.char(character)) }
         return feedAll(keys)
-    }
-
-    /// Up/Down in the cmdline: navigates history and rewrites the
-    /// buffer. Returns the snapshot (unchanged when at the ends).
-    @discardableResult
-    public func cmdlineHistory(previous: Bool) -> VimSnapshot? {
-        guard let cmdline = lastSnapshot?.cmdline else { return nil }
-        let target: String?
-        switch cmdline {
-        case .ex:
-            target = previous
-                ? exHistory.previous(current: cmdline.buffer)
-                : exHistory.next(current: cmdline.buffer)
-        case .search:
-            target = previous
-                ? searchHistory.previous(current: cmdline.buffer)
-                : searchHistory.next(current: cmdline.buffer)
-        }
-        guard let target, target != cmdline.buffer else { return lastSnapshot }
-        return rewriteCmdline(to: target)
     }
 
     /// Tab in the ex cmdline: completes the command word.

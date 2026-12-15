@@ -209,6 +209,19 @@ public final class VimBridge {
         }
     }
 
+    /// Sets the workspace root used to resolve `gf` file names
+    /// when the buffer filename has no directory component
+    /// (core #617, `kestrel_vim_set_workspace_root`). Nil (or
+    /// empty) clears it. Call when a folder is opened and
+    /// whenever the workspace changes.
+    @discardableResult
+    public func setWorkspaceRoot(_ root: String?) -> Bool {
+        guard let handle else { return false }
+        return (root ?? "").withCString {
+            kestrel_vim_set_workspace_root(handle, $0).rawValue == 0
+        }
+    }
+
     /// Marks the buffer clean after a `:w` write completed.
     public func markSaved() {
         guard let handle else { return }
@@ -595,9 +608,18 @@ private struct EffectDTO: Decodable {
     /// Yank ranges (`{"kind":"yank_highlight","ranges":[[s,e],…]}`,
     /// core #471; absent on older cores).
     var ranges: [[Int]]?
+    /// File name as written (`{"kind":"open_file","raw":…}`,
+    /// core #617).
+    var raw: String?
+    /// `:bd` payload (core #613, on the `buffer.close`
+    /// command): 1-based buffer number, buffer name, and the
+    /// leading address range. Absent for a bare `:bd`.
+    var buffer: Int?
+    var name: String?
+    var range: BufferRangeDTO?
 
     enum CodingKeys: String, CodingKey {
-        case kind, path, force, text, id, ranges
+        case kind, path, force, text, id, ranges, raw, buffer, name, range
         case onlyIfModified = "only_if_modified"
     }
 
@@ -610,8 +632,23 @@ private struct EffectDTO: Decodable {
                 onlyIfModified: onlyIfModified ?? false,
                 force: force ?? false, path: path)
         case "edit": return .edit(path: path, force: force ?? false)
+        case "open_file":
+            // `gf`/`gF` (core #617): a payload-less open_file
+            // (skewed core) drops instead of opening "".
+            guard let path, !path.isEmpty else { return nil }
+            return .openFile(path: path, raw: raw ?? path)
         case "message": return .message(text ?? "")
-        case "command": return .command(id ?? "")
+        case "command":
+            // `:bd[elete]` rides the `buffer.close` command id
+            // (core #613) with its target payload; surface it
+            // as its own effect so the shell closes the right
+            // tab instead of always the current one.
+            if id == "buffer.close" {
+                return .bufferClose(
+                    buffer: buffer, range: range?.vimRange,
+                    name: name, force: force ?? false)
+            }
+            return .command(id ?? "")
         case "yank_highlight":
             let ranges = (ranges ?? []).compactMap { pair -> Range<Int>? in
                 guard pair.count == 2, pair[0] <= pair[1] else { return nil }
@@ -621,6 +658,26 @@ private struct EffectDTO: Decodable {
         default: return nil
         }
     }
+}
+
+/// Wire mirror of one `:bd` address (`{"start":…,"end":…}`,
+/// core #613): each end is a line expr carrying at most one
+/// base (`absolute`/`dollar`/`dot`/`mark`/`pattern`+`backward`)
+/// plus an `offset`. Only the absolute base resolves to a
+/// buffer number shell-side; the rest decode as nil.
+private struct BufferRangeDTO: Decodable {
+    var start: LineExprDTO?
+    var end: LineExprDTO?
+
+    var vimRange: VimBufferRange {
+        VimBufferRange(
+            startLine: start?.absolute, endLine: end?.absolute)
+    }
+}
+
+private struct LineExprDTO: Decodable {
+    var absolute: Int?
+    var offset: Int?
 }
 
 // MARK: - Clipboard callbacks (issue #41)

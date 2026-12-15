@@ -112,7 +112,8 @@ struct FrameSplitter {
     }
 }
 
-/// Builds the session-opening `Hello` frame (protocol v1).
+/// Builds the session-opening `Hello` frame (protocol v2,
+/// mirroring `RemoteProto.protocolVersion`).
 ///
 /// The daemon refuses requests whose capability was not negotiated
 /// in the handshake, so the task channel advertises exactly what
@@ -122,7 +123,7 @@ struct FrameSplitter {
 /// the same connection.
 enum RemoteHelloFrame {
     static let helloID: UInt64 = 0
-    static let protocolVersion = 1
+    static let protocolVersion = RemoteProto.protocolVersion
 
     static func make(
         version: String = "0.1.0",
@@ -134,6 +135,7 @@ enum RemoteHelloFrame {
             "fs_write": false,
             "fs_watch": false,
             "search": false,
+            "fs_mutate": false,
         ]
     ) -> Data {
         RemoteProtoFrame.encode(json: [
@@ -260,7 +262,8 @@ final class FakeDaemonChannel: RemoteFrameChannel {
             sendJSON([
                 "type": "pong",
                 "id": id,
-                "protocol": 1,
+                // Answer at the client's major, like the real daemon.
+                "protocol": (json["protocol"] as? NSNumber)?.intValue ?? 1,
                 "version": "fake-daemon",
                 "capabilities": [
                     "exec": true,
@@ -270,6 +273,7 @@ final class FakeDaemonChannel: RemoteFrameChannel {
                     "fs_write": false,
                     "fs_watch": false,
                     "search": false,
+                    "fs_mutate": false,
                 ],
             ])
         case .error(let code, let message):

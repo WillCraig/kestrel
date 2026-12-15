@@ -275,7 +275,8 @@ final class CoreTaskRunnerTests: XCTestCase {
         let json = frameJSON(RemoteHelloFrame.make())
         XCTAssertEqual(json["type"] as? String, "hello")
         XCTAssertEqual(CoreTaskRunner.uint64(json["id"]), 0)
-        XCTAssertEqual(CoreTaskRunner.int(json["protocol"]), 1)
+        // Task hello mirrors RemoteProto.protocolVersion (v2, #57).
+        XCTAssertEqual(CoreTaskRunner.int(json["protocol"]), 2)
         let capabilities = json["capabilities"] as? [String: Any]
         XCTAssertEqual(capabilities?["exec"] as? Bool, true)
     }
