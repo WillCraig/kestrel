@@ -555,7 +555,11 @@ public struct EditorWindowView: View {
             .onChange(of: model.selectedDocument?.text) { _, _ in
                 // Typing/replacing moves matches; keep the bar's
                 // matches, highlights and current match current.
-                if showFindBar { refreshFindModel() }
+                // Debounced (wave-2C S3): a keystroke burst runs
+                // one trailing search instead of a synchronous
+                // whole-document scan per keystroke. Explicit
+                // open/navigation still refresh synchronously.
+                if showFindBar { scheduleFindModelRefresh() }
             }
             .onChange(of: model.documents) { _, _ in
                 persist()
@@ -1116,7 +1120,12 @@ public struct EditorWindowView: View {
                         model.cursorColumn = column + 1
                     },
                     vimUI: vimUI,
+                    // Vim `%` keeps the absolute-path rule; syntax
+                    // highlighting gets the path designator
+                    // regardless (wave-2C S4), so relative/sample
+                    // documents (solution.py) render with colours.
                     vimFilename: document.path.hasPrefix("/") ? document.path : nil,
+                    highlightFilename: document.path,
                     vimWorkspaceRoot: workspaceSession.openWorkspace?.url.path,
                     onVimEffects: { effects, snapshot in
                         handleVimEffects(effects, snapshot: snapshot)
@@ -2137,6 +2146,7 @@ public struct EditorWindowView: View {
     }
 
     private func closeFindBar() {
+        findModel.cancelPendingRefresh()
         showFindBar = false
         // Return keyboard focus to the editor (a reveal makes
         // the Metal view first responder), keeping the current
@@ -2148,6 +2158,14 @@ public struct EditorWindowView: View {
 
     private func refreshFindModel() {
         findModel.refresh(
+            text: model.selectedDocument?.text ?? "",
+            caretCharIndex: caretCharIndex)
+    }
+
+    /// Debounced variant for the per-keystroke document-edit
+    /// path (wave-2C S3); see `FindReplaceViewModel.scheduleRefresh`.
+    private func scheduleFindModelRefresh() {
+        findModel.scheduleRefresh(
             text: model.selectedDocument?.text ?? "",
             caretCharIndex: caretCharIndex)
     }

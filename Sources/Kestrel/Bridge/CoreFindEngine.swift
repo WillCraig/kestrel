@@ -28,6 +28,35 @@ enum CoreFindError: Error, Equatable {
 /// ICU-backed mirror accepts them, and whole-word boundaries and
 /// capture expansion (`$1`, `${name}`, `$$`) follow core.
 enum CoreFindEngine {
+    /// Cached shadow editor for `findAll`, kept alive across
+    /// refreshes with its text (wave-2C S3): an unchanged text
+    /// reuses the handle outright, an edited text syncs by the
+    /// one diff-scoped paste (`KestrelEditorHandle.syncText`)
+    /// instead of reseeding a fresh editor per keystroke.
+    /// `findAll` never mutates the buffer (selection moves only,
+    /// reset explicitly per step below), so reuse cannot leak
+    /// state between searches; the mutating replace calls keep
+    /// their own one-shot handles. Main-thread only, like every
+    /// core handle.
+    private static var cachedHandle: KestrelEditorHandle?
+    private static var cachedHandleText: String?
+
+    private static func reusableHandle(forText text: String) throws -> KestrelEditorHandle {
+        if let handle = cachedHandle, handle.isOpen, let cached = cachedHandleText {
+            if cached == text { return handle }
+            if handle.syncText(from: cached, to: text) {
+                cachedHandleText = text
+                return handle
+            }
+        }
+        cachedHandle?.close()
+        let fresh = KestrelEditorHandle(text: text)
+        guard fresh.isOpen else { throw CoreFindError.unavailable }
+        cachedHandle = fresh
+        cachedHandleText = text
+        return fresh
+    }
+
     /// Enumerates every non-overlapping match of `query` in `text`,
     /// left to right, by stepping `kestrel_editor_find_next` from
     /// an explicit selection anchor (so zero-length regex matches
@@ -37,8 +66,7 @@ enum CoreFindEngine {
         query: String, options: FindOptions, in text: String
     ) throws -> [FindMatch] {
         guard !query.isEmpty else { return [] }
-        let handle = KestrelEditorHandle(text: text)
-        guard handle.isOpen else { throw CoreFindError.unavailable }
+        let handle = try reusableHandle(forText: text)
 
         let offsetMap = UTF16OffsetMap(text)
         let chars = Array(text)

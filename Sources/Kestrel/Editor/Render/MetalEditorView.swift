@@ -157,13 +157,29 @@ public final class MetalEditorView: UIView {
     }
 
     /// Document path handed to the engine for `%`/comment syntax.
-    /// Also the document-open signal for syntax highlighting
-    /// (issue #39): a new path drops the shadow core editor so the
-    /// next frame reinstalls highlighting for the new document's
-    /// language.
+    /// The host passes only absolute paths here (the rule Vim's
+    /// `%` semantics need); relative/sample paths leave it nil.
+    /// A new path also drops the shadow core editor so the next
+    /// frame reinstalls highlighting when this property is the
+    /// effective highlight designator (see `highlightFilename`).
     public var vimFilename: String? {
         didSet {
             if oldValue != vimFilename {
+                syntaxHighlighter.invalidate()
+            }
+        }
+    }
+
+    /// Path designator for syntax highlighting (wave-2C S4),
+    /// decoupled from `vimFilename`: the host passes the document
+    /// path regardless of absoluteness (relative and seeded
+    /// sample paths included), so the highlighter can key the
+    /// language off the extension/name. Falls back to
+    /// `vimFilename` when nil. A new value drops the shadow core
+    /// editor, exactly like a document switch.
+    public var highlightFilename: String? {
+        didSet {
+            if oldValue != highlightFilename {
                 syntaxHighlighter.invalidate()
             }
         }
@@ -566,16 +582,21 @@ public final class MetalEditorView: UIView {
         }
 
         let damage = fullRedrawPending ? [] : pendingDamage
+        // One line split serves the highlight window, the
+        // extractor zip, and the frame build (wave-2C S3);
+        // `builder` memoizes it by exact text, so unchanged-text
+        // frames (scroll, caret blink) pay no re-split.
+        let frameLines = builder.splitLines(text)
         // Syntax colours for exactly the rows being painted
         // (issue #39); memoized inside the highlighter, so an
         // unchanged window costs one cache-key comparison.
         let visibleLines = builder.visibleLineRange(
             scrollOffsetY: scrollOffset.y, viewportHeight: bounds.height,
-            lineCount: currentLineCount(), metrics: fontMetrics)
-        let highlightSpans = syntaxHighlighter.spans(
-            text: text, filename: vimFilename,
+            lineCount: frameLines.count, metrics: fontMetrics)
+        let highlightSpans = highlightSpans(
+            forText: text,
             firstLine: visibleLines.lowerBound, rowCount: visibleLines.count,
-            theme: theme)
+            lines: frameLines)
         let frame = builder.build(
             text: text,
             viewportSize: bounds.size,
@@ -594,7 +615,8 @@ public final class MetalEditorView: UIView {
             damage: damage,
             highlightSpans: highlightSpans,
             problemUnderlines: problemUnderlines,
-            easymotionLabels: vimEasymotionLabels ?? [])
+            easymotionLabels: vimEasymotionLabels ?? [],
+            precomputedLines: frameLines)
         guard let blob = try? DisplayListCodec.encode(frame) else { return }
         let c = displayListColorComponents(theme.background)
         renderer.renderToDrawable(
@@ -611,6 +633,22 @@ public final class MetalEditorView: UIView {
             LaunchProfiler.shared.markFirstFrame()
             DeferredStartupTasks.shared.runDeferredTasks()
         }
+    }
+
+    /// Highlight spans for one window of `text` (issue #39,
+    /// wave-2C S4): the designator is `highlightFilename` (the
+    /// document path regardless of absoluteness) falling back to
+    /// `vimFilename`, so relative/sample-path documents colour
+    /// while Vim `%` keeps its absolute-path rule. Internal so
+    /// unit tests can pin the wiring without a display link.
+    func highlightSpans(
+        forText text: String, firstLine: Int, rowCount: Int,
+        lines: [EditorFrameBuilder.TextLine]? = nil
+    ) -> [SyntaxHighlightSpan] {
+        syntaxHighlighter.spans(
+            text: text, filename: highlightFilename ?? vimFilename,
+            firstLine: firstLine, rowCount: rowCount,
+            theme: theme, lines: lines)
     }
 
     func requestRedraw(_ request: RedrawRequest) {

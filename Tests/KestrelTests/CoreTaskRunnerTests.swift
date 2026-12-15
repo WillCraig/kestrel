@@ -103,6 +103,24 @@ final class CoreTaskRunnerTests: XCTestCase {
             try runner.start(specJSON: gradleSpecJSON("test"), root: "/w", file: nil, line: -1))
     }
 
+    func testLastErrorMessageReportsCoreFailureAndIsRepeatable() {
+        // Wave-2C S5: `lastErrorMessage` frees its out-string on
+        // every path (the non-Ok leak is not directly observable,
+        // so this pins the behaviour around it): empty before any
+        // failure, the core's message after, stable across repeats.
+        let runner = CoreTaskRunner()
+        XCTAssertEqual(runner.lastErrorMessage(), "")
+        XCTAssertThrowsError(
+            try runner.start(
+                specJSON: #"{"label":"Empty","command":""}"#,
+                root: "/w", file: nil, line: -1))
+        let message = runner.lastErrorMessage()
+        XCTAssertTrue(message.lowercased().contains("empty"),
+                      "core message surfaces verbatim: \(message)")
+        XCTAssertEqual(runner.lastErrorMessage(), message,
+                       "repeated reads are stable")
+    }
+
     func testStartWhileRunningIsRejected() throws {
         let runner = CoreTaskRunner()
         _ = try runner.start(

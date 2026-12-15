@@ -63,7 +63,13 @@ final class CoreTaskRunner {
         guard let handle else { return "" }
         var out = KestrelString(ptr: nil, len: 0)
         let status = kestrel_task_runner_last_error(handle, &out)
-        guard status.rawValue == Self.statusOk else { return "" }
+        // Free on the non-Ok path too (S5): a failed getter can
+        // still have filled `out`; freeing the zeroed string is a
+        // core-supported no-op, matching every other helper here.
+        guard status.rawValue == Self.statusOk else {
+            _ = kestrel_string_free(&out)
+            return ""
+        }
         return Self.takeString(&out)
     }
 

@@ -101,12 +101,16 @@ public enum CoreHighlightExtractor {
     /// Spans for the rows of `text` starting at logical line
     /// `firstLine`, decoded from `frameBytes` (a `kestrel_frame`
     /// blob requested for exactly those rows), with core colours
-    /// remapped through `theme` (issue #45). Returns empty for a
-    /// malformed blob or a window with no coloured glyphs; never
-    /// traps on arbitrary input.
+    /// remapped through `theme` (issue #45). `lines` is the
+    /// caller's already-computed split of `text` (wave-2C S3: the
+    /// frame builder splits once per frame and shares it here);
+    /// nil splits internally. Returns empty for a malformed blob
+    /// or a window with no coloured glyphs; never traps on
+    /// arbitrary input.
     public static func spans(
         frameBytes: [UInt8], text: String, firstLine: Int,
-        theme: EditorFrameBuilder.Theme = .kestrelNight
+        theme: EditorFrameBuilder.Theme = .kestrelNight,
+        lines: [EditorFrameBuilder.TextLine]? = nil
     ) -> [SyntaxHighlightSpan] {
         guard firstLine >= 0,
               var reader = try? DisplayListReader(bytes: frameBytes)
@@ -160,7 +164,7 @@ public enum CoreHighlightExtractor {
         }
         guard !rows.isEmpty else { return [] }
 
-        let lines = EditorFrameBuilder().splitLines(text)
+        let lines = lines ?? EditorFrameBuilder().splitLines(text)
         var result: [SyntaxHighlightSpan] = []
         for (slot, glyphs) in rows.enumerated() {
             let lineIndex = firstLine + slot
@@ -228,13 +232,19 @@ public enum CoreHighlightExtractor {
 /// into a core editor handle (the `KestrelEditorHandle` bridge) seeded
 /// with the same text, installs the document's language there via
 /// `kestrel_editor_set_language`, and decodes the colours out of
-/// `kestrel_frame` blobs for exactly the rows being painted. Core
-/// re-highlights synchronously after edits, so a text change
-/// re-seeds the handle and reinstalls the language — a whole-
-/// document tree-sitter parse per text change, fine for
-/// AoC-sized files and the reason very large documents skip
-/// highlighting entirely (see `maximumHighlightBytes`, mirroring
-/// `LargeFilePolicy`'s large-file degradation).
+/// `kestrel_frame` blobs for exactly the rows being painted.
+/// Text edits sync incrementally into the live shadow editor
+/// (one diff-scoped insert, wave-2C S3): the language stays
+/// installed and core applies an incremental reparse on the next
+/// frame (its `kestrel_editor_set_language` contract) instead of
+/// the shell closing/reopening the editor and reinstalling the
+/// language — a whole-document reseed per keystroke. A filename
+/// change (document switch) still reinstalls from scratch, and
+/// very large documents skip highlighting entirely (see
+/// `maximumHighlightBytes`, mirroring `LargeFilePolicy`'s
+/// large-file degradation). `spans(...)` runs once per rendered
+/// frame, so several keystrokes between frames coalesce into the
+/// one diff from the last installed text to the current text.
 ///
 /// Results are memoized per (text, filename, first row, row count):
 /// the display link asks once per rendered frame, and an unchanged
@@ -242,10 +252,10 @@ public enum CoreHighlightExtractor {
 ///
 /// Not thread-safe: main-thread use only, like the bridge.
 public final class SyntaxHighlighter {
-    /// Documents larger than this get no syntax colours. Core's
-    /// synchronous whole-document refresh is the wrong tool past
-    /// this size; viewport-limited incremental highlighting is the
-    /// core-side follow-up (see `LargeFilePolicy`).
+    /// Documents larger than this get no syntax colours — the
+    /// wrong tool past this size even with incremental sync
+    /// (see `LargeFilePolicy`); the find bar applies the same cap
+    /// (`FindReplaceViewModel.maximumFindBytes`).
     public static let maximumHighlightBytes = 512 * 1024
 
     /// Frame width requested from core: effectively unwrapped, so
@@ -269,6 +279,20 @@ public final class SyntaxHighlighter {
 
     private var cachedKey: CacheKey?
     private var cachedSpans: [SyntaxHighlightSpan] = []
+    /// Whether `cachedSpans` was decoded from a fetch made after
+    /// the post-edit reparse-settle window (below); only settled
+    /// entries may be served from cache.
+    private var cachedWhileSettled = false
+    /// Uptime (ns) of the last successful incremental sync; 0
+    /// before the first. Core reparses edits in the background
+    /// (issue #411: frames serve the edit-invalidated cache while
+    /// the job is pending), so for `reparseSettleNanoseconds`
+    /// after a sync every `spans` call re-requests the core frame
+    /// (each request polls the job) instead of serving the cache;
+    /// the first fetch after the window polls once more and only
+    /// then pins. Internal for tests.
+    var lastSyncUptimeNanoseconds: UInt64 = 0
+    var reparseSettleNanoseconds: UInt64 = 250_000_000
 
     public init() {}
 
@@ -286,6 +310,8 @@ public final class SyntaxHighlighter {
         languageInstalled = false
         cachedKey = nil
         cachedSpans = []
+        cachedWhileSettled = false
+        lastSyncUptimeNanoseconds = 0
     }
 
     /// Highlight spans for `rowCount` logical lines of `text`
@@ -301,28 +327,61 @@ public final class SyntaxHighlighter {
     /// before highlighting existed.
     public func spans(
         text: String, filename: String?, firstLine: Int, rowCount: Int,
-        theme: EditorFrameBuilder.Theme = .kestrelNight
+        theme: EditorFrameBuilder.Theme = .kestrelNight,
+        lines: [EditorFrameBuilder.TextLine]? = nil
     ) -> [SyntaxHighlightSpan] {
         guard firstLine >= 0, rowCount > 0,
               text.utf8.count <= Self.maximumHighlightBytes
         else { return [] }
 
-        if installedText != text || installedFilename != filename {
+        if installedFilename != filename {
+            // Document switch: install the new document's language
+            // from scratch (the previous language must not leak).
             install(text: text, filename: filename)
+        } else if installedText != text {
+            // Same document, edited (wave-2C S3): sync the diff
+            // into the live shadow editor; only a failed sync
+            // falls back to a full reinstall.
+            syncIncremental(text: text)
         }
         guard languageInstalled, let editor else { return [] }
 
+        let now = DispatchTime.now().uptimeNanoseconds
+        let reparsePending = lastSyncUptimeNanoseconds > 0
+            && now &- lastSyncUptimeNanoseconds < reparseSettleNanoseconds
         let key = CacheKey(firstLine: firstLine, rowCount: rowCount, theme: theme)
-        if cachedKey == key { return cachedSpans }
+        if !reparsePending, cachedWhileSettled, cachedKey == key {
+            return cachedSpans
+        }
         guard let frameBytes = editor.frame(
             firstRow: firstLine, rowCount: rowCount,
             widthPoints: Self.windowWidthPoints)
         else { return [] }
         let result = CoreHighlightExtractor.spans(
-            frameBytes: frameBytes, text: text, firstLine: firstLine, theme: theme)
+            frameBytes: frameBytes, text: text, firstLine: firstLine,
+            theme: theme, lines: lines)
         cachedKey = key
         cachedSpans = result
+        cachedWhileSettled = !reparsePending
         return result
+    }
+
+    /// Applies the edit from the installed text to `text` to the
+    /// live shadow editor without reinstalling its language
+    /// (wave-2C S3). Falls back to a full `install` when there is
+    /// no live editor yet or the incremental insert fails.
+    private func syncIncremental(text: String) {
+        guard let editor, editor.isOpen, let old = installedText,
+              editor.syncText(from: old, to: text)
+        else {
+            install(text: text, filename: installedFilename)
+            return
+        }
+        installedText = text
+        cachedKey = nil
+        cachedSpans = []
+        cachedWhileSettled = false
+        lastSyncUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
     }
 
     /// (Re)seeds the shadow editor with `text` and installs
@@ -342,5 +401,7 @@ public final class SyntaxHighlighter {
         installedFilename = filename
         cachedKey = nil
         cachedSpans = []
+        cachedWhileSettled = false
+        lastSyncUptimeNanoseconds = 0
     }
 }

@@ -441,8 +441,12 @@ public final class VimBridge {
         _ call: (UnsafeMutablePointer<KestrelString>) -> KestrelStatus
     ) -> String? {
         var out = KestrelString(ptr: nil, len: 0)
-        guard call(&out).rawValue == 0 else { return nil }
+        // Free on every path (S5): a non-Ok return can still have
+        // filled `out` (some exports write the string before
+        // validating), and `kestrel_string_free` on the zeroed
+        // string is a core-supported no-op.
         defer { kestrel_string_free(&out) }
+        guard call(&out).rawValue == 0 else { return nil }
         guard out.len > 0, let ptr = out.ptr else { return "" }
         return String(decoding: Data(bytes: ptr, count: out.len), as: UTF8.self)
     }

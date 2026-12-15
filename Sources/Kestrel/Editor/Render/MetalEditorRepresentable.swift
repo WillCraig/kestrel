@@ -33,7 +33,13 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
     /// the status bar / Which-Key popup / ex line.
     @ObservedObject public var vimUI: VimUIState
     /// Document path for the engine's `%`/comment syntax.
+    /// Absolute paths only (the rule Vim `%` needs); relative
+    /// paths pass nil here and the full path via
+    /// `highlightFilename` instead (wave-2C S4).
     public var vimFilename: String?
+    /// Document path designator for syntax highlighting,
+    /// regardless of absoluteness (wave-2C S4).
+    public var highlightFilename: String?
     /// Workspace root path for the engine's `gf` resolution
     /// (core #617, issue #56).
     public var vimWorkspaceRoot: String?
@@ -87,6 +93,7 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         onEdit: ((String, Int, Int, Int) -> Void)? = nil,
         vimUI: VimUIState,
         vimFilename: String? = nil,
+        highlightFilename: String? = nil,
         vimWorkspaceRoot: String? = nil,
         onVimEffects: (([VimEffect], VimSnapshot?) -> Void)? = nil,
         viewRef: MetalEditorViewRef? = nil,
@@ -108,6 +115,7 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         self.onEdit = onEdit
         _vimUI = ObservedObject(wrappedValue: vimUI)
         self.vimFilename = vimFilename
+        self.highlightFilename = highlightFilename
         self.vimWorkspaceRoot = vimWorkspaceRoot
         self.onVimEffects = onVimEffects
         self.viewRef = viewRef
@@ -163,6 +171,7 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         context.coordinator.parent = self
         wireVimCallbacks(to: uiView, context: context)
         uiView.vimFilename = vimFilename
+        uiView.highlightFilename = highlightFilename
         uiView.vimWorkspaceRoot = vimWorkspaceRoot
         if uiView.vimEnabled != uiViewVimEnabled {
             uiView.vimEnabled = uiViewVimEnabled

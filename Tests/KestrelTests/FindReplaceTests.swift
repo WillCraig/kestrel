@@ -276,6 +276,78 @@ final class FindReplaceTests: XCTestCase {
         XCTAssertNil(model.replacementEdit(in: "fo"))
     }
 
+    /// Spins the main run loop (which services `DispatchQueue.main`)
+    /// until `condition` holds or the deadline passes.
+    @MainActor
+    private func spinUntil(_ condition: () -> Bool, timeout: TimeInterval = 2) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition(), Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+    }
+
+    @MainActor
+    func testViewModelDebouncedRefreshCoalescesToLatestText() {
+        // Wave-2C S3: per-keystroke document edits debounce into
+        // one trailing search over the latest text.
+        let model = FindReplaceViewModel()
+        model.query = "a"
+        model.options = FindOptions(caseSensitive: true)
+        model.debounceInterval = 0.05
+        model.scheduleRefresh(text: "a a", caretCharIndex: 0)
+        XCTAssertTrue(model.matches.isEmpty, "nothing runs synchronously")
+        model.scheduleRefresh(text: "a a a a", caretCharIndex: 0)
+        spinUntil { model.matches.count == 4 }
+        XCTAssertEqual(model.matches.map(\.range),
+                       [0..<1, 2..<3, 4..<5, 6..<7],
+                       "the latest scheduled text wins")
+        XCTAssertEqual(model.currentIndex, 0)
+    }
+
+    @MainActor
+    func testViewModelDebouncedRefreshCancelAndSyncSupersede() {
+        let model = FindReplaceViewModel()
+        model.query = "a"
+        model.options = FindOptions(caseSensitive: true)
+        model.debounceInterval = 0.05
+
+        model.scheduleRefresh(text: "a a a", caretCharIndex: 0)
+        model.cancelPendingRefresh()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertTrue(model.matches.isEmpty, "cancelled refresh never lands")
+
+        model.scheduleRefresh(text: "a a a", caretCharIndex: 0)
+        model.refresh(text: "a", caretCharIndex: 0)
+        XCTAssertEqual(model.matches.count, 1, "synchronous refresh applies now")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(model.matches.count, 1,
+                       "the superseded pending refresh must not overwrite")
+    }
+
+    @MainActor
+    func testViewModelOversizedDocumentSkipsSearch() {
+        // Wave-2C S3: find caps at the highlight cap; beyond it the
+        // bar reports the cap instead of scanning (or matching).
+        let model = FindReplaceViewModel()
+        model.query = "a"
+        model.options = FindOptions(caseSensitive: true)
+        let huge = String(repeating: "a", count: FindReplaceViewModel.maximumFindBytes + 1)
+        XCTAssertGreaterThan(huge.utf8.count, FindReplaceViewModel.maximumFindBytes)
+        XCTAssertEqual(FindReplaceViewModel.maximumFindBytes,
+                       SyntaxHighlighter.maximumHighlightBytes,
+                       "find cap matches the highlight cap")
+        model.refresh(text: huge, caretCharIndex: 0)
+        XCTAssertTrue(model.matches.isEmpty)
+        XCTAssertNil(model.currentIndex)
+        XCTAssertEqual(model.errorMessage, FindReplaceViewModel.documentTooLargeMessage)
+        XCTAssertEqual(model.statusText, FindReplaceViewModel.documentTooLargeMessage)
+
+        // A small document still searches afterwards (no sticky state).
+        model.refresh(text: "a a", caretCharIndex: 0)
+        XCTAssertEqual(model.matches.count, 2)
+        XCTAssertNil(model.errorMessage)
+    }
+
     @MainActor
     func testViewModelHighlightCap() {
         let model = FindReplaceViewModel()
@@ -320,6 +392,23 @@ final class FindReplaceTests: XCTestCase {
             options: FindOptions(caseSensitive: true, useRegex: true),
             in: text)
         XCTAssertEqual(regex.map(\.range), [0..<2, 6..<8, 9..<11])
+    }
+
+    func testCoreFindAllReusedHandleAcrossEditsMatchesMirror() throws {
+        // Wave-2C S3: `findAll` reuses/incrementally syncs its
+        // cached shadow editor across calls; results must match
+        // the Swift mirror on every text version, including after
+        // insertions and deletions synced by diff.
+        let options = FindOptions(caseSensitive: true)
+        for text in ["foo foo", "xfoo foo", "foo", "foo bar foo foo", ""] {
+            let core = try CoreFindEngine.findAll(query: "foo", options: options, in: text)
+            let mirror = try FindReplaceEngine.findAll(query: "foo", options: options, in: text)
+            XCTAssertEqual(core.map(\.range), mirror.map(\.range), "text: \(text)")
+            XCTAssertEqual(core.map(\.matchedText), mirror.map(\.matchedText), "text: \(text)")
+        }
+        // Repeat the first text: cache hit across the sequence.
+        let again = try CoreFindEngine.findAll(query: "foo", options: options, in: "foo foo")
+        XCTAssertEqual(again.map(\.range), [0..<3, 4..<7])
     }
 
     func testCoreFindZeroLengthRegexMatchesTerminate() throws {
