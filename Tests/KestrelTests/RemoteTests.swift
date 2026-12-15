@@ -19,6 +19,37 @@ final class InMemorySSHKeyStore: SSHKeyStoring {
     }
 }
 
+/// In-memory `RemoteTokenStoring` double: same contract as the
+/// Keychain token store, no hardware keychain involved.
+final class InMemoryTokenStore: RemoteTokenStoring {
+    private let lock = NSLock()
+    private var storageByID: [UUID: String] = [:]
+
+    var storage: [UUID: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storageByID
+    }
+
+    func saveToken(_ token: String, id: UUID) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        storageByID[id] = token
+    }
+
+    func loadToken(id: UUID) throws -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storageByID[id]
+    }
+
+    func deleteToken(id: UUID) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        storageByID.removeValue(forKey: id)
+    }
+}
+
 /// Throwaway test keys (generated for the kestrel-core test suite only).
 /// The encrypted key's passphrase is "test-pass".
 private enum Fixtures {
@@ -49,6 +80,7 @@ final class RemoteTests: XCTestCase {
     private var suiteName: String!
     private var defaults: UserDefaults!
     private var fakeKeys: InMemorySSHKeyStore!
+    private var fakeTokens: InMemoryTokenStore!
     private var store: RemoteHostStore!
 
     override func setUp() {
@@ -56,7 +88,8 @@ final class RemoteTests: XCTestCase {
         suiteName = "com.willcraig.kestrel.tests.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suiteName)
         fakeKeys = InMemorySSHKeyStore()
-        store = RemoteHostStore(defaults: defaults, keyStore: fakeKeys)
+        fakeTokens = InMemoryTokenStore()
+        store = RemoteHostStore(defaults: defaults, keyStore: fakeKeys, tokenStore: fakeTokens)
     }
 
     override func tearDown() {
@@ -243,5 +276,75 @@ final class RemoteTests: XCTestCase {
             return XCTFail("expected invalid, got \(invalid)")
         }
         XCTAssertFalse(invalid.isValid)
+    }
+
+    // MARK: - Daemon tokens
+
+    private func makeHostWithKey() throws -> RemoteHost {
+        let key = try store.generateKey()
+        let host = RemoteHost(name: "AoC", host: "mac.local", username: "will", keyID: key.id)
+        try store.saveHost(host)
+        return host
+    }
+
+    func testDaemonTokenRoundTripsNormalizedThroughStore() throws {
+        let host = try makeHostWithKey()
+        XCTAssertNil(store.daemonToken(for: host))
+        XCTAssertFalse(store.hasDaemonToken(for: host))
+
+        // Paste artefacts (surrounding whitespace/newline) are trimmed.
+        try store.setDaemonToken("  test-token-0123456789\n", for: host)
+        XCTAssertEqual(store.daemonToken(for: host), "test-token-0123456789")
+        XCTAssertTrue(store.hasDaemonToken(for: host))
+        XCTAssertEqual(fakeTokens.storage[host.id], "test-token-0123456789")
+    }
+
+    func testDaemonTokenRejectsShortValuesAndClearsOnEmpty() throws {
+        let host = try makeHostWithKey()
+        XCTAssertThrowsError(try store.setDaemonToken("too-short", for: host)) { error in
+            guard case RemoteStoreError.validation(let messages) = error else {
+                return XCTFail("expected validation error, got \(error)")
+            }
+            XCTAssertTrue(messages.first?.contains("at least 16") ?? false, "\(messages)")
+        }
+        XCTAssertNil(store.daemonToken(for: host))
+
+        try store.setDaemonToken("test-token-0123456789", for: host)
+        XCTAssertTrue(store.hasDaemonToken(for: host))
+        // Clearing the form field (empty) removes the stored token.
+        try store.setDaemonToken("", for: host)
+        XCTAssertNil(store.daemonToken(for: host))
+        XCTAssertNil(fakeTokens.storage[host.id])
+    }
+
+    func testGenerateDaemonTokenStoresFreshLongToken() throws {
+        let host = try makeHostWithKey()
+        let generated = try store.generateDaemonToken(for: host)
+        // 32 random bytes, base64: exactly 44 chars, meets the floor.
+        XCTAssertEqual(generated.count, 44)
+        XCTAssertTrue(RemoteDaemonToken.isAcceptable(generated))
+        XCTAssertEqual(store.daemonToken(for: host), generated)
+
+        let regenerated = try store.generateDaemonToken(for: host)
+        XCTAssertNotEqual(regenerated, generated)
+        XCTAssertEqual(store.daemonToken(for: host), regenerated)
+    }
+
+    func testDeleteHostRemovesDaemonToken() throws {
+        let host = try makeHostWithKey()
+        try store.setDaemonToken("test-token-0123456789", for: host)
+        store.deleteHost(id: host.id)
+        XCTAssertNil(fakeTokens.storage[host.id])
+        XCTAssertNil(store.daemonToken(for: host))
+    }
+
+    func testDaemonTokenNeverEntersPersistedHostJSON() throws {
+        let host = try makeHostWithKey()
+        let secret = "test-token-0123456789"
+        try store.setDaemonToken(secret, for: host)
+        let persisted = defaults.data(forKey: "kestrel.remote.hosts.v1")
+        let json = persisted.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        XCTAssertFalse(json.isEmpty, "hosts JSON should have been persisted")
+        XCTAssertFalse(json.contains(secret), "daemon token leaked into persisted host settings: \(json)")
     }
 }

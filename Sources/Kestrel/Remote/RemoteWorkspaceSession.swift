@@ -80,6 +80,7 @@ final class RemoteWorkspaceSession: ObservableObject {
     /// success the session is ready for `openFolder(at:)`.
     func connect(host: RemoteHost,
                  daemonPort: Int? = nil,
+                 authToken: String? = nil,
                  channelFactory: @escaping ChannelFactory = RemoteWorkspaceSession.defaultChannelFactory) async {
         disconnect()
         connectionState = .connecting
@@ -88,7 +89,7 @@ final class RemoteWorkspaceSession: ObservableObject {
         self.client = client
         do {
             let port = daemonPort ?? host.effectiveDaemonPort
-            try await client.connect(channel: channelFactory(host, port))
+            try await client.connect(channel: channelFactory(host, port), authToken: authToken)
             pendingHost = host
             connectionState = .connected(hostName: host.displayName)
         } catch {

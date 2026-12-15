@@ -1545,7 +1545,10 @@ public struct EditorWindowView: View {
     /// is unreachable finishes runs with an honest `unavailable`
     /// naming the exact command.
     private func makeExecTransport(host: RemoteHost) -> RemoteExecTransport {
-        CapiExecTransport(host: host, channelProvider: remoteFrameChannel(for:))
+        CapiExecTransport(
+            host: host,
+            authTokenProvider: { remoteStore.daemonToken(for: $0) },
+            channelProvider: remoteFrameChannel(for:))
     }
 
     /// Frame channel factory for task runs: one TCP channel to the

@@ -239,21 +239,45 @@ The wire protocol lives in kestrel-core: `RemoteDaemonClient`
 pattern as the task runner, #34) over a `RemoteFrameChannel` (#34's
 seam); the core builds every `remote-proto` v1 frame, routes daemon
 responses by request id, and streams typed events back. Until the
-in-core SSH carrier lands, the channel is TCP to a daemon endpoint —
-expose the daemon on the host and point the host's daemon port at it,
-e.g. on the Mac/Linux host:
+in-core SSH carrier lands, the channel is TCP to a daemon endpoint.
+Expose the daemon **bound to loopback only** on the host, and point
+the host's daemon port at it, e.g. on the Mac/Linux host:
 
 ```sh
-socat TCP-LISTEN:7899,fork,reuseaddr \
-  EXEC:"kestrel-remote --stdio --root /path/to/advent-of-code-2026"
+socat TCP-LISTEN:7899,bind=127.0.0.1,fork,reuseaddr \
+  EXEC:"KESTREL_REMOTE_TOKEN=<token> kestrel-remote --stdio --require-token --root /path/to/advent-of-code-2026"
 ```
 
-(An SSH-forwarded stdio endpoint works the same way, and is the
-intended setup: `ssh -L 7899:127.0.0.1:7899 <host>`.) The channel is
+Generate the token in **Remote Hosts** (**Generate Token** /
+**Copy Token** on the host's row — it is stored in this iPad's
+Keychain) and put the same value in the daemon's
+`KESTREL_REMOTE_TOKEN` environment (never on its command line). A
+daemon started with `--require-token` refuses any session whose
+`Hello` does not present that token — `Forbidden`, session closed,
+before any capability is granted; a daemon without the flag keeps
+behaving as before, so existing setups keep working. The iPad
+reaches a loopback-bound daemon only through an SSH forward run by
+*another Mac you control* (`ssh -L 7899:127.0.0.1:7899 <host>` from
+that Mac) — the iPad itself cannot run `ssh` or forward to itself.
+
+Plainly, until SSH-carried connections land: without SSH, traffic
+on this TCP path — including file contents and command output —
+is readable by anyone on the network path. The token stops
+*unauthenticated* access (anyone who can reach the port can
+otherwise drive the daemon as its user), but it is a bearer secret
+crossing a plaintext connection: an observer can replay it.
+Binding a LAN/tailnet address directly is therefore an explicit
+opt-in — do it only with `--require-token`, bind the specific
+private-network interface address (never all interfaces), and make
+sure only devices already on your private network can reach it. The
+token is the floor, not the fix; SSH-carried connections
+(`docs/remote-security-design.md`) are the target. The channel is
 the only piece that changes when the SSH carrier lands behind the
 same seam: workspace, watch, search and LSP layers stay put — task
 runs (#34) already share it. `Remote Hosts → Test` runs a real
-handshake against the endpoint and reports the negotiated
+handshake against the endpoint (sending the host's token when one
+is configured, and reporting an authentication failure distinctly
+when the daemon refuses it) and reports the negotiated
 capabilities.
 ## Source control
 

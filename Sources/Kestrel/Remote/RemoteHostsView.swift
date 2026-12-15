@@ -17,8 +17,13 @@ struct RemoteHostsView: View {
     @State private var testResults: [UUID: ConnectionTestResult] = [:]
     @State private var testingIDs: Set<UUID> = []
     @State private var copiedKeyID: UUID?
+    @State private var copiedTokenHostID: UUID?
 
-    private let tester: RemoteConnectionTesting = LiveRemoteConnectionTester()
+    /// The live tester, wired to each host's Keychain daemon token
+    /// (rebuilt per use so a just-entered token is picked up).
+    private var tester: LiveRemoteConnectionTester {
+        LiveRemoteConnectionTester(authTokenProvider: { store.daemonToken(for: $0) })
+    }
 
     var body: some View {
         NavigationStack {
@@ -57,7 +62,7 @@ struct RemoteHostsView: View {
                 } header: {
                     Text("Hosts")
                 } footer: {
-                    Text("Hosts run builds, tests, and language servers for Kestrel. Test dials the host's daemon endpoint and completes the handshake.")
+                    Text("Hosts run builds, tests, and language servers for Kestrel. Test dials the host's daemon endpoint and completes the handshake; it does not use the SSH key yet. If the host daemon runs with --require-token, Test sends this host's daemon token and reports an authentication failure distinctly when the daemon refuses it.")
                 }
 
                 Section {
@@ -122,7 +127,7 @@ struct RemoteHostsView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { host in
-                Text("This removes \(host.sshTarget) from Kestrel on this iPad. Its SSH key is not deleted.")
+                Text("This removes \(host.sshTarget) from Kestrel on this iPad. Its SSH key is not deleted; its daemon token is removed from the Keychain.")
             }
         }
     }
@@ -144,6 +149,11 @@ struct RemoteHostsView: View {
                     if let key = store.key(id: host.keyID) {
                         Text(key.displayFingerprint)
                             .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                    }
+                    if store.hasDaemonToken(for: host) {
+                        Text("Daemon token set")
+                            .font(.caption)
                             .foregroundStyle(.tertiary)
                     }
                 }
@@ -175,6 +185,40 @@ struct RemoteHostsView: View {
                     }
                     .accessibilityLabel(copiedKeyID == key.id ? "Public key copied" : "Copy public key")
                     .accessibilityIdentifier("remote.copyKey.\(host.id.uuidString)")
+                }
+
+                // Daemon token: a shared secret for --require-token
+                // daemons, not an SSH credential. Copying puts it on
+                // the pasteboard to paste into the host daemon's
+                // KESTREL_REMOTE_TOKEN environment.
+                if store.hasDaemonToken(for: host) {
+                    Button {
+                        copyDaemonToken(host)
+                    } label: {
+                        Label(
+                            copiedTokenHostID == host.id ? "Copied" : "Copy Token",
+                            systemImage: copiedTokenHostID == host.id ? "checkmark" : "doc.on.doc")
+                    }
+                    .accessibilityLabel(copiedTokenHostID == host.id ? "Daemon token copied" : "Copy daemon token")
+                    .accessibilityIdentifier("remote.copyToken.\(host.id.uuidString)")
+
+                    Button {
+                        regenerateDaemonToken(host)
+                    } label: {
+                        Label("Regenerate Token", systemImage: "arrow.clockwise")
+                    }
+                    .accessibilityLabel("Regenerate daemon token")
+                    .accessibilityIdentifier("remote.regenerateToken.\(host.id.uuidString)")
+                } else {
+                    Button {
+                        regenerateDaemonToken(host)
+                    } label: {
+                        Label(
+                            copiedTokenHostID == host.id ? "Copied" : "Generate Token",
+                            systemImage: copiedTokenHostID == host.id ? "checkmark" : "key")
+                    }
+                    .accessibilityLabel(copiedTokenHostID == host.id ? "Daemon token generated and copied" : "Generate daemon token")
+                    .accessibilityIdentifier("remote.generateToken.\(host.id.uuidString)")
                 }
 
                 Button {
@@ -217,6 +261,21 @@ struct RemoteHostsView: View {
         UIPasteboard.general.string = key.publicKey
         copiedKeyID = key.id
     }
+
+    private func copyDaemonToken(_ host: RemoteHost) {
+        guard let token = store.daemonToken(for: host) else { return }
+        UIPasteboard.general.string = token
+        copiedTokenHostID = host.id
+    }
+
+    /// Generates and stores a fresh token for the host, then copies
+    /// it (the host setup needs it in `KESTREL_REMOTE_TOKEN`). The
+    /// transient copied label mirrors Copy Key.
+    private func regenerateDaemonToken(_ host: RemoteHost) {
+        guard let token = try? store.generateDaemonToken(for: host) else { return }
+        UIPasteboard.general.string = token
+        copiedTokenHostID = host.id
+    }
 }
 
 #Preview {
@@ -224,5 +283,6 @@ struct RemoteHostsView: View {
         .environmentObject(
             RemoteHostStore(
                 defaults: UserDefaults(suiteName: "kestrel.preview") ?? .standard,
-                keyStore: KeychainSSHKeyStore(service: "com.willcraig.kestrel.preview")))
+                keyStore: KeychainSSHKeyStore(service: "com.willcraig.kestrel.preview"),
+                tokenStore: KeychainRemoteTokenStore(service: "com.willcraig.kestrel.preview")))
 }
