@@ -657,6 +657,9 @@ final class RemoteDaemonClientTests: XCTestCase {
         XCTAssertEqual(caps?.pty, false)
         XCTAssertEqual(caps?.fsRead, true)
         XCTAssertEqual(caps?.lsp, true)
+        // The workspace client requests protocol-v2 fs_mutate (#57);
+        // the fake negotiates the intersection, like the real daemon.
+        XCTAssertEqual(caps?.fsMutate, true)
         await client.disconnect()
     }
 

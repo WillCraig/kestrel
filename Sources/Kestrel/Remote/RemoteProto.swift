@@ -2,8 +2,7 @@ import Foundation
 
 /// Shared model types for kestrel-core's `remote-proto` surface
 /// (`crates/remote-proto` in WillCraig/kestrel-core; the core
-/// hello asks protocol 2 since the #56 pin bump, and a v2 daemon
-/// still answers a v1 hello at protocol 1).
+/// hello asks protocol 2 since the #56 pin bump).
 ///
 /// The wire protocol itself — framing, request encoding, response
 /// routing — lives in the core and crosses to Swift through the
@@ -29,10 +28,10 @@ struct RemoteCapabilities: Codable, Equatable {
     var fsWatch = false
     var search = false
     /// Protocol-v2 host filesystem mutation (`fs_copy`/`fs_rename`/
-    /// `fs_create_dir`/`fs_remove`, core #582). Decoded so a v2
-    /// daemon's pong parses; the client does not request it yet
-    /// (no shell gesture consumes it — that lands with the AoC
-    /// new-day template).
+    /// `fs_create_dir`/`fs_remove`, core #582). Requested by the
+    /// workspace client (see `.workspace`) so a v2 daemon
+    /// negotiates it; mutation gestures gate on it via
+    /// `RemoteDaemonClient` when they land.
     var fsMutate = false
 
     enum CodingKeys: String, CodingKey {
@@ -47,7 +46,8 @@ struct RemoteCapabilities: Codable, Equatable {
     /// Every capability this client knows how to use.
     static var workspace: RemoteCapabilities {
         RemoteCapabilities(exec: false, pty: false, lsp: true,
-                           fsRead: true, fsWrite: true, fsWatch: true, search: true)
+                           fsRead: true, fsWrite: true, fsWatch: true, search: true,
+                           fsMutate: true)
     }
 
     /// Capabilities enabled for one feature, for gating error messages.
