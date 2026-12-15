@@ -10,10 +10,10 @@ struct DirectoryEntry: Identifiable, Equatable {
     var name: String { url.lastPathComponent }
 }
 
-/// Lists directory contents for the sidebar. Real `FileManager` reads
-/// (not placeholder data) so folders opened from Files browse correctly
-/// today; the kestrel-core project API will replace this behind the same
-/// `DirectoryEntry` shape when it lands.
+/// Lists directory contents for the sidebar. The synchronous reader
+/// stays for small, known listings (and unit tests); the tree store
+/// uses the async variant so expanding a folder with thousands of
+/// entries never stalls the main thread (issue #43).
 enum FileBrowserLoader {
     /// Direct children of `directory`, folders first, then name.
     /// Dotfiles are included — editor users need e.g. `.gitignore`.
@@ -51,6 +51,295 @@ enum FileBrowserLoader {
             return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
     }
+
+    /// `contents(of:)` off the main thread: enumeration + sort of a
+    /// huge folder happens on a background priority without blocking
+    /// rendering or text input.
+    static func contentsAsync(
+        of directory: URL,
+        fileManager: FileManager = .default
+    ) async -> [DirectoryEntry] {
+        await Task.detached(priority: .userInitiated) {
+            contents(of: directory, fileManager: fileManager)
+        }.value
+    }
+}
+
+/// Owns the file tree's loaded state (issue #43): per-directory
+/// listings loaded asynchronously and cached, expansion state,
+/// loading flags, and per-directory "show more" windows for very
+/// large folders. Loads are generation-guarded — a reload during an
+/// in-flight load wins, and the stale result is dropped instead of
+/// overwriting fresher rows.
+@MainActor
+final class WorkspaceTreeStore: ObservableObject {
+    typealias Loader = (URL) async -> [DirectoryEntry]
+
+    @Published private(set) var childrenByDirectory: [String: [DirectoryEntry]] = [:]
+    @Published private(set) var loadingDirectories: Set<String> = []
+    @Published private(set) var expandedDirectoryPaths: Set<String> = []
+    @Published private(set) var visibleCounts: [String: Int] = [:]
+
+    private let loader: Loader
+    private var generations: [String: Int] = [:]
+    private var loadTasks: [String: Task<Void, Never>] = [:]
+
+    init(
+        loader: @escaping Loader = { await FileBrowserLoader.contentsAsync(of: $0) }
+    ) {
+        self.loader = loader
+    }
+
+    func entries(for directory: URL) -> [DirectoryEntry] {
+        childrenByDirectory[directory.path] ?? []
+    }
+
+    func isLoaded(_ directory: URL) -> Bool {
+        childrenByDirectory[directory.path] != nil
+    }
+
+    func isLoading(_ directory: URL) -> Bool {
+        loadingDirectories.contains(directory.path)
+    }
+
+    func isExpanded(_ directory: URL) -> Bool {
+        expandedDirectoryPaths.contains(directory.path)
+    }
+
+    /// Directories whose listings are currently held (root plus
+    /// everything loaded so far) — the watcher's reload set.
+    var loadedDirectoryURLs: [URL] {
+        childrenByDirectory.keys.map {
+            URL(fileURLWithPath: $0, isDirectory: true)
+        }
+    }
+
+    func toggleExpanded(_ directory: URL) {
+        if isExpanded(directory) {
+            expandedDirectoryPaths.remove(directory.path)
+        } else {
+            expand(directory)
+        }
+    }
+
+    func expand(_ directory: URL) {
+        expandedDirectoryPaths.insert(directory.path)
+        loadIfNeeded(directory)
+    }
+
+    /// Loads `directory` once; repeat calls while loaded or in
+    /// flight are no-ops. `reload(_:)` is the force path.
+    func loadIfNeeded(_ directory: URL) {
+        let key = directory.path
+        guard childrenByDirectory[key] == nil, loadTasks[key] == nil else { return }
+        startLoad(directory)
+    }
+
+    /// Forces a fresh listing, superseding any in-flight load.
+    func reload(_ directory: URL) {
+        startLoad(directory)
+    }
+
+    /// Reloads every directory already loaded — the external-change
+    /// and scene-activation refresh (issue #43). Directories never
+    /// expanded stay unloaded.
+    func reloadLoadedDirectories() {
+        for directory in loadedDirectoryURLs {
+            startLoad(directory)
+        }
+    }
+
+    /// Drops all state (workspace switched): in-flight loads are
+    /// cancelled and their results discarded via generation bumps.
+    func reset() {
+        for task in loadTasks.values {
+            task.cancel()
+        }
+        loadTasks.removeAll()
+        childrenByDirectory.removeAll()
+        loadingDirectories.removeAll()
+        expandedDirectoryPaths.removeAll()
+        visibleCounts.removeAll()
+        for key in generations.keys {
+            generations[key] = (generations[key] ?? 0) + 1
+        }
+    }
+
+    /// Drops cached state at and under `directory` after it was
+    /// deleted or renamed on disk, so stale rows can't resurrect.
+    func removeState(under directory: URL) {
+        let prefix = directory.path.hasSuffix("/") ? directory.path : directory.path + "/"
+        func isAffected(_ key: String) -> Bool {
+            key == directory.path || key.hasPrefix(prefix)
+        }
+        for key in childrenByDirectory.keys.filter(isAffected) {
+            childrenByDirectory.removeValue(forKey: key)
+        }
+        for key in visibleCounts.keys.filter(isAffected) {
+            visibleCounts.removeValue(forKey: key)
+        }
+        expandedDirectoryPaths = expandedDirectoryPaths.filter { !isAffected($0) }
+        for key in loadTasks.keys.filter(isAffected) {
+            loadTasks[key]?.cancel()
+            loadTasks.removeValue(forKey: key)
+            loadingDirectories.remove(key)
+            generations[key, default: 0] += 1
+        }
+    }
+
+    /// The window of rows to render for `directory` plus totals for
+    /// the "Show More" affordance (issue #43 large folders).
+    func visibleEntries(
+        for directory: URL
+    ) -> (visible: [DirectoryEntry], total: Int, hasMore: Bool) {
+        let all = entries(for: directory)
+        let requested = visibleCounts[directory.path] ?? DirectoryWindowPolicy.pageSize
+        let count = DirectoryWindowPolicy.visibleCount(
+            requested: requested, totalCount: all.count)
+        return (
+            Array(all.prefix(count)),
+            all.count,
+            DirectoryWindowPolicy.hasMore(requested: count, totalCount: all.count)
+        )
+    }
+
+    func showMore(in directory: URL) {
+        let current = visibleCounts[directory.path] ?? DirectoryWindowPolicy.pageSize
+        visibleCounts[directory.path] = DirectoryWindowPolicy.nextRequested(after: current)
+    }
+
+    private func startLoad(_ directory: URL) {
+        let key = directory.path
+        generations[key, default: 0] += 1
+        let generation = generations[key] ?? 0
+        loadTasks[key]?.cancel()
+        loadingDirectories.insert(key)
+        let loader = self.loader
+        loadTasks[key] = Task { [weak self] in
+            let loaded = await loader(directory)
+            guard let self, !Task.isCancelled, self.generations[key] == generation else {
+                return
+            }
+            self.childrenByDirectory[key] = loaded
+            self.loadingDirectories.remove(key)
+            self.loadTasks[key] = nil
+        }
+    }
+}
+
+/// A request to prompt for a new file/folder name in `directory`.
+/// Owned by the window view so both the sidebar buttons and the
+/// command palette ("New File…") present the same sheet.
+struct FileCreationRequest: Identifiable {
+    let directory: URL
+    let isFolder: Bool
+
+    var id: String { directory.path + (isFolder ? "/[folder]" : "/[file]") }
+    var title: String { isFolder ? "New Folder" : "New File" }
+}
+
+/// Name prompt for create/rename (issue #43): validates with the
+/// same rules as `FileOperations` and warns inline on duplicates
+/// instead of failing after dismissal. The submit stays disabled
+/// until the name is acceptable.
+struct FileNamePromptView: View {
+    let title: String
+    var subtitle: String?
+    let initialName: String
+    let submitTitle: String
+    /// Folder the name must be unique in.
+    let directory: URL
+    /// Path being renamed, excluded from the duplicate check.
+    var excludingPath: String?
+    var onSubmit: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var name: String
+
+    init(
+        title: String,
+        subtitle: String? = nil,
+        initialName: String,
+        submitTitle: String,
+        directory: URL,
+        excludingPath: String? = nil,
+        onSubmit: @escaping (String) -> Void
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.initialName = initialName
+        self.submitTitle = submitTitle
+        self.directory = directory
+        self.excludingPath = excludingPath
+        self.onSubmit = onSubmit
+        _name = State(initialValue: initialName)
+    }
+
+    /// The validated name, or the reason it isn't acceptable yet.
+    private var validation: Result<String, FileOperationError> {
+        do {
+            let validated = try FileOperations.validatedName(name)
+            let candidate = directory.appendingPathComponent(validated)
+            if candidate.path != excludingPath,
+               FileOperations().destinationExists(named: validated, in: directory) {
+                return .failure(.alreadyExists(candidate.path))
+            }
+            return .success(validated)
+        } catch let error as FileOperationError {
+            return .failure(error)
+        } catch {
+            return .failure(.ioFailure(error.localizedDescription))
+        }
+    }
+
+    private var canSubmit: Bool {
+        if case .success = validation { return true }
+        return false
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Name", text: $name)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .accessibilityLabel("Name")
+                        .accessibilityIdentifier("file.nameField")
+                } header: {
+                    if let subtitle {
+                        Text(subtitle)
+                    }
+                } footer: {
+                    if case .failure(let error) = validation,
+                       !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(error.localizedDescription ?? "")
+                            .foregroundStyle(.red)
+                    }
+                }
+                .accessibilityElement(children: .contain)
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .accessibilityLabel("Cancel")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(submitTitle) {
+                        if case .success(let validated) = validation {
+                            onSubmit(validated)
+                            dismiss()
+                        }
+                    }
+                    .disabled(!canSubmit)
+                    .accessibilityIdentifier("file.nameSubmit")
+                }
+            }
+        }
+        .presentationDetents([.height(260)])
+    }
 }
 
 /// "Workspace" section for the window sidebar when no folder is open:
@@ -85,15 +374,18 @@ struct WorkspaceEmptySection: View {
 /// "Recent Workspaces" section for the window sidebar: reopen a recent
 /// folder or remove it from recents. Persisted across launches by
 /// `RecentWorkspacesStore`. Renders nothing when there are no recents.
+/// `onOpenRecent` lets the window prompt about unsaved changes before
+/// switching (issue #43).
 struct RecentWorkspacesSection: View {
     @ObservedObject var session: WorkspaceSession
+    var onOpenRecent: (RecentWorkspace) -> Void
 
     var body: some View {
         if !session.recents.isEmpty {
             Section("Recent Workspaces") {
                 ForEach(session.recents) { recent in
                     Button {
-                        session.open(recent: recent)
+                        onOpenRecent(recent)
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "folder")
@@ -129,36 +421,72 @@ struct RecentWorkspacesSection: View {
 }
 
 /// Section showing the open workspace folder's contents as an expandable
-/// file tree, plus Close / Open-other actions. Folders are re-read from
-/// disk when expanded, so external changes appear on re-expand. Tapping
-/// a file reports it via `onSelectFile` (the window opens it as a
-/// document). Renders nothing when no workspace is open.
+/// file tree, plus new-file/folder actions and Close / Open-other
+/// actions. Listings come from `WorkspaceTreeStore` (async, cached,
+/// windowed — issue #43); rows offer create/rename/delete via their
+/// context menus, with the actual mutations and confirmations owned
+/// by the window view through the callbacks below.
 struct WorkspaceTreeSection: View {
     @ObservedObject var session: WorkspaceSession
+    @ObservedObject var store: WorkspaceTreeStore
     var onOpenFolder: () -> Void
+    var onRequestCloseWorkspace: () -> Void
     var onSelectFile: (URL) -> Void
+    var onNewFile: (URL) -> Void
+    var onNewFolder: (URL) -> Void
+    var onRename: (URL, String) -> Void
+    var onRequestDelete: (URL) -> Void
 
-    @State private var expandedDirectories: Set<String> = []
+    @State private var renamingEntry: DirectoryEntry?
 
     var body: some View {
         if let workspace = session.openWorkspace {
             Section(workspace.displayName) {
-                ForEach(FileBrowserLoader.contents(of: workspace.url)) { entry in
+                let window = store.visibleEntries(for: workspace.url)
+                ForEach(window.visible) { entry in
                     DirectoryRow(
                         entry: entry,
                         depth: 0,
-                        expandedIDs: $expandedDirectories,
+                        store: store,
                         selectedFileURL: session.selectedFileURL,
-                        onSelectFile: onSelectFile
+                        onSelectFile: onSelectFile,
+                        onNewFile: onNewFile,
+                        onNewFolder: onNewFolder,
+                        onRenameRequest: { renamingEntry = $0 },
+                        onDeleteRequest: onRequestDelete
                     )
                 }
+                if store.isLoading(workspace.url), !store.isLoaded(workspace.url) {
+                    loadingRow(depth: 0)
+                } else if store.isLoaded(workspace.url), window.total == 0 {
+                    emptyRow(depth: 0)
+                }
+                if window.hasMore {
+                    showMoreRow(directory: workspace.url, depth: 0, total: window.total)
+                }
+
+                HStack(spacing: 16) {
+                    Button {
+                        onNewFile(workspace.url)
+                    } label: {
+                        Label("New File", systemImage: "doc.badge.plus")
+                    }
+                    .accessibilityLabel("New file in \(workspace.displayName)")
+                    Button {
+                        onNewFolder(workspace.url)
+                    } label: {
+                        Label("New Folder", systemImage: "folder.badge.plus")
+                    }
+                    .accessibilityLabel("New folder in \(workspace.displayName)")
+                }
+                .font(.body)
 
                 HStack(spacing: 16) {
                     Button(action: onOpenFolder) {
                         Label("Open Other Folder…", systemImage: "folder.badge.plus")
                     }
                     .accessibilityLabel("Open another folder")
-                    Button(role: .destructive, action: session.closeWorkspace) {
+                    Button(role: .destructive, action: onRequestCloseWorkspace) {
                         Label("Close Workspace", systemImage: "xmark.circle")
                     }
                     .accessibilityLabel("Close workspace")
@@ -166,25 +494,92 @@ struct WorkspaceTreeSection: View {
                 }
                 .font(.body)
             }
+            .task(id: workspace.url.path) {
+                store.loadIfNeeded(workspace.url)
+            }
+            .sheet(item: $renamingEntry) { entry in
+                FileNamePromptView(
+                    title: "Rename",
+                    subtitle: "Renaming “\(entry.name)”",
+                    initialName: entry.name,
+                    submitTitle: "Rename",
+                    directory: entry.url.deletingLastPathComponent(),
+                    excludingPath: entry.url.path
+                ) { newName in
+                    onRename(entry.url, newName)
+                }
+            }
+        }
+    }
+
+    private func indent(depth: Int) -> some View {
+        Color.clear
+            .frame(width: CGFloat(depth) * 18, height: 1)
+            .accessibilityHidden(true)
+    }
+
+    private func loadingRow(depth: Int) -> some View {
+        HStack(spacing: 8) {
+            indent(depth: depth)
+            ProgressView()
+            Text("Loading…")
+                .font(.body)
+                .foregroundStyle(.secondary)
+        }
+        .accessibilityLabel("Loading folder contents")
+    }
+
+    private func emptyRow(depth: Int) -> some View {
+        HStack(spacing: 6) {
+            indent(depth: depth)
+            Text("Empty folder")
+                .font(.body)
+                .foregroundStyle(.secondary)
+        }
+        .accessibilityLabel("Empty folder")
+    }
+
+    private func showMoreRow(directory: URL, depth: Int, total: Int) -> some View {
+        HStack(spacing: 6) {
+            indent(depth: depth)
+            Button {
+                store.showMore(in: directory)
+            } label: {
+                Label(
+                    "Show More (\(total) items)",
+                    systemImage: "chevron.down.circle"
+                )
+                .font(.body)
+                .frame(minHeight: 44)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Show more items, \(total) total")
         }
     }
 }
 
-/// One recursive row of the file tree. Folders expand inline (re-reading
-/// their children from disk); files select themselves for the editor.
+/// One recursive row of the file tree. Folders expand inline
+/// (children stream in from `WorkspaceTreeStore`); files select
+/// themselves for the editor. Long-press offers New File/Folder
+/// (folders), Rename, and Delete (issue #43).
 private struct DirectoryRow: View {
     let entry: DirectoryEntry
     let depth: Int
-    @Binding var expandedIDs: Set<String>
+    @ObservedObject var store: WorkspaceTreeStore
     var selectedFileURL: URL?
     var onSelectFile: (URL) -> Void
+    var onNewFile: (URL) -> Void
+    var onNewFolder: (URL) -> Void
+    var onRenameRequest: (DirectoryEntry) -> Void
+    var onDeleteRequest: (URL) -> Void
+
     /// Trackpad/mouse hover over this row (issue #7). Pointer-only:
     /// touch selection still keys off `selectedFileURL`, and hover
     /// changes nothing for VoiceOver.
     @State private var isHovered = false
 
     private var isExpanded: Bool {
-        expandedIDs.contains(entry.id)
+        store.isExpanded(entry.url)
     }
 
     var body: some View {
@@ -196,7 +591,7 @@ private struct DirectoryRow: View {
 
                 if entry.isDirectory {
                     Button {
-                        toggleExpanded()
+                        store.toggleExpanded(entry.url)
                     } label: {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                             .font(.caption.weight(.semibold))
@@ -238,16 +633,36 @@ private struct DirectoryRow: View {
             }
 
             if entry.isDirectory && isExpanded {
-                ForEach(FileBrowserLoader.contents(of: entry.url)) { child in
-                    DirectoryRow(
-                        entry: child,
-                        depth: depth + 1,
-                        expandedIDs: $expandedIDs,
-                        selectedFileURL: selectedFileURL,
-                        onSelectFile: onSelectFile
-                    )
-                }
+                expandedChildren
             }
+        }
+        .contextMenu {
+            if entry.isDirectory {
+                Button {
+                    onNewFile(entry.url)
+                } label: {
+                    Label("New File…", systemImage: "doc.badge.plus")
+                }
+                .accessibilityLabel("New file in \(entry.name)")
+                Button {
+                    onNewFolder(entry.url)
+                } label: {
+                    Label("New Folder…", systemImage: "folder.badge.plus")
+                }
+                .accessibilityLabel("New folder in \(entry.name)")
+            }
+            Button {
+                onRenameRequest(entry)
+            } label: {
+                Label("Rename…", systemImage: "pencil")
+            }
+            .accessibilityLabel("Rename \(entry.name)")
+            Button(role: .destructive) {
+                onDeleteRequest(entry.url)
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+            .accessibilityLabel("Delete \(entry.name)")
         }
         .onHover { hovering in
             isHovered = hovering
@@ -261,9 +676,69 @@ private struct DirectoryRow: View {
         )
     }
 
+    @ViewBuilder
+    private var expandedChildren: some View {
+        let window = store.visibleEntries(for: entry.url)
+        if store.isLoading(entry.url), !store.isLoaded(entry.url) {
+            HStack(spacing: 8) {
+                Color.clear
+                    .frame(width: CGFloat(depth + 1) * 18, height: 1)
+                    .accessibilityHidden(true)
+                ProgressView()
+                Text("Loading…")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityLabel("Loading \(entry.name)")
+        } else if store.isLoaded(entry.url), window.total == 0 {
+            HStack(spacing: 6) {
+                Color.clear
+                    .frame(width: CGFloat(depth + 1) * 18, height: 1)
+                    .accessibilityHidden(true)
+                Text("Empty folder")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityLabel("Empty folder \(entry.name)")
+        } else {
+            ForEach(window.visible) { child in
+                DirectoryRow(
+                    entry: child,
+                    depth: depth + 1,
+                    store: store,
+                    selectedFileURL: selectedFileURL,
+                    onSelectFile: onSelectFile,
+                    onNewFile: onNewFile,
+                    onNewFolder: onNewFolder,
+                    onRenameRequest: onRenameRequest,
+                    onDeleteRequest: onDeleteRequest
+                )
+            }
+            if window.hasMore {
+                HStack(spacing: 6) {
+                    Color.clear
+                        .frame(width: CGFloat(depth + 1) * 18, height: 1)
+                        .accessibilityHidden(true)
+                    Button {
+                        store.showMore(in: entry.url)
+                    } label: {
+                        Label(
+                            "Show More (\(window.total) items)",
+                            systemImage: "chevron.down.circle"
+                        )
+                        .font(.body)
+                        .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Show more items in \(entry.name), \(window.total) total")
+                }
+            }
+        }
+    }
+
     private var folderLabel: some View {
         Button {
-            toggleExpanded()
+            store.toggleExpanded(entry.url)
         } label: {
             Label(entry.name, systemImage: isExpanded ? "folder.fill" : "folder")
                 .font(.body)
@@ -272,14 +747,6 @@ private struct DirectoryRow: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(isExpanded ? "Collapse" : "Expand") folder \(entry.name)")
-    }
-
-    private func toggleExpanded() {
-        if isExpanded {
-            expandedIDs.remove(entry.id)
-        } else {
-            expandedIDs.insert(entry.id)
-        }
     }
 
     private func fileIconName(for url: URL) -> String {
