@@ -62,7 +62,10 @@ targets:
         basedOnDependencyAnalysis: false
         script: |
           set -euo pipefail
-          DEST="$BUILT_PRODUCTS_DIR/$WRAPPER_NAME/Fixtures"
+          # The unit-test bundle is built inside the host app
+          # (Kestrel.app/PlugIns), so target the bundle that is
+          # actually signed and installed, not BUILT_PRODUCTS_DIR.
+          DEST="$CODESIGNING_FOLDER_PATH/Fixtures"
           rm -rf "$DEST"
           mkdir -p "$DEST"
           cp -R "$SRCROOT/Tests/KestrelTests/Fixtures/." "$DEST/"
