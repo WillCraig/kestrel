@@ -103,6 +103,21 @@ public struct EditorFrameBuilder {
             caret: displayListRGBA(r: 0xF8, g: 0xF8, b: 0xF2, a: 0xFF),
             selection: displayListRGBA(r: 0x44, g: 0x47, b: 0x5A, a: 0xD9)
         )
+
+        /// The Dracula Colorful-style palette (issue #32): identical
+        /// chrome colours to `kestrelNight` — background `#282A36`,
+        /// foreground `#F8F8F2`, current-line selection — because
+        /// that theme was already Dracula-derived. Kept as its own
+        /// value so the settings picker's explicit Dracula choice
+        /// (which opts out of the automatic contrast swap) never
+        /// aliases the automatic default. The full token palette
+        /// lives in `DraculaPalette` (`Settings/EditorSettings.swift`).
+        public static let dracula = Theme(
+            background: displayListRGBA(r: 0x28, g: 0x2A, b: 0x36, a: 0xFF),
+            foreground: displayListRGBA(r: 0xF8, g: 0xF8, b: 0xF2, a: 0xFF),
+            caret: displayListRGBA(r: 0xF8, g: 0xF8, b: 0xF2, a: 0xFF),
+            selection: displayListRGBA(r: 0x44, g: 0x47, b: 0x5A, a: 0xD9)
+        )
     }
 
     // MARK: - Frame building

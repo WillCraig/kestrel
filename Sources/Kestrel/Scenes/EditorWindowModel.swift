@@ -124,6 +124,9 @@ public final class EditorWindowModel: ObservableObject {
     public let memoryWatchdog: MemoryWatchdog
     /// Shell-side full-text/preview limits for this window's loads.
     public let largeFileLimits: LargeFileLimits
+    /// App-wide recent-files list (issue #32), fed on every
+    /// successful open. Injectable so tests stay isolated.
+    public let recentFiles: RecentFilesStore
 
     private var cancellables = Set<AnyCancellable>()
     private let signposter = OSSignposter(
@@ -136,10 +139,12 @@ public final class EditorWindowModel: ObservableObject {
         restoration: EditorSceneRestorationState? = nil,
         initialFile: FileReference? = nil,
         memoryWatchdog: MemoryWatchdog = .shared,
-        largeFileLimits: LargeFileLimits = .default
+        largeFileLimits: LargeFileLimits = .default,
+        recentFiles: RecentFilesStore = .shared
     ) {
         self.memoryWatchdog = memoryWatchdog
         self.largeFileLimits = largeFileLimits
+        self.recentFiles = recentFiles
         let texts = restoration?.documentTexts ?? [:]
         documents = SampleProject.documents(documentTexts: texts)
         sidebarVisible = restoration?.sidebarVisible ?? true
@@ -187,6 +192,7 @@ public final class EditorWindowModel: ObservableObject {
     public func open(_ reference: FileReference) -> EditorDocument {
         if let existing = document(forPath: reference.path) {
             selectedFileID = existing.id
+            recentFiles.recordOpen(path: existing.path)
             return existing
         }
         let url = URL(fileURLWithPath: reference.path)
@@ -196,6 +202,7 @@ public final class EditorWindowModel: ObservableObject {
             if let loaded = loadDocument(at: url) {
                 documents.append(loaded)
                 selectedFileID = loaded.id
+                recentFiles.recordOpen(path: loaded.path)
                 return loaded
             }
         }
@@ -208,6 +215,78 @@ public final class EditorWindowModel: ObservableObject {
     public func select(path: String) {
         guard document(forPath: path) != nil else { return }
         selectedFileID = path
+    }
+
+    // MARK: - Tab switching & closing (issue #32)
+
+    /// Index of the selected document, or nil when nothing is
+    /// selected (no documents open).
+    public var selectedDocumentIndex: Int? {
+        guard let selectedFileID else { return nil }
+        return documents.firstIndex(where: { $0.id == selectedFileID })
+    }
+
+    /// Selects the next tab, wrapping past the end (⌘]).
+    public func selectNextDocument() {
+        guard !documents.isEmpty else { return }
+        guard let current = selectedDocumentIndex else {
+            selectedFileID = documents.first?.id
+            return
+        }
+        selectedFileID = documents[(current + 1) % documents.count].id
+    }
+
+    /// Selects the previous tab, wrapping past the start (⌘[).
+    public func selectPreviousDocument() {
+        guard !documents.isEmpty else { return }
+        guard let current = selectedDocumentIndex else {
+            selectedFileID = documents.first?.id
+            return
+        }
+        selectedFileID = documents[(current - 1 + documents.count) % documents.count].id
+    }
+
+    /// Selects the tab at a 0-based `index` (⌘1…⌘9). Out-of-range
+    /// indices are ignored rather than clamped, so ⌘9 in a
+    /// three-tab window stays put instead of surprising the user
+    /// by selecting tab 3.
+    public func selectDocument(atIndex index: Int) {
+        guard documents.indices.contains(index) else { return }
+        selectedFileID = documents[index].id
+    }
+
+    /// Closes a tab (⌘W). Closing the selected tab selects its
+    /// right neighbour, or the new last tab when the closed tab was
+    /// last; closing the final tab leaves the window with no
+    /// document (the empty state). Closing a background tab keeps
+    /// the current selection. Returns false when no such tab exists.
+    /// Unsaved-edit confirmation is the view's job — this only
+    /// mutates model state.
+    @discardableResult
+    public func closeDocument(path: String) -> Bool {
+        guard let index = documents.firstIndex(where: { $0.path == path }) else {
+            return false
+        }
+        let wasSelected = selectedFileID == path
+        documents.remove(at: index)
+        if wasSelected {
+            if documents.isEmpty {
+                selectedFileID = nil
+            } else if index < documents.count {
+                selectedFileID = documents[index].id
+            } else {
+                selectedFileID = documents[documents.count - 1].id
+            }
+        }
+        return true
+    }
+
+    /// Closes the selected tab (⌘W). Returns false when nothing is
+    /// selected.
+    @discardableResult
+    public func closeSelectedDocument() -> Bool {
+        guard let path = selectedDocument?.path else { return false }
+        return closeDocument(path: path)
     }
 
     public func updateText(_ text: String, forPath path: String) {
@@ -230,6 +309,7 @@ public final class EditorWindowModel: ObservableObject {
     public func importFile(at url: URL) -> EditorDocument? {
         if let existing = document(forPath: url.path) {
             selectedFileID = existing.id
+            recentFiles.recordOpen(url: url)
             return existing
         }
         let scoped = url.startAccessingSecurityScopedResource()
@@ -240,6 +320,7 @@ public final class EditorWindowModel: ObservableObject {
         }
         documents.append(document)
         selectedFileID = document.id
+        recentFiles.recordOpen(url: url)
         return document
     }
 
@@ -253,6 +334,7 @@ public final class EditorWindowModel: ObservableObject {
     public func openTextFile(at url: URL) -> Bool {
         if let existing = document(forPath: url.path) {
             selectedFileID = existing.id
+            recentFiles.recordOpen(path: existing.path)
             return true
         }
         guard let document = loadDocument(at: url) else {
@@ -260,6 +342,7 @@ public final class EditorWindowModel: ObservableObject {
         }
         documents.append(document)
         selectedFileID = url.path
+        recentFiles.recordOpen(url: url)
         return true
     }
 

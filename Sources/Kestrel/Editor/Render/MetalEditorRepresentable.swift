@@ -23,15 +23,34 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
     /// changes, the caret is placed at the 1-based line/column and
     /// scrolled into view (see `MetalEditorView+Reveal`).
     public var pendingReveal: EditorRevealRequest?
+    /// Fixed editor font size in points (issue #32); nil follows
+    /// Dynamic Type. Pushed into the view when it changes.
+    public var fontSize: CGFloat?
+    /// Settings-resolved editor theme (issue #32). Applied through
+    /// `applySettingsTheme` so `.automatic` keeps following the
+    /// system contrast trait while explicit choices lock in.
+    public var theme: EditorFrameBuilder.Theme = .kestrelNight
+    /// Whether `theme` is an explicit user choice (see above).
+    public var themeIsExplicit: Bool = false
+    /// Whether reveal scrolls animate (issue #32).
+    public var smoothScrollingEnabled: Bool = true
 
     public init(
         text: Binding<String>,
         onEdit: ((String, Int, Int, Int) -> Void)? = nil,
-        pendingReveal: EditorRevealRequest? = nil
+        pendingReveal: EditorRevealRequest? = nil,
+        fontSize: CGFloat? = nil,
+        theme: EditorFrameBuilder.Theme = .kestrelNight,
+        themeIsExplicit: Bool = false,
+        smoothScrollingEnabled: Bool = true
     ) {
         _text = text
         self.onEdit = onEdit
         self.pendingReveal = pendingReveal
+        self.fontSize = fontSize
+        self.theme = theme
+        self.themeIsExplicit = themeIsExplicit
+        self.smoothScrollingEnabled = smoothScrollingEnabled
     }
 
     public func makeUIView(context: Context) -> MetalEditorView {
@@ -41,6 +60,11 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
             context.coordinator.handleEdit(newText: newText, caret: caret, view: view)
         }
         context.coordinator.parent = self
+        view.preferredPointSize = fontSize
+        view.applySettingsTheme(theme, explicitly: themeIsExplicit)
+        context.coordinator.lastAppliedTheme = theme
+        context.coordinator.lastThemeExplicit = themeIsExplicit
+        view.smoothScrollingEnabled = smoothScrollingEnabled
         return view
     }
 
@@ -48,6 +72,21 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         context.coordinator.parent = self
         if uiView.text != text {
             uiView.text = text
+        }
+        if uiView.preferredPointSize != fontSize {
+            uiView.preferredPointSize = fontSize
+        }
+        // Re-applying the theme on every SwiftUI update would mark
+        // `.automatic` explicit (or fight the trait resolver), so
+        // only a real settings change goes through.
+        if theme != context.coordinator.lastAppliedTheme
+            || themeIsExplicit != context.coordinator.lastThemeExplicit {
+            uiView.applySettingsTheme(theme, explicitly: themeIsExplicit)
+            context.coordinator.lastAppliedTheme = theme
+            context.coordinator.lastThemeExplicit = themeIsExplicit
+        }
+        if uiView.smoothScrollingEnabled != smoothScrollingEnabled {
+            uiView.smoothScrollingEnabled = smoothScrollingEnabled
         }
         if let pendingReveal, pendingReveal.token != context.coordinator.lastRevealToken {
             context.coordinator.lastRevealToken = pendingReveal.token
@@ -64,6 +103,9 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         /// Last reveal token acted on, so re-rendering with the
         /// same request does not keep yanking the caret back.
         var lastRevealToken: UUID?
+        /// Last settings theme pushed into the view (issue #32).
+        var lastAppliedTheme: EditorFrameBuilder.Theme?
+        var lastThemeExplicit = false
 
         func handleEdit(newText: String, caret: Int, view: MetalEditorView?) {
             guard let parent else { return }

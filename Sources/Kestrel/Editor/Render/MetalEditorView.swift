@@ -48,6 +48,9 @@ public final class MetalEditorView: UIView {
         didSet {
             // Any text change invalidates column-selection indices.
             columnSelectionRanges = nil
+            // A document switch (or edit) ends any smooth-scroll
+            // animation aimed at the old content (issue #32).
+            smoothScrollAnimation = nil
             caretCharIndex = min(caretCharIndex, text.count)
             if let anchor = selectionAnchor {
                 selectionAnchor = min(anchor, text.count)
@@ -118,6 +121,54 @@ public final class MetalEditorView: UIView {
             if !applyingSystemTheme { themeSetExplicitly = true }
             requestRedraw(.full)
         }
+    }
+
+    /// Fixed editor font size in points (issue #32: persisted
+    /// settings). Nil follows Dynamic Type, the pre-#32 behaviour.
+    /// Setting it rebuilds the font and metrics immediately.
+    public var preferredPointSize: CGFloat? {
+        didSet {
+            guard oldValue != preferredPointSize else { return }
+            rebuildEditorFont()
+        }
+    }
+
+    /// Whether reveal/page scrolls animate (issue #32). The
+    /// planner still forces instant jumps under Reduce Motion.
+    public var smoothScrollingEnabled: Bool = true
+
+    /// Applies a settings-chosen theme (issue #32). An explicit
+    /// choice locks out the automatic Increase-Contrast swap; a
+    /// non-explicit (`.automatic`) choice re-arms it so the trait
+    /// resolver in `applySystemContrastTheme()` stays in charge.
+    func applySettingsTheme(_ newTheme: EditorFrameBuilder.Theme, explicitly: Bool) {
+        if explicitly {
+            themeSetExplicitly = true
+            theme = newTheme
+        } else {
+            themeSetExplicitly = false
+            applyingSystemTheme = true
+            theme = newTheme
+            applyingSystemTheme = false
+        }
+    }
+
+    /// Rebuilds the editor font from `preferredPointSize` (or
+    /// Dynamic Type when nil) and refreshes everything derived
+    /// from it: metrics, glyph atlas, content size, overlays.
+    private func rebuildEditorFont() {
+        if let preferredPointSize {
+            uiFont = UIFont.monospacedSystemFont(
+                ofSize: preferredPointSize, weight: .regular)
+        } else {
+            uiFont = Self.makeEditorFont()
+        }
+        fontMetrics = EditorFontMetrics.metrics(for: ctFont)
+        renderer?.atlas.reset()
+        cachedContentText = nil
+        clampScrollOffset()
+        refreshTouchOverlays()
+        requestRedraw(.full)
     }
 
     // MARK: - Private state
@@ -307,6 +358,7 @@ public final class MetalEditorView: UIView {
         if momentumScroller.isActive {
             advanceMomentum(at: link.timestamp)
         }
+        advanceSmoothScroll(at: link.timestamp)
         guard needsFrame, let renderer, let metalLayer,
               bounds.width > 0, bounds.height > 0,
               let drawable = metalLayer.nextDrawable()
@@ -412,6 +464,10 @@ public final class MetalEditorView: UIView {
     var isColumnPointerDrag = false
     var pointerDragAnchorCharIndex: Int?
     var momentumScroller = MomentumScroller()
+    /// In-flight smooth scroll (issue #32); see
+    /// `Editor/SmoothScroll.swift`. Cancelled wherever momentum
+    /// is cancelled, so a grab always wins over an animation.
+    var smoothScrollAnimation: SmoothScrollAnimation?
     var momentumLastTimestamp: TimeInterval = 0
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -586,11 +642,11 @@ public final class MetalEditorView: UIView {
     // MARK: - Dynamic Type
 
     @objc private func contentSizeCategoryChanged() {
-        uiFont = Self.makeEditorFont()
-        fontMetrics = EditorFontMetrics.metrics(for: ctFont)
-        renderer?.atlas.reset()
-        cachedContentText = nil
-        requestRedraw(.full)
+        // A persisted fixed size (issue #32) wins over Dynamic
+        // Type; `preferredPointSize` nil keeps the #5 behaviour.
+        if preferredPointSize == nil {
+            rebuildEditorFont()
+        }
     }
 
     /// Refreshes the single accessibility element's label/value/
