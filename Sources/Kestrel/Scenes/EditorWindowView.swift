@@ -1047,10 +1047,75 @@ public struct EditorWindowView: View {
             root: resolvedRemoteRoot(), transport: makeExecTransport(host: host))
     }
 
+    /// The run plan for the selected document (issue #31): the
+    /// compatible project plan (Gradle `run -Pday=N` for a Java day
+    /// file) when one exists at the workspace root, else the
+    /// single-file plan — mirroring kestrel-core's `run_plan`. The
+    /// root is the open workspace folder; without one, an absolute
+    /// file's own directory is the best available root (project
+    /// markers then simply do not match, and the single-file plan
+    /// applies). Starter-sample documents have relative paths and
+    /// no root, so only single-file plans with bare paths result.
+    private func currentRunPlan() -> (plan: RunPlanConfig, root: String, file: String)? {
+        guard let selected = model.selectedDocument else { return nil }
+        let root: String
+        if let workspaceRoot = workspaceSession.openWorkspace?.url.path {
+            root = workspaceRoot
+        } else if selected.path.hasPrefix("/") {
+            root = (selected.path as NSString).deletingLastPathComponent
+        } else {
+            root = ""
+        }
+        let context = DayRunContext(
+            root: root, file: selected.path, line: model.cursorLine)
+        guard let plan = runPlan(
+            context: context,
+            exists: { FileManager.default.fileExists(atPath: $0) })
+        else { return nil }
+        return (plan, root, selected.path)
+    }
+
+    /// Runs a run plan (compile → run) over the selected remote
+    /// host, converting local paths to the remote workspace root
+    /// and inlining the puzzle input from the local folder.
+    private func executePlan(_ planned: (plan: RunPlanConfig, root: String, file: String)) {
+        showRunPanel = true
+        guard let host = selectedHost else {
+            taskRunner.failToStart(
+                message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
+            return
+        }
+        let steps = expandedTasks(
+            for: planned.plan,
+            root: planned.root,
+            file: planned.file,
+            readStdinFile: { path in
+                try? String(contentsOfFile: path, encoding: .utf8)
+            })
+        // Same live transport as named tasks (issue #30): the
+        // core runner expands each pre-expanded step, streams
+        // output and core-matched problems back, and the view
+        // model sequences compile → run. Until the SSH channel
+        // (#24) vends a channel, the transport's unavailable
+        // message names the exact step command that would run.
+        let context = makeTaskContext()
+        taskRunner.run(
+            steps: steps, root: resolvedRemoteRoot(),
+            file: context.file, line: context.line,
+            transport: makeExecTransport(host: host))
+    }
+
     /// Runs the first available task in `group` (menu order); with
     /// none available, opens the picker so the empty state explains
-    /// why.
+    /// why. ⌘R is plan-first (issue #31): "run what I'm looking
+    /// at" — the day's Gradle task for the open Java file — and
+    /// only falls back to the first `.run` group task when no plan
+    /// applies to the selected document.
     private func runDefaultTask(group: TaskGroup) {
+        if group == .run, let planned = currentRunPlan() {
+            executePlan(planned)
+            return
+        }
         refreshAvailableTasks()
         if let task = availableTasks.first(where: { $0.group == group }) {
             runTask(task)
@@ -1092,16 +1157,29 @@ public struct EditorWindowView: View {
     /// Jumps to a problem's location: opens (or focuses) the file
     /// in this window and asks the Metal editor to reveal the
     /// line/column. Relative paths resolve against the open
-    /// workspace folder — the same root tasks ran in.
+    /// workspace folder — the same root tasks ran in; bare Java
+    /// stack-frame files (`Day01.java`) additionally resolve by
+    /// basename search under the root (issue #31,
+    /// `resolveProblemFile`).
     private func jumpToProblem(_ problem: TaskProblem) {
         guard let file = problem.file, let line = problem.line else { return }
+        // An already-open document wins even before resolution —
+        // its path is definitionally the file the user is editing.
+        let isBareFileName = !file.contains("/")
         let url: URL
-        if file.hasPrefix("/") {
-            url = URL(fileURLWithPath: file)
-        } else if let root = workspaceSession.openWorkspace?.url {
-            url = root.appendingPathComponent(file)
+        if let open = model.documents.first(where: { document in
+            document.path == file
+                || document.path.hasSuffix("/" + file)
+                || (isBareFileName && document.displayName == file)
+        }) {
+            url = URL(fileURLWithPath: open.path)
+        } else if let resolved = resolveProblemFile(
+            file, workspaceRoot: workspaceSession.openWorkspace?.url) {
+            url = resolved
         } else {
-            url = URL(fileURLWithPath: file)
+            workspaceSession.errorMessage =
+                "Can't open “\(file)” from the problem location. It may be outside the open workspace folder."
+            return
         }
         if model.document(forPath: url.path) != nil {
             model.select(path: url.path)
@@ -1123,6 +1201,20 @@ public struct EditorWindowView: View {
     /// smooth-scrolling toggles — each carrying its shortcut hint.
     private func paletteCommands() -> [PaletteCommand] {
         var registry = CommandRegistry()
+        // "Run what I'm looking at" first (issue #31): the current
+        // file's plan (Gradle day task / single-file run), ahead of
+        // the named project tasks — same priority as ⌘R.
+        if let planned = currentRunPlan() {
+            let runStep = planned.plan.run
+            registry.register(EditorCommand(
+                id: "run-current-file",
+                title: runStep.label,
+                subtitle: ([runStep.program] + runStep.args).joined(separator: " "),
+                systemImage: "play.fill",
+                shortcutDisplay: "⌘R",
+                category: "Tasks",
+                action: { executePlan(planned) }))
+        }
         for task in availableTasks {
             registry.register(EditorCommand(
                 id: "task:\(task.label)",

@@ -17,6 +17,15 @@ import Foundation
 /// scripted/replayed runs the view model falls back to the Swift
 /// `ProblemParser` mirror (`ProblemMatcher.swift`); runs whose
 /// transport reports core problems use those verbatim.
+///
+/// Multi-step plans (compile → run, issue #31) sequence here in
+/// the view model: `run(steps:...)` executes each expanded step
+/// over the same transport, advancing only on `exited(0)`, with
+/// output and problems (core-reported or mirror-parsed, per
+/// step) accumulating in one scrollback. The core runner's own
+/// plan support is not exposed over the C ABI at this pin
+/// (`start_task` takes one spec), so sequencing stays Swift-side
+/// — each step is one ordinary transport execution.
 
 /// Which output stream a chunk arrived on (mirrors the remote
 /// protocol's `Stream`).
@@ -39,8 +48,9 @@ public struct TaskEnvEntry: Equatable, Hashable {
 
 /// The wire `Exec` request for one task run (mirrors
 /// `Request::Exec`): program, args, resolved working directory and
-/// environment. Tasks carry no stdin or deadline in the v1 file
-/// format, so both are `nil`.
+/// environment. Named tasks carry no stdin or deadline in the
+/// v1 file format, so both stay `nil` there; run-plan steps
+/// (issue #31) set stdin (the puzzle input) and a deadline.
 public struct RemoteExecRequest: Equatable {
     public var id: UInt64
     public var program: String
@@ -90,15 +100,18 @@ public func resolveExecCwd(root: String, cwd: String?) -> String? {
 }
 
 /// Builds the wire `Exec` request for one expanded task: cwd
-/// resolved against `root`, env entries in sorted key order.
-/// Mirrors `exec_request_for_task`.
+/// resolved against `root`, env entries in sorted key order,
+/// stdin and deadline carried through when the task sets them
+/// (issue #31). Mirrors `exec_request_for_task`.
 public func execRequest(id: UInt64, task: ExpandedTask, root: String) -> RemoteExecRequest {
     RemoteExecRequest(
         id: id,
         program: task.command,
         args: task.args,
         cwd: resolveExecCwd(root: root, cwd: task.cwd),
-        env: task.env.keys.sorted().map { TaskEnvEntry(key: $0, value: task.env[$0] ?? "") }
+        env: task.env.keys.sorted().map { TaskEnvEntry(key: $0, value: task.env[$0] ?? "") },
+        stdin: task.stdin,
+        timeoutMs: task.timeoutMs
     )
 }
 
@@ -163,6 +176,11 @@ public protocol RemoteExecTransport {
 /// execute). When `problems` is empty the view model parses
 /// problems from the replayed output with the Swift mirror; set
 /// it to exercise the core-problems path instead.
+///
+/// `init(script:)` queues one entry per `execute` call, for
+/// multi-step runs (compile → run, issue #31); once the queue
+/// drains, further calls replay the last entry — the
+/// single-entry behaviour older tests rely on for reruns.
 public final class ScriptedExecTransport: RemoteExecTransport {
     /// One recorded `execute` call.
     public struct Execution: Equatable {
@@ -182,6 +200,7 @@ public final class ScriptedExecTransport: RemoteExecTransport {
     public var chunks: [(TaskOutputStream, String)]
     public var problems: [TaskProblem]
     public var outcome: TaskRunOutcome
+    private var queue: [(chunks: [(TaskOutputStream, String)], problems: [TaskProblem], outcome: TaskRunOutcome)]
     public private(set) var executions: [Execution] = []
     public private(set) var cancelCount = 0
 
@@ -193,6 +212,21 @@ public final class ScriptedExecTransport: RemoteExecTransport {
         self.chunks = chunks
         self.outcome = outcome
         self.problems = problems
+        queue = [(chunks, problems, outcome)]
+    }
+
+    public init(script: [(chunks: [(TaskOutputStream, String)], outcome: TaskRunOutcome)]) {
+        chunks = script.last?.chunks ?? []
+        problems = []
+        outcome = script.last?.outcome ?? .exited(0)
+        queue = script.map { (chunks: $0.chunks, problems: [], outcome: $0.outcome) }
+    }
+
+    public init(script: [(chunks: [(TaskOutputStream, String)], problems: [TaskProblem], outcome: TaskRunOutcome)]) {
+        chunks = script.last?.chunks ?? []
+        problems = script.last?.problems ?? []
+        outcome = script.last?.outcome ?? .exited(0)
+        queue = script
     }
 
     private final class Handle: TaskCancellable {
@@ -211,13 +245,15 @@ public final class ScriptedExecTransport: RemoteExecTransport {
         onCompletion: @escaping (TaskRunOutcome) -> Void
     ) -> TaskCancellable {
         executions.append(Execution(task: task, root: root, file: file, line: line))
-        for (stream, text) in chunks {
+        let entry: (chunks: [(TaskOutputStream, String)], problems: [TaskProblem], outcome: TaskRunOutcome) =
+            queue.isEmpty ? (chunks, problems, outcome) : queue.removeFirst()
+        for (stream, text) in entry.chunks {
             onOutput(stream, text)
         }
-        for problem in problems {
+        for problem in entry.problems {
             onProblem(problem)
         }
-        onCompletion(outcome)
+        onCompletion(entry.outcome)
         return Handle { [weak self] in
             self?.cancelCount += 1
         }
@@ -291,13 +327,18 @@ public final class TaskRunViewModel: ObservableObject {
     private var parser = ProblemParser()
     private var partials: [TaskOutputStream: String] = [:]
     private var cancellable: TaskCancellable?
-    /// Problems reported by the transport itself (core matchers on
-    /// the live path). Once any arrive they replace the Swift
-    /// mirror parser's results for this run.
-    private var coreProblems: [TaskProblem] = []
-    private var receivedCoreProblems = false
+    /// Problems from finished steps of a multi-step run (issue
+    /// #31), prepended to the live step's problems so a compile
+    /// failure's diagnostics stay visible beside the run's.
+    private var completedProblems: [TaskProblem] = []
+    /// Problems reported by the transport itself (core matchers
+    /// on the live path) for the current step. Once any arrive
+    /// they replace the Swift mirror parser's results for this
+    /// step.
+    private var stepCoreProblems: [TaskProblem] = []
+    private var stepReceivedCoreProblems = false
     private var startedAt: Date?
-    private var lastRun: (task: ExpandedTask, root: String, file: String?, line: Int?)?
+    private var lastRun: (steps: [ExpandedTask], root: String, file: String?, line: Int?)?
     private var generation = 0
 
     public init(maxLines: Int = defaultMaxRunLines) {
@@ -330,7 +371,7 @@ public final class TaskRunViewModel: ObservableObject {
         transport: RemoteExecTransport
     ) {
         run(
-            expanded: spec.expand(context), root: root,
+            steps: [spec.expand(context)], root: root,
             file: context.file, line: context.line, transport: transport)
     }
 
@@ -343,34 +384,60 @@ public final class TaskRunViewModel: ObservableObject {
         root: String,
         transport: RemoteExecTransport
     ) {
-        run(expanded: expanded, root: root, file: nil, line: nil, transport: transport)
+        run(steps: [expanded], root: root, file: nil, line: nil, transport: transport)
     }
 
-    private func run(
-        expanded: ExpandedTask,
+    /// Runs an expanded multi-step plan (compile → run, issue
+    /// #31): each step must exit 0 before the next starts; a
+    /// failed or cancelled step finishes the whole run with that
+    /// outcome. Output and problems accumulate across steps in
+    /// one scrollback; the retained plan (steps + root +
+    /// file/line context) is what `rerunLast` repeats.
+    public func run(
+        steps: [ExpandedTask],
         root: String,
         file: String?,
         line: Int?,
         transport: RemoteExecTransport
     ) {
+        guard let first = steps.first else { return }
         cancel()
         generation += 1
         let runGeneration = generation
-        lastRun = (expanded, root, file, line)
-        currentLabel = expanded.label
+        lastRun = (steps, root, file, line)
+        currentLabel = steps[steps.count - 1].label
         outcome = nil
         statusText = nil
         outputLines = []
         partials = [:]
         problems = []
-        coreProblems = []
-        receivedCoreProblems = false
-        parser = ProblemParser.forProgram(expanded.command)
+        completedProblems = []
+        stepCoreProblems = []
+        stepReceivedCoreProblems = false
+        parser = ProblemParser.forProgram(first.command)
         startedAt = Date()
-        state = .running(label: expanded.label)
+        state = .running(label: first.label)
+        startStep(
+            index: 0, steps: steps, root: root, file: file, line: line,
+            transport: transport, generation: runGeneration)
+    }
 
+    /// Executes step `index` of the in-flight run; on success of
+    /// a non-final step, folds this step's problems into the
+    /// completed set and advances to the next step.
+    private func startStep(
+        index: Int,
+        steps: [ExpandedTask],
+        root: String,
+        file: String?,
+        line: Int?,
+        transport: RemoteExecTransport,
+        generation runGeneration: Int
+    ) {
+        let step = steps[index]
+        state = .running(label: step.label)
         cancellable = transport.execute(
-            task: expanded,
+            task: step,
             root: root,
             file: file,
             line: line,
@@ -389,7 +456,18 @@ public final class TaskRunViewModel: ObservableObject {
             onCompletion: { [weak self] outcome in
                 Task { @MainActor [weak self] in
                     guard let self, self.generation == runGeneration else { return }
-                    self.finish(outcome: outcome)
+                    if index + 1 < steps.count, outcome.succeeded {
+                        self.foldStepProblems()
+                        self.flushPartials()
+                        self.problems = self.completedProblems
+                        self.parser = ProblemParser.forProgram(steps[index + 1].command)
+                        self.startStep(
+                            index: index + 1, steps: steps, root: root,
+                            file: file, line: line, transport: transport,
+                            generation: runGeneration)
+                    } else {
+                        self.finish(outcome: outcome)
+                    }
                 }
             }
         )
@@ -406,7 +484,7 @@ public final class TaskRunViewModel: ObservableObject {
     public func rerunLast(transport: RemoteExecTransport) -> Bool {
         guard let lastRun, !isRunning else { return false }
         run(
-            expanded: lastRun.task, root: lastRun.root,
+            steps: lastRun.steps, root: lastRun.root,
             file: lastRun.file, line: lastRun.line, transport: transport)
         return true
     }
@@ -429,8 +507,9 @@ public final class TaskRunViewModel: ObservableObject {
         generation += 1
         cancellable = nil
         partials = [:]
-        coreProblems = []
-        receivedCoreProblems = false
+        completedProblems = []
+        stepCoreProblems = []
+        stepReceivedCoreProblems = false
         outcome = .failed(code: "unavailable", message: message)
         state = .finished
         statusText = message
@@ -444,8 +523,9 @@ public final class TaskRunViewModel: ObservableObject {
         outputLines = []
         partials = [:]
         problems = []
-        coreProblems = []
-        receivedCoreProblems = false
+        completedProblems = []
+        stepCoreProblems = []
+        stepReceivedCoreProblems = false
         parser.reset()
         outcome = nil
         statusText = nil
@@ -465,18 +545,32 @@ public final class TaskRunViewModel: ObservableObject {
     }
 
     private func appendCoreProblem(_ problem: TaskProblem) {
-        receivedCoreProblems = true
-        coreProblems.append(problem)
-        problems = coreProblems
+        stepReceivedCoreProblems = true
+        stepCoreProblems.append(problem)
+        problems = completedProblems + stepCoreProblems
+    }
+
+    /// Closes out the current step at a plan transition: flushes
+    /// the mirror parser (mirror path only) and folds this
+    /// step's problems into `completedProblems`.
+    private func foldStepProblems() {
+        if stepReceivedCoreProblems {
+            completedProblems += stepCoreProblems
+        } else {
+            _ = parser.finish()
+            completedProblems += parser.problems
+        }
+        stepCoreProblems = []
+        stepReceivedCoreProblems = false
     }
 
     private func appendOutput(stream: TaskOutputStream, chunk: String) {
         // Live runs report core-matched problems themselves; the
         // Swift mirror parser only backs transports that stream
         // output alone (scripted/replayed runs).
-        if !receivedCoreProblems {
+        if !stepReceivedCoreProblems {
             _ = parser.feed(chunk)
-            problems = parser.problems
+            problems = completedProblems + parser.problems
         }
         var rest = (partials[stream] ?? "") + chunk
         while let newline = rest.firstIndex(of: "\n") {
@@ -495,20 +589,26 @@ public final class TaskRunViewModel: ObservableObject {
         }
     }
 
+    /// Moves live partial lines into the completed scrollback
+    /// (step transitions and run finish share this).
+    private func flushPartials() {
+        for (stream, text) in partialLines {
+            appendLine(stream: stream, text: text)
+        }
+        partials = [:]
+    }
+
     private func finish(outcome: TaskRunOutcome) {
         guard isRunning else { return }
         // Flush partial lines into the scrollback, then the parser
         // (an unterminated diagnostic at EOF still counts) — on
         // the mirror path only; core problems are already final.
-        for (stream, text) in partialLines {
-            appendLine(stream: stream, text: text)
-        }
-        partials = [:]
-        if receivedCoreProblems {
-            problems = coreProblems
+        flushPartials()
+        if stepReceivedCoreProblems {
+            problems = completedProblems + stepCoreProblems
         } else {
             _ = parser.finish()
-            problems = parser.problems
+            problems = completedProblems + parser.problems
         }
         self.outcome = outcome
         cancellable = nil
