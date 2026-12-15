@@ -83,6 +83,18 @@ public final class MetalEditorView: UIView {
     private var cachedContentText: String?
     private var suppressTextRedraw = false
     var markedTextRange16: Range<Int>?
+    /// Active IME composition (issue #4), mirrored into
+    /// `markedTextRange16` in UTF-16 units for `UITextInput`.
+    var markedComposition: MarkedTextState?
+    /// The `UITextInputDelegate` the system installs (issue #4).
+    /// #3 discarded it in the `inputDelegate` stub, which breaks IME
+    /// coordination; the view now stores it and forwards change
+    /// notifications.
+    var storedInputDelegate: UITextInputDelegate?
+    /// Cached UTF-16 offset map for `cachedUTF16Text` (issue #4), so
+    /// `UITextInput` position queries stay off the O(n) rescan path.
+    var cachedUTF16Map: UTF16OffsetMap?
+    var cachedUTF16Text: String?
 
     private enum RedrawRequest {
         case full
@@ -349,6 +361,7 @@ public final class MetalEditorView: UIView {
     private func setCaret(_ index: Int, anchor: Int?, alreadyReported: Bool = false) {
         let oldCaretDamage = caretDamageRect()
         let oldSelectionDamage = selectionDamageRects()
+        notifyTextInputDelegateSelectionWillChange()
         caretCharIndex = max(0, min(index, text.count))
         selectionAnchor = anchor.map { max(0, min($0, text.count)) }
         requestRedraw(.damage([oldCaretDamage, caretDamageRect()] + oldSelectionDamage + selectionDamageRects()))
@@ -356,6 +369,7 @@ public final class MetalEditorView: UIView {
         if !alreadyReported {
             onTextChange?(text, caretCharIndex)
         }
+        notifyTextInputDelegateSelectionDidChange()
     }
 
     /// Applies one edit transaction (replace `range` with `insertion`),
@@ -371,6 +385,7 @@ public final class MetalEditorView: UIView {
         newText += oldText.suffix(oldText.count - upper)
         let newCaret = lower + insertion.count
 
+        notifyTextInputDelegateTextWillChange()
         suppressTextRedraw = true
         text = newText
         suppressTextRedraw = false
@@ -389,6 +404,7 @@ public final class MetalEditorView: UIView {
         }
         updateAccessibility()
         onTextChange?(newText, newCaret)
+        notifyTextInputDelegateTextDidChange()
 
         if registerUndo {
             let before = Snapshot(text: oldText, caret: lower, anchor: nil)
@@ -445,11 +461,16 @@ public final class MetalEditorView: UIView {
     public var hasText: Bool { !selectedRange.isEmpty || caretCharIndex > 0 }
 
     public func insertText(_ textToInsert: String) {
+        // Dictation/typed text arriving mid-composition commits the
+        // composition first, so the insertion never lands inside the
+        // marked span (issue #4).
+        commitMarkedTextIfNeeded()
         let insertion = textToInsert.replacingOccurrences(of: "\r\n", with: "\n")
         applyEdit(range: selectedRange, insertion: insertion)
     }
 
     public func deleteBackward() {
+        commitMarkedTextIfNeeded()
         let range = selectedRange
         if !range.isEmpty {
             applyEdit(range: range, insertion: "")
@@ -460,48 +481,23 @@ public final class MetalEditorView: UIView {
 
     // MARK: - Hardware keyboard commands
 
+    /// The hardware-keyboard keymap is data in
+    /// `EditorKeyCommands` (issue #4): one table drives both the
+    /// commands registered here and their dispatch, so the hold-Cmd
+    /// discoverability list cannot drift from behaviour.
     public override var keyCommands: [UIKeyCommand]? {
-        let left = UIKeyCommand.inputLeftArrow
-        let right = UIKeyCommand.inputRightArrow
-        let up = UIKeyCommand.inputUpArrow
-        let down = UIKeyCommand.inputDownArrow
-        return [
-            Self.keyCommand(title: "Move Left", input: left, action: #selector(moveLeft(_:))),
-            Self.keyCommand(title: "Extend Selection Left", input: left, modifiers: .shift, action: #selector(moveLeft(_:))),
-            Self.keyCommand(title: "Move Right", input: right, action: #selector(moveRight(_:))),
-            Self.keyCommand(title: "Extend Selection Right", input: right, modifiers: .shift, action: #selector(moveRight(_:))),
-            Self.keyCommand(title: "Move Up", input: up, action: #selector(moveUp(_:))),
-            Self.keyCommand(title: "Extend Selection Up", input: up, modifiers: .shift, action: #selector(moveUp(_:))),
-            Self.keyCommand(title: "Move Down", input: down, action: #selector(moveDown(_:))),
-            Self.keyCommand(title: "Extend Selection Down", input: down, modifiers: .shift, action: #selector(moveDown(_:))),
-            Self.keyCommand(title: "Start of Document", input: up, modifiers: .command, action: #selector(moveToDocumentStart(_:))),
-            Self.keyCommand(title: "End of Document", input: down, modifiers: .command, action: #selector(moveToDocumentEnd(_:))),
-            Self.keyCommand(title: "Start of Line", input: "\u{F729}", action: #selector(moveToLineStart(_:))),
-            Self.keyCommand(title: "End of Line", input: "\u{F72B}", action: #selector(moveToLineEnd(_:))),
-            Self.keyCommand(title: "Select All", input: "a", modifiers: .command, action: #selector(selectAll(_:))),
-            Self.keyCommand(title: "Delete Forward", input: "\u{F728}", action: #selector(deleteForward(_:))),
-            Self.keyCommand(title: "Word Left", input: left, modifiers: .alternate, action: #selector(moveWordLeft(_:))),
-            Self.keyCommand(title: "Word Right", input: right, modifiers: .alternate, action: #selector(moveWordRight(_:))),
-        ]
+        EditorKeyCommands.makeUIKeyCommands(
+            actionSelector: #selector(handleEditorKeyCommand(_:)))
     }
 
-    private static func keyCommand(title: String, input: String,
-                                   modifiers: UIKeyModifierFlags = [],
-                                   action: Selector) -> UIKeyCommand {
-        UIKeyCommand(
-            title: title, image: nil, action: action, input: input,
-            modifierFlags: modifiers, propertyList: nil, alternates: [],
-            discoverabilityTitle: title, attributes: [], state: .off)
-    }
-
-    private func extendAnchorIfNeeded(from sender: UIKeyCommand?) -> Int? {
+    func extendAnchorIfNeeded(from sender: UIKeyCommand?) -> Int? {
         if sender?.modifierFlags.contains(.shift) == true {
             return selectionAnchor ?? caretCharIndex
         }
         return nil
     }
 
-    @objc private func moveLeft(_ sender: UIKeyCommand?) {
+    @objc func moveLeft(_ sender: UIKeyCommand?) {
         let anchor = extendAnchorIfNeeded(from: sender)
         if anchor == nil, !selectedRange.isEmpty, sender?.modifierFlags.contains(.shift) != true {
             setCaret(selectedRange.lowerBound, anchor: nil)
@@ -510,7 +506,7 @@ public final class MetalEditorView: UIView {
         }
     }
 
-    @objc private func moveRight(_ sender: UIKeyCommand?) {
+    @objc func moveRight(_ sender: UIKeyCommand?) {
         let anchor = extendAnchorIfNeeded(from: sender)
         if anchor == nil, !selectedRange.isEmpty, sender?.modifierFlags.contains(.shift) != true {
             setCaret(selectedRange.upperBound, anchor: nil)
@@ -519,36 +515,36 @@ public final class MetalEditorView: UIView {
         }
     }
 
-    @objc private func moveUp(_ sender: UIKeyCommand?) {
+    @objc func moveUp(_ sender: UIKeyCommand?) {
         moveVertically(by: -1, anchor: extendAnchorIfNeeded(from: sender))
     }
 
-    @objc private func moveDown(_ sender: UIKeyCommand?) {
+    @objc func moveDown(_ sender: UIKeyCommand?) {
         moveVertically(by: 1, anchor: extendAnchorIfNeeded(from: sender))
     }
 
-    private func moveVertically(by delta: Int, anchor: Int?) {
+    func moveVertically(by delta: Int, anchor: Int?) {
         let (line, column) = builder.lineAndDisplayColumn(forCharIndex: caretCharIndex, in: text)
         let target = builder.charIndex(forLine: line + delta, displayColumn: Double(column), in: text)
         setCaret(target, anchor: anchor)
     }
 
-    @objc private func moveToDocumentStart(_ sender: UIKeyCommand?) {
+    @objc func moveToDocumentStart(_ sender: UIKeyCommand?) {
         setCaret(0, anchor: extendAnchorIfNeeded(from: sender))
     }
 
-    @objc private func moveToDocumentEnd(_ sender: UIKeyCommand?) {
+    @objc func moveToDocumentEnd(_ sender: UIKeyCommand?) {
         setCaret(text.count, anchor: extendAnchorIfNeeded(from: sender))
     }
 
-    @objc private func moveToLineStart(_ sender: UIKeyCommand?) {
+    @objc func moveToLineStart(_ sender: UIKeyCommand?) {
         let (line, _) = builder.lineAndCharacterColumn(forCharIndex: caretCharIndex, in: text)
         let lines = builder.splitLines(text)
         setCaret(lines[max(0, min(line, lines.count - 1))].startCharIndex,
                  anchor: extendAnchorIfNeeded(from: sender))
     }
 
-    @objc private func moveToLineEnd(_ sender: UIKeyCommand?) {
+    @objc func moveToLineEnd(_ sender: UIKeyCommand?) {
         let (line, _) = builder.lineAndCharacterColumn(forCharIndex: caretCharIndex, in: text)
         let lines = builder.splitLines(text)
         let target = lines[max(0, min(line, lines.count - 1))]
@@ -556,7 +552,7 @@ public final class MetalEditorView: UIView {
                  anchor: extendAnchorIfNeeded(from: sender))
     }
 
-    @objc private func moveWordLeft(_ sender: UIKeyCommand?) {
+    @objc func moveWordLeft(_ sender: UIKeyCommand?) {
         var index = caretCharIndex
         let chars = Array(text)
         while index > 0, chars[index - 1].isWhitespace { index -= 1 }
@@ -564,7 +560,7 @@ public final class MetalEditorView: UIView {
         setCaret(index, anchor: extendAnchorIfNeeded(from: sender))
     }
 
-    @objc private func moveWordRight(_ sender: UIKeyCommand?) {
+    @objc func moveWordRight(_ sender: UIKeyCommand?) {
         var index = caretCharIndex
         let chars = Array(text)
         while index < chars.count, chars[index].isWhitespace { index += 1 }
@@ -572,7 +568,7 @@ public final class MetalEditorView: UIView {
         setCaret(index, anchor: extendAnchorIfNeeded(from: sender))
     }
 
-    @objc private func deleteForward(_ sender: UIKeyCommand?) {
+    @objc func deleteForward(_ sender: UIKeyCommand?) {
         let range = selectedRange
         if !range.isEmpty {
             applyEdit(range: range, insertion: "")
@@ -618,29 +614,44 @@ public final class MetalEditorView: UIView {
 // MARK: - UTF-16 ↔ character-index conversion
 
 extension MetalEditorView {
+    /// UTF-16 offset map for the current text, rebuilt (and
+    /// signposted) only when the text version changes; UIKit asks
+    /// for many position conversions per keystroke, and #3's
+    /// per-call rescans made each one O(n) (issue #4).
+    var utf16Map: UTF16OffsetMap {
+        if let cachedUTF16Map, cachedUTF16Text == text {
+            return cachedUTF16Map
+        }
+        let interval = signposter.beginInterval("UTF16MapBuild")
+        let map = UTF16OffsetMap(text)
+        signposter.endInterval("UTF16MapBuild", interval)
+        cachedUTF16Map = map
+        cachedUTF16Text = text
+        return map
+    }
+
     func utf16Offset(forCharIndex charIndex: Int) -> Int {
-        text.prefix(max(0, min(charIndex, text.count))).utf16.count
+        utf16Map.utf16Offset(forCharIndex: charIndex)
     }
 
     func charIndex(forUTF16Offset offset: Int) -> Int {
-        var units = 0
-        for (index, ch) in text.enumerated() {
-            let width = String(ch).utf16.count
-            if units + width > offset { return index }
-            units += width
-        }
-        return text.count
+        utf16Map.charIndex(forUTF16Offset: offset)
     }
 
     func substring(utf16Range range: Range<Int>) -> String {
-        let lower = charIndex(forUTF16Offset: range.lowerBound)
-        let upper = charIndex(forUTF16Offset: range.upperBound)
+        let charRange = utf16Map.charRange(forUTF16Range: range)
+        return substring(charRange: charRange)
+    }
+
+    func substring(charRange range: Range<Int>) -> String {
+        let lower = max(0, min(range.lowerBound, text.count))
+        let upper = max(lower, min(range.upperBound, text.count))
         guard lower < upper else { return "" }
         return String(text.prefix(upper).suffix(upper - lower))
     }
 
     func charRange(forUTF16Range range: Range<Int>) -> Range<Int> {
-        charIndex(forUTF16Offset: range.lowerBound)..<charIndex(forUTF16Offset: range.upperBound)
+        utf16Map.charRange(forUTF16Range: range)
     }
 
     /// Font metrics for the `UITextInput` bridge in a sibling file.
@@ -652,6 +663,24 @@ extension MetalEditorView {
 
     func performEdit(range: Range<Int>, insertion: String) {
         applyEdit(range: range, insertion: insertion)
+    }
+
+    /// An edit that registers no undo — IME composition steps use
+    /// this; the single undo step for the whole composition is
+    /// registered when it commits (issue #4).
+    func performEditWithoutUndo(range: Range<Int>, insertion: String) {
+        applyEdit(range: range, insertion: insertion, registerUndo: false)
+    }
+
+    /// Registers the one undo step covering a committed composition:
+    /// from the reconstructed pre-composition document to the
+    /// current (committed) text and caret.
+    func registerCompositionUndo(_ composition: MarkedTextState) {
+        let before = composition.preCompositionDocument(in: text)
+        let beforeSnapshot = Snapshot(text: before.text, caret: before.caretCharIndex,
+                                      anchor: before.anchorCharIndex)
+        let afterSnapshot = Snapshot(text: text, caret: caretCharIndex, anchor: selectionAnchor)
+        registerUndoable(from: beforeSnapshot, to: afterSnapshot)
     }
 }
 

@@ -51,6 +51,19 @@ unavailable. See kestrel-core's ARCHITECTURE.md and CONTRIBUTING.md —
 the same agent rules (issue first, `gh issue develop`, `Closes #N`, no Zed code) apply here.
 UI changes need simulator screenshots in the PR and XCUITest coverage.
 
+## Text input
+
+`Sources/Kestrel/Editor/Input/` (issue #4) owns the platform input
+contract on top of the Metal view: `UITextInput` positions in UTF-16
+via a cached, boundary-snapping `UTF16OffsetMap`; IME marked text handled by a pure
+`MarkedTextState` machine (updates replace the marked span, cancel
+restores the replaced text, one undo step at commit; dictation
+arrives through the same path); autocorrection, smart quotes/dashes
+and autocapitalisation disabled for code; and a data-driven hardware
+keymap (`EditorKeyCommands`, in kestrel-core's keystroke grammar)
+that generates the `UIKeyCommand`s — including hold-Cmd
+discoverability titles — and their dispatch from one table.
+
 ## Large files and memory
 
 Opening a huge file must never get the app jetsammed. `MemoryWatchdog`
