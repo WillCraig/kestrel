@@ -251,3 +251,7 @@ name = "remote_decode"
 path = "fuzz_targets/remote_decode.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "status-open"
+path = "fuzz_targets/status_open.rs"
