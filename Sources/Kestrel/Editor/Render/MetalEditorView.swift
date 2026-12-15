@@ -39,6 +39,8 @@ public final class MetalEditorView: UIView {
     /// requests a full redraw.
     public var text: String = "" {
         didSet {
+            // Any text change invalidates column-selection indices.
+            columnSelectionRanges = nil
             caretCharIndex = min(caretCharIndex, text.count)
             if let anchor = selectionAnchor {
                 selectionAnchor = min(anchor, text.count)
@@ -58,6 +60,13 @@ public final class MetalEditorView: UIView {
     /// indices; nil means a collapsed caret.
     public private(set) var selectionAnchor: Int?
     public private(set) var scrollOffset: CGPoint = .zero
+
+    /// Column (rectangular) selection segments from an option-drag
+    /// pointer drag (`Editor/Pointer/`, issue #7), in ascending line
+    /// order; nil when no column selection is active. Any text
+    /// change or linear caret move clears it — its character
+    /// indices would be meaningless afterwards.
+    public private(set) var columnSelectionRanges: [Range<Int>]?
 
     /// Whether a Metal device is available (the SwiftUI host falls
     /// back to `TextEditor` when it is not).
@@ -141,6 +150,7 @@ public final class MetalEditorView: UIView {
             addInteraction(UIEditMenuInteraction(delegate: self))
         }
         installTouchSupport()
+        installPointerSupport()
         NotificationCenter.default.addObserver(
             self, selector: #selector(contentSizeCategoryChanged),
             name: UIContentSizeCategory.didChangeNotification, object: nil)
@@ -219,6 +229,9 @@ public final class MetalEditorView: UIView {
             caretBlinkVisible = blinkPhase
             requestRedraw(.damage([caretDamageRect()]))
         }
+        if momentumScroller.isActive {
+            advanceMomentum(at: link.timestamp)
+        }
         guard needsFrame, let renderer, let metalLayer,
               bounds.width > 0, bounds.height > 0,
               let drawable = metalLayer.nextDrawable()
@@ -238,7 +251,8 @@ public final class MetalEditorView: UIView {
             viewportSize: bounds.size,
             scrollOffset: scrollOffset,
             caretCharIndex: caretCharIndex,
-            selection: selectedRange,
+            selection: columnSelectionRanges == nil ? selectedRange : nil,
+            additionalSelectionRanges: columnSelectionRanges ?? [],
             font: ctFont,
             metrics: fontMetrics,
             theme: theme,
@@ -287,6 +301,14 @@ public final class MetalEditorView: UIView {
     }
 
     @objc private func handleScrollPan(_ gesture: UIPanGestureRecognizer) {
+        if gesture.state == .ended || gesture.state == .cancelled {
+            // Flick left momentum behind (issue #7): the display
+            // link advances it at up to 120 Hz until it settles.
+            let velocity = gesture.velocity(in: self)
+            beginMomentum(velocity: CGPoint(x: -velocity.x, y: -velocity.y))
+            return
+        }
+        cancelMomentum()
         let translation = gesture.translation(in: self)
         scrollOffset = CGPoint(x: scrollOffset.x - translation.x,
                                y: scrollOffset.y - translation.y)
@@ -301,24 +323,54 @@ public final class MetalEditorView: UIView {
     /// Touches currently down (issue #6: internal so the touch
     /// extension can drive the press state machine).
     var touchSequence: [UITouch: Void] = [:]
+    // Pointer-drag and momentum state (issue #7), written by the
+    // Pointer extension in Editor/Pointer/.
+    var columnDragAnchorLine = 0
+    var columnDragAnchorColumn = 0
+    var isColumnPointerDrag = false
+    var pointerDragAnchorCharIndex: Int?
+    var momentumScroller = MomentumScroller()
+    var momentumLastTimestamp: TimeInterval = 0
 
     public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
+        if touches.first?.type == .indirectPointer {
+            for touch in touches { touchSequence[touch] = () }
+            becomeFirstResponder()
+            if touchSequence.count == 1, let touch = touches.first {
+                handlePointerTouchBegan(touch, modifiers: event?.modifierFlags ?? [])
+            }
+            return
+        }
         handleTouchBegan(touches)
     }
 
     public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesMoved(touches, with: event)
+        if let touch = touches.first, touch.type == .indirectPointer {
+            handlePointerTouchMoved(to: touch.location(in: self))
+            return
+        }
         handleTouchMoved(touches)
     }
 
     public override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)
+        if touches.contains(where: { $0.type == .indirectPointer }) {
+            for touch in touches { touchSequence.removeValue(forKey: touch) }
+            handlePointerTouchEnded()
+            return
+        }
         handleTouchEnded(touches)
     }
 
     public override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesCancelled(touches, with: event)
+        if touches.contains(where: { $0.type == .indirectPointer }) {
+            for touch in touches { touchSequence.removeValue(forKey: touch) }
+            handlePointerTouchEnded()
+            return
+        }
         handleTouchCancelled(touches)
     }
 
@@ -368,6 +420,9 @@ public final class MetalEditorView: UIView {
         notifyTextInputDelegateSelectionWillChange()
         caretCharIndex = max(0, min(index, text.count))
         selectionAnchor = anchor.map { max(0, min($0, text.count)) }
+        // A linear caret move ends any column selection (issue #7);
+        // the column-drag path re-publishes its ranges after this.
+        columnSelectionRanges = nil
         requestRedraw(.damage([oldCaretDamage, caretDamageRect()] + oldSelectionDamage + selectionDamageRects()))
         updateAccessibility()
         refreshTouchOverlays()
@@ -460,7 +515,7 @@ public final class MetalEditorView: UIView {
         let (line, column) = builder.lineAndCharacterColumn(forCharIndex: caretCharIndex, in: text)
         accessibilityLabel = "Editor"
         accessibilityValue = "Line \(line + 1), column \(column + 1)"
-        accessibilityHint = "Tap to place cursor. Double-tap to select word. Drag to select text."
+        accessibilityHint = "Tap to place cursor. Double-tap to select word. Drag to select text. Trackpad: click, double-click a word, triple-click a line; Shift-click extends; Option-drag selects columns."
     }
 
     // MARK: - UIKeyInput
@@ -473,11 +528,13 @@ public final class MetalEditorView: UIView {
         // marked span (issue #4).
         commitMarkedTextIfNeeded()
         let insertion = textToInsert.replacingOccurrences(of: "\r\n", with: "\n")
+        if insertTextIntoColumnSelection(insertion) { return }
         applyEdit(range: selectedRange, insertion: insertion)
     }
 
     public func deleteBackward() {
         commitMarkedTextIfNeeded()
+        if deleteColumnSelection() { return }
         let range = selectedRange
         if !range.isEmpty {
             applyEdit(range: range, insertion: "")
@@ -576,6 +633,7 @@ public final class MetalEditorView: UIView {
     }
 
     @objc func deleteForward(_ sender: UIKeyCommand?) {
+        if deleteColumnSelection() { return }
         let range = selectedRange
         if !range.isEmpty {
             applyEdit(range: range, insertion: "")
@@ -591,25 +649,33 @@ public final class MetalEditorView: UIView {
     // MARK: - Clipboard (edit menu actions)
 
     @objc public override func copy(_ sender: Any?) {
+        if copyColumnSelection() { return }
         let range = selectedRange
         guard range.lowerBound < range.upperBound else { return }
         UIPasteboard.general.string = String(text.prefix(range.upperBound).suffix(range.count))
     }
 
     @objc public override func cut(_ sender: Any?) {
+        if columnSelectionRanges != nil {
+            copy(sender)
+            _ = deleteColumnSelection()
+            return
+        }
         copy(sender)
         applyEdit(range: selectedRange, insertion: "")
     }
 
     @objc public override func paste(_ sender: Any?) {
+        if pasteIntoColumnSelection() { return }
         guard let pasted = UIPasteboard.general.string else { return }
         applyEdit(range: selectedRange, insertion: pasted)
     }
 
     public override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
         switch action {
-        case #selector(copy(_:)): return !selectedRange.isEmpty
+        case #selector(copy(_:)): return !selectedRange.isEmpty || columnSelectionRanges != nil
         case #selector(cut(_:)): return !selectedRange.isEmpty
+            || (columnSelectionRanges?.contains { !$0.isEmpty } ?? false)
         case #selector(paste(_:)): return UIPasteboard.general.hasStrings
         case #selector(selectAll(_:)): return true
         case #selector(touchUndo(_:)): return undoManager?.canUndo == true
@@ -690,6 +756,85 @@ extension MetalEditorView {
                                       anchor: before.anchorCharIndex)
         let afterSnapshot = Snapshot(text: text, caret: caretCharIndex, anchor: selectionAnchor)
         registerUndoable(from: beforeSnapshot, to: afterSnapshot)
+    }
+
+    // MARK: - Pointer bridges (issue #7)
+
+    /// Publishes column-selection ranges and damages the viewport.
+    /// The accessibility hint gains a column-selection note on top
+    /// of the caret line/column the drag already tracks. (The hint,
+    /// not the value: UIKit derives `accessibilityValue` from this
+    /// view's `text` as a UITextInput, so a stored value is not
+    /// what VoiceOver reads back.)
+    func setColumnSelectionRanges(_ ranges: [Range<Int>]?) {
+        columnSelectionRanges = ranges
+        if ranges != nil {
+            updateAccessibility()
+            accessibilityHint = (accessibilityHint ?? "") + " Column selection active."
+        }
+        requestRedraw(.full)
+    }
+
+    /// Replaces every column segment with its insertion in one edit
+    /// transaction (one undo step, caret after the last insertion).
+    /// `ranges` must be ascending and non-overlapping — the shape
+    /// `PointerSelectionPlanner.columnRanges` produces.
+    func performColumnEdit(ranges: [Range<Int>], insertions: [String]) {
+        guard !ranges.isEmpty, insertions.count == ranges.count else { return }
+        let oldText = text
+        var newText = ""
+        var position = 0
+        var newCaret = 0
+        for (range, insertion) in zip(ranges, insertions) {
+            let lower = max(position, min(range.lowerBound, oldText.count))
+            let upper = max(lower, min(range.upperBound, oldText.count))
+            newText += substring(charRange: position..<lower)
+            newText += insertion
+            newCaret = newText.count
+            position = upper
+        }
+        newText += substring(charRange: position..<oldText.count)
+
+        notifyTextInputDelegateTextWillChange()
+        suppressTextRedraw = true
+        text = newText
+        suppressTextRedraw = false
+        caretCharIndex = newCaret
+        selectionAnchor = nil
+        cachedContentText = nil
+        clampScrollOffset()
+
+        let damage = builder.damageRects(oldText: oldText, newText: newText,
+                                         viewportSize: bounds.size,
+                                         scrollOffset: scrollOffset, metrics: fontMetrics)
+        if damage.isEmpty {
+            requestRedraw(.full)
+        } else {
+            requestRedraw(.damage(damage))
+        }
+        updateAccessibility()
+        onTextChange?(newText, newCaret)
+        notifyTextInputDelegateTextDidChange()
+
+        let before = Snapshot(text: oldText, caret: ranges[0].lowerBound, anchor: nil)
+        let after = Snapshot(text: newText, caret: newCaret, anchor: nil)
+        registerUndoable(from: before, to: after)
+    }
+
+    /// `offset` clamped to the scrollable content bounds, without
+    /// mutating the view (momentum stops an axis that clamps).
+    func pointerClampedScrollOffset(_ offset: CGPoint) -> CGPoint {
+        guard bounds.width > 0, bounds.height > 0 else { return offset }
+        let content = currentContentSize()
+        return CGPoint(
+            x: min(max(offset.x, 0), max(0, content.width - bounds.width)),
+            y: min(max(offset.y, 0), max(0, content.height - bounds.height)))
+    }
+
+    /// Applies a pointer/momentum scroll offset and redraws.
+    func applyPointerScrollOffset(_ offset: CGPoint) {
+        scrollOffset = pointerClampedScrollOffset(offset)
+        requestRedraw(.full)
     }
 }
 

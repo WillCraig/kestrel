@@ -178,6 +178,10 @@ private struct DirectoryRow: View {
     @Binding var expandedIDs: Set<String>
     var selectedFileURL: URL?
     var onSelectFile: (URL) -> Void
+    /// Trackpad/mouse hover over this row (issue #7). Pointer-only:
+    /// touch selection still keys off `selectedFileURL`, and hover
+    /// changes nothing for VoiceOver.
+    @State private var isHovered = false
 
     private var isExpanded: Bool {
         expandedIDs.contains(entry.id)
@@ -237,10 +241,15 @@ private struct DirectoryRow: View {
                 }
             }
         }
+        .onHover { hovering in
+            isHovered = hovering
+        }
         .listRowBackground(
             selectedFileURL == entry.url && !entry.isDirectory
                 ? Color.accentColor.opacity(0.15)
-                : Color.clear
+                : isHovered
+                    ? Color.white.opacity(0.08)
+                    : Color.clear
         )
     }
 
