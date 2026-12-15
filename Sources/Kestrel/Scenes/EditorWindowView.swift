@@ -805,6 +805,10 @@ public struct EditorWindowView: View {
                 // when Metal is available; TextEditor remains the
                 // no-Metal fallback below. Preview-only documents
                 // (issue #13) keep their bounded preview above.
+                // Issue #47: run problems for this document as
+                // squiggles/gutter markers (live) and spoken
+                // diagnostics (only once the run has finished).
+                let problemMarkers = runProblemMarkers(for: document)
                 MetalEditorRepresentable(
                     text: Binding(
                         get: { document.text },
@@ -823,6 +827,8 @@ public struct EditorWindowView: View {
                     viewRef: metalEditorRef,
                     pendingReveal: revealRequest,
                     findHighlights: showFindBar ? findModel.highlightRanges : [],
+                    problemUnderlines: problemMarkers.underlines,
+                    problemDiagnostics: taskRunner.isRunning ? [] : problemMarkers.diagnostics,
                     pendingFindReplace: findReplaceRequest,
                     onFindKeyCommand: handleFindKeyCommand,
                     fontSize: editorSettings.fontSize.map { CGFloat($0) },
@@ -1241,6 +1247,19 @@ public struct EditorWindowView: View {
     /// reason attached.
     private func remoteFrameChannel(for host: RemoteHost) -> RemoteFrameChannel? {
         TCPRemoteFrameChannel(host: host.host, port: host.effectiveDaemonPort)
+    }
+
+    /// Editor markers for the runner's current problems in
+    /// `document` (issue #47): squiggles/gutter bars plus the
+    /// diagnostics the editor's rotor and announcements speak.
+    /// Recomputed from the published problems/text each render;
+    /// matching is by path suffix/basename (see
+    /// `RunProblemDisplay`).
+    private func runProblemMarkers(for document: EditorDocument) -> RunProblemMarkers {
+        RunProblemDisplay.markers(
+            problems: taskRunner.problems,
+            documentPath: document.path,
+            text: document.text)
     }
 
     /// Jumps to a problem's location: opens (or focuses) the file

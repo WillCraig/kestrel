@@ -143,6 +143,13 @@ public struct TaskProblem: Equatable {
     /// Following context lines (rustc snippet rows, Python source
     /// lines inside a traceback, …), capped by the parser.
     public var context: [String]
+    /// Every located frame of the stack trace this problem was
+    /// anchored from, in trace order (issue #47), capped by the
+    /// parser. Empty for single-line diagnostics. The anchored
+    /// `file`/`line` is one of these frames (never a framework
+    /// frame when a user frame exists); the rest are the
+    /// tappable rows of the Problems list's trace view.
+    public var stackFrames: [ProblemStackFrame]
 
     public init(
         severity: ProblemSeverity,
@@ -152,7 +159,8 @@ public struct TaskProblem: Equatable {
         column: Int? = nil,
         code: String? = nil,
         kind: MatcherKind,
-        context: [String] = []
+        context: [String] = [],
+        stackFrames: [ProblemStackFrame] = []
     ) {
         self.severity = severity
         self.message = message
@@ -162,6 +170,7 @@ public struct TaskProblem: Equatable {
         self.code = code
         self.kind = kind
         self.context = context
+        self.stackFrames = stackFrames
     }
 
     /// Whether this problem is anchored to a file (tapping it can
@@ -264,6 +273,11 @@ public func stripANSI(_ s: String) -> String {
 /// Cap on context lines retained per problem. Bounds memory when
 /// a hostile/broken tool floods output after a diagnostic.
 private let maxContextLines = 16
+
+/// Cap on stack frames retained per problem (issue #47) — a
+/// trace longer than this keeps its head, where the throw site
+/// and the user's own frames live.
+private let maxStackFrames = 64
 
 private struct PendingDiagnostic {
     var severity: ProblemSeverity
@@ -422,6 +436,12 @@ public struct ProblemParser {
             severity: .error, message: message, kind: .python,
             file: frame.file, line: frame.line, column: nil)
         problem.context = Array(trace.context.prefix(maxContextLines))
+        // Issue #47: keep every frame (outermost first, as
+        // printed) for the tappable trace view; the problem
+        // itself stays anchored at the innermost frame.
+        problem.stackFrames = trace.frames.prefix(maxStackFrames).map {
+            ProblemStackFrame(name: "", file: $0.file, line: $0.line, isFramework: false)
+        }
         emit(problem, into: &done)
     }
 
@@ -435,11 +455,16 @@ public struct ProblemParser {
         // throw site (first frame), as before.
         let frame = trace.frames.first { !isJavaFrameworkFrame($0.name) } ?? trace.frames.first
         if let frame {
-            emit(
-                TaskProblem.located(
-                    severity: .error, message: trace.header, kind: .java,
-                    file: frame.file, line: frame.line, column: nil),
-                into: &done)
+            var problem = TaskProblem.located(
+                severity: .error, message: trace.header, kind: .java,
+                file: frame.file, line: frame.line, column: nil)
+            // Issue #47: keep every frame for the tappable trace
+            // view (framework frames included, flagged so the UI
+            // can dim them); anchoring is unchanged.
+            problem.stackFrames = trace.frames.prefix(maxStackFrames).map {
+                ProblemStackFrame(name: $0.name, file: $0.file, line: $0.line)
+            }
+            emit(problem, into: &done)
         } else {
             emit(TaskProblem.locationless(severity: .error, message: trace.header, kind: .java), into: &done)
         }
@@ -1080,12 +1105,9 @@ private func parseJavaFrame(_ trimmed: String) -> (name: String, file: String, l
 /// than the user's code (issue #31): qualified names under the
 /// standard platform packages, JUnit, or Gradle's own runtime.
 private func isJavaFrameworkFrame(_ qualifiedName: String) -> Bool {
-    let prefixes = [
-        "java.", "javax.", "jdk.", "sun.", "com.sun.", "kotlin.",
-        "org.junit.", "org.opentest4j.", "org.gradle.", "org.apache.maven.",
-        "scala.",
-    ]
-    return prefixes.contains { qualifiedName.hasPrefix($0) }
+    // Single source in `ProblemStackFrame` (issue #47), shared
+    // with the trace view's framework dimming.
+    ProblemStackFrame.isFrameworkName(qualifiedName)
 }
 
 /// Whether an indented line is a bare Java exception-class line

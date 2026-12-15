@@ -337,6 +337,14 @@ public final class TaskRunViewModel: ObservableObject {
     /// step.
     private var stepCoreProblems: [TaskProblem] = []
     private var stepReceivedCoreProblems = false
+    /// This step's streamed output text (issue #47), retained so
+    /// the finish/fold path can run the core one-shot problems
+    /// parser over it when the mirror found nothing, and graft
+    /// mirror-parsed stack frames onto core problems. Capped:
+    /// accumulation stops past `maxStepOutputChars`, leaving the
+    /// mirror path as the source for pathological scrollback.
+    private var stepOutputText = ""
+    private static let maxStepOutputChars = 1_000_000
     private var startedAt: Date?
     private var lastRun: (steps: [ExpandedTask], root: String, file: String?, line: Int?)?
     private var generation = 0
@@ -414,6 +422,7 @@ public final class TaskRunViewModel: ObservableObject {
         completedProblems = []
         stepCoreProblems = []
         stepReceivedCoreProblems = false
+        stepOutputText = ""
         parser = ProblemParser.forProgram(first.command)
         startedAt = Date()
         state = .running(label: first.label)
@@ -510,6 +519,7 @@ public final class TaskRunViewModel: ObservableObject {
         completedProblems = []
         stepCoreProblems = []
         stepReceivedCoreProblems = false
+        stepOutputText = ""
         outcome = .failed(code: "unavailable", message: message)
         state = .finished
         statusText = message
@@ -526,6 +536,7 @@ public final class TaskRunViewModel: ObservableObject {
         completedProblems = []
         stepCoreProblems = []
         stepReceivedCoreProblems = false
+        stepOutputText = ""
         parser.reset()
         outcome = nil
         statusText = nil
@@ -554,17 +565,44 @@ public final class TaskRunViewModel: ObservableObject {
     /// the mirror parser (mirror path only) and folds this
     /// step's problems into `completedProblems`.
     private func foldStepProblems() {
-        if stepReceivedCoreProblems {
-            completedProblems += stepCoreProblems
-        } else {
+        if !stepReceivedCoreProblems {
             _ = parser.finish()
-            completedProblems += parser.problems
         }
+        completedProblems += resolvedStepProblems()
         stepCoreProblems = []
         stepReceivedCoreProblems = false
+        stepOutputText = ""
+    }
+
+    /// This step's final problems (issue #47): the transport's
+    /// core problems when it reported any; else the streamed
+    /// mirror parse (already finished by the caller); else —
+    /// when the mirror found nothing in output the core
+    /// matchers might still recognise (Gradle `* Where:` blocks,
+    /// Kotlin script carets, …) — the core one-shot parser over
+    /// the step's accumulated output. Either way, stack frames
+    /// parsed from the step output are grafted on (the core
+    /// exports no structured Java/Python frames at this pin).
+    private func resolvedStepProblems() -> [TaskProblem] {
+        let base: [TaskProblem]
+        if stepReceivedCoreProblems {
+            base = stepCoreProblems
+        } else if !parser.problems.isEmpty {
+            base = parser.problems
+        } else if !stepOutputText.isEmpty,
+                  let coreProblems = try? CoreTaskProblems.parseProblems(stepOutputText),
+                  !coreProblems.isEmpty {
+            base = coreProblems
+        } else {
+            base = parser.problems
+        }
+        return RunProblemDisplay.attachStackFrames(to: base, parsedFromOutput: stepOutputText)
     }
 
     private func appendOutput(stream: TaskOutputStream, chunk: String) {
+        if stepOutputText.count < Self.maxStepOutputChars {
+            stepOutputText += chunk
+        }
         // Live runs report core-matched problems themselves; the
         // Swift mirror parser only backs transports that stream
         // output alone (scripted/replayed runs).
@@ -604,11 +642,17 @@ public final class TaskRunViewModel: ObservableObject {
         // (an unterminated diagnostic at EOF still counts) — on
         // the mirror path only; core problems are already final.
         flushPartials()
-        if stepReceivedCoreProblems {
-            problems = completedProblems + stepCoreProblems
-        } else {
+        if !stepReceivedCoreProblems {
             _ = parser.finish()
-            problems = completedProblems + parser.problems
+        }
+        // Issue #47: a successful run clears the problems list
+        // (and with it the editor markers) — stale diagnostics
+        // from an earlier failure must not outlive a green run.
+        // A failed run keeps this run's problems, frames grafted.
+        if outcome.succeeded {
+            problems = []
+        } else {
+            problems = completedProblems + resolvedStepProblems()
         }
         self.outcome = outcome
         cancellable = nil

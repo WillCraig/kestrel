@@ -463,6 +463,17 @@ extension TaskProblem {
             guard let value = json[key], !(value is NSNull) else { return nil }
             return CoreTaskRunner.int(value)
         }
+        let context = (json["context"] as? [String]) ?? []
+        // Issue #47: lift any Java frame lines a future core
+        // exports via `context` into structured stack frames.
+        // At the pinned core the Java matcher anchors one frame
+        // and leaves `context` empty, so this is a no-op today;
+        // the runner view model grafts frames parsed from the
+        // raw output onto core problems instead (see
+        // `RunProblemDisplay.attachStackFrames`).
+        let frames = context.compactMap {
+            ProblemStackFrame.parseJavaFrameLine($0.trimmingCharacters(in: .whitespaces))
+        }
         return TaskProblem(
             severity: severity,
             message: json["message"] as? String ?? "",
@@ -471,6 +482,7 @@ extension TaskProblem {
             column: optionalInt("col"),
             code: json["code"] as? String,
             kind: kind,
-            context: (json["context"] as? [String]) ?? [])
+            context: context,
+            stackFrames: frames)
     }
 }

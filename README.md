@@ -449,4 +449,16 @@ handling), and smooth scrolling — reveal jumps animate through
 `SmoothScrollPlanner` on the display link unless Reduce Motion
 is on. Coverage lives in `EditorPolishTests`; no XCUITests.
 
+## Run problems in the editor
+
+When a task run fails, its problems (matched by the core
+tasks/problems parser — javac/Gradle errors, Java exception
+traces, and the other toolchains) show up where they belong:
+squiggle underlines and gutter markers in the editor at the
+reported line/column, a Problems tab in the run panel grouped
+by file with context lines and expandable, tappable stack
+traces, and the editor's Diagnostics rotor (VoiceOver) reading
+the same set. Tapping a problem or a trace frame jumps to that
+file and line. The next successful run clears them.
+
 License: MIT. See LICENSING.md.
