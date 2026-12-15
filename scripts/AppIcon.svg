@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Kestrel app icon master. A bold geometric "K" on a deep teal
+       field: cream stem and lower leg, rust upper wing swept to a
+       point like a kestrel's wing in a dive. Flat, no text besides
+       the mark itself, legible at small sizes. Regenerate the PNG
+       set in Sources/Kestrel/Assets.xcassets/AppIcon.appiconset/
+       with scripts/generate-app-icon.sh. -->
+  <rect width="1024" height="1024" fill="#0d2e36"/>
+  <!-- lower leg -->
+  <polygon fill="#f3ead8" points="380,512 774,792 630,792 380,628"/>
+  <!-- upper wing -->
+  <polygon fill="#e97132" points="380,388 762,232 380,552"/>
+  <!-- stem -->
+  <rect x="250" y="232" width="130" height="560" fill="#f3ead8"/>
+</svg>
