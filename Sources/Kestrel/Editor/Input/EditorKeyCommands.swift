@@ -16,6 +16,12 @@ public enum EditorKeyAction: String, CaseIterable {
     /// the Diagnostics/Symbols VoiceOver rotors, so Full Keyboard
     /// Access users reach the same stops without a rotor gesture.
     case nextDiagnostic, previousDiagnostic, nextSymbol, previousSymbol
+    /// Find and project search (issue #37): the view forwards
+    /// these to its SwiftUI host (`onFindKeyCommand`), which owns
+    /// the find bar and search panel. ⌘G/⌘⇧G follow the Xcode/VS
+    /// Code next/previous-match convention (⌃G above already owns
+    /// diagnostics), ⌘⇧F opens project search.
+    case find, findNext, findPrevious, projectSearch
 }
 
 /// Modifier set mirroring `kestrel-commands`' `Modifiers` in
@@ -181,6 +187,11 @@ public enum EditorKeyCommands {
         RawBinding(keystroke: "ctrl-shift-g", action: .previousDiagnostic, title: "Previous Diagnostic"),
         RawBinding(keystroke: "ctrl-down", action: .nextSymbol, title: "Next Symbol"),
         RawBinding(keystroke: "ctrl-up", action: .previousSymbol, title: "Previous Symbol"),
+        // Find and project search (issue #37).
+        RawBinding(keystroke: "cmd-f", action: .find, title: "Find"),
+        RawBinding(keystroke: "cmd-g", action: .findNext, title: "Find Next"),
+        RawBinding(keystroke: "cmd-shift-g", action: .findPrevious, title: "Find Previous"),
+        RawBinding(keystroke: "cmd-shift-f", action: .projectSearch, title: "Search in Files"),
     ]
 
     /// Every binding in the keymap, parsed from core grammar. A raw

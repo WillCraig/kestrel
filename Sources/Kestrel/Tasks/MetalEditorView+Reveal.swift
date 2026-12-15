@@ -4,14 +4,35 @@ import UIKit
 /// it into view (issue #25: tapping a Problems row jumps to the
 /// diagnostic). `token` distinguishes repeated requests for the
 /// same location — the representable acts only when it changes.
+/// `selectionRange` (issue #37) additionally selects a Character
+/// range — a find match or a project-search hit — so the jump
+/// lands with the match selected, not just the caret inside it.
 public struct EditorRevealRequest: Equatable {
     public var line: Int
     public var column: Int
     public var token: UUID
+    public var selectionRange: Range<Int>?
 
-    public init(line: Int, column: Int, token: UUID = UUID()) {
+    public init(line: Int, column: Int, token: UUID = UUID(), selectionRange: Range<Int>? = nil) {
         self.line = max(1, line)
         self.column = max(1, column)
+        self.token = token
+        self.selectionRange = selectionRange
+    }
+}
+
+/// A request to apply one find/replace edit (issue #37): replace
+/// `range` with `insertion` as a single undoable edit through the
+/// view's edit path. `token` distinguishes repeated requests —
+/// the representable acts only when it changes, like reveals.
+public struct EditorFindReplaceRequest: Equatable {
+    public var range: Range<Int>
+    public var insertion: String
+    public var token: UUID
+
+    public init(range: Range<Int>, insertion: String, token: UUID = UUID()) {
+        self.range = range
+        self.insertion = insertion
         self.token = token
     }
 }
@@ -21,12 +42,20 @@ extension MetalEditorView {
     /// character column, clamped to the line) and scrolls it into
     /// the viewport. The text-change callback fires as usual, so
     /// the window model's status-bar caret follows.
-    public func reveal(line: Int, column: Int) {
+    public func reveal(line: Int, column: Int, selectionRange: Range<Int>? = nil) {
         let target = builder.charIndex(
             forLine: max(0, line - 1),
             displayColumn: Double(max(1, column) - 1),
             in: text)
-        applyCaretSelection(index: target, anchor: nil)
+        if let selectionRange,
+           selectionRange.lowerBound >= 0,
+           selectionRange.upperBound <= text.count,
+           selectionRange.lowerBound <= selectionRange.upperBound {
+            applyCaretSelection(
+                index: selectionRange.upperBound, anchor: selectionRange.lowerBound)
+        } else {
+            applyCaretSelection(index: target, anchor: nil)
+        }
 
         guard bounds.width > 0, bounds.height > 0 else { return }
         // Caret rect in content coordinates (zero scroll offset),
@@ -50,5 +79,14 @@ extension MetalEditorView {
             applyPointerScrollOffset(offset)
         }
         becomeFirstResponder()
+    }
+
+    /// Applies one find/replace edit (issue #37) through the same
+    /// transaction path as typing: one undo step, caret after the
+    /// insertion, damage limited to the changed lines. Replace
+    /// All passes the whole document range, so it is exactly one
+    /// undo step like the core's one-transaction `replace_all`.
+    public func applyFindReplace(_ request: EditorFindReplaceRequest) {
+        performEdit(range: request.range, insertion: request.insertion)
     }
 }

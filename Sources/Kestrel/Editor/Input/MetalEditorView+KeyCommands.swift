@@ -46,6 +46,10 @@ extension MetalEditorView {
         case .previousDiagnostic: goToPreviousDiagnostic()
         case .nextSymbol: goToNextSymbol()
         case .previousSymbol: goToPreviousSymbol()
+        case .find, .findNext, .findPrevious, .projectSearch:
+            // Find chrome lives in SwiftUI (issue #37); the view
+            // forwards the action and the host opens/navigates.
+            onFindKeyCommand?(binding.action)
         }
     }
 

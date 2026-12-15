@@ -1,6 +1,12 @@
 import Foundation
 import KestrelCore
 
+/// Whether a core status is `KestrelStatus.Ok` (raw value 0; the
+/// C enum imports without a named `.Ok` case in Swift).
+func kestrelStatusIsOk(_ status: KestrelStatus) -> Bool {
+    status.rawValue == 0
+}
+
 /// Swift bridge to the kestrel-core C ABI (`kestrel.h` in
 /// `Frameworks/KestrelCore.xcframework`; see
 /// `scripts/build-core-xcframework.sh` for how it is produced).
@@ -57,7 +63,8 @@ final class KestrelCore {
     @discardableResult
     func insert(_ text: String, atCharIndex charIndex: Int) -> Bool {
         guard let buffer, charIndex >= 0 else { return false }
-        return text.withCString { kestrel_buffer_insert(buffer, charIndex, $0) }
+        let status = text.withCString { kestrel_buffer_insert(buffer, charIndex, $0) }
+        return kestrelStatusIsOk(status)
     }
 
     /// Number of characters in the engine buffer.
