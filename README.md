@@ -127,6 +127,16 @@ callbacks bridge yanks to `UIPasteboard` and puts read it back;
 yanks also mirror via the unnamed register as a fallback. The
 status bar also shows the search match position (`1 of 12`,
 issue #51) during incsearch and after `n`/`N` land on a match.
+Since the issue #56 pin bump (core `6dd7272`): `gf`/`gF` open
+the file under the cursor via the engine's `open_file` effect
+(resolved against the current file, else the workspace root
+pushed through `kestrel_vim_set_workspace_root` when a folder
+opens; a `:line` suffix jumps there), `ZZ`/`ZQ` write-quit /
+discard-quit, `:bd` carries its buffer-number/range/name/`!`
+target to the right tab, and cmdline `<C-U>`/`<C-W>`/`<Up>`/
+`<Down>` history recall is engine-owned (Ctrl-P/N translate to
+Up/Down). The remote daemon protocol moved to v2 in the same
+pin (the core hello asks 2; a v1 daemon now refuses loudly).
 The
 shell keeps the engine's page/wrap sizes matched to the viewport
 (`page_lines`/`wrap_width` on resize and font change), pushes a

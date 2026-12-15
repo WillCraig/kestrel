@@ -31,10 +31,6 @@ public enum VimRouteAction: Equatable {
     case feed([VimKey])
     /// Perform this existing Swift edit, then sync back to the core.
     case swiftEdit(VimSwiftEdit)
-    /// Ex/search cmdline history navigation (the core cmdline is
-    /// append/pop only; the shell rewrites its buffer).
-    case historyPrevious
-    case historyNext
     /// Tab completion of the ex command word (core ignores Tab in
     /// the cmdline; the shell completes against the core's ex
     /// command names).
@@ -148,9 +144,21 @@ public enum VimKeyPlanner {
         guard !modifiers.contains(.command) else { return .fallThrough }
 
         if context.cmdline != nil {
+            // Cmdline editing/history is engine-owned since
+            // core #665: Up/Down recall, <C-U>/<C-W> arrive
+            // unbound below, and the engine ignores
+            // Left/Right/Home/End in its append-at-end prompt
+            // model (fed so they stay no-ops if it grows a
+            // cursor). Motions with no cmdline meaning are
+            // swallowed — never fed as chars, which would
+            // insert `b`/`w`/… into the prompt.
             switch action {
-            case .moveUp: return .historyPrevious
-            case .moveDown: return .historyNext
+            case .moveUp: return .feed([.up])
+            case .moveDown: return .feed([.down])
+            case .moveLeft: return .feed([.left])
+            case .moveRight: return .feed([.right])
+            case .moveToLineStart: return .feed([.home])
+            case .moveToLineEnd: return .feed([.end])
             default: return .ignore(message: nil)
             }
         }
@@ -242,8 +250,11 @@ public enum VimKeyPlanner {
         if modifiers.contains(.control) {
             if character == "[" { return .feed([.esc]) }
             if context.cmdline != nil {
-                if character == "p" { return .historyPrevious }
-                if character == "n" { return .historyNext }
+                // Vim's cmdline <C-P>/<C-N> history keys: the
+                // engine recalls on Up/Down only (core #665),
+                // so translate here.
+                if character == "p" { return .feed([.up]) }
+                if character == "n" { return .feed([.down]) }
             }
             if character.isLetter {
                 return .feed([.ctrl(character)])
@@ -292,9 +303,11 @@ public enum VimKeyPlanner {
     }
 }
 
-/// Shell-side cmdline history (the core keeps search history for its
-/// own `n`/`N`, but the cmdline buffer has no Up/Down recall, so the
-/// shell owns the navigation state and rewrites the buffer).
+/// Shell-side mirror of submitted cmdlines for the `:history`
+/// listing. Recall itself is engine-owned since core #665
+/// (<Up>/<Down> walk the engine's ex/search history); the
+/// navigator's index state is retained for the listing order
+/// only.
 public struct CmdlineHistoryNavigator: Equatable {
     public private(set) var entries: [String] = []
     private var index: Int?

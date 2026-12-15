@@ -34,6 +34,9 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
     @ObservedObject public var vimUI: VimUIState
     /// Document path for the engine's `%`/comment syntax.
     public var vimFilename: String?
+    /// Workspace root path for the engine's `gf` resolution
+    /// (core #617, issue #56).
+    public var vimWorkspaceRoot: String?
     /// Engine effects (writes, edits, listings) for the host to act on.
     public var onVimEffects: (([VimEffect], VimSnapshot?) -> Void)?
     /// Optional weak box receiving the live view (issue #16).
@@ -84,6 +87,7 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         onEdit: ((String, Int, Int, Int) -> Void)? = nil,
         vimUI: VimUIState,
         vimFilename: String? = nil,
+        vimWorkspaceRoot: String? = nil,
         onVimEffects: (([VimEffect], VimSnapshot?) -> Void)? = nil,
         viewRef: MetalEditorViewRef? = nil,
         pendingReveal: EditorRevealRequest? = nil,
@@ -104,6 +108,7 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         self.onEdit = onEdit
         _vimUI = ObservedObject(wrappedValue: vimUI)
         self.vimFilename = vimFilename
+        self.vimWorkspaceRoot = vimWorkspaceRoot
         self.onVimEffects = onVimEffects
         self.viewRef = viewRef
         self.pendingReveal = pendingReveal
@@ -158,6 +163,7 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         context.coordinator.parent = self
         wireVimCallbacks(to: uiView, context: context)
         uiView.vimFilename = vimFilename
+        uiView.vimWorkspaceRoot = vimWorkspaceRoot
         if uiView.vimEnabled != uiViewVimEnabled {
             uiView.vimEnabled = uiViewVimEnabled
         }

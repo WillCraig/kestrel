@@ -12,7 +12,18 @@
 set -euo pipefail
 
 CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
-# Pinned kestrel-core revision: main d2a4c06 (2026-12-15). Issue #54
+# Pinned kestrel-core revision: main 6dd7272 (2026-12-15). Issue #56
+# bumps the pin from d2a4c06; the header diff is purely additive:
+# `kestrel_editor_line_col_for_offset_utf16` (#677),
+# `kestrel_editor_set_filename` (#669, editor-owned name; the vim
+# filename setter now also succeeds with Vim disabled),
+# `kestrel_editor_vim_set_workspace_root` / `kestrel_vim_set_workspace_root`
+# (#617, `gf` resolution), and the protocol-v2 remote fs_mutate frame
+# builders (`kestrel_remote_fs_copy/rename/create_dir/remove`, #582).
+# Engine-side Vim gains the `open_file` effect for gf/gF (#617), the
+# `:bd` buffer/range/name/force payload on `buffer.close` (#613),
+# ZZ/ZQ (#660), and cmdline <C-U>/<C-W>/<Up>/<Down> history (#665).
+# Issue #54's pin note follows: main d2a4c06 (2026-12-15).
 # bumps the pin from fd9161c for the additive C-ABI surface that
 # landed after it: `kestrel_editor_set_language` clearing to plain
 # text for no-grammar path designators (#498, so the shell can call
@@ -30,7 +41,7 @@ CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
 # highlightedyank effect #471) is unchanged.
 # Bump deliberately, in its own commit, together with any Swift
 # bridge changes it requires.
-CORE_REF="${KESTREL_CORE_REF:-d2a4c0634412f33352f2bc081a52d2e4e078422e}"
+CORE_REF="${KESTREL_CORE_REF:-6dd7272ed5847096a511f2e2d72302a0bf81d087}"
 DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 # x86_64-apple-ios is Rust's x86_64 *simulator* triple (there is no x86_64
 # iOS device); the -sim suffix exists only for aarch64.

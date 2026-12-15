@@ -1,7 +1,9 @@
 import Foundation
 
-/// Shared model types for kestrel-core's `remote-proto` v1 surface
-/// (`crates/remote-proto/src/v1` in WillCraig/kestrel-core).
+/// Shared model types for kestrel-core's `remote-proto` surface
+/// (`crates/remote-proto` in WillCraig/kestrel-core; the core
+/// hello asks protocol 2 since the #56 pin bump, and a v2 daemon
+/// still answers a v1 hello at protocol 1).
 ///
 /// The wire protocol itself — framing, request encoding, response
 /// routing — lives in the core and crosses to Swift through the
@@ -11,7 +13,7 @@ import Foundation
 /// carrier underneath the core bridge does.
 enum RemoteProto {
     /// Current wire protocol major (mirrors `PROTOCOL_VERSION`).
-    static let protocolVersion: UInt32 = 1
+    static let protocolVersion: UInt32 = 2
 }
 
 // MARK: - Shared payloads
@@ -26,6 +28,12 @@ struct RemoteCapabilities: Codable, Equatable {
     var fsWrite = false
     var fsWatch = false
     var search = false
+    /// Protocol-v2 host filesystem mutation (`fs_copy`/`fs_rename`/
+    /// `fs_create_dir`/`fs_remove`, core #582). Decoded so a v2
+    /// daemon's pong parses; the client does not request it yet
+    /// (no shell gesture consumes it — that lands with the AoC
+    /// new-day template).
+    var fsMutate = false
 
     enum CodingKeys: String, CodingKey {
         case exec, pty, lsp
@@ -33,6 +41,7 @@ struct RemoteCapabilities: Codable, Equatable {
         case fsWrite = "fs_write"
         case fsWatch = "fs_watch"
         case search
+        case fsMutate = "fs_mutate"
     }
 
     /// Every capability this client knows how to use.
@@ -51,6 +60,7 @@ struct RemoteCapabilities: Codable, Equatable {
         case .fsWrite: return fsWrite
         case .fsWatch: return fsWatch
         case .search: return search
+        case .fsMutate: return fsMutate
         }
     }
 }
@@ -62,6 +72,7 @@ enum RemoteCapability: String, CaseIterable {
     case fsWrite = "fs_write"
     case fsWatch = "fs_watch"
     case search
+    case fsMutate = "fs_mutate"
 
     var displayName: String {
         switch self {
@@ -72,6 +83,7 @@ enum RemoteCapability: String, CaseIterable {
         case .fsWrite: return "Remote file writing"
         case .fsWatch: return "Remote file watching"
         case .search: return "Remote project search"
+        case .fsMutate: return "Remote file mutation (copy/move/delete)"
         }
     }
 }

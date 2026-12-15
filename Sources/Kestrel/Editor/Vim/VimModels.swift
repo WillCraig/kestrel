@@ -168,6 +168,20 @@ public enum VimEffect: Equatable {
     case quit
     case writeQuit(onlyIfModified: Bool, force: Bool, path: String?)
     case edit(path: String?, force: Bool)
+    /// `gf`/`gF` (core #617): open the file named under the
+    /// cursor. `path` is resolved lexically by the engine
+    /// (against the current file's directory, else the
+    /// workspace root); `raw` is the name as written, for the
+    /// shell's workspace-root fallback.
+    case openFile(path: String, raw: String)
+    /// `:bd[elete]` (core #613): close a buffer. `buffer` is
+    /// the 1-based buffer-number address (`:2bd`), `range` a
+    /// leading address range (`:1,3bd`), `name` the buffer-name
+    /// argument (`:bd foo.txt`); all nil means the current
+    /// buffer. `force` is `!`. Decoded from the
+    /// `buffer.close` command effect, which keeps its plain
+    /// (payload-less) shape for a bare `:bd`.
+    case bufferClose(buffer: Int?, range: VimBufferRange?, name: String?, force: Bool)
     case message(String)
     case command(String)
     /// Completed yank to flash (`set highlightedyank`, core #471):
@@ -176,6 +190,21 @@ public enum VimEffect: Equatable {
     /// (`{"kind":"yank_highlight","ranges":[[start,end],…]}`), so
     /// older cores simply never emit it.
     case yankHighlight(ranges: [Range<Int>])
+}
+
+/// One `:bd` leading address range (`:1,3bd`, `:%bd`, core
+/// #613): the absolute 1-based endpoints when the range ends
+/// are literal buffer numbers, nil for a non-absolute base
+/// (`.`, `$`, mark, or search pattern — the shell resolves
+/// those against its buffer list only for absolute ends).
+public struct VimBufferRange: Equatable {
+    public var startLine: Int?
+    public var endLine: Int?
+
+    public init(startLine: Int?, endLine: Int?) {
+        self.startLine = startLine
+        self.endLine = endLine
+    }
 }
 
 /// The in-progress `/` or `?` cmdline, with its direction.

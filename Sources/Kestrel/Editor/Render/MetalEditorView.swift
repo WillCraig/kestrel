@@ -169,6 +169,17 @@ public final class MetalEditorView: UIView {
         }
     }
 
+    /// Workspace root path for the engine's `gf` resolution
+    /// (core #617, issue #56): pushed into the Vim controller
+    /// on change (and at controller install). Nil clears it.
+    public var vimWorkspaceRoot: String? {
+        didSet {
+            if oldValue != vimWorkspaceRoot {
+                vimController?.syncWorkspaceRoot(vimWorkspaceRoot)
+            }
+        }
+    }
+
     /// Called with every engine snapshot (SwiftUI chrome mirror).
     public var onVimSnapshot: ((VimSnapshot) -> Void)?
 
