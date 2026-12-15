@@ -19,6 +19,8 @@ targets:
       path: Sources/Kestrel/Info.plist
       properties:
         CFBundleDisplayName: Kestrel
+        NSLocalNetworkUsageDescription: "Kestrel connects to your own development machine on your local network so you can open, edit, and run projects hosted on that machine from this iPad."
+        ITSAppUsesNonExemptEncryption: false
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         UIApplicationSupportsMultipleScenes: true
@@ -44,6 +46,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.kestrel
         TARGETED_DEVICE_FAMILY: "2"
         ENABLE_PREVIEWS: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
   KestrelTests:
     type: bundle.unit-test
     platform: iOS
