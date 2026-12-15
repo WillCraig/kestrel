@@ -395,11 +395,11 @@ generated directories skipped, binary/oversized files skipped,
 cancellable, capped at 1,000 matches with a truncation note) and
 is line-oriented: project hits never span lines, though in-file
 find accepts multiline needles. Remote workspaces go through
-`PendingWireSearchTransport`, which builds the real `Search`
-frame via kestrel-capi (`kestrel_remote_search`, see
-`Bridge/KestrelRemoteSearch.swift`) and says so in the panel
-until a frame-channel provider is vended (issue #24) — the same
-seam pattern as the run panel's exec transport. Pure logic
+`RemoteWorkspaceSearchTransport`, which runs the search on the
+host through the connected `RemoteWorkspaceSession` (issue #24)
+and maps the streamed hits onto the panel model; with no remote
+folder open the panel fails with connect/open guidance instead
+of faking hits. Pure logic
 (engine, glob, planner, view models) is covered by
 `FindReplaceTests` and `ProjectSearchTests`.
 ## Accessibility
