@@ -158,7 +158,11 @@ extension MetalEditorView {
     /// Begins momentum from a scroll velocity (points/second,
     /// content-offset space) left over by a pan gesture.
     func beginMomentum(velocity: CGPoint) {
-        momentumScroller.begin(velocity: velocity)
+        // Reduce Motion (issue #5): no glide — the caller's
+        // advanceMomentum ticks then find nothing active. The
+        // pan itself still scrolled 1:1 with the finger.
+        momentumScroller.begin(
+            velocity: velocity, reduceMotionEnabled: reduceMotionEnabled)
         momentumLastTimestamp = 0
     }
 
