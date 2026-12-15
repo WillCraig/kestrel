@@ -26,9 +26,16 @@ import os
 /// grows a read-back/edit surface, and reports every change through
 /// `onTextChange` for the SwiftUI model to persist.
 ///
-/// Accessibility: the view is a single accessibility element whose
-/// label/value announce the document and caret line/column; the font
-/// tracks Dynamic Type (`preferredContentSizeCategory`).
+/// Accessibility (issue #5, `Accessibility/`): the view is a
+/// single accessibility element implementing
+/// `UIAccessibilityReadingContent` (line-by-line reading, page
+/// content) with Diagnostics and Symbols rotors, custom actions
+/// and keyboard jumps to the next/previous problem or
+/// declaration; diagnostics/task results are announced through
+/// `accessibilityAnnouncer`. The font tracks Dynamic Type
+/// (`preferredContentSizeCategory`), Increase Contrast swaps in
+/// the high-contrast theme, and Reduce Motion disables momentum
+/// scrolling.
 public final class MetalEditorView: UIView {
     /// Called after every text/caret change performed in the view:
     /// `(newText, caretCharacterIndex)`.
@@ -68,6 +75,32 @@ public final class MetalEditorView: UIView {
     /// indices would be meaningless afterwards.
     public private(set) var columnSelectionRanges: [Range<Int>]?
 
+    /// Diagnostics for the current document (issue #5), fed by the
+    /// shell/LSP bridge when it sets them. Setting a new set
+    /// refreshes the accessibility value/hint and announces problem
+    /// count increases through `accessibilityAnnouncer`
+    /// (`EditorAccessibilityPlanner.changeAnnouncement` decides
+    /// what, if anything, is worth speaking). Empty by default —
+    /// the shell invents no diagnostics of its own.
+    public var diagnostics: [EditorDiagnostic] = [] {
+        didSet { handleEditorDiagnosticsChanged(oldValue: oldValue) }
+    }
+
+    /// Symbols supplied from outside (the engine/LSP bridge) for
+    /// the Symbols rotor; nil (the default) derives them from the
+    /// text with `TextSymbolExtractor` until the C ABI exposes a
+    /// document-symbol surface.
+    public var externalSymbols: [EditorSymbol]? {
+        didSet {
+            updateAccessibility()
+            accessibilityCustomActions = makeEditorAccessibilityActions()
+        }
+    }
+
+    /// Where spoken announcements go (issue #5). Production posts
+    /// VoiceOver announcements; tests substitute a spy.
+    public var accessibilityAnnouncer: AccessibilityAnnouncer = SystemAccessibilityAnnouncer()
+
     /// Whether a Metal device is available (the SwiftUI host falls
     /// back to `TextEditor` when it is not).
     public static var isMetalAvailable: Bool {
@@ -77,7 +110,14 @@ public final class MetalEditorView: UIView {
     /// The frame builder that turns text into display-list primitives.
     public let builder = EditorFrameBuilder()
     public var theme: EditorFrameBuilder.Theme = .kestrelNight {
-        didSet { requestRedraw(.full) }
+        didSet {
+            // A theme set from outside wins over the automatic
+            // Increase-Contrast theme (issue #5); the system-theme
+            // path sets `applyingSystemTheme` so it does not lock
+            // itself out.
+            if !applyingSystemTheme { themeSetExplicitly = true }
+            requestRedraw(.full)
+        }
     }
 
     // MARK: - Private state
@@ -108,6 +148,27 @@ public final class MetalEditorView: UIView {
     /// `UITextInput` position queries stay off the O(n) rescan path.
     var cachedUTF16Map: UTF16OffsetMap?
     var cachedUTF16Text: String?
+    /// Derived-symbol cache (issue #5), keyed by the text it was
+    /// extracted from, mirroring the UTF-16 map cache above.
+    var cachedAccessibilitySymbols: [EditorSymbol]?
+    var cachedAccessibilitySymbolText: String?
+    /// Line-split cache for the ReadingContent methods (issue #5):
+    /// VoiceOver explore-by-touch asks for line number/content/
+    /// frame on every finger move, and re-splitting the document
+    /// per call made each ask O(n).
+    var cachedAccessibilityLines: [EditorFrameBuilder.TextLine]?
+    var cachedAccessibilityLinesText: String?
+    /// Whether `theme` was set explicitly by the host (issue #5);
+    /// while true, Increase Contrast does not override it.
+    var themeSetExplicitly = false
+    var applyingSystemTheme = false
+    /// Test seam for Reduce Motion (issue #5): when set, momentum
+    /// scrolling consults this instead of the system setting,
+    /// which unit tests cannot flip.
+    var accessibilityReduceMotionOverride: Bool?
+    /// Retention for the contrast trait-change registration
+    /// (issue #5); the registration lives as long as the view.
+    var accessibilityTraitRegistration: UITraitChangeRegistration?
     /// Touch/Pencil selection chrome and state (issue #6, see
     /// `Editor/Touch/`): loupe, handles, hover preview, and the
     /// press/tap-sequence planners. Internal like the #4 input
@@ -151,6 +212,7 @@ public final class MetalEditorView: UIView {
         }
         installTouchSupport()
         installPointerSupport()
+        installAccessibilitySupport()
         NotificationCenter.default.addObserver(
             self, selector: #selector(contentSizeCategoryChanged),
             name: UIContentSizeCategory.didChangeNotification, object: nil)
@@ -172,6 +234,18 @@ public final class MetalEditorView: UIView {
     private var metalLayer: CAMetalLayer? { layer as? CAMetalLayer }
 
     public override var canBecomeFirstResponder: Bool { true }
+
+    /// Full Keyboard Access (issue #5): the editor is a focus
+    /// stop, not just a responder — Tab/Shift-Tab (with FKA on)
+    /// lands here so every editor function is reachable without a
+    /// pointer, and the key commands/rotors below do the rest.
+    public override var canBecomeFocused: Bool { true }
+
+    // Increase Contrast changes arrive via the trait-change
+    // registration in `installAccessibilitySupport()` (issue #5,
+    // iOS 17 API replacing the deprecated traitCollectionDidChange
+    // override): no animation is involved — the next frame simply
+    // paints the new colours — so this is Reduce-Motion safe.
 
     static func makeEditorFont() -> UIFont {
         let base = UIFont.monospacedSystemFont(ofSize: 17, weight: .regular)
@@ -511,11 +585,24 @@ public final class MetalEditorView: UIView {
         requestRedraw(.full)
     }
 
-    private func updateAccessibility() {
-        let (line, column) = builder.lineAndCharacterColumn(forCharIndex: caretCharIndex, in: text)
+    /// Refreshes the single accessibility element's label/value/
+    /// hint. Internal (issue #5) so the accessibility extension in
+    /// `Accessibility/` can refresh it when diagnostics change
+    /// without a caret/text edit.
+    func updateAccessibility() {
         accessibilityLabel = "Editor"
-        accessibilityValue = "Line \(line + 1), column \(column + 1)"
-        accessibilityHint = "Tap to place cursor. Double-tap to select word. Drag to select text. Trackpad: click, double-click a word, triple-click a line; Shift-click extends; Option-drag selects columns."
+        // Issue #5: the value is the planner's — line/column plus,
+        // when the caret line has problems, their count — so focus
+        // landing in the editor announces problems immediately.
+        accessibilityValue = EditorAccessibilityPlanner.accessibilityValue(
+            caretCharIndex: caretCharIndex, in: text, diagnostics: diagnostics)
+        accessibilityHint = "Tap to place cursor. Double-tap to select word. Drag to select text. Trackpad: click, double-click a word, triple-click a line; Shift-click extends; Option-drag selects columns. Use the Diagnostics and Symbols rotors, or swipe up and down, to jump between problems and declarations."
+        // Note (issue #5): the stored custom-actions array is
+        // refreshed in `installAccessibilitySupport` and when
+        // diagnostics/external symbols change — deliberately not
+        // here, on every keystroke, where rebuilding it would
+        // re-extract symbols from the text per edit. The actions
+        // block (primary) always reads current state.
     }
 
     // MARK: - UIKeyInput
@@ -834,6 +921,27 @@ extension MetalEditorView {
     /// Applies a pointer/momentum scroll offset and redraws.
     func applyPointerScrollOffset(_ offset: CGPoint) {
         scrollOffset = pointerClampedScrollOffset(offset)
+        requestRedraw(.full)
+    }
+
+    /// Scrolls (instantly — no animation, so this is Reduce-Motion
+    /// safe) until the line containing `index` is in the viewport.
+    /// The bridge the accessibility rotor/action jumps use
+    /// (issue #5); the caret move itself goes through
+    /// `applyCaretSelection`.
+    func revealCharIndexInViewport(_ index: Int) {
+        let metrics = currentFontMetrics
+        guard bounds.height > 0, metrics.lineHeight > 0 else { return }
+        let (line, _) = builder.lineAndCharacterColumn(forCharIndex: index, in: text)
+        let top = builder.contentInsetTop + CGFloat(line) * metrics.lineHeight - scrollOffset.y
+        let bottom = top + metrics.lineHeight
+        if top < 0 {
+            scrollOffset.y += top
+        } else if bottom > bounds.height {
+            scrollOffset.y += bottom - bounds.height
+        }
+        clampScrollOffset()
+        refreshTouchOverlays()
         requestRedraw(.full)
     }
 }

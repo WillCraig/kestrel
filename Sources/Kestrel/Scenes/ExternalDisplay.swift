@@ -94,6 +94,22 @@ final class ExternalDisplaySceneDelegate: NSObject, UISceneDelegate {
 struct ExternalDisplayView: View {
     @ObservedObject var model: EditorWindowModel
     var screenNativeSize: CGSize
+    // Increase Contrast (issue #5): same black/white swap as the
+    // main window chrome, so the big screen does not stay low-
+    // contrast when the iPad's editor goes high-contrast.
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    private var chromeBackground: Color {
+        colorSchemeContrast == .increased
+            ? .black
+            : Color(red: 0x28 / 255, green: 0x2a / 255, blue: 0x36 / 255)
+    }
+
+    private var editorForeground: Color {
+        colorSchemeContrast == .increased
+            ? .white
+            : Color(red: 0xf8 / 255, green: 0xf8 / 255, blue: 0xf2 / 255)
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -156,8 +172,8 @@ struct ExternalDisplayView: View {
                     }
                 }
             }
-            .background(Color(red: 0x28 / 255, green: 0x2a / 255, blue: 0x36 / 255))
-            .foregroundStyle(Color(red: 0xf8 / 255, green: 0xf8 / 255, blue: 0xf2 / 255))
+            .background(chromeBackground)
+            .foregroundStyle(editorForeground)
         }
     }
 }

@@ -13,6 +13,18 @@ public final class TouchLoupeView: UIView {
 
     private let snippetLabel = UILabel()
     private let caretBar = UIView()
+    /// Last shown snippet, so a Dynamic Type change mid-loupe
+    /// re-lays-out at the new size instead of leaving a stale box.
+    private var lastSnippet: String?
+    private var lastCaretOffset = 0
+
+    /// The loupe snippet font, scaled with Dynamic Type (issue
+    /// #5): a fixed 22pt ignored the user's text-size setting in
+    /// the one place low-vision users look closest.
+    static func scaledSnippetFont() -> UIFont {
+        UIFontMetrics(forTextStyle: .body).scaledFont(
+            for: UIFont.monospacedSystemFont(ofSize: 22, weight: .medium))
+    }
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
@@ -30,7 +42,7 @@ public final class TouchLoupeView: UIView {
         accessibilityElementsHidden = true
         isHidden = true
 
-        snippetLabel.font = UIFont.monospacedSystemFont(ofSize: 22, weight: .medium)
+        snippetLabel.font = Self.scaledSnippetFont()
         snippetLabel.textColor = UIColor(red: 0xF8 / 255, green: 0xF8 / 255, blue: 0xF2 / 255, alpha: 1)
         snippetLabel.numberOfLines = 1
         addSubview(snippetLabel)
@@ -38,6 +50,21 @@ public final class TouchLoupeView: UIView {
         caretBar.backgroundColor = .systemBlue
         caretBar.layer.cornerRadius = 1
         addSubview(caretBar)
+
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(contentSizeCategoryChanged),
+            name: UIContentSizeCategory.didChangeNotification, object: nil)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    @objc private func contentSizeCategoryChanged() {
+        snippetLabel.font = Self.scaledSnippetFont()
+        if !isHidden, let lastSnippet {
+            show(snippet: lastSnippet, caretOffset: lastCaretOffset)
+        }
     }
 
     @available(*, unavailable)
@@ -51,8 +78,10 @@ public final class TouchLoupeView: UIView {
     /// the very end of the snippet draws just past the last
     /// glyph, where the caret would actually land.
     public func show(snippet: String, caretOffset: Int) {
+        lastSnippet = snippet
+        lastCaretOffset = caretOffset
         snippetLabel.text = snippet.isEmpty ? " " : snippet
-        let font = snippetLabel.font ?? UIFont.monospacedSystemFont(ofSize: 22, weight: .medium)
+        let font = snippetLabel.font ?? Self.scaledSnippetFont()
         let textWidth = (snippet as NSString).size(
             withAttributes: [.font: font]).width
         let advance = snippet.isEmpty ? font.pointSize * 0.6 : textWidth / CGFloat(snippet.count)

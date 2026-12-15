@@ -15,6 +15,13 @@ public struct EditorWindowView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.scenePhase) private var scenePhase
+    // Accessibility (issue #5): Dynamic Type drives the small
+    // chrome text styles (they already scale); at accessibility
+    // sizes the status bar and inspector reflow instead of
+    // clipping, and Increase Contrast swaps the hard-coded dark
+    // chrome colours for black/white.
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     @StateObject private var model: EditorWindowModel
     @SceneStorage("kestrel.editor.restoration") private var sceneRestorationJSON = ""
@@ -26,6 +33,24 @@ public struct EditorWindowView: View {
     /// Large-file banners the user dismissed, keyed by file path.
     /// Dismissing only hides the banner; features stay paused.
     @State private var dismissedLargeFileBanners: Set<String> = []
+
+    /// Window chrome background (issue #5): the hard-coded night
+    /// colour normally, pure black under Increase Contrast — the
+    /// same swap the Metal editor makes via
+    /// `EditorAccessibilityThemeResolver`, so chrome and canvas
+    /// change contrast together.
+    private var chromeBackground: Color {
+        colorSchemeContrast == .increased
+            ? .black
+            : Color(red: 0x28 / 255, green: 0x2a / 255, blue: 0x36 / 255)
+    }
+
+    /// Foreground for the plain-text fallbacks/preview (issue #5).
+    private var editorForeground: Color {
+        colorSchemeContrast == .increased
+            ? .white
+            : Color(red: 0xf8 / 255, green: 0xf8 / 255, blue: 0xf2 / 255)
+    }
 
     @StateObject private var remoteStore = RemoteHostStore()
     @StateObject private var workspaceSession = WorkspaceSession()
@@ -68,7 +93,7 @@ public struct EditorWindowView: View {
                 }
                 statusBar(mode: mode)
             }
-            .background(Color(red: 0x28 / 255, green: 0x2a / 255, blue: 0x36 / 255))
+            .background(chromeBackground)
             .onDrop(
                 of: [.data, .plainText, .fileURL],
                 delegate: WindowDropDelegate(model: model, openInNewWindow: openFileInNewWindow)
@@ -263,6 +288,10 @@ public struct EditorWindowView: View {
                             .labelStyle(.titleAndIcon)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
+                            // 44pt hit target (issue #5): the capsule
+                            // was text-height (~27pt), under the HIG
+                            // minimum the accessibility audit flags.
+                            .frame(minHeight: 44)
                             .background(isSelected ? Color.white.opacity(0.18) : Color.white.opacity(0.06), in: Capsule())
                     }
                     .buttonStyle(.plain)
@@ -295,6 +324,12 @@ public struct EditorWindowView: View {
                !dismissedLargeFileBanners.contains(document.path) {
                 LargeFileBannerView(assessment: assessment) {
                     dismissedLargeFileBanners.insert(document.path)
+                }
+                // Issue #5: the banner appearing is a mode change
+                // (features paused); VoiceOver focus does not move
+                // to it on its own, so speak it when it appears.
+                .onAppear {
+                    EditorAccessibilityAnnouncer.announce(assessment.accessibilityLabel)
                 }
                 Divider()
             }
@@ -332,7 +367,7 @@ public struct EditorWindowView: View {
                 ))
                 .font(.system(.body, design: .monospaced))
                 .scrollContentBackground(.hidden)
-                .foregroundStyle(Color(red: 0xf8 / 255, green: 0xf8 / 255, blue: 0xf2 / 255))
+                .foregroundStyle(editorForeground)
                 .accessibilityLabel("\(document.displayName) editor")
             }
         } else {
@@ -365,7 +400,7 @@ public struct EditorWindowView: View {
             .padding()
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .foregroundStyle(Color(red: 0xf8 / 255, green: 0xf8 / 255, blue: 0xf2 / 255))
+        .foregroundStyle(editorForeground)
         .accessibilityLabel("\(document.displayName) preview, read-only. "
             + "Large files open as a bounded preview so they cannot run out of memory.")
         .accessibilityIdentifier("largeFilePreview")
@@ -375,21 +410,21 @@ public struct EditorWindowView: View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Inspector").font(.headline)
             if let document = model.selectedDocument {
-                LabeledContent("File", value: document.path)
-                LabeledContent(document.isPreviewOnly ? "Lines (preview)" : "Lines",
-                               value: "\(document.text.components(separatedBy: "\n").count)")
-                LabeledContent("Characters", value: "\(document.text.count)")
-                LabeledContent("State", value: document.isDirty ? "Edited" : "Unchanged")
+                inspectorRow("File", document.path)
+                inspectorRow(document.isPreviewOnly ? "Lines (preview)" : "Lines",
+                               "\(document.text.components(separatedBy: "\n").count)")
+                inspectorRow("Characters", "\(document.text.count)")
+                inspectorRow("State", document.isDirty ? "Edited" : "Unchanged")
                 if document.fileBytes > 0 {
-                    LabeledContent("File size",
-                                   value: LargeFileAssessment.formattedBytes(document.fileBytes))
+                    inspectorRow("File size",
+                                   LargeFileAssessment.formattedBytes(document.fileBytes))
                     if document.degradation != .none {
-                        LabeledContent("Editor mode", value: document.degradation.displayName)
+                        inspectorRow("Editor mode", document.degradation.displayName)
                     }
                 }
             }
-            LabeledContent("Layout", value: mode.rawValue)
-            LabeledContent("Core", value: core.version)
+            inspectorRow("Layout", mode.rawValue)
+            inspectorRow("Core", core.version)
             Spacer()
         }
         .padding()
@@ -397,19 +432,62 @@ public struct EditorWindowView: View {
         .accessibilityLabel("Inspector")
     }
 
+    /// One inspector label/value row (issue #5). At accessibility
+    /// Dynamic Type sizes a side-by-side `LabeledContent` in the
+    /// fixed-width inspector clips its value, so the row reflows
+    /// to title-over-value and the value wraps freely — scaling
+    /// the type must never mean truncating the text it labels.
+    @ViewBuilder
+    private func inspectorRow(_ title: String, _ value: String) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).foregroundStyle(.secondary)
+                Text(value)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } else {
+            LabeledContent(title, value: value)
+        }
+    }
+
+    @ViewBuilder
     private func statusBar(mode: AdaptiveLayoutMode) -> some View {
-        HStack(spacing: 14) {
-            if let document = model.selectedDocument {
-                Text(document.path)
-                    .lineLimit(1)
-                if document.isDirty {
-                    Text("Edited").foregroundStyle(.secondary)
+        Group {
+        if dynamicTypeSize.isAccessibilitySize {
+            // Issue #5: at accessibility sizes the single-row
+            // status bar (path + cursor + layout) cannot fit, and
+            // capping the type size would defeat the user's
+            // setting — so it stacks, and the path wraps instead
+            // of truncating to one line.
+            VStack(alignment: .leading, spacing: 2) {
+                if let document = model.selectedDocument {
+                    Text(document.path)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if document.isDirty {
+                        Text("Edited").foregroundStyle(.secondary)
+                    }
+                }
+                HStack(spacing: 14) {
+                    Text("Ln \(model.cursorLine), Col \(model.cursorColumn)")
+                    Text(mode.rawValue).foregroundStyle(.secondary)
                 }
             }
-            Spacer()
-            Text("Ln \(model.cursorLine), Col \(model.cursorColumn)")
-            Text(mode.rawValue)
-                .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            HStack(spacing: 14) {
+                if let document = model.selectedDocument {
+                    Text(document.path)
+                        .lineLimit(1)
+                    if document.isDirty {
+                        Text("Edited").foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Text("Ln \(model.cursorLine), Col \(model.cursorColumn)")
+                Text(mode.rawValue)
+                    .foregroundStyle(.secondary)
+            }
+        }
         }
         .font(.caption)
         .padding(.horizontal, 12)
@@ -438,7 +516,12 @@ public struct EditorWindowView: View {
 
     private func saveSelectedDocument() {
         guard let selected = model.selectedDocument else { return }
-        if !model.saveDocument(forPath: selected.path) {
+        if model.saveDocument(forPath: selected.path) {
+            // Issue #5: a successful save has no visual trace
+            // beyond the dirty marker clearing — announce it so
+            // VoiceOver users get the same confirmation.
+            EditorAccessibilityAnnouncer.announce("Saved \(selected.displayName).")
+        } else {
             workspaceSession.errorMessage = "Couldn't save “\(selected.displayName)”."
         }
     }

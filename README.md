@@ -116,4 +116,32 @@ banner says which features are paused, and the preview is read-only and
 unsavable so it cannot overwrite the file. See `LargeFileTests` for the
 threshold table.
 
+## Accessibility
+
+`Sources/Kestrel/Accessibility/` (issue #5) gives VoiceOver users
+the same editor sighted users get. `MetalEditorView` implements
+`UIAccessibilityReadingContent` — line-by-line reading (blank
+lines read as "Blank line", diagnostics on a line are spoken as a
+suffix), viewport page content, and screen-coordinate line
+frames — plus **Diagnostics** and **Symbols** rotors, matching
+custom actions, and keyboard jumps (Ctrl-G / Ctrl-Shift-G for
+problems, Ctrl-Up/Ctrl-Down for declarations), so Full Keyboard
+Access reaches every stop the rotors do. The decisions are pure
+functions (`EditorAccessibilityPlanner`, `TextSymbolExtractor`) in
+`AccessibilityTests`; the view is the UIKit glue. Diagnostics are
+fed in through the view's `diagnostics` property (announced on
+problem-count increases and when problems clear, never on
+same-count republishes, via the injectable `AccessibilityAnnouncer`
+— task results speak through the same
+`EditorAccessibilityAnnouncer.announceTaskResult`); symbols come
+from that property's `externalSymbols` when a bridge supplies
+them, otherwise they are extracted from declaration lines until
+the C ABI exposes the engine's. Dynamic Type scales the editor
+font and all chrome text (status bar and inspector reflow instead
+of clipping at accessibility sizes), Increase Contrast swaps in
+the measured high-contrast theme (`kestrelNightHighContrast`) in
+the canvas and chrome together, and Reduce Motion disables the
+momentum-scroll glide. See `AccessibilityTests` for the contrast
+ratios and rotor behaviour.
+
 License: MIT. See LICENSING.md.

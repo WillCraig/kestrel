@@ -46,6 +46,10 @@ public struct LargeFileBannerView: View {
                     onDismiss()
                 } label: {
                     Image(systemName: "xmark")
+                        // 44pt hit target (issue #5): the bare glyph
+                        // is ~14pt and fails the hit-region audit.
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Dismiss large file notice")

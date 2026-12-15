@@ -42,6 +42,10 @@ extension MetalEditorView {
         case .cut: cut(sender)
         case .copy: copy(sender)
         case .paste: paste(sender)
+        case .nextDiagnostic: goToNextDiagnostic()
+        case .previousDiagnostic: goToPreviousDiagnostic()
+        case .nextSymbol: goToNextSymbol()
+        case .previousSymbol: goToPreviousSymbol()
         }
     }
 
