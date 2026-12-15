@@ -30,6 +30,8 @@ extension MetalEditorView {
                     text, caretCharacterIndex: caretCharIndex) {
                     applyVimSnapshot(snapshot)
                 }
+                // Bounds/font may have changed while disabled.
+                syncVimViewportIfNeeded(force: true)
             }
         } else {
             stopVimPollTimer()
@@ -51,6 +53,38 @@ extension MetalEditorView {
             return
         }
         applyVimSnapshot(snapshot)
+        // Issue #41 viewport sync: page/wrap sizes from the
+        // current bounds (layout re-syncs once sized), the
+        // file's detected indent step for `>>`, and an explicit
+        // commentstring for `gcc`. All values survive bridge
+        // reseeds; a later vimrc load re-syncs shiftwidth from
+        // its own option (see `loadVimrc`).
+        syncVimViewportIfNeeded(force: true)
+        if let detected = VimIndentDetector.detectedShiftwidth(in: text) {
+            controller.syncShiftwidth(detected)
+        }
+        if let filename = vimFilename,
+           let commentstring = VimCommentstring.forFilename(filename) {
+            controller.syncCommentstring(commentstring)
+        }
+    }
+
+    /// Pushes the current viewport metrics (`page_lines` /
+    /// `wrap_width`) into the engine when they changed (issue
+    /// #41). Called from layout and font rebuilds; `force`
+    /// re-pushes unconditionally (install, re-enable, vimrc
+    /// load). No-op while Vim is off or pre-layout.
+    func syncVimViewportIfNeeded(force: Bool = false) {
+        guard vimEnabled, let controller = vimController,
+              let metrics = VimViewportMetrics.compute(
+                viewportWidth: bounds.width,
+                viewportHeight: bounds.height,
+                lineHeight: currentFontMetrics.lineHeight,
+                charAdvance: currentFontMetrics.charAdvance)
+        else { return }
+        guard force || metrics != vimLastSyncedViewport else { return }
+        vimLastSyncedViewport = metrics
+        controller.syncViewport(metrics)
     }
 
     /// Loads a user vimrc (nil text = reset to Will's shipped
@@ -63,6 +97,15 @@ extension MetalEditorView {
             ?? controller.loadShippedIdeavimrc()
         if let snapshot = controller.refresh() {
             applyVimSnapshot(snapshot)
+        }
+        // A config load re-syncs the engine shiftwidth from its
+        // `shiftwidth` option and may reseed the bridge; re-push
+        // the shell viewport/commentstring (each survives
+        // reseeds, so this is cheap insurance, issue #41).
+        syncVimViewportIfNeeded(force: true)
+        if let filename = vimFilename,
+           let commentstring = VimCommentstring.forFilename(filename) {
+            controller.syncCommentstring(commentstring)
         }
         return diagnostics
     }

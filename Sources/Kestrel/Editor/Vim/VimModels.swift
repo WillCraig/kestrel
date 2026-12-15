@@ -211,6 +211,43 @@ public enum VimCmdline: Equatable {
     public var displayText: String { prompt + buffer }
 }
 
+/// Display/behaviour options in force in the engine, decoded from
+/// the additive `options` object in the core status JSON
+/// (core #368/#349; shared by the standalone and editor-path
+/// status exports). The shell renderer/status bar reads these
+/// instead of duplicating ideavimrc values. Absent on pre-#368
+/// cores, where `VimOptions()` (Vim defaults) stands in.
+public struct VimOptions: Equatable {
+    public var number: Bool
+    public var relativeNumber: Bool
+    public var wrap: Bool
+    public var scrolloff: Int
+    public var sidescrolloff: Int
+    public var timeout: Bool
+    public var timeoutlen: Int
+    public var whichKey: Bool
+
+    public init(
+        number: Bool = false,
+        relativeNumber: Bool = false,
+        wrap: Bool = true,
+        scrolloff: Int = 0,
+        sidescrolloff: Int = 0,
+        timeout: Bool = true,
+        timeoutlen: Int = 1000,
+        whichKey: Bool = false
+    ) {
+        self.number = number
+        self.relativeNumber = relativeNumber
+        self.wrap = wrap
+        self.scrolloff = scrolloff
+        self.sidescrolloff = sidescrolloff
+        self.timeout = timeout
+        self.timeoutlen = timeoutlen
+        self.whichKey = whichKey
+    }
+}
+
 /// One full engine snapshot, assembled by `VimBridge` from the
 /// core's text/status/hints/register calls plus drained effects
 /// (core #231). Offsets (`cursor`, `visualSelections`,
@@ -237,6 +274,9 @@ public struct VimSnapshot: Equatable {
     public var whichKeyHints: [VimWhichKeyHint]
     public var registers: [VimRegisterInfo]
     public var effects: [VimEffect]
+    /// Options in force (`options` object of the status JSON);
+    /// defaults when the linked core predates it.
+    public var options: VimOptions
 
     public init(
         mode: VimMode, text: String, cursor: Int, modified: Bool,
@@ -246,7 +286,7 @@ public struct VimSnapshot: Equatable {
         incsearchRange: Range<Int>?, visualSelections: [Range<Int>],
         sneakEnabled: Bool, whichKeyDelayMs: Int,
         whichKeyHints: [VimWhichKeyHint], registers: [VimRegisterInfo],
-        effects: [VimEffect]
+        effects: [VimEffect], options: VimOptions = VimOptions()
     ) {
         self.mode = mode
         self.text = text
@@ -267,6 +307,7 @@ public struct VimSnapshot: Equatable {
         self.whichKeyHints = whichKeyHints
         self.registers = registers
         self.effects = effects
+        self.options = options
     }
 
     /// The cmdline currently open, if any (ex wins: the engine never

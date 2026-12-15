@@ -12,21 +12,18 @@
 set -euo pipefail
 
 CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
-# Pinned kestrel-core revision: main 12b484e (2026-12-15), the merge
-# commit of core PR #364 ("capi: highlight-install exports —
-# set_language + set_highlights", Closes core #329). It also contains
-# 72f81f5, the remote-workspace pin #40 merged with, so it satisfies
-# both bridges.
-# `kestrel_editor_set_language` / `kestrel_editor_set_highlights` are
-# wired into the shell by issue #39, on top of main's #249 vim merge,
-# #231 standalone Vim handle and #236 editor bridge. (Not the current
-# main tip: its generated kestrel.h has a doc comment containing a
-# literal "*/" — the commentstring example `"/* %s */"` — which clang
-# rejects when Xcode imports the module. Bump past the tip once core
-# landing that header fix becomes the pin.)
+# Pinned kestrel-core revision: main 94c4158 (2026-12-15), containing
+# the remote-workspace C ABI (`kestrel_remote_workspace_*`, core #202;
+# #40's pin 72f81f5 is an ancestor of this revision), the
+# length-prefixed insert/paste bytes (#373), the editor-path Vim
+# viewport setters (#365) and status/which-key exports with the
+# additive `options` object (#368) on top of the #231 standalone Vim
+# handle the app drives. The editor-path clipboard export (#372) is
+# still open upstream; the app uses the standalone clipboard
+# callbacks, which this pin already carries.
 # Bump deliberately, in its own commit, together with any Swift
 # bridge changes it requires.
-CORE_REF="${KESTREL_CORE_REF:-12b484e8342b68a5f5b4cebba967ff1ddfc18c6a}"
+CORE_REF="${KESTREL_CORE_REF:-94c41580fc28954e902afa5315e92c203d8da3b6}"
 DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 # x86_64-apple-ios is Rust's x86_64 *simulator* triple (there is no x86_64
 # iOS device); the -sim suffix exists only for aarch64.
@@ -108,6 +105,13 @@ lipo -create \
 HEADER_DIR="$WORK/headers"
 mkdir -p "$HEADER_DIR"
 cp "$CORE_DIR/crates/capi/include/kestrel.h" "$HEADER_DIR/kestrel.h"
+# Workaround (issue #41): the pinned header's doc comment for
+# kestrel_editor_vim_set_commentstring contains a literal
+# `"/* %s */"`, whose `*/` closes the C comment early and breaks
+# clang module compilation. Break the inner closer in our copy
+# until kestrel-core regenerates the header without it.
+perl -pi -e 's{"\/\* %s \*/"}{"/* %s * /"}' "$HEADER_DIR/kestrel.h"
+grep -q '"\/\* %s \* /"' "$HEADER_DIR/kestrel.h"
 cat > "$HEADER_DIR/module.modulemap" <<'EOF'
 framework module KestrelCore {
   umbrella header "kestrel.h"

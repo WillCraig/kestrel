@@ -299,12 +299,15 @@ public enum ProjectSearchReplacer {
 /// Writes `text` to `path` atomically (UTF-8). Only absolute
 /// paths — the same guard the document save uses. Returns false
 /// on any failure; callers surface per-file errors in the summary
-/// instead of trapping mid-Replace-All.
+/// instead of trapping mid-Replace-All. Goes through
+/// `AtomicFileWriter` (temp + fsync + rename, issue #43) like
+/// every other editor write, so a failed replace can never leave
+/// a half-written file behind.
 @discardableResult
 public func writeProjectFileText(_ text: String, toPath path: String) -> Bool {
     guard path.hasPrefix("/") else { return false }
     do {
-        try text.write(to: URL(fileURLWithPath: path), atomically: true, encoding: .utf8)
+        try AtomicFileWriter.write(text: text, to: URL(fileURLWithPath: path))
         return true
     } catch {
         return false
