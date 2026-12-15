@@ -28,6 +28,9 @@ public struct EditorWindowView: View {
     @State private var dismissedLargeFileBanners: Set<String> = []
 
     @StateObject private var remoteStore = RemoteHostStore()
+    // Additive change for issue #12: the source-control model lives
+    // with the window so the sidebar badge and panel share state.
+    @StateObject private var sourceControl = SourceControlModel()
     @StateObject private var workspaceSession = WorkspaceSession()
     @State private var showFolderPicker = false
     @State private var didRestoreWorkspace = false
@@ -230,6 +233,22 @@ public struct EditorWindowView: View {
                 }
             }
             Section("Development") {
+                // Additive change for issue #12: source-control panel
+                // (Sources/Kestrel/SourceControl/) driven by the open
+                // workspace folder.
+                NavigationLink {
+                    SourceControlPanel(
+                        model: sourceControl,
+                        workspaceRoot: workspaceSession.openWorkspace?.url
+                    ) {
+                        showFolderPicker = true
+                    }
+                } label: {
+                    Label("Source Control", systemImage: "arrow.triangle.branch")
+                }
+                .badge(sourceControl.changeCount)
+                .accessibilityIdentifier("sidebar.sourceControl")
+                .accessibilityLabel("Source Control, \(sourceControl.changeCount) changes")
                 NavigationLink {
                     RemoteHostsView()
                         .environmentObject(remoteStore)
