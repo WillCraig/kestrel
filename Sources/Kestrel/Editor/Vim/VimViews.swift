@@ -1,5 +1,16 @@
 import SwiftUI
 
+extension Color {
+    /// A wire-packed `0xRRGGBBAA` editor colour (issue #45).
+    init(editorRGBA rgba: UInt32) {
+        self.init(
+            red: Double((rgba >> 24) & 0xFF) / 255,
+            green: Double((rgba >> 16) & 0xFF) / 255,
+            blue: Double((rgba >> 8) & 0xFF) / 255,
+            opacity: Double(rgba & 0xFF) / 255)
+    }
+}
+
 /// Which-Key popup (issue #16): the next-key choices for the
 /// pending leader prefix, groups first (core-kit sorted), shown
 /// after the core's delay. Tapping a row feeds that key to the
@@ -8,9 +19,21 @@ import SwiftUI
 public struct VimWhichKeyPopupView: View {
     public var hints: [VimWhichKeyHint]
     public var onChoice: (VimWhichKeyHint) -> Void
+    /// Surface colours (issue #45): the shipped dark values by
+    /// default; the window passes the light theme's under the
+    /// light editor theme.
+    public var backgroundColor: Color
+    public var borderColor: Color
 
-    public init(hints: [VimWhichKeyHint], onChoice: @escaping (VimWhichKeyHint) -> Void) {
+    public init(
+        hints: [VimWhichKeyHint],
+        backgroundColor: Color = Color(red: 0x1e / 255, green: 0x1f / 255, blue: 0x29 / 255),
+        borderColor: Color = Color.white.opacity(0.14),
+        onChoice: @escaping (VimWhichKeyHint) -> Void
+    ) {
         self.hints = hints
+        self.backgroundColor = backgroundColor
+        self.borderColor = borderColor
         self.onChoice = onChoice
     }
 
@@ -52,10 +75,10 @@ public struct VimWhichKeyPopupView: View {
         }
         .background(
             RoundedRectangle(cornerRadius: 12)
-                .fill(Color(red: 0x1e / 255, green: 0x1f / 255, blue: 0x29 / 255))
+                .fill(backgroundColor)
                 .overlay(
                     RoundedRectangle(cornerRadius: 12)
-                        .stroke(Color.white.opacity(0.14), lineWidth: 1)))
+                        .stroke(borderColor, lineWidth: 1)))
         .frame(maxWidth: 340, alignment: .leading)
         .shadow(color: .black.opacity(0.4), radius: 12, x: 0, y: 4)
         .accessibilityLabel("Which-Key hints. Press a key or tap a choice.")
@@ -68,9 +91,16 @@ public struct VimWhichKeyPopupView: View {
 /// the engine (Up/Down history and Tab completion included).
 public struct VimExLineView: View {
     public var displayText: String
+    /// Bar surface (issue #45); the shipped translucent white by
+    /// default, translucent black under the light theme.
+    public var backgroundColor: Color
 
-    public init(displayText: String) {
+    public init(
+        displayText: String,
+        backgroundColor: Color = Color.white.opacity(0.07)
+    ) {
         self.displayText = displayText
+        self.backgroundColor = backgroundColor
     }
 
     public var body: some View {
@@ -86,7 +116,7 @@ public struct VimExLineView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .background(Color.white.opacity(0.07))
+        .background(backgroundColor)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Command line: \(displayText)")
         .accessibilityHint("Type to edit the command. Return runs it, Escape cancels.")
@@ -99,10 +129,17 @@ public struct VimOutputPanelView: View {
     public var title: String
     public var lines: [String]
     public var onDismiss: () -> Void
+    /// Panel surface (issue #45), as in `VimExLineView`.
+    public var backgroundColor: Color
 
-    public init(title: String, lines: [String], onDismiss: @escaping () -> Void) {
+    public init(
+        title: String, lines: [String],
+        backgroundColor: Color = Color.white.opacity(0.07),
+        onDismiss: @escaping () -> Void
+    ) {
         self.title = title
         self.lines = lines
+        self.backgroundColor = backgroundColor
         self.onDismiss = onDismiss
     }
 
@@ -135,7 +172,7 @@ public struct VimOutputPanelView: View {
             }
             .frame(maxHeight: 180)
         }
-        .background(Color.white.opacity(0.07))
+        .background(backgroundColor)
         .accessibilityLabel("\(title): \(lines.joined(separator: ", "))")
     }
 }
@@ -145,10 +182,14 @@ public struct VimOutputPanelView: View {
 public struct VimModeIndicatorView: View {
     public var indicatorText: String
     public var showcmdText: String
+    /// Mode colour (issue #45): the theme palette colour for the
+    /// current mode; nil keeps the default primary colour.
+    public var modeColor: Color?
 
-    public init(indicatorText: String, showcmdText: String) {
+    public init(indicatorText: String, showcmdText: String, modeColor: Color? = nil) {
         self.indicatorText = indicatorText
         self.showcmdText = showcmdText
+        self.modeColor = modeColor
     }
 
     public var body: some View {
@@ -156,6 +197,7 @@ public struct VimModeIndicatorView: View {
             if !indicatorText.isEmpty {
                 Text(indicatorText)
                     .font(.caption.weight(.bold))
+                    .foregroundStyle(modeColor ?? .primary)
                     .accessibilityLabel("Vim mode: \(indicatorText)")
             }
             if !showcmdText.isEmpty {

@@ -51,10 +51,28 @@ unavailable. Syntax highlighting (issue #39) mirrors the document into a shadow
 core editor (`Bridge/KestrelEditorHandle.swift`), installs its language via core's
 `kestrel_editor_set_language` highlight-install export on document open, and paints
 the colours decoded from `kestrel_frame` glyph runs (`Editor/Render/SyntaxHighlighting.swift`)
-in the Dracula-derived palette; languages without a core grammar (and very large
-files) stay in the plain foreground. See kestrel-core's ARCHITECTURE.md and CONTRIBUTING.md —
+through the active theme's token remap (issue #45); languages without a core grammar
+(and very large files) stay in the plain foreground. See kestrel-core's ARCHITECTURE.md and CONTRIBUTING.md —
 the same agent rules (issue first, `gh issue develop`, `Closes #N`, no Zed code) apply here.
 UI changes need simulator screenshots in the PR and XCUITest coverage.
+
+## Themes and fonts
+
+Settings → Theme picks the editor palette (issue #45); the default is
+**Dracula Colorful** — the vivid wide-variety Dracula set core's Kestrel Night
+theme already paints (keywords pink, types cyan, functions green, strings
+yellow, numbers purple, constants orange, macros red, parameters blue,
+properties teal), with the cursor-line highlight, gutter line numbers and
+per-mode Vim colours (NORMAL pink, INSERT green, VISUAL purple, REPLACE red)
+painted from the same palette. Classic Dracula, High Contrast, Automatic
+(system contrast) and a **Light** theme (core's Kestrel Day values, with every
+syntax token remapped to its dark-on-light counterpart) are one tap away.
+Settings → Editor Font picks the family (SF Mono, Menlo, Courier New, Courier,
+PT Mono — unresolvable families fall back to the system mono) and the size;
+both persist and apply live, and the size also follows a two-finger pinch on
+the editor or ⌘+ / ⌘− / ⌘0. Gutter width changes (crossing 9→10 lines) repaint
+fully; tap/pointer/accessibility hit-testing offsets by the same gutter width
+the builder paints.
 
 ## Text input
 

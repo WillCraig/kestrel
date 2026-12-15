@@ -31,7 +31,8 @@ final class EditorPolishTests: XCTestCase {
     func testSettingsDefaultToDynamicTypeDraculaAndSmoothScrolling() {
         let settings = EditorSettings()
         XCTAssertNil(settings.fontSize, "no explicit size: follow Dynamic Type")
-        XCTAssertEqual(settings.theme, .automatic)
+        XCTAssertEqual(settings.theme, .draculaColorful,
+                       "fresh installs default to Dracula Colorful (issue #45)")
         XCTAssertFalse(settings.vimEnabled)
         XCTAssertTrue(settings.smoothScrollingEnabled)
         XCTAssertEqual(settings.effectiveFontSize(dynamicTypeSize: 20), 20)
@@ -76,7 +77,8 @@ final class EditorPolishTests: XCTestCase {
         let store = EditorSettingsStore(defaults: defaults)
         XCTAssertTrue(store.vimEnabled)
         XCTAssertEqual(store.fontSize, 13)
-        XCTAssertEqual(store.theme, .automatic)
+        XCTAssertEqual(store.theme, .draculaColorful,
+                       "a missing theme key takes the current default (issue #45)")
         XCTAssertTrue(store.smoothScrollingEnabled)
     }
 

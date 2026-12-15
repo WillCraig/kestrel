@@ -373,7 +373,8 @@ extension MetalEditorView: UIAccessibilityReadingContent {
             metrics.charAdvance,
             CGFloat(builder.expandedLine(line.text).count) * metrics.charAdvance)
         let bounds = CGRect(
-            x: builder.contentInsetLeft - scrollOffset.x,
+            x: builder.textLeftInset(
+                lineCount: lines.count, metrics: metrics, theme: theme) - scrollOffset.x,
             y: builder.contentInsetTop + CGFloat(lineNumber) * metrics.lineHeight - scrollOffset.y,
             width: width,
             height: metrics.lineHeight)

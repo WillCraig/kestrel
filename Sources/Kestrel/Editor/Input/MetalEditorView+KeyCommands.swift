@@ -54,6 +54,11 @@ extension MetalEditorView {
             // Find chrome lives in SwiftUI (issue #37); the view
             // forwards the action and the host opens/navigates.
             onFindKeyCommand?(binding.action)
+        case .increaseFontSize, .decreaseFontSize, .resetFontSize:
+            // Font size lives in the persisted settings (issue
+            // #45); the view forwards the action with the size on
+            // screen so ⌘+/⌘− step from what the user sees.
+            onFontKeyCommand?(binding.action, currentEditorPointSize)
         }
     }
 

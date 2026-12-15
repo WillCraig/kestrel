@@ -31,7 +31,26 @@ extension EditorFrameBuilder.Theme {
         background: displayListRGBA(r: 0x00, g: 0x00, b: 0x00, a: 0xFF),
         foreground: displayListRGBA(r: 0xFF, g: 0xFF, b: 0xFF, a: 0xFF),
         caret: displayListRGBA(r: 0xFF, g: 0xFF, b: 0x00, a: 0xFF),
-        selection: displayListRGBA(r: 0x00, g: 0x00, b: 0xCC, a: 0xFF)
+        selection: displayListRGBA(r: 0x00, g: 0x00, b: 0xCC, a: 0xFF),
+        // Syntax tokens (issue #45): core paints the Kestrel Night
+        // scope colours; remap each onto its Kestrel Night High
+        // Contrast counterpart from core's
+        // `kestrel-night-high-contrast.json`, so comments and
+        // parameters stay legible on black instead of inheriting
+        // the dim Night blue.
+        tokenRemap: [
+            DraculaPalette.comment: 0xAEBADEFF,
+            DraculaPalette.cyan: 0x96F2FFFF,
+            DraculaPalette.green: 0x7DFFA8FF,
+            DraculaPalette.orange: 0xFFC47EFF,
+            DraculaPalette.pink: 0xFF8FD6FF,
+            DraculaPalette.purple: 0xD3B8FFFF,
+            DraculaPalette.red: 0xFF8080FF,
+            DraculaPalette.yellow: 0xFDFFA8FF,
+            SyntaxPalette.blue: 0x93BCFFFF,
+            SyntaxPalette.teal: 0x72F2E2FF,
+        ],
+        vimPalette: .highContrast
     )
 
     /// WCAG 2.x contrast ratio between two wire-packed `0xRRGGBBAA`

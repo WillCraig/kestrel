@@ -59,6 +59,17 @@ public enum SyntaxPalette {
     public static func color(forCoreRGBA rgba: UInt32) -> UInt32 {
         coreColorMap[rgba] ?? rgba
     }
+
+    /// The colour for a core-painted value under an app theme
+    /// (issue #45): the theme's own remap wins (the light and
+    /// high-contrast themes translate each Kestrel Night token
+    /// onto their counterpart), then the identity Dracula table
+    /// above, then the colour unchanged.
+    public static func color(forCoreRGBA rgba: UInt32,
+                             theme: EditorFrameBuilder.Theme) -> UInt32 {
+        if let mapped = theme.tokenRemap[rgba] { return mapped }
+        return coreColorMap[rgba] ?? rgba
+    }
 }
 
 /// Extracts document highlight spans from a core `kestrel_frame`
@@ -77,19 +88,25 @@ public enum SyntaxPalette {
 /// split — yields no spans and paints in the plain foreground
 /// instead of risking mis-coloured glyphs.
 ///
-/// Glyphs painted in the theme foreground (core's plain text
-/// colour, `DraculaPalette.foreground`) produce no span: the frame
-/// builder's fallback is the app theme foreground, which is the
-/// same colour under both shipped themes' text colour, and
-/// skipping them keeps the span list to actually-coloured runs.
+/// Glyphs painted in core's plain-text colour
+/// (`DraculaPalette.foreground`, the Kestrel Night foreground —
+/// core always paints with that theme, whatever app theme is
+/// active) produce no span: the frame builder's fallback paints
+/// them in the app theme's foreground. The skip test runs on the
+/// core colour BEFORE any app-theme remap (issue #45), so under
+/// the light theme those glyphs still fall back instead of
+/// being remapped into visibility-breaking near-white spans.
+/// Skipping also keeps the span list to actually-coloured runs.
 public enum CoreHighlightExtractor {
     /// Spans for the rows of `text` starting at logical line
     /// `firstLine`, decoded from `frameBytes` (a `kestrel_frame`
-    /// blob requested for exactly those rows). Returns empty for a
+    /// blob requested for exactly those rows), with core colours
+    /// remapped through `theme` (issue #45). Returns empty for a
     /// malformed blob or a window with no coloured glyphs; never
     /// traps on arbitrary input.
     public static func spans(
-        frameBytes: [UInt8], text: String, firstLine: Int
+        frameBytes: [UInt8], text: String, firstLine: Int,
+        theme: EditorFrameBuilder.Theme = .kestrelNight
     ) -> [SyntaxHighlightSpan] {
         guard firstLine >= 0,
               var reader = try? DisplayListReader(bytes: frameBytes)
@@ -165,12 +182,13 @@ public enum CoreHighlightExtractor {
             guard scalarsMatch else { continue }
 
             // Merge consecutive same-colour glyphs into spans;
-            // foreground glyphs stay unspanned (see type docs).
+            // core-foreground glyphs stay unspanned (see type
+            // docs: the test is on the unmapped core colour).
             var runStart: Int?
             var runColor: UInt32 = 0
             for (index, glyph) in glyphs.enumerated() {
-                let color = SyntaxPalette.color(forCoreRGBA: glyph.rgba)
-                if color == DraculaPalette.foreground {
+                let color = SyntaxPalette.color(forCoreRGBA: glyph.rgba, theme: theme)
+                if glyph.rgba == DraculaPalette.foreground {
                     if let start = runStart {
                         result.append(SyntaxHighlightSpan(
                             range: (line.startCharIndex + start)
@@ -243,6 +261,10 @@ public final class SyntaxHighlighter {
     private struct CacheKey: Equatable {
         var firstLine: Int
         var rowCount: Int
+        /// Theme identity (issue #45): spans carry remapped
+        /// colours, so a theme switch must not serve the previous
+        /// theme's decode from cache.
+        var theme: EditorFrameBuilder.Theme
     }
 
     private var cachedKey: CacheKey?
@@ -274,7 +296,8 @@ public final class SyntaxHighlighter {
     /// oversized, or core reports an error: the caller paints the
     /// plain foreground, exactly as before highlighting existed.
     public func spans(
-        text: String, filename: String?, firstLine: Int, rowCount: Int
+        text: String, filename: String?, firstLine: Int, rowCount: Int,
+        theme: EditorFrameBuilder.Theme = .kestrelNight
     ) -> [SyntaxHighlightSpan] {
         guard let filename, !filename.isEmpty, firstLine >= 0, rowCount > 0,
               text.utf8.count <= Self.maximumHighlightBytes
@@ -285,14 +308,14 @@ public final class SyntaxHighlighter {
         }
         guard languageInstalled, let editor else { return [] }
 
-        let key = CacheKey(firstLine: firstLine, rowCount: rowCount)
+        let key = CacheKey(firstLine: firstLine, rowCount: rowCount, theme: theme)
         if cachedKey == key { return cachedSpans }
         guard let frameBytes = editor.frame(
             firstRow: firstLine, rowCount: rowCount,
             widthPoints: Self.windowWidthPoints)
         else { return [] }
         let result = CoreHighlightExtractor.spans(
-            frameBytes: frameBytes, text: text, firstLine: firstLine)
+            frameBytes: frameBytes, text: text, firstLine: firstLine, theme: theme)
         cachedKey = key
         cachedSpans = result
         return result

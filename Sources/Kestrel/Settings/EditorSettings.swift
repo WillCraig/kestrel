@@ -2,20 +2,27 @@ import Combine
 import Foundation
 import UIKit
 
-/// The user-selectable editor theme (issue #32). The default is
-/// `.automatic`, which resolves to the Dracula palette under normal
-/// contrast and to the high-contrast theme under Increase Contrast —
-/// so a fresh install shows Dracula without overriding the
-/// accessibility behaviour locked in by issue #5.
+/// The user-selectable editor theme (issue #32, palette extended
+/// by issue #45). Fresh installs default to `.draculaColorful`
+/// (issue #45: Will's favourite, vivid with a wide variety of
+/// colours, now the shipped default). `.automatic` keeps the
+/// issue #5 behaviour — Dracula under normal contrast, the
+/// high-contrast theme under Increase Contrast — for installs
+/// whose stored blob already chose it, and the light theme is the
+/// explicit light option (core's Kestrel Day values).
 public enum EditorThemeKind: String, CaseIterable, Codable {
     case automatic = "automatic"
+    case draculaColorful = "draculaColorful"
     case dracula = "dracula"
+    case light = "light"
     case highContrast = "highContrast"
 
     public var displayName: String {
         switch self {
         case .automatic: return "Automatic"
+        case .draculaColorful: return "Dracula Colorful"
         case .dracula: return "Dracula"
+        case .light: return "Light"
         case .highContrast: return "High Contrast"
         }
     }
@@ -23,7 +30,9 @@ public enum EditorThemeKind: String, CaseIterable, Codable {
     public var systemImage: String {
         switch self {
         case .automatic: return "circle.lefthalf.filled"
+        case .draculaColorful: return "paintpalette.fill"
         case .dracula: return "moon.stars.fill"
+        case .light: return "sun.max.fill"
         case .highContrast: return "contrast"
         }
     }
@@ -43,8 +52,12 @@ public enum EditorThemeKind: String, CaseIterable, Codable {
         case .automatic:
             return EditorAccessibilityThemeResolver.theme(
                 accessibilityContrast: accessibilityContrast)
+        case .draculaColorful:
+            return .draculaColorful
         case .dracula:
             return .dracula
+        case .light:
+            return .kestrelDay
         case .highContrast:
             return .kestrelNightHighContrast
         }
@@ -73,16 +86,123 @@ public enum DraculaPalette {
     public static let yellow: UInt32 = 0xF1FA8CFF
 }
 
-/// Persisted editor settings (issue #32): font size, theme, Vim
-/// mode and smooth scrolling. One JSON blob in `UserDefaults` so a
-/// settings change is a single atomic write; corrupt or partial
-/// data falls back to defaults field-by-field via `Codable`
-/// decoding with defaults.
+/// Dracula Colorful (issue #45): the vivid, wide-variety palette
+/// Will uses everywhere, shipped as the default theme. The token
+/// set is exactly the scope colours kestrel-core's Kestrel Night
+/// theme paints into `kestrel_frame` glyph runs (classic Dracula
+/// slots plus the `blue`/`teal` extensions for parameters and
+/// properties — see `SyntaxPalette`), so under this theme core
+/// colours pass through unchanged: keyword pink, type cyan,
+/// function green, string yellow, number purple, constant orange,
+/// macro red, parameter blue, property teal, comment dim blue.
+/// Chrome slots mirror core's `kestrel-night.json` UI values
+/// (`background`/`currentLineBackground`/`lineNumberForeground`/
+/// `gutterBackground`); the selection keeps the shipped Dracula
+/// alpha compositing (`0x44,0x47,0x5A @ 0xD9`) so existing chrome
+/// contrast is unchanged.
+public enum DraculaColorfulPalette {
+    public static let background: UInt32 = 0x282A36FF
+    public static let currentLine: UInt32 = 0x44475AFF
+    public static let foreground: UInt32 = 0xF8F8F2FF
+    public static let caret: UInt32 = 0xF8F8F2FF
+    public static let selection: UInt32 = 0x44475AD9
+    public static let selectionForeground: UInt32 = 0xF8F8F2FF
+    public static let lineNumberForeground: UInt32 = 0x6272A4FF
+    public static let lineNumberActiveForeground: UInt32 = 0xF8F8F2FF
+    public static let gutterBackground: UInt32 = 0x282A36FF
+    public static let comment: UInt32 = 0x6272A4FF
+    public static let cyan: UInt32 = 0x8BE9FDFF
+    public static let green: UInt32 = 0x50FA7BFF
+    public static let orange: UInt32 = 0xFFB86CFF
+    public static let pink: UInt32 = 0xFF79C6FF
+    public static let purple: UInt32 = 0xBD93F9FF
+    public static let red: UInt32 = 0xFF5555FF
+    public static let yellow: UInt32 = 0xF1FA8CFF
+    public static let blue: UInt32 = 0x6CB6FFFF
+    public static let teal: UInt32 = 0x57E6D9FF
+
+    /// Core-colour → this theme's colour. Identity for every token
+    /// core emits today (the palettes coincide by construction);
+    /// spelled out so the mapping the issue asks for is pinned by
+    /// tests instead of implied.
+    public static let coreTokenRemap: [UInt32: UInt32] = [
+        comment: comment,
+        cyan: cyan,
+        green: green,
+        orange: orange,
+        pink: pink,
+        purple: purple,
+        red: red,
+        yellow: yellow,
+        blue: blue,
+        teal: teal,
+    ]
+}
+
+/// The light theme (issue #45): core's Kestrel Day values
+/// (`kestrel-day.json` in kestrel-core — saturated dark-on-light
+/// counterparts of the Kestrel Night hues on `#F8F8F5`, AA
+/// throughout core-side). `coreTokenRemap` translates each colour
+/// core paints with the (always dark) Kestrel Night theme into
+/// its Kestrel Day counterpart, so syntax stays vivid and legible
+/// on the light background: keyword `#C2185B`, type `#0A6D82`,
+/// function `#116B35`, string `#7D6200`, number `#6D28C9`,
+/// constant `#A34E00`, macro `#C41F1F`, parameter `#1D5FD6`,
+/// property `#40691A`, comment `#5A6376`.
+public enum KestrelDayPalette {
+    public static let background: UInt32 = 0xF8F8F5FF
+    public static let currentLine: UInt32 = 0xEEEE_E8FF
+    public static let foreground: UInt32 = 0x21252FFF
+    public static let caret: UInt32 = 0x21252FFF
+    public static let selection: UInt32 = 0xC9D4F2FF
+    public static let selectionForeground: UInt32 = 0x21252FFF
+    public static let lineNumberForeground: UInt32 = 0x5A6376FF
+    public static let lineNumberActiveForeground: UInt32 = 0x21252FFF
+    public static let gutterBackground: UInt32 = 0xF8F8F5FF
+    public static let comment: UInt32 = 0x5A6376FF
+    public static let cyan: UInt32 = 0x0A6D82FF
+    public static let green: UInt32 = 0x116B35FF
+    public static let orange: UInt32 = 0xA34E00FF
+    public static let pink: UInt32 = 0xC2185BFF
+    public static let purple: UInt32 = 0x6D28C9FF
+    public static let red: UInt32 = 0xC41F1FFF
+    public static let yellow: UInt32 = 0x7D6200FF
+    public static let blue: UInt32 = 0x1D5FD6FF
+    public static let teal: UInt32 = 0x40691AFF
+
+    /// Core Kestrel Night token → Kestrel Day token, by scope
+    /// category (the keys are core's emitted colours; see
+    /// `SyntaxPalette.coreColorMap`).
+    public static let coreTokenRemap: [UInt32: UInt32] = [
+        DraculaPalette.comment: comment,
+        DraculaPalette.cyan: cyan,
+        DraculaPalette.green: green,
+        DraculaPalette.orange: orange,
+        DraculaPalette.pink: pink,
+        DraculaPalette.purple: purple,
+        DraculaPalette.red: red,
+        DraculaPalette.yellow: yellow,
+        SyntaxPalette.blue: blue,
+        SyntaxPalette.teal: teal,
+    ]
+}
+
+/// Persisted editor settings (issue #32; font family added by
+/// issue #45): font family/size, theme, Vim mode and smooth
+/// scrolling. One JSON blob in `UserDefaults` so a settings
+/// change is a single atomic write; corrupt or partial data
+/// falls back to defaults field-by-field via `Codable` decoding
+/// with defaults.
 public struct EditorSettings: Codable, Equatable {
     /// Explicit editor font size in points, or nil to follow
     /// Dynamic Type (the pre-#32 behaviour).
     public var fontSize: Double?
-    public var theme: EditorThemeKind = .automatic
+    /// Editor font family (issue #45); `.systemMono` is the
+    /// shipped SF Mono behaviour (Dynamic Type still applies).
+    public var fontFamily: EditorFontFamily = .systemMono
+    /// Fresh installs default to Dracula Colorful (issue #45);
+    /// blobs stored by older builds keep their chosen value.
+    public var theme: EditorThemeKind = .draculaColorful
     /// Vim mode on/off mirror. The source of truth is
     /// `VimUIState.isEnabled` (issue #16: own persistence,
     /// default ON), which the settings UI and palette toggle
@@ -101,11 +221,13 @@ public struct EditorSettings: Codable, Equatable {
 
     public init(
         fontSize: Double? = nil,
-        theme: EditorThemeKind = .automatic,
+        fontFamily: EditorFontFamily = .systemMono,
+        theme: EditorThemeKind = .draculaColorful,
         vimEnabled: Bool = false,
         smoothScrollingEnabled: Bool = true
     ) {
         self.fontSize = fontSize.map(Self.clampedFontSize)
+        self.fontFamily = fontFamily
         self.theme = theme
         self.vimEnabled = vimEnabled
         self.smoothScrollingEnabled = smoothScrollingEnabled
@@ -125,14 +247,20 @@ public struct EditorSettings: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case fontSize, theme, vimEnabled, smoothScrollingEnabled
+        case fontSize, fontFamily, theme, vimEnabled, smoothScrollingEnabled
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let decodedSize = try container.decodeIfPresent(Double.self, forKey: .fontSize)
         fontSize = decodedSize.map(Self.clampedFontSize)
-        theme = try container.decodeIfPresent(EditorThemeKind.self, forKey: .theme) ?? .automatic
+        // Lossy by design (issue #45): an unknown family name in a
+        // newer blob falls back to the system mono instead of
+        // discarding every other setting with it.
+        let familyName = try container.decodeIfPresent(String.self, forKey: .fontFamily)
+        fontFamily = familyName.flatMap(EditorFontFamily.init(rawValue:)) ?? .systemMono
+        theme = try container.decodeIfPresent(EditorThemeKind.self, forKey: .theme)
+            ?? .draculaColorful
         vimEnabled = try container.decodeIfPresent(Bool.self, forKey: .vimEnabled) ?? false
         smoothScrollingEnabled =
             try container.decodeIfPresent(Bool.self, forKey: .smoothScrollingEnabled) ?? true
@@ -141,6 +269,7 @@ public struct EditorSettings: Codable, Equatable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encodeIfPresent(fontSize, forKey: .fontSize)
+        try container.encode(fontFamily.rawValue, forKey: .fontFamily)
         try container.encode(theme, forKey: .theme)
         try container.encode(vimEnabled, forKey: .vimEnabled)
         try container.encode(smoothScrollingEnabled, forKey: .smoothScrollingEnabled)
@@ -161,6 +290,10 @@ public final class EditorSettingsStore: ObservableObject {
         didSet { persist() }
     }
 
+    @Published public var fontFamily: EditorFontFamily {
+        didSet { persist() }
+    }
+
     @Published public var theme: EditorThemeKind {
         didSet { persist() }
     }
@@ -177,6 +310,7 @@ public final class EditorSettingsStore: ObservableObject {
         self.defaults = defaults
         let loaded = Self.load(from: defaults)
         fontSize = loaded.fontSize
+        fontFamily = loaded.fontFamily
         theme = loaded.theme
         vimEnabled = loaded.vimEnabled
         smoothScrollingEnabled = loaded.smoothScrollingEnabled
@@ -187,6 +321,7 @@ public final class EditorSettingsStore: ObservableObject {
     public var settings: EditorSettings {
         EditorSettings(
             fontSize: fontSize,
+            fontFamily: fontFamily,
             theme: theme,
             vimEnabled: vimEnabled,
             smoothScrollingEnabled: smoothScrollingEnabled)

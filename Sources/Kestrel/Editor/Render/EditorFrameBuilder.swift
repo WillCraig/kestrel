@@ -50,6 +50,54 @@ public struct EditorFontMetrics: Equatable {
     }
 }
 
+/// Per-Vim-mode indicator/caret colours for a theme (issue #45).
+/// Vivid Dracula slots by default — NORMAL pink (keyword),
+/// INSERT green (function), VISUAL purple (number/selection),
+/// REPLACE red (macro), SELECT orange (constant) — so the mode
+/// reads at a glance in the status bar; the light and
+/// high-contrast themes carry their values' counterparts.
+public struct VimModePalette: Equatable {
+    public var normal: UInt32
+    public var insert: UInt32
+    public var visual: UInt32
+    public var replace: UInt32
+    public var select: UInt32
+
+    public init(normal: UInt32, insert: UInt32, visual: UInt32,
+                replace: UInt32, select: UInt32) {
+        self.normal = normal
+        self.insert = insert
+        self.visual = visual
+        self.replace = replace
+        self.select = select
+    }
+
+    public func color(for mode: VimMode) -> UInt32 {
+        switch mode {
+        case .normal: return normal
+        case .insert: return insert
+        case .visual, .visualLine, .visualBlock: return visual
+        case .replace: return replace
+        case .select, .selectLine, .selectBlock: return select
+        }
+    }
+
+    /// The vivid dark palette (Dracula Colorful / classic Dracula).
+    public static let dracula = VimModePalette(
+        normal: 0xFF79C6FF, insert: 0x50FA7BFF, visual: 0xBD93F9FF,
+        replace: 0xFF5555FF, select: 0xFFB86CFF)
+
+    /// Kestrel Day counterparts (same hues, darkened for `#F8F8F5`).
+    public static let kestrelDay = VimModePalette(
+        normal: 0xC2185BFF, insert: 0x116B35FF, visual: 0x6D28C9FF,
+        replace: 0xC41F1FFF, select: 0xA34E00FF)
+
+    /// Kestrel Night High Contrast counterparts (core HC scopes).
+    public static let highContrast = VimModePalette(
+        normal: 0xFF8FD6FF, insert: 0x7DFFA8FF, visual: 0xD3B8FFFF,
+        replace: 0xFF8080FF, select: 0xFFC47EFF)
+}
+
 /// Builds display-list frames for the Metal editor view from the
 /// document text.
 ///
@@ -87,6 +135,25 @@ public struct EditorFrameBuilder {
         public var foreground: UInt32
         public var caret: UInt32
         public var selection: UInt32
+        /// Caret-line background (issue #45, core's
+        /// `currentLineBackground`); nil paints no current-line
+        /// rect, preserving the pre-#45 frame shape exactly.
+        public var currentLine: UInt32?
+        /// Gutter line-number colours + strip background (issue
+        /// #45); painted only when `showLineNumbers` is set.
+        public var lineNumberForeground: UInt32
+        public var lineNumberActiveForeground: UInt32
+        public var gutterBackground: UInt32
+        public var showLineNumbers: Bool
+        /// Core-colour → theme-colour remap for syntax spans
+        /// (issue #45): empty passes core colours through the
+        /// identity `SyntaxPalette` table (the dark themes); the
+        /// light theme maps each Kestrel Night token onto its
+        /// Kestrel Day counterpart.
+        public var tokenRemap: [UInt32: UInt32]
+        /// Vim mode indicator/caret colours (issue #45).
+        public var vimPalette: VimModePalette
+
         /// Run-problem squiggle/gutter colours (issue #47), by
         /// severity. Defaults are the Dracula red/yellow/cyan of
         /// the shipped themes; explicit themes may override.
@@ -96,6 +163,13 @@ public struct EditorFrameBuilder {
 
         public init(
             background: UInt32, foreground: UInt32, caret: UInt32, selection: UInt32,
+            currentLine: UInt32? = nil,
+            lineNumberForeground: UInt32 = 0,
+            lineNumberActiveForeground: UInt32 = 0,
+            gutterBackground: UInt32 = 0,
+            showLineNumbers: Bool = false,
+            tokenRemap: [UInt32: UInt32] = [:],
+            vimPalette: VimModePalette = .dracula,
             diagnosticError: UInt32 = 0xFF5555FF,
             diagnosticWarning: UInt32 = 0xF1FA8CFF,
             diagnosticNote: UInt32 = 0x8BE9FDFF
@@ -104,6 +178,13 @@ public struct EditorFrameBuilder {
             self.foreground = foreground
             self.caret = caret
             self.selection = selection
+            self.currentLine = currentLine
+            self.lineNumberForeground = lineNumberForeground
+            self.lineNumberActiveForeground = lineNumberActiveForeground
+            self.gutterBackground = gutterBackground
+            self.showLineNumbers = showLineNumbers
+            self.tokenRemap = tokenRemap
+            self.vimPalette = vimPalette
             self.diagnosticError = diagnosticError
             self.diagnosticWarning = diagnosticWarning
             self.diagnosticNote = diagnosticNote
@@ -131,6 +212,46 @@ public struct EditorFrameBuilder {
             foreground: displayListRGBA(r: 0xF8, g: 0xF8, b: 0xF2, a: 0xFF),
             caret: displayListRGBA(r: 0xF8, g: 0xF8, b: 0xF2, a: 0xFF),
             selection: displayListRGBA(r: 0x44, g: 0x47, b: 0x5A, a: 0xD9)
+        )
+
+        /// Dracula Colorful, the shipped default (issue #45): the
+        /// vivid wide-variety token set core's Kestrel Night theme
+        /// already paints (parameters blue and properties teal
+        /// included, so every scope category reads in its own
+        /// colour), core's chrome slots (`#44475A` current line,
+        /// dim-blue line numbers on the editor background), and
+        /// the vivid Vim mode palette. Values live in
+        /// `DraculaColorfulPalette` so tests pin palette and
+        /// theme together.
+        public static let draculaColorful = Theme(
+            background: DraculaColorfulPalette.background,
+            foreground: DraculaColorfulPalette.foreground,
+            caret: DraculaColorfulPalette.caret,
+            selection: DraculaColorfulPalette.selection,
+            currentLine: DraculaColorfulPalette.currentLine,
+            lineNumberForeground: DraculaColorfulPalette.lineNumberForeground,
+            lineNumberActiveForeground: DraculaColorfulPalette.lineNumberActiveForeground,
+            gutterBackground: DraculaColorfulPalette.gutterBackground,
+            showLineNumbers: true,
+            tokenRemap: DraculaColorfulPalette.coreTokenRemap,
+            vimPalette: .dracula
+        )
+
+        /// Kestrel Day, the light theme (issue #45): core's
+        /// `kestrel-day.json` UI values with syntax spans remapped
+        /// token-by-token onto the Day counterparts.
+        public static let kestrelDay = Theme(
+            background: KestrelDayPalette.background,
+            foreground: KestrelDayPalette.foreground,
+            caret: KestrelDayPalette.caret,
+            selection: KestrelDayPalette.selection,
+            currentLine: KestrelDayPalette.currentLine,
+            lineNumberForeground: KestrelDayPalette.lineNumberForeground,
+            lineNumberActiveForeground: KestrelDayPalette.lineNumberActiveForeground,
+            gutterBackground: KestrelDayPalette.gutterBackground,
+            showLineNumbers: true,
+            tokenRemap: KestrelDayPalette.coreTokenRemap,
+            vimPalette: .kestrelDay
         )
     }
 
@@ -169,15 +290,35 @@ public struct EditorFrameBuilder {
         metrics: EditorFontMetrics? = nil,
         theme: Theme = .kestrelNight,
         caretShape: VimCaretShape = .bar,
+        caretColor: UInt32? = nil,
         damage: [DisplayListDamageRect] = [],
         highlightSpans: [SyntaxHighlightSpan] = [],
         problemUnderlines: [RunProblemUnderline] = []
     ) -> DisplayListFrame {
         let metrics = metrics ?? EditorFontMetrics.metrics(for: font)
         let lines = splitLines(text)
+        let leftInset = textLeftInset(lineCount: lines.count, metrics: metrics, theme: theme)
+        let gutterW = leftInset - contentInsetLeft
+        let caretColor = caretColor ?? theme.caret
+        let (caretLine, _) = lineAndDisplayColumn(forCharIndex: caretCharIndex, lines: lines)
         var primitives: [DisplayListPrimitive] = []
         primitives.append(.rect(x: 0, y: 0, w: Float(viewportSize.width),
                                 h: Float(viewportSize.height), rgba: theme.background))
+
+        // Caret-line highlight (issue #45) under everything, the
+        // gutter strip over it (its own background, fixed while
+        // the text scrolls horizontally beneath).
+        if let currentLine = theme.currentLine {
+            let y = contentInsetTop + CGFloat(caretLine) * metrics.lineHeight - scrollOffset.y
+            primitives.append(.rect(
+                x: 0, y: Float(y), w: Float(viewportSize.width),
+                h: Float(metrics.lineHeight), rgba: currentLine))
+        }
+        if gutterW > 0 {
+            primitives.append(.rect(
+                x: 0, y: 0, w: Float(gutterW), h: Float(viewportSize.height),
+                rgba: theme.gutterBackground))
+        }
 
         let visible = visibleLineRange(
             scrollOffsetY: scrollOffset.y, viewportHeight: viewportSize.height,
@@ -185,10 +326,11 @@ public struct EditorFrameBuilder {
         let firstVisible = visible.lowerBound
         let lastVisible = visible.upperBound
 
-        // Selection rects first (painted under the glyphs).
+        // Selection rects next (painted under the glyphs).
         if let selection, selection.lowerBound < selection.upperBound {
             for rect in selectionRects(text: text, lines: lines, selection: selection,
-                                       scrollOffset: scrollOffset, metrics: metrics) {
+                                       scrollOffset: scrollOffset, metrics: metrics,
+                                       leftInset: leftInset) {
                 primitives.append(.rect(x: Float(rect.minX), y: Float(rect.minY),
                                         w: Float(rect.width), h: Float(rect.height),
                                         rgba: theme.selection))
@@ -196,7 +338,8 @@ public struct EditorFrameBuilder {
         }
         for range in additionalSelectionRanges where range.lowerBound < range.upperBound {
             for rect in selectionRects(text: text, lines: lines, selection: range,
-                                       scrollOffset: scrollOffset, metrics: metrics) {
+                                       scrollOffset: scrollOffset, metrics: metrics,
+                                       leftInset: leftInset) {
                 primitives.append(.rect(x: Float(rect.minX), y: Float(rect.minY),
                                         w: Float(rect.width), h: Float(rect.height),
                                         rgba: theme.selection))
@@ -246,8 +389,9 @@ public struct EditorFrameBuilder {
 
         // Caret cell, computed up front so block/hollow shapes can
         // paint under the glyphs (issue #16, Vim cursor shapes).
-        let caretCell = caretRect(text: text, lines: lines, caretCharIndex: caretCharIndex,
-                                  scrollOffset: scrollOffset, metrics: metrics)
+        let caretCell = caretRect(lines: lines, caretCharIndex: caretCharIndex,
+                                  scrollOffset: scrollOffset, metrics: metrics,
+                                  leftInset: leftInset)
         switch caretShape {
         case .block:
             primitives.append(.rect(x: Float(caretCell.minX), y: Float(caretCell.minY),
@@ -257,27 +401,46 @@ public struct EditorFrameBuilder {
             let thickness: Float = 1.5
             let x = Float(caretCell.minX), y = Float(caretCell.minY)
             let w = Float(caretCell.width), h = Float(caretCell.height)
-            primitives.append(.rect(x: x, y: y, w: w, h: thickness, rgba: theme.caret))
+            primitives.append(.rect(x: x, y: y, w: w, h: thickness, rgba: caretColor))
             primitives.append(.rect(x: x, y: y + h - thickness, w: w, h: thickness,
-                                    rgba: theme.caret))
-            primitives.append(.rect(x: x, y: y, w: thickness, h: h, rgba: theme.caret))
+                                    rgba: caretColor))
+            primitives.append(.rect(x: x, y: y, w: thickness, h: h, rgba: caretColor))
             primitives.append(.rect(x: x + w - thickness, y: y, w: thickness, h: h,
-                                    rgba: theme.caret))
+                                    rgba: caretColor))
         case .bar, .underline:
             break
         }
 
         for lineIndex in firstVisible..<lastVisible {
             let line = lines[lineIndex]
-            if line.text.isEmpty { continue }
             let baselineY = contentInsetTop + CGFloat(lineIndex) * metrics.lineHeight
                 + metrics.ascent - scrollOffset.y
+            // Gutter line number (issue #45): right-aligned in the
+            // fixed gutter strip; the caret line uses the active
+            // colour. Drawn even for empty lines.
+            if gutterW > 0 {
+                let number = "\(lineIndex + 1)"
+                let numberColor = lineIndex == caretLine
+                    ? theme.lineNumberActiveForeground
+                    : theme.lineNumberForeground
+                let numberRuns = coloredRuns(
+                    line: number, lineStartCharIndex: 0, spans: [],
+                    foreground: numberColor, font: font)
+                let numberWidth = CGFloat(number.count) * metrics.charAdvance
+                let numberX = gutterW - gutterHorizontalPadding(metrics) - numberWidth
+                for run in numberRuns {
+                    primitives.append(.glyphRun(
+                        x: Float(numberX + run.xOffset), y: Float(baselineY),
+                        rgba: run.rgba, glyphs: run.glyphs))
+                }
+            }
+            if line.text.isEmpty { continue }
             let runs = coloredRuns(
                 line: line.text, lineStartCharIndex: line.startCharIndex,
                 spans: highlightSpans, foreground: theme.foreground, font: font)
             for run in runs {
                 primitives.append(.glyphRun(
-                    x: Float(contentInsetLeft - scrollOffset.x + run.xOffset),
+                    x: Float(leftInset - scrollOffset.x + run.xOffset),
                     y: Float(baselineY),
                     rgba: run.rgba,
                     glyphs: run.glyphs
@@ -291,13 +454,13 @@ public struct EditorFrameBuilder {
         switch caretShape {
         case .bar:
             primitives.append(.caret(x: Float(caretCell.minX), y: Float(caretCell.minY),
-                                     h: Float(caretCell.height), rgba: theme.caret))
+                                     h: Float(caretCell.height), rgba: caretColor))
         case .underline:
             let thickness: Float = 2
             primitives.append(.rect(
                 x: Float(caretCell.minX),
                 y: Float(caretCell.maxY) - thickness,
-                w: Float(caretCell.width), h: thickness, rgba: theme.caret))
+                w: Float(caretCell.width), h: thickness, rgba: caretColor))
         case .block, .hollowBlock:
             break
         }
@@ -309,21 +472,55 @@ public struct EditorFrameBuilder {
 
     /// The caret rectangle (viewport coordinates) for `caretCharIndex`.
     public func caretRect(text: String, caretCharIndex: Int, scrollOffset: CGPoint,
-                          metrics: EditorFontMetrics) -> CGRect {
-        caretRect(text: text, lines: splitLines(text), caretCharIndex: caretCharIndex,
-                  scrollOffset: scrollOffset, metrics: metrics)
+                          metrics: EditorFontMetrics,
+                          theme: Theme = .kestrelNight) -> CGRect {
+        let lines = splitLines(text)
+        return caretRect(
+            lines: lines, caretCharIndex: caretCharIndex, scrollOffset: scrollOffset,
+            metrics: metrics,
+            leftInset: textLeftInset(lineCount: lines.count, metrics: metrics, theme: theme))
+    }
+
+    /// Gutter strip width in points (issue #45): one column per
+    /// line-number digit plus padding on both sides, or 0 when
+    /// the theme shows no line numbers. The gutter is fixed while
+    /// text scrolls horizontally, so every layout query (paint,
+    /// hit-testing, caret rects) offsets text by this width.
+    public func gutterWidth(lineCount: Int, metrics: EditorFontMetrics,
+                            theme: Theme) -> CGFloat {
+        guard theme.showLineNumbers, lineCount > 0, metrics.charAdvance > 0 else { return 0 }
+        let digits = "\(lineCount)".count
+        return CGFloat(digits) * metrics.charAdvance
+            + 2 * gutterHorizontalPadding(metrics)
+    }
+
+    /// X coordinate of column 0 in content space: the base left
+    /// inset plus the gutter strip. The single source every
+    /// point↔character conversion goes through (issue #45), so
+    /// paint and hit-testing can never disagree about the gutter.
+    public func textLeftInset(lineCount: Int, metrics: EditorFontMetrics,
+                              theme: Theme) -> CGFloat {
+        contentInsetLeft + gutterWidth(lineCount: lineCount, metrics: metrics, theme: theme)
+    }
+
+    private func gutterHorizontalPadding(_ metrics: EditorFontMetrics) -> CGFloat {
+        max(6, metrics.charAdvance * 0.75)
     }
 
     /// Full content size for scrolling: longest expanded line × advance
-    /// plus insets, and line count × line height plus insets.
-    public func contentSize(text: String, metrics: EditorFontMetrics) -> CGSize {
+    /// plus insets (the left inset carries the gutter strip when
+    /// the theme shows line numbers), and line count × line height
+    /// plus insets.
+    public func contentSize(text: String, metrics: EditorFontMetrics,
+                            theme: Theme = .kestrelNight) -> CGSize {
         let lines = splitLines(text)
         var widest = 0
         for line in lines {
             widest = max(widest, expandedLine(line.text).count)
         }
         return CGSize(
-            width: contentInsetLeft * 2 + CGFloat(widest) * metrics.charAdvance,
+            width: textLeftInset(lineCount: lines.count, metrics: metrics, theme: theme)
+                + CGFloat(widest) * metrics.charAdvance + contentInsetLeft,
             height: contentInsetTop * 2 + CGFloat(lines.count) * metrics.lineHeight
         )
     }
@@ -347,7 +544,19 @@ public struct EditorFrameBuilder {
     /// viewport is damaged (lines below shift). Pure function of the two
     /// texts plus scroll/metrics, so it is unit-testable without a view.
     public func damageRects(oldText: String, newText: String, viewportSize: CGSize,
-                            scrollOffset: CGPoint, metrics: EditorFontMetrics) -> [DisplayListDamageRect] {
+                            scrollOffset: CGPoint, metrics: EditorFontMetrics,
+                            theme: Theme = .kestrelNight) -> [DisplayListDamageRect] {
+        // A gutter width change (line count crossing a digit
+        // boundary, issue #45) shifts every glyph horizontally;
+        // no partial band is truthful then, so damage everything.
+        let oldGutter = gutterWidth(
+            lineCount: splitLines(oldText).count, metrics: metrics, theme: theme)
+        let newGutter = gutterWidth(
+            lineCount: splitLines(newText).count, metrics: metrics, theme: theme)
+        if oldGutter != newGutter {
+            return [DisplayListDamageRect(
+                x: 0, y: 0, w: Float(viewportSize.width), h: Float(viewportSize.height))]
+        }
         let oldLines = splitLines(oldText).map(\.text)
         let newLines = splitLines(newText).map(\.text)
         guard oldLines != newLines else { return [] }
@@ -513,11 +722,12 @@ public struct EditorFrameBuilder {
         }
     }
 
-    private func caretRect(text: String, lines: [TextLine], caretCharIndex: Int,
-                           scrollOffset: CGPoint, metrics: EditorFontMetrics) -> CGRect {
+    private func caretRect(lines: [TextLine], caretCharIndex: Int,
+                           scrollOffset: CGPoint, metrics: EditorFontMetrics,
+                           leftInset: CGFloat) -> CGRect {
         let (line, column) = lineAndDisplayColumn(forCharIndex: caretCharIndex, lines: lines)
         return CGRect(
-            x: contentInsetLeft + CGFloat(column) * metrics.charAdvance - scrollOffset.x,
+            x: leftInset + CGFloat(column) * metrics.charAdvance - scrollOffset.x,
             y: contentInsetTop + CGFloat(line) * metrics.lineHeight - scrollOffset.y,
             width: metrics.charAdvance,
             height: metrics.lineHeight
@@ -525,7 +735,8 @@ public struct EditorFrameBuilder {
     }
 
     private func selectionRects(text: String, lines: [TextLine], selection: Range<Int>,
-                                scrollOffset: CGPoint, metrics: EditorFontMetrics) -> [CGRect] {
+                                scrollOffset: CGPoint, metrics: EditorFontMetrics,
+                                leftInset: CGFloat) -> [CGRect] {
         var rects: [CGRect] = []
         for (i, line) in lines.enumerated() {
             let lineStart = line.startCharIndex
@@ -541,7 +752,7 @@ public struct EditorFrameBuilder {
             guard lo < hi || (selection.upperBound == lineEnd + 1 && lo == lineEnd && hi == lineEnd) else { continue }
             let (_, startCol) = lineAndDisplayColumn(forCharIndex: lo, lines: lines)
             let (_, endCol) = lineAndDisplayColumn(forCharIndex: hi, lines: lines)
-            let startX = contentInsetLeft + CGFloat(startCol) * metrics.charAdvance - scrollOffset.x
+            let startX = leftInset + CGFloat(startCol) * metrics.charAdvance - scrollOffset.x
             let width = max(metrics.charAdvance, CGFloat(endCol - startCol) * metrics.charAdvance)
             rects.append(CGRect(
                 x: startX,

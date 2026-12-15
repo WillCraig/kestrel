@@ -22,6 +22,11 @@ public enum EditorKeyAction: String, CaseIterable {
     /// Code next/previous-match convention (⌃G above already owns
     /// diagnostics), ⌘⇧F opens project search.
     case find, findNext, findPrevious, projectSearch
+    /// Editor font size (issue #45): the view forwards these to
+    /// its SwiftUI host (`onFontKeyCommand`), which owns the
+    /// persisted settings. ⌘+/⌘− step by a point from the size on
+    /// screen; ⌘0 returns to Dynamic Type.
+    case increaseFontSize, decreaseFontSize, resetFontSize
 }
 
 /// Modifier set mirroring `kestrel-commands`' `Modifiers` in
@@ -36,6 +41,18 @@ public struct EditorKeyModifiers: OptionSet, Hashable {
     public static let control = EditorKeyModifiers(rawValue: 1 << 1)
     public static let alternate = EditorKeyModifiers(rawValue: 1 << 2)
     public static let shift = EditorKeyModifiers(rawValue: 1 << 3)
+
+    /// The modifier subset of a UIKit flag set (the inverse of
+    /// `uiKeyModifierFlags`), for normalized binding lookup
+    /// (issue #45).
+    init(uiKeyModifierFlags flags: UIKeyModifierFlags) {
+        var modifiers: EditorKeyModifiers = []
+        if flags.contains(.command) { modifiers.insert(.command) }
+        if flags.contains(.control) { modifiers.insert(.control) }
+        if flags.contains(.alternate) { modifiers.insert(.alternate) }
+        if flags.contains(.shift) { modifiers.insert(.shift) }
+        self = modifiers
+    }
 
     var uiKeyModifierFlags: UIKeyModifierFlags {
         var flags: UIKeyModifierFlags = []
@@ -92,6 +109,10 @@ public struct EditorKeystroke: Hashable {
         case "backspace": return "\u{7F}"
         case "pageup": return "\u{F72C}"
         case "pagedown": return "\u{F72D}"
+        // "-" cannot be written as a keystroke token ("cmd--"
+        // splits into empty components), so the table spells it
+        // "minus" (issue #45).
+        case "minus": return "-"
         default:
             if modifiers.contains(.shift), key.count == 1 {
                 return key.uppercased()
@@ -192,6 +213,15 @@ public enum EditorKeyCommands {
         RawBinding(keystroke: "cmd-g", action: .findNext, title: "Find Next"),
         RawBinding(keystroke: "cmd-shift-g", action: .findPrevious, title: "Find Previous"),
         RawBinding(keystroke: "cmd-shift-f", action: .projectSearch, title: "Search in Files"),
+        // Editor font size (issue #45). Two spellings for
+        // increase: hardware reports ⌘+ either as "=" or as the
+        // shifted "+", so both register (same title — every ⌘
+        // binding stays discoverable, the keymap test's rule) and
+        // `binding(for:)` normalizes the pair as well.
+        RawBinding(keystroke: "cmd-=", action: .increaseFontSize, title: "Increase Font Size"),
+        RawBinding(keystroke: "cmd-+", action: .increaseFontSize, title: "Increase Font Size"),
+        RawBinding(keystroke: "cmd-minus", action: .decreaseFontSize, title: "Decrease Font Size"),
+        RawBinding(keystroke: "cmd-0", action: .resetFontSize, title: "Reset Font Size"),
     ]
 
     /// Every binding in the keymap, parsed from core grammar. A raw
@@ -225,9 +255,26 @@ public enum EditorKeyCommands {
     /// modifier flags.
     public static func binding(for command: UIKeyCommand) -> EditorKeyBinding? {
         let flags = command.modifierFlags
-        return all.first { binding in
+        if let exact = all.first(where: { binding in
             binding.keystroke.uiInput == command.input
                 && binding.keystroke.modifiers.uiKeyModifierFlags == flags
+        }) {
+            return exact
+        }
+        // Normalized fallback (issue #45): hardware reports ⌘+
+        // either as "=" + ⌘ or "+" + ⌘⇧ depending on keyboard and
+        // layout, and the table registers both spellings — accept
+        // either input with the binding's modifiers as a subset
+        // of the fired flags, so the shortcut works either way.
+        let fired = EditorKeyModifiers(uiKeyModifierFlags: flags)
+        let input = command.input ?? ""
+        return all.first { binding in
+            let bindingInput = binding.keystroke.uiInput
+            let plusPair = (bindingInput == "=" || bindingInput == "+")
+                && (input == "=" || input == "+")
+            let minusPair = bindingInput == "-" && input == "-"
+            guard plusPair || minusPair else { return false }
+            return binding.keystroke.modifiers.isSubset(of: fired)
         }
     }
 }
