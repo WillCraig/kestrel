@@ -34,3 +34,11 @@ max_ns_per_iter = 1_000_000_000 # measured 239ms (~239 ns/conversion)
 [[bench]]
 name = "index/char_to_byte_1m"
 max_ns_per_iter = 700_000_000 # measured 159ms (~159 ns/conversion)
+
+[[bench]]
+name = "buffer/anchor_resolve_10k_after_1k_edits"
+max_ns_per_iter = 100000000
+
+[[bench]]
+name = "buffer/anchor_resolve_10k_no_edits"
+max_ns_per_iter = 5000000
