@@ -116,4 +116,34 @@ banner says which features are paused, and the preview is read-only and
 unsavable so it cannot overwrite the file. See `LargeFileTests` for the
 threshold table.
 
+## Remote workspaces
+
+Open a folder on a configured build host (sidebar → Development →
+Open Remote Folder…): pick a host from Remote Hosts (#11) and a folder
+inside one of its workspace roots, and the sidebar browses the host's
+tree, files open/edit/save on the host, the daemon's file watch
+refreshes listings and clean buffers live, project search runs on the
+host (Search on Host…), and the folder's language server runs on the
+host too — diagnostics in the inspector, completions at the caret
+(Java via `jdtls` for Advent of Code Gradle repos, plus Python,
+TypeScript/JavaScript, Swift, Rust, C/C++ and Go servers by file type).
+
+The Swift client (`Sources/Kestrel/Remote/`) speaks kestrel-core's
+`remote-proto` v1 wire format directly — length-prefixed JSON frames
+over a byte transport (`RemoteDaemonClient`, `RemoteProto`) — because
+the C ABI does not export the core russh client yet. Until it does,
+expose the daemon on the host's LAN and point the host's daemon port
+at it, e.g. on the Mac/Linux host:
+
+```sh
+socat TCP-LISTEN:7899,fork,reuseaddr \
+  EXEC:"kestrel-remote --stdio --root /path/to/advent-of-code-2026"
+```
+
+(An SSH-forwarded stdio endpoint works the same way.) The transport
+seam is the only piece that changes when the in-core SSH channel lands
+behind the C ABI: workspace, watch, search and LSP layers stay put.
+`Remote Hosts → Test` runs a real handshake against the endpoint and
+reports the negotiated capabilities.
+
 License: MIT. See LICENSING.md.

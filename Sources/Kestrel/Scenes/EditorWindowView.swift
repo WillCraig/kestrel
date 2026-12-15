@@ -28,8 +28,14 @@ public struct EditorWindowView: View {
     @State private var dismissedLargeFileBanners: Set<String> = []
 
     @StateObject private var remoteStore = RemoteHostStore()
+    @StateObject private var remoteSession = RemoteWorkspaceSession()
     @StateObject private var workspaceSession = WorkspaceSession()
     @State private var showFolderPicker = false
+    @State private var showRemotePicker = false
+    @State private var showRemoteSearch = false
+    @State private var showCompletions = false
+    @State private var completionItems: [RemoteCompletionItem] = []
+    @State private var lspChangeTask: Task<Void, Never>?
     @State private var didRestoreWorkspace = false
     private let core = KestrelCore()
 
@@ -152,13 +158,17 @@ public struct EditorWindowView: View {
                 // Memory watchdog (issue #13): start the shared poller
                 // so large-file tiers can degrade before jetsam.
                 model.memoryWatchdog.startPolling()
+                wireRemoteSession()
             }
             .onChange(of: mode) { _, newMode in
                 lastLayoutMode = newMode
                 persist()
             }
             .onChange(of: model.selectedFileID) { _, _ in persist() }
-            .onChange(of: model.documents) { _, _ in persist() }
+            .onChange(of: model.documents) { _, _ in
+                persist()
+                scheduleRemoteLspSync()
+            }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background || phase == .inactive {
                     persist()
@@ -174,6 +184,24 @@ public struct EditorWindowView: View {
                 },
                 onCancel: { showFolderPicker = false }
             )
+        }
+        .sheet(isPresented: $showRemotePicker) {
+            RemoteWorkspacePickerView(
+                session: remoteSession,
+                hostStore: remoteStore
+            ) {
+                showRemotePicker = false
+            }
+        }
+        .sheet(isPresented: $showRemoteSearch) {
+            RemoteSearchView(session: remoteSession) { hit in
+                openRemoteFile(hit.path)
+            }
+        }
+        .sheet(isPresented: $showCompletions) {
+            RemoteCompletionSheet(items: completionItems) { item in
+                insertCompletion(item)
+            }
         }
         .alert(
             "Workspace",
@@ -197,7 +225,15 @@ public struct EditorWindowView: View {
             get: { model.selectedFileID },
             set: { if let id = $0 { model.select(path: id) } }
         )) {
-            if workspaceSession.openWorkspace != nil {
+            if remoteSession.openWorkspace != nil {
+                RemoteTreeSection(
+                    session: remoteSession,
+                    selectedPath: model.selectedFileID,
+                    onOpenOther: { showRemotePicker = true },
+                    onSelectFile: openRemoteFile,
+                    onSearch: { showRemoteSearch = true }
+                )
+            } else if workspaceSession.openWorkspace != nil {
                 WorkspaceTreeSection(
                     session: workspaceSession,
                     onOpenFolder: { showFolderPicker = true },
@@ -237,6 +273,22 @@ public struct EditorWindowView: View {
                     Label("Remote Hosts", systemImage: "server.rack")
                 }
                 .accessibilityIdentifier("sidebar.remoteHosts")
+                Button {
+                    showRemotePicker = true
+                } label: {
+                    Label("Open Remote Folder…", systemImage: "folder.badge.plus")
+                }
+                .accessibilityLabel("Open a folder on a remote host")
+                .accessibilityIdentifier("sidebar.openRemoteFolder")
+                if remoteSession.isConnected {
+                    Button {
+                        showRemoteSearch = true
+                    } label: {
+                        Label("Search on Host…", systemImage: "magnifyingglass")
+                    }
+                    .accessibilityLabel("Search files on the remote host")
+                    .accessibilityIdentifier("sidebar.remoteSearch")
+                }
             }
             Section("Window") {
                 Button {
@@ -390,6 +442,15 @@ public struct EditorWindowView: View {
             }
             LabeledContent("Layout", value: mode.rawValue)
             LabeledContent("Core", value: core.version)
+            if let document = model.selectedDocument,
+               document.isRemote,
+               let lsp = remoteSession.lspSession {
+                Divider()
+                RemoteDiagnosticsSection(
+                    lsp: lsp,
+                    documentPath: document.path,
+                    onRequestCompletions: requestCompletions)
+            }
             Spacer()
         }
         .padding()
@@ -402,6 +463,10 @@ public struct EditorWindowView: View {
             if let document = model.selectedDocument {
                 Text(document.path)
                     .lineLimit(1)
+                if case .remote(_, let hostName) = document.origin {
+                    Label(hostName, systemImage: "server.rack")
+                        .foregroundStyle(.secondary)
+                }
                 if document.isDirty {
                     Text("Edited").foregroundStyle(.secondary)
                 }
@@ -437,10 +502,142 @@ public struct EditorWindowView: View {
     }
 
     private func saveSelectedDocument() {
+        Task { await saveSelectedDocumentAsync() }
+    }
+
+    /// Saves the selected document wherever it lives: remote documents
+    /// write to the host through the daemon (issue #24), local ones to
+    /// disk. A successful remote save resyncs the language server so
+    /// diagnostics reflect what is now on the host.
+    private func saveSelectedDocumentAsync() async {
         guard let selected = model.selectedDocument else { return }
-        if !model.saveDocument(forPath: selected.path) {
+        if await model.saveDocumentAsync(forPath: selected.path) {
+            if selected.isRemote, let lsp = remoteSession.lspSession, lsp.isReady {
+                try? await lsp.didChange(path: selected.path, text: selected.text)
+            }
+        } else {
             workspaceSession.errorMessage = "Couldn't save “\(selected.displayName)”."
         }
+    }
+
+    // MARK: - Remote workspace wiring (issue #24)
+
+    /// Connects the window model to the remote session: saves route to
+    /// the host, and live-watch changes reload clean remote buffers.
+    /// Installed on appear; both closures capture the stable
+    /// `@StateObject`/`@State` model instances for this scene.
+    private func wireRemoteSession() {
+        let session = remoteSession
+        let windowModel = model
+        model.remoteTextSaver = { path, text in
+            do {
+                try await session.writeText(text, at: path)
+                return true
+            } catch {
+                return false
+            }
+        }
+        remoteSession.onRemoteFileChanged = { path in
+            Task { @MainActor in
+                guard let document = windowModel.document(forPath: path),
+                      document.isRemote, !document.isDirty, document.holdsFullText,
+                      let text = try? await session.readText(at: path) else { return }
+                _ = windowModel.reloadRemoteText(text, forPath: path)
+            }
+        }
+    }
+
+    private func openRemoteFile(_ path: String) {
+        Task { await openRemoteFileAsync(path) }
+    }
+
+    /// Reads a remote file into the editor (bounded preview for
+    /// preview-tier sizes, mirroring local large files) and syncs it
+    /// with the workspace language server.
+    private func openRemoteFileAsync(_ path: String) async {
+        guard let workspace = remoteSession.openWorkspace else { return }
+        let alreadyOpen = model.document(forPath: path) != nil
+        do {
+            let stat = try await remoteSession.stat(at: path)
+            let fileBytes = stat.size ?? 0
+            model.memoryWatchdog.pollOnce()
+            let assessment = LargeFileAssessor.assess(
+                fileBytes: fileBytes,
+                availableBytes: model.memoryWatchdog.availableBytes,
+                thresholds: model.memoryWatchdog.thresholds,
+                limits: model.largeFileLimits)
+            let text: String
+            let holdsFullText: Bool
+            if assessment.degradation == .previewOnly {
+                text = try await remoteSession.readText(
+                    at: path, maxBytes: assessment.previewByteLimit).text
+                holdsFullText = false
+            } else {
+                text = try await remoteSession.readText(at: path)
+                holdsFullText = true
+            }
+            model.openRemoteTextFile(
+                atRemotePath: path,
+                text: text,
+                hostID: workspace.host.id,
+                hostName: workspace.host.displayName,
+                fileBytes: fileBytes,
+                degradation: holdsFullText ? assessment.degradation : .previewOnly,
+                largeFileAssessment: assessment,
+                holdsFullText: holdsFullText)
+            if !alreadyOpen, let lsp = await remoteSession.ensureLsp(forFileAt: path) {
+                try? await lsp.didOpen(path: path, text: text)
+            }
+        } catch {
+            workspaceSession.errorMessage = "Couldn't open “\(RemoteWorkspaceSession.baseName(path))” on \(workspace.host.displayName). \(error.localizedDescription)"
+        }
+    }
+
+    /// Debounced `textDocument/didChange` for the selected remote
+    /// document, so diagnostics track typing without a round-trip per
+    /// keystroke.
+    private func scheduleRemoteLspSync() {
+        guard let document = model.selectedDocument,
+              document.isRemote, !document.isPreviewOnly,
+              let lsp = remoteSession.lspSession, lsp.isReady else { return }
+        let path = document.path
+        let text = document.text
+        lspChangeTask?.cancel()
+        lspChangeTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled else { return }
+            try? await lsp.didChange(path: path, text: text)
+        }
+    }
+
+    private func requestCompletions() {
+        guard let document = model.selectedDocument, document.isRemote,
+              let lsp = remoteSession.lspSession else { return }
+        let path = document.path
+        // Editor coordinates are 1-based characters; LSP wants
+        // 0-based line/character. (UTF-16 vs character units differ
+        // only outside the BMP; code at the caret is fine.)
+        let line = max(0, model.cursorLine - 1)
+        let character = max(0, model.cursorColumn - 1)
+        Task {
+            do {
+                completionItems = try await lsp.completion(
+                    path: path, line: line, character: character)
+            } catch {
+                completionItems = []
+                workspaceSession.errorMessage = "Couldn't get completions. \(error.localizedDescription)"
+            }
+            showCompletions = true
+        }
+    }
+
+    private func insertCompletion(_ item: RemoteCompletionItem) {
+        guard let document = model.selectedDocument,
+              document.isRemote, !document.isPreviewOnly else { return }
+        let newText = RemoteCompletionInserter.inserting(
+            item.insertionText, into: document.text,
+            atLine: model.cursorLine, column: model.cursorColumn)
+        model.updateText(newText, forPath: document.path)
     }
 
     private func restoreIfNeeded() {

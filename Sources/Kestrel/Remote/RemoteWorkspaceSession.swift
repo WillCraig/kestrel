@@ -1,0 +1,372 @@
+import Foundation
+
+/// Connection lifecycle for the remote workspace session.
+enum RemoteConnectionState: Equatable {
+    case disconnected
+    case connecting
+    case connected(hostName: String)
+    case failed(String)
+}
+
+/// The remote folder currently open: which configured host, and the
+/// absolute (or `~/`-prefixed) root path on that host.
+struct OpenRemoteWorkspace: Equatable {
+    var host: RemoteHost
+    var rootPath: String
+
+    var displayName: String {
+        let name = (rootPath as NSString).lastPathComponent
+        return name.isEmpty ? rootPath : name
+    }
+}
+
+/// One row of the remote file tree (mirrors the local `DirectoryEntry`).
+struct RemoteDirectoryEntry: Identifiable, Equatable {
+    var path: String
+    var name: String
+    var isDirectory: Bool
+    var size: UInt64?
+
+    var id: String { path }
+}
+
+/// Owns the remote-development session for one editor window: connects
+/// to a configured ``RemoteHost``'s `kestrel-remote` daemon, browses and
+/// opens a remote folder, streams live watch refreshes, runs host-side
+/// project search, and lazily spawns the folder's language server.
+///
+/// The view layer wires document IO through this type: reads/writes go
+/// to the daemon, and `onRemoteFileChanged` lets the window reload
+/// clean buffers that changed on the host. All state is main-actor
+/// published state; every operation is async against the daemon client.
+@MainActor
+final class RemoteWorkspaceSession: ObservableObject {
+    @Published private(set) var connectionState: RemoteConnectionState = .disconnected
+    @Published private(set) var openWorkspace: OpenRemoteWorkspace?
+    @Published private(set) var entriesByPath: [String: [RemoteDirectoryEntry]] = [:]
+    @Published private(set) var isLoading = false
+    @Published private(set) var isSearching = false
+    @Published var errorMessage: String?
+
+    /// Called with a remote path that changed on the host (created,
+    /// modified, removed, or either side of a rename). The window uses
+    /// it to refresh listings and reload clean open buffers.
+    var onRemoteFileChanged: ((String) -> Void)?
+
+    private(set) var client: RemoteDaemonClient?
+    private(set) var lspSession: RemoteLspSession?
+    private var watchTask: Task<Void, Never>?
+    /// Language-server spawn that already failed for this workspace, so
+    /// opening files does not respawn a broken server every tap.
+    private var lspStartFailed = false
+
+    /// Builds the byte transport for a connect attempt. Tests inject a
+    /// pipe; production dials the host's daemon endpoint over TCP.
+    typealias TransportFactory = (RemoteHost, Int) -> RemoteByteTransport
+
+    static func defaultTransportFactory(host: RemoteHost, daemonPort: Int) -> RemoteByteTransport {
+        TCPRemoteTransport(host: host.host, port: daemonPort)
+    }
+
+    var isConnected: Bool {
+        if case .connected = connectionState { return true }
+        return false
+    }
+
+    // MARK: - Connect / disconnect
+
+    /// Connects to `host`'s daemon (Hello handshake included). On
+    /// success the session is ready for `openFolder(at:)`.
+    func connect(host: RemoteHost,
+                 daemonPort: Int? = nil,
+                 transportFactory: @escaping TransportFactory = RemoteWorkspaceSession.defaultTransportFactory) async {
+        disconnect()
+        connectionState = .connecting
+        errorMessage = nil
+        let client = RemoteDaemonClient()
+        self.client = client
+        do {
+            let port = daemonPort ?? host.effectiveDaemonPort
+            try await client.connect(transport: transportFactory(host, port))
+            pendingHost = host
+            connectionState = .connected(hostName: host.displayName)
+        } catch {
+            self.client = nil
+            connectionState = .failed(error.localizedDescription)
+            errorMessage = "Couldn't connect to \(host.displayName). \(error.localizedDescription)"
+        }
+    }
+
+    /// Drops the daemon session, watch subscription, and language
+    /// server. Published workspace state clears with it.
+    func disconnect() {
+        watchTask?.cancel()
+        watchTask = nil
+        if let lspSession {
+            let stopping = lspSession
+            self.lspSession = nil
+            Task { await stopping.stop() }
+        }
+        // The client is an actor; closing is fire-and-forget from this
+        // main-actor boundary. Its pending calls fail immediately.
+        if let client {
+            self.client = nil
+            Task { await client.disconnect() }
+        }
+        entriesByPath = [:]
+        openWorkspace = nil
+        pendingHost = nil
+        lspStartFailed = false
+        if connectionState != .disconnected {
+            connectionState = .disconnected
+        }
+    }
+
+    // MARK: - Open folder
+
+    /// Opens a remote folder as the workspace: validates it against the
+    /// host's configured roots, loads the top-level listing, and starts
+    /// the recursive watch that drives live refresh.
+    func openFolder(at path: String) async {
+        guard let host = connectedHost else {
+            errorMessage = "Connect to a remote host first."
+            return
+        }
+        let cleaned = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            errorMessage = "Enter the remote folder path."
+            return
+        }
+        guard Self.isPath(cleaned, insideRoots: host.roots) else {
+            errorMessage = "“\(cleaned)” is outside this host's workspace roots (\(host.roots.joined(separator: ", "))). The daemon will refuse it too — add the folder to the host's roots in Remote Hosts."
+            return
+        }
+        do {
+            let stat = try await requireClient().stat(path: cleaned)
+            guard stat.kind == .directory else {
+                errorMessage = "“\(cleaned)” is not a folder on \(host.displayName)."
+                return
+            }
+        } catch {
+            errorMessage = "Couldn't open “\(cleaned)” on \(host.displayName). \(error.localizedDescription)"
+            return
+        }
+        watchTask?.cancel()
+        if let existingLsp = lspSession {
+            lspSession = nil
+            Task { await existingLsp.stop() }
+        }
+        lspStartFailed = false
+        openWorkspace = OpenRemoteWorkspace(host: host, rootPath: cleaned)
+        entriesByPath = [:]
+        errorMessage = nil
+        await loadDirectory(cleaned)
+        startWatching(rootPath: cleaned)
+    }
+
+    /// Whether `path` may live under any configured root. The daemon
+    /// enforces confinement authoritatively; this pre-check turns the
+    /// common mistake (a folder outside the host's roots) into an
+    /// immediate, actionable message. `~/…` roots match by path-suffix
+    /// segment because `$HOME` differs between macOS and Linux hosts;
+    /// empty root lists defer entirely to the daemon.
+    static func isPath(_ path: String, insideRoots roots: [String]) -> Bool {
+        guard !roots.isEmpty else { return true }
+        let cleanPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        for rawRoot in roots {
+            var root = rawRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+            if root == "~" {
+                return cleanPath.hasPrefix("/")
+            }
+            if root.hasPrefix("~/") {
+                // $HOME is the host's, unknown here: match the suffix
+                // segments so "~/code" accepts "/Users/willy/code/…"
+                // and "/home/willy/code/…" alike. The daemon still has
+                // the final say.
+                let suffix = String(root.dropFirst()) // "/code"
+                if cleanPath == suffix || cleanPath.hasPrefix(suffix + "/")
+                    || cleanPath.contains(suffix + "/") || cleanPath.hasSuffix(suffix) {
+                    return true
+                }
+                continue
+            }
+            if root.hasSuffix("/") { root = String(root.dropLast()) }
+            if cleanPath == root || cleanPath.hasPrefix(root + "/") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private var connectedHost: RemoteHost? {
+        openWorkspace?.host ?? pendingHost
+    }
+
+    /// Host from the last successful `connect`, kept so `openFolder`
+    /// can validate roots before an `OpenRemoteWorkspace` exists.
+    /// `openWorkspace.host` takes over once a folder is open.
+    private var pendingHost: RemoteHost?
+
+    // MARK: - Browsing
+
+    /// Cached listing for `path` (empty until loaded).
+    func entries(for path: String) -> [RemoteDirectoryEntry] {
+        entriesByPath[path] ?? []
+    }
+
+    func isLoaded(_ path: String) -> Bool {
+        entriesByPath[path] != nil
+    }
+
+    /// (Re)lists one directory from the host, folders first.
+    func loadDirectory(_ path: String) async {
+        guard let client else { return }
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            let remoteEntries = try await client.listDirectory(path: path)
+            entriesByPath[path] = Self.directoryEntries(from: remoteEntries)
+        } catch {
+            errorMessage = "Couldn't list “\(Self.baseName(path))”. \(error.localizedDescription)"
+        }
+    }
+
+    /// Maps daemon entries to sidebar rows, sorted folders-first.
+    static func directoryEntries(from entries: [RemoteFsEntry]) -> [RemoteDirectoryEntry] {
+        entries
+            .map { RemoteDirectoryEntry(path: $0.path, name: $0.name,
+                                         isDirectory: $0.kind == .directory, size: $0.size) }
+            .sorted { lhs, rhs in
+                if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+    }
+
+    // MARK: - File IO
+
+    /// Reads a remote text file. Throws the daemon's error (not found,
+    /// forbidden, …) for the caller to surface.
+    func readText(at path: String) async throws -> String {
+        try await requireClient().readFile(path: path).data
+    }
+
+    /// Reads a bounded prefix of a remote file (large-file previews).
+    func readText(at path: String, maxBytes: Int) async throws -> (text: String, eof: Bool) {
+        let result = try await requireClient().readFile(path: path, maxBytes: maxBytes)
+        return (result.data, result.eof)
+    }
+
+    func stat(at path: String) async throws -> RemoteFsStat {
+        try await requireClient().stat(path: path)
+    }
+
+    /// Writes a remote text file atomically (temp file + rename on the
+    /// host), so a dropped connection never leaves a torn file.
+    func writeText(_ text: String, at path: String) async throws {
+        try await requireClient().writeFile(path: path, data: text, atomic: true)
+    }
+
+    // MARK: - Search
+
+    /// Host-side project search under the open workspace root. Collects
+    /// the streamed hits (bounded by `maxResults`) for the results list.
+    func search(pattern: String, regex: Bool, caseSensitive: Bool,
+                glob: String? = nil, maxResults: Int = 200) async -> [RemoteSearchHit] {
+        guard let client, let openWorkspace else { return [] }
+        isSearching = true
+        defer { isSearching = false }
+        do {
+            var hits: [RemoteSearchHit] = []
+            let stream = try await client.search(root: openWorkspace.rootPath, pattern: pattern,
+                                           regex: regex, caseSensitive: caseSensitive,
+                                           glob: glob, maxResults: maxResults)
+            for try await hit in stream {
+                hits.append(hit)
+            }
+            return hits
+        } catch {
+            errorMessage = "Search failed. \(error.localizedDescription)"
+            return []
+        }
+    }
+
+    // MARK: - Language server
+
+    /// Returns the workspace language-server session, spawning the
+    /// suggested server for `path`'s file type on first use. Returns
+    /// nil (leaving a one-line `errorMessage`) when no server is
+    /// suggested or the spawn failed — editing never blocks on LSP.
+    @discardableResult
+    func ensureLsp(forFileAt path: String) async -> RemoteLspSession? {
+        guard let openWorkspace, let client else { return nil }
+        if let lspSession { return lspSession }
+        guard !lspStartFailed else { return nil }
+        guard let server = RemoteLspConfiguration.server(forRemotePath: path) else {
+            return nil
+        }
+        let session = RemoteLspSession(client: client)
+        do {
+            try await session.start(program: server.program, args: server.args,
+                                    cwd: openWorkspace.rootPath)
+            lspSession = session
+            return session
+        } catch {
+            lspStartFailed = true
+            errorMessage = "Couldn't start \(server.program) on \(openWorkspace.host.displayName). \(error.localizedDescription) Install it on the host or keep editing without completions."
+            return nil
+        }
+    }
+
+    // MARK: - Watch
+
+    private func startWatching(rootPath: String) {
+        guard let client else { return }
+        watchTask?.cancel()
+        watchTask = Task { [weak self] in
+            do {
+                let events = try await client.watch(path: rootPath, recursive: true)
+                for try await event in events {
+                    guard let self else { return }
+                    await self.handleWatchEvent(event)
+                }
+            } catch {
+                guard let self else { return }
+                await self.handleWatchEnd(error)
+            }
+        }
+    }
+
+    private func handleWatchEvent(_ event: RemoteWatchEvent) async {
+        for path in event.affectedPaths {
+            let parent = Self.parentPath(of: path)
+            if entriesByPath[parent] != nil {
+                await loadDirectory(parent)
+            }
+            onRemoteFileChanged?(path)
+        }
+    }
+
+    private func handleWatchEnd(_ error: Error) {
+        // The daemon ends watches on disconnect; only surface real
+        // failures while the session still believes it is connected.
+        guard isConnected, openWorkspace != nil else { return }
+        errorMessage = "Live file refresh stopped. \(error.localizedDescription)"
+    }
+
+    // MARK: - Helpers
+
+    private func requireClient() throws -> RemoteDaemonClient {
+        guard let client else { throw RemoteClientError.notConnected }
+        return client
+    }
+
+    static func baseName(_ path: String) -> String {
+        let name = (path as NSString).lastPathComponent
+        return name.isEmpty ? path : name
+    }
+
+    static func parentPath(of path: String) -> String {
+        let parent = (path as NSString).deletingLastPathComponent
+        return parent.isEmpty ? "/" : parent
+    }
+}

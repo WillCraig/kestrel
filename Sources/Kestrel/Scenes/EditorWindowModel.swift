@@ -2,12 +2,30 @@ import Combine
 import Foundation
 import os
 
+/// Where a document's bytes live. Local documents are plain files on
+/// this device; remote documents are text files on a configured build
+/// host, read and written through the `kestrel-remote` daemon
+/// (issue #24). The `path` is the host path for remote documents and
+/// the device path otherwise.
+public enum DocumentOrigin: Equatable {
+    case local
+    case remote(hostID: UUID, hostName: String)
+
+    public var isRemote: Bool {
+        if case .remote = self { return true }
+        return false
+    }
+}
+
 /// One editable document in a single editor window. Each window scene owns
 /// its own model instance, so two Stage Manager windows never share text.
 public struct EditorDocument: Identifiable, Equatable {
     public var path: String
     public var text: String
     public var isDirty: Bool = false
+    /// Backing store for this document (issue #24). Local by default;
+    /// remote documents save through the host, never the local disk.
+    public var origin: DocumentOrigin = .local
     /// Size of the backing file in bytes, or 0 for documents with no
     /// backing file (starter samples). Set when a real file is loaded.
     public var fileBytes: UInt64 = 0
@@ -28,6 +46,7 @@ public struct EditorDocument: Identifiable, Equatable {
         path: String,
         text: String,
         isDirty: Bool = false,
+        origin: DocumentOrigin = .local,
         fileBytes: UInt64 = 0,
         degradation: LargeFileDegradation = .none,
         largeFileAssessment: LargeFileAssessment? = nil,
@@ -36,6 +55,7 @@ public struct EditorDocument: Identifiable, Equatable {
         self.path = path
         self.text = text
         self.isDirty = isDirty
+        self.origin = origin
         self.fileBytes = fileBytes
         self.degradation = degradation
         self.largeFileAssessment = largeFileAssessment
@@ -52,6 +72,9 @@ public struct EditorDocument: Identifiable, Equatable {
     public var isPreviewOnly: Bool {
         degradation == .previewOnly && !holdsFullText
     }
+
+    /// Whether this document lives on a remote host (issue #24).
+    public var isRemote: Bool { origin.isRemote }
 }
 
 /// Everything needed to restore one editor scene after it is relaunched by
@@ -124,6 +147,13 @@ public final class EditorWindowModel: ObservableObject {
     public let memoryWatchdog: MemoryWatchdog
     /// Shell-side full-text/preview limits for this window's loads.
     public let largeFileLimits: LargeFileLimits
+
+    /// Writes a remote document's text back to its host (issue #24).
+    /// Installed by the window view from `RemoteWorkspaceSession`;
+    /// receives `(remotePath, text)` and reports success. Nil while no
+    /// remote workspace is connected, which makes remote saves fail
+    /// cleanly instead of touching the local disk.
+    public var remoteTextSaver: ((String, String) async -> Bool)?
 
     private var cancellables = Set<AnyCancellable>()
     private let signposter = OSSignposter(
@@ -263,6 +293,56 @@ public final class EditorWindowModel: ObservableObject {
         return true
     }
 
+    /// Opens (or focuses) a remote text file whose contents the caller
+    /// already read from the host (issue #24). Existing documents keep
+    /// their unsaved edits; new ones arrive clean with a remote origin.
+    /// Preview-shaped loads (bounded text, `holdsFullText == false`)
+    /// stay read-only, exactly like local large files.
+    @discardableResult
+    public func openRemoteTextFile(
+        atRemotePath path: String,
+        text: String,
+        hostID: UUID,
+        hostName: String,
+        fileBytes: UInt64 = 0,
+        degradation: LargeFileDegradation = .none,
+        largeFileAssessment: LargeFileAssessment? = nil,
+        holdsFullText: Bool = true
+    ) -> Bool {
+        if let existing = document(forPath: path) {
+            selectedFileID = existing.id
+            return true
+        }
+        let document = EditorDocument(
+            path: path,
+            text: text,
+            isDirty: false,
+            origin: .remote(hostID: hostID, hostName: hostName),
+            fileBytes: fileBytes,
+            degradation: degradation,
+            largeFileAssessment: largeFileAssessment,
+            holdsFullText: holdsFullText)
+        documents.append(document)
+        selectedFileID = document.id
+        return true
+    }
+
+    /// Replaces a clean remote document's text with the host's current
+    /// contents (live watch refresh, issue #24). Dirty documents are
+    /// never clobbered — the user's unsaved edits always win. Returns
+    /// whether the text was replaced.
+    @discardableResult
+    public func reloadRemoteText(_ text: String, forPath path: String) -> Bool {
+        guard let index = documents.firstIndex(where: { $0.path == path }),
+              documents[index].isRemote,
+              !documents[index].isDirty,
+              documents[index].holdsFullText else {
+            return false
+        }
+        documents[index].text = text
+        return true
+    }
+
     /// Loads a file through the large-file assessment (issue #13): the
     /// size is stat'ed first, then the file is read fully only when
     /// the assessment allows it, else a bounded preview is read.
@@ -354,7 +434,11 @@ public final class EditorWindowModel: ObservableObject {
     public func saveDocument(forPath path: String) -> Bool {
         guard path.hasPrefix("/"),
               let index = documents.firstIndex(where: { $0.path == path }),
-              !documents[index].isPreviewOnly else {
+              !documents[index].isPreviewOnly,
+              !documents[index].isRemote else {
+            // Remote documents must never be written to the local path
+            // their host path happens to spell (issue #24); they save
+            // through `saveDocumentAsync` and `remoteTextSaver`.
             return false
         }
         do {
@@ -370,16 +454,46 @@ public final class EditorWindowModel: ObservableObject {
         }
     }
 
+    /// Saves any document, routing remote ones through
+    /// `remoteTextSaver` (the host) and local ones through the
+    /// synchronous disk write above (issue #24). Clears the dirty flag
+    /// only on success. Returns false when there is no such document,
+    /// it is preview-only, or the write failed.
+    @discardableResult
+    public func saveDocumentAsync(forPath path: String) async -> Bool {
+        guard let index = documents.firstIndex(where: { $0.path == path }) else {
+            return false
+        }
+        guard documents[index].isRemote else {
+            return saveDocument(forPath: path)
+        }
+        guard !documents[index].isPreviewOnly, let saver = remoteTextSaver else {
+            return false
+        }
+        let text = documents[index].text
+        guard await saver(path, text) else { return false }
+        // The buffer may have changed while the write was in flight;
+        // only clear dirty when what landed is still what's shown.
+        if let current = documents.firstIndex(where: { $0.path == path }),
+           documents[current].text == text {
+            documents[current].isDirty = false
+        }
+        return true
+    }
+
     public func restorationState(layoutMode: AdaptiveLayoutMode? = nil) -> EditorSceneRestorationState {
         var dirtyTexts: [String: String] = [:]
         // Preview excerpts are never edits worth restoring (and would
         // bloat scene storage); unsaved full-text edits still restore.
-        for document in documents where document.isDirty && document.holdsFullText {
+        // Remote documents restore neither path nor text (issue #24):
+        // their bytes live on a host, and a relaunched scene must not
+        // resurrect them as empty local files.
+        for document in documents where document.isDirty && document.holdsFullText && !document.isRemote {
             dirtyTexts[document.path] = document.text
         }
         return EditorSceneRestorationState(
             selectedFilePath: selectedFileID,
-            openFilePaths: documents.map(\.path),
+            openFilePaths: documents.filter { !$0.isRemote }.map(\.path),
             documentTexts: dirtyTexts,
             cursorLine: cursorLine,
             cursorColumn: cursorColumn,
