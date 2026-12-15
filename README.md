@@ -231,7 +231,53 @@ config, defaults and the matcher mirror remain Swift-side
 `EditorKeyCommands` precedent for discovery/UI), pinned by
 `TaskRunnerTests`; the core-ABI path is pinned by
 `CoreTaskRunnerTests` against `FakeDaemonChannel`, a fake daemon
-speaking the genuine wire format.
+speaking the genuine wire format. For scripted/replayed runs the
+runner falls back to the Swift matcher mirror; runs whose
+transport reports core problems use those verbatim.
+
+### Advent of Code end-to-end (Java/Gradle)
+
+`Sources/Kestrel/Tasks/RunConfig.swift` (issue #31) mirrors
+kestrel-core's `run_config`: ⌘R runs *what you're looking at*, not
+just the first task in a group. In a Gradle project (`gradlew` +
+`build.gradle[.kts]` at the workspace root) an open
+`…/day12/Day12.java` runs `./gradlew run -Pday=12` with the
+workspace as cwd — the project's own `Input` helper finds
+`inputs/day12.txt`, so no stdin is attached — and ⌘⇧R reruns
+exactly that. A day-less Java file still belongs to the Gradle
+project (plain `./gradlew run`). Without a project plan, the
+single-file defaults apply (`java Day01.java`, `python3 -u
+day01.py`, compiled `rustc`/`cc`/`c++` pairs), with the day's
+puzzle input resolved from the conventional candidates
+(`inputs/dayNN.txt`, `dayNN.txt`, `input.txt`, …) and fed to
+stdin. Multi-step plans run compile-then-run through the same
+transport (`TaskRunViewModel.run(steps:...)`): each step must
+exit 0 before the next starts, and output/problems accumulate
+in one scrollback and problems list across steps. Plans go
+through `CapiExecTransport` like named tasks; until the SSH
+channel (#24) vends one, the unavailable message names the
+exact plan command that would run (stdin-attached single-file
+inputs ride the scripted/preview path — the core `start_task`
+spec has no stdin field at this pin, which the Gradle flow
+does not need since it reads `inputs/` itself).
+
+Problems from a Gradle/JUnit run land in the Problems tab
+anchored at *your* line: `Day01Test > part1() FAILED` blocks
+(with the indented `AssertionFailedError: expected …` detail)
+skip JUnit/Gradle/`java.base` frames to the first user frame,
+and `Execution failed for task ':test'.` names the failed task.
+(That anchoring is the Swift mirror's; on the live core path
+problems come from the core matcher.) Tapping a problem whose
+file is a bare stack-frame name (`Day01.java:42`) resolves it
+by basename search under the workspace, preferring
+`src/main/java`, then `src/test/java`. The Symbols rotor knows
+Java declarations too — classes, constructors, methods,
+records, interfaces — without mistaking calls for declarations.
+Pinned by `RunConfigTests`, `TaskRunnerTests` and
+`AccessibilityTests`.
+
+Syntax highlighting, folds and jdtls diagnostics come with the
+`kestrel_frame`/LSP engine swap on the remote channel (#24).
 ## Accessibility
 
 `Sources/Kestrel/Accessibility/` (issue #5) gives VoiceOver users

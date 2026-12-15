@@ -552,4 +552,164 @@ final class TaskRunnerTests: XCTestCase {
         await awaitFinished(viewModel)
         XCTAssertEqual(viewModel.outputLines.map(\.text), ["3", "4", "5"])
     }
+
+    // MARK: - Java/Gradle problems (issue #31)
+
+    private let junitFailure = """
+    > Task :test
+    Day01Test > part1() FAILED
+        org.opentest4j.AssertionFailedError: expected: <42> but was: <41>
+            at org.junit.jupiter.api.AssertionUtils.fail(AssertionUtils.java:53)
+            at org.junit.jupiter.api.AssertionFailures.assertEquals(AssertionFailures.java:110)
+            at aoc.Day01Test.part1(Day01Test.java:42)
+            at java.base/java.lang.Thread.run(Thread.java:1583)
+
+    1 test completed, 1 failed
+
+    > Task :test FAILED
+    Execution failed for task ':test'.
+    """
+
+    func testJUnitGradleFailureAnchorsAtUserFrame() {
+        let problems = parseProblems(junitFailure)
+        let failure = problems.first { $0.message.contains("AssertionFailedError") }
+        XCTAssertNotNil(failure, "\(problems)")
+        XCTAssertEqual(failure?.kind, .java)
+        XCTAssertEqual(failure?.severity, .error)
+        XCTAssertEqual(failure?.file, "Day01Test.java")
+        XCTAssertEqual(failure?.line, 42, "first user frame, not JUnit internals")
+        XCTAssertTrue(
+            failure?.message.hasPrefix("Day01Test > part1()") ?? false,
+            failure?.message ?? "nil")
+        XCTAssertTrue(failure?.message.contains("expected: <42> but was: <41>") ?? false)
+
+        // The Gradle wrapper names the failed task, location-less.
+        let wrapper = problems.first { $0.message.contains("Execution failed for task") }
+        XCTAssertNotNil(wrapper, "\(problems)")
+        XCTAssertNil(wrapper?.file)
+        XCTAssertEqual(wrapper?.kind, .java)
+    }
+
+    func testBareIndentedExceptionAnchorsAtUserFrame() {
+        let text = """
+            java.lang.NullPointerException: Cannot invoke "String.length()" because "s" is null
+                at java.base/java.util.Objects.requireNonNull(Objects.java:209)
+                at aoc.Day01.solve(Day01.java:17)
+        """
+        let problems = parseProblems(text)
+        XCTAssertEqual(problems.count, 1, "\(problems)")
+        XCTAssertEqual(problems[0].file, "Day01.java")
+        XCTAssertEqual(problems[0].line, 17)
+    }
+
+    func testJavaTraceSkipsLibraryThrowSiteForUserFrame() {
+        let text = """
+        Exception in thread "main" java.lang.NumberFormatException: For input string: "x"
+        \tat java.lang.Integer.parseInt(Integer.java:668)
+        \tat aoc.Day01.solve(Day01.java:9)
+
+        """
+        let problems = parseProblems(text)
+        XCTAssertEqual(problems.count, 1, "\(problems)")
+        XCTAssertEqual(problems[0].file, "Day01.java")
+        XCTAssertEqual(problems[0].line, 9)
+    }
+
+    func testJUnitBlockStreamingMatchesWholeText() {
+        let whole = parseProblems(junitFailure)
+        var parser = ProblemParser.forProgram("./gradlew")
+        for character in junitFailure {
+            _ = parser.feed(String(character))
+        }
+        _ = parser.finish()
+        XCTAssertEqual(parser.problems, whole)
+    }
+
+    // MARK: - Multi-step runs (issue #31)
+
+    @MainActor
+    func testViewModelRunsCompileThenRunSteps() async {
+        let viewModel = TaskRunViewModel()
+        let transport = ScriptedExecTransport(script: [
+            (chunks: [(.stdout, "built\n")], outcome: .exited(0)),
+            (chunks: [(.stdout, "Part 1: 42\n")], outcome: .exited(0)),
+        ])
+        viewModel.run(steps: [
+            ExpandedTask(label: "Rust: Build day01.rs", command: "rustc",
+                         args: ["-O", "day01.rs", "-o", "day01.rs.kestrel-run"], group: .build),
+            ExpandedTask(label: "Rust: Run day01.rs", command: "day01.rs.kestrel-run",
+                         group: .run, stdin: "7\n8\n", timeoutMs: 120_000),
+        ], root: "/w", file: "day01.rs", line: 3, transport: transport)
+        await awaitFinished(viewModel)
+
+        XCTAssertEqual(
+            transport.executions.map(\.task.command), ["rustc", "day01.rs.kestrel-run"])
+        XCTAssertEqual(transport.executions.map(\.file), ["day01.rs", "day01.rs"])
+        XCTAssertNil(transport.executions[0].task.stdin)
+        XCTAssertEqual(transport.executions[1].task.stdin, "7\n8\n")
+        XCTAssertEqual(transport.executions[1].task.timeoutMs, 120_000)
+        XCTAssertEqual(viewModel.outputLines.map(\.text), ["built", "Part 1: 42"])
+        XCTAssertEqual(viewModel.currentLabel, "Rust: Run day01.rs")
+        XCTAssertTrue(viewModel.outcome?.succeeded ?? false)
+        XCTAssertTrue(viewModel.canRerunLast)
+    }
+
+    @MainActor
+    func testViewModelCompileFailureStopsPlan() async {
+        let viewModel = TaskRunViewModel()
+        let transport = ScriptedExecTransport(script: [
+            (chunks: [(.stderr, "src/day01.rs:3:5: error: expected expression\n")], outcome: .exited(1)),
+            (chunks: [(.stdout, "never runs\n")], outcome: .exited(0)),
+        ])
+        viewModel.run(steps: [
+            ExpandedTask(label: "Rust: Build day01.rs", command: "rustc", args: ["day01.rs"], group: .build),
+            ExpandedTask(label: "Rust: Run day01.rs", command: "day01.rs.kestrel-run", group: .run),
+        ], root: "/w", file: nil, line: nil, transport: transport)
+        await awaitFinished(viewModel)
+
+        XCTAssertEqual(transport.executions.count, 1, "run step must not start after a failed compile")
+        XCTAssertEqual(viewModel.outcome, .exited(1))
+        XCTAssertEqual(viewModel.problems.first?.file, "src/day01.rs")
+        XCTAssertEqual(viewModel.problems.first?.line, 3)
+    }
+
+    @MainActor
+    func testViewModelPlanAccumulatesCoreProblemsAcrossSteps() async {
+        // Issue #31 on #34's transport: problems reported by the
+        // transport (core matchers live) accumulate across plan
+        // steps instead of the later step replacing the earlier.
+        func problem(_ file: String, _ line: Int, _ message: String) -> TaskProblem {
+            TaskProblem(severity: .error, message: message, file: file, line: line, kind: .rust)
+        }
+        let viewModel = TaskRunViewModel()
+        let transport = ScriptedExecTransport(script: [
+            (chunks: [(.stderr, "warning: unused\n")],
+             problems: [problem("day01.rs", 3, "compile note")], outcome: .exited(0)),
+            (chunks: [(.stdout, "Part 1: 42\n")],
+             problems: [problem("day01.rs", 9, "run failure")], outcome: .exited(1)),
+        ])
+        let steps = [
+            ExpandedTask(label: "Build", command: "rustc", group: .build),
+            ExpandedTask(label: "Run", command: "day01.rs.kestrel-run", group: .run),
+        ]
+        viewModel.run(steps: steps, root: "/w", file: nil, line: nil, transport: transport)
+        await awaitFinished(viewModel)
+
+        XCTAssertEqual(viewModel.problems.map(\.message), ["compile note", "run failure"])
+        XCTAssertEqual(viewModel.outcome, .exited(1))
+
+        // Rerun repeats the whole retained plan (both steps).
+        // (A fresh scripted transport: the drained queue's
+        // fallback replays the last entry, which would mask the
+        // compile step's outcome.)
+        let rerunTransport = ScriptedExecTransport(script: [
+            (chunks: [], problems: [], outcome: .exited(0)),
+            (chunks: [], problems: [], outcome: .exited(0)),
+        ])
+        XCTAssertTrue(viewModel.rerunLast(transport: rerunTransport))
+        await awaitFinished(viewModel)
+        XCTAssertEqual(
+            rerunTransport.executions.map(\.task.command),
+            ["rustc", "day01.rs.kestrel-run"])
+    }
 }

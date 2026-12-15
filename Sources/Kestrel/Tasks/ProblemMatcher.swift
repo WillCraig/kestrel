@@ -15,7 +15,7 @@ import Foundation
 /// | Clang/GCC | `file.c:3:5: error: … [-W…]`, `fatal error:`, GCC `In function` prelude lines ignored, `collect2: error: …` location-less link failures |
 /// | TypeScript | `src/main.ts(3,5): error TS2322: …`, the `file:3:5 - error TS…` form, and `--pretty` location-then-message blocks |
 /// | Python | tracebacks anchored at the innermost frame with the exception line as the message, pytest `test.py:12: SomeError` lines |
-/// | Java | javac `file.java:14: error: …`, Gradle runtime stack traces anchored at the throw site (first frame) |
+/// | Java | javac `file.java:14: error: …`, `Exception in thread`/nested stack traces anchored at the first user-code frame, Gradle/JUnit `Test > method() FAILED` blocks (issue #31), `Execution failed for task …` wrappers |
 ///
 /// Matchers auto-detect per line, so one parser fed the default
 /// `MatcherKind.all` set handles mixed output. Construct with
@@ -278,7 +278,14 @@ private struct PythonTraceState {
 
 private struct JavaTraceState {
     var header: String
-    var frames: [(file: String, line: Int)] = []
+    /// Qualified frame name (`pkg.Class.method`), the file, and the
+    /// 1-based line — the name lets emission skip framework frames
+    /// (JUnit/Gradle/`java.base`) when anchoring the problem.
+    var frames: [(name: String, file: String, line: Int)] = []
+    /// Gradle/JUnit `FAILED` blocks print the exception on its own
+    /// indented line right under the header, before the frames;
+    /// while this is set, the first such line folds into `header`.
+    var expectingExceptionDetail = false
 }
 
 /// Streaming problem parser. Feed output in arbitrary chunks;
@@ -420,7 +427,14 @@ public struct ProblemParser {
 
     private mutating func emitJava(_ trace: JavaTraceState, into done: inout [TaskProblem]) {
         guard isEnabled(.java) else { return }
-        if let frame = trace.frames.first {
+        // Anchor at the first frame in the user's own code: JUnit /
+        // Gradle traces lead with framework frames (`org.junit.…`,
+        // `java.base/…`) whose lines would jump the reader into
+        // library code instead of the failing test (issue #31).
+        // A trace with only framework frames falls back to the
+        // throw site (first frame), as before.
+        let frame = trace.frames.first { !isJavaFrameworkFrame($0.name) } ?? trace.frames.first
+        if let frame {
             emit(
                 TaskProblem.located(
                     severity: .error, message: trace.header, kind: .java,
@@ -483,18 +497,28 @@ public struct ProblemParser {
                 }
                 return
             }
-            let restarting = isJavaExceptionHeader(line)
-            let trace = java!
-            java = nil
-            if !trace.frames.isEmpty || !restarting {
-                emitJava(trace, into: &done)
-            }
-            // A header with no frames yet, immediately superseded by
-            // another header (chained `Caused by:`): dropped above.
-            if restarting {
-                java = JavaTraceState(header: javaHeaderMessage(line))
+            // Gradle/JUnit `FAILED` header seen: the exception
+            // detail is the next indented non-frame line. Fold it
+            // into the header so the row reads
+            // `Day01Test > part1(): expected: <…> but was: <…>`.
+            if java!.expectingExceptionDetail, line.hasPrefix(" ") || line.hasPrefix("\t") {
+                java?.header += ": " + trimmedLineEnd(trimmed)
+                java?.expectingExceptionDetail = false
                 return
             }
+            let trace = java!
+            java = nil
+            if let newTrace = openingJavaTrace(line) {
+                // A header with no frames yet, immediately
+                // superseded by another header (chained
+                // `Caused by:`, next test's `FAILED`): dropped.
+                if !trace.frames.isEmpty {
+                    emitJava(trace, into: &done)
+                }
+                java = newTrace
+                return
+            }
+            emitJava(trace, into: &done)
             // Otherwise fall through and process this line afresh.
         }
 
@@ -503,8 +527,8 @@ public struct ProblemParser {
             python = PythonTraceState()
             return
         }
-        if isJavaExceptionHeader(line) && isEnabled(.java) {
-            java = JavaTraceState(header: javaHeaderMessage(line))
+        if isEnabled(.java), let trace = openingJavaTrace(line) {
+            java = trace
             return
         }
 
@@ -604,6 +628,17 @@ public struct ProblemParser {
                     emit(problem, into: &done)
                 }
             }
+            return
+        }
+
+        // Gradle task-failure wrapper (`Execution failed for task
+        // ':test'.`): the actionable diagnostics were emitted
+        // above; this names the failed task (issue #31).
+        if isEnabled(.java), trimmed.hasPrefix("Execution failed for task") {
+            emit(
+                TaskProblem.locationless(
+                    severity: .error, message: trimmedLineEnd(trimmed), kind: .java),
+                into: &done)
             return
         }
 
@@ -1024,18 +1059,70 @@ private func javaHeaderMessage(_ line: String) -> String {
 
 /// Parses a Java frame line `at pkg.Class.method(File.java:12)`.
 /// Returns `some(nil)` for a frame with no usable location (native
-/// / unknown source), `some(location)` for a located frame, and
-/// `nil` when the line is not a frame at all.
-private func parseJavaFrame(_ trimmed: String) -> (file: String, line: Int)?? {
+/// / unknown source), `some(name+location)` for a located frame,
+/// and `nil` when the line is not a frame at all.
+private func parseJavaFrame(_ trimmed: String) -> (name: String, file: String, line: Int)?? {
     guard trimmed.hasPrefix("at ") else { return nil }
     let rest = trimmed.dropFirst(3)
     guard let open = rest.lastIndex(of: "(") else { return nil }
+    let name = String(rest[..<open])
     var inside = rest[rest.index(after: open)...]
     guard inside.hasSuffix(")") else { return nil }
     inside = inside.dropLast()
     if let (file, lineNumber, _) = parseLocationSuffix(String(inside)),
        let lineNumber, lineNumber > 0, !file.isEmpty {
-        return .some((file: file, line: lineNumber))
+        return .some((name: name, file: file, line: lineNumber))
     }
     return .some(nil)
+}
+
+/// Whether a frame belongs to the JDK / test framework rather
+/// than the user's code (issue #31): qualified names under the
+/// standard platform packages, JUnit, or Gradle's own runtime.
+private func isJavaFrameworkFrame(_ qualifiedName: String) -> Bool {
+    let prefixes = [
+        "java.", "javax.", "jdk.", "sun.", "com.sun.", "kotlin.",
+        "org.junit.", "org.opentest4j.", "org.gradle.", "org.apache.maven.",
+        "scala.",
+    ]
+    return prefixes.contains { qualifiedName.hasPrefix($0) }
+}
+
+/// Whether an indented line is a bare Java exception-class line
+/// (`org.opentest4j.AssertionFailedError: expected: …`), the shape
+/// JUnit/Gradle nest under a `FAILED` test header. The class token
+/// must be a dotted identifier whose last component names an
+/// exception/error type, so indented compiler continuations
+/// (`symbol: …`, `location: …`) never open a trace.
+private func isJavaExceptionClassLine(_ trimmed: String) -> Bool {
+    let token = trimmed.prefix(while: { $0 != ":" && $0 != " " && $0 != "\t" })
+    guard !token.isEmpty else { return false }
+    let parts = token.split(separator: ".", omittingEmptySubsequences: false)
+    guard !parts.isEmpty, parts.allSatisfy({ part in
+        !part.isEmpty
+            && part.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "$" }
+            && (part.first?.isLetter == true || part.first == "_")
+    }) else { return false }
+    guard let last = parts.last.map(String.init) else { return false }
+    return last.hasSuffix("Exception") || last.hasSuffix("Error") || last.hasSuffix("Throwable")
+}
+
+/// The Java trace state a line opens, if any (issue #31):
+/// `Exception in thread …` / `Caused by:` headers, Gradle/JUnit
+/// `Test > method() FAILED` headers, and indented bare
+/// exception-class lines.
+private func openingJavaTrace(_ line: String) -> JavaTraceState? {
+    if isJavaExceptionHeader(line) {
+        return JavaTraceState(header: javaHeaderMessage(line))
+    }
+    let trimmed = line.trimmingCharacters(in: .whitespaces)
+    if trimmed.hasSuffix(" FAILED"), trimmed.contains(" > ") {
+        return JavaTraceState(
+            header: String(trimmed.dropLast(" FAILED".count)),
+            expectingExceptionDetail: true)
+    }
+    if (line.hasPrefix(" ") || line.hasPrefix("\t")), isJavaExceptionClassLine(trimmed) {
+        return JavaTraceState(header: trimmedLineEnd(trimmed))
+    }
+    return nil
 }
