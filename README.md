@@ -238,8 +238,21 @@ The wire protocol lives in kestrel-core: `RemoteDaemonClient`
 (`kestrel_remote_workspace_*` C ABI, core #202 — the same frame-bridge
 pattern as the task runner, #34) over a `RemoteFrameChannel` (#34's
 seam); the core builds every `remote-proto` v1 frame, routes daemon
-responses by request id, and streams typed events back. Until the
-in-core SSH carrier lands, the channel is TCP to a daemon endpoint.
+responses by request id, and streams typed events back.
+
+**SSH (hosts with a key — the default setup).** When a host has an
+SSH key configured, the channel is the in-core SSH carrier
+(`kestrel_remote_ssh_*`): framed bytes ride one russh session
+channel that execs `kestrel-remote --stdio` on the host. Install
+the daemon binary at `~/.kestrel/bin/kestrel-remote` on the host
+(`chmod +x`), add this iPad's public key (Remote Hosts → Copy Key)
+to `~/.ssh/authorized_keys`, and connect: the first connection
+asks you to trust the host's key (pinned on this iPad afterwards;
+a changed key is refused until you Forget it in Remote Hosts).
+An SSH failure is reported as an SSH failure — Kestrel never
+silently falls back to plaintext.
+
+**Plaintext TCP (hosts explicitly configured without a key).**
 Expose the daemon **bound to loopback only** on the host, and point
 the host's daemon port at it, e.g. on the Mac/Linux host:
 
@@ -260,25 +273,23 @@ reaches a loopback-bound daemon only through an SSH forward run by
 *another Mac you control* (`ssh -L 7899:127.0.0.1:7899 <host>` from
 that Mac) — the iPad itself cannot run `ssh` or forward to itself.
 
-Plainly, until SSH-carried connections land: without SSH, traffic
-on this TCP path — including file contents and command output —
-is readable by anyone on the network path. The token stops
-*unauthenticated* access (anyone who can reach the port can
-otherwise drive the daemon as its user), but it is a bearer secret
-crossing a plaintext connection: an observer can replay it.
-Binding a LAN/tailnet address directly is therefore an explicit
-opt-in — do it only with `--require-token`, bind the specific
-private-network interface address (never all interfaces), and make
-sure only devices already on your private network can reach it. The
-token is the floor, not the fix; SSH-carried connections
-(`docs/remote-security-design.md`) are the target. The channel is
-the only piece that changes when the SSH carrier lands behind the
-same seam: workspace, watch, search and LSP layers stay put — task
-runs (#34) already share it. `Remote Hosts → Test` runs a real
-handshake against the endpoint (sending the host's token when one
-is configured, and reporting an authentication failure distinctly
-when the daemon refuses it) and reports the negotiated
-capabilities.
+Plainly, on this TCP path traffic — including file contents and
+command output — is readable by anyone on the network path. The
+token stops *unauthenticated* access (anyone who can reach the
+port can otherwise drive the daemon as its user), but it is a
+bearer secret crossing a plaintext connection: an observer can
+replay it. Binding a LAN/tailnet address directly is therefore an
+explicit opt-in — do it only with `--require-token`, bind the
+specific private-network interface address (never all
+interfaces), and make sure only devices already on your private
+network can reach it. The token is the floor, not the fix; prefer
+SSH above. The carrier is the only piece that changed behind the
+same seam: workspace, watch, search and LSP layers stay put —
+task runs (#34) already share it. `Remote Hosts → Test` runs a
+real handshake over the host's transport (sending the host's
+token when one is configured, and reporting an authentication
+failure distinctly when the daemon refuses it) and reports the
+negotiated capabilities.
 ## Source control
 
 `Sources/Kestrel/SourceControl/` (issue #12) is the Git panel: the

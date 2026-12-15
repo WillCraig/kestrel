@@ -65,9 +65,9 @@ struct AddRemoteHostView: View {
             if store.key(id: selectedKeyID) == nil {
                 messages.append("The selected SSH key no longer exists. Choose another key.")
             }
-        } else {
-            messages.append("Choose an SSH key for this host.")
         }
+        // No key selected is valid: the host is then explicitly
+        // configured for plaintext TCP (wave 2B) and labeled as such.
         let token = RemoteDaemonToken.normalized(tokenText)
         if !token.isEmpty && !RemoteDaemonToken.isAcceptable(token) {
             messages.append("Daemon token is too short: use at least \(RemoteDaemonToken.minimumLength) characters (32 or more recommended), matching the host's KESTREL_REMOTE_TOKEN.")
@@ -114,9 +114,9 @@ struct AddRemoteHostView: View {
                             .accessibilityIdentifier("remote.daemonPort")
                     }
                 } header: {
-                    Text("Daemon Endpoint (used today)")
+                    Text("Daemon Endpoint (TCP only)")
                 } footer: {
-                    Text("Kestrel dials this TCP endpoint today, in plaintext. Expose the daemon bound to loopback on the host and reach it through an SSH forward run by another Mac you control — or, as an explicit opt-in, bind a private-network address with --require-token and the daemon token below.")
+                    Text("Used only when this host has NO SSH key below: Kestrel then dials this TCP endpoint in plaintext. Expose the daemon bound to loopback on the host and reach it through an SSH forward run by another Mac you control — or, as an explicit opt-in, bind a private-network address with --require-token and the daemon token below. With a key selected, the connection goes over SSH and this port is ignored.")
                 }
 
                 Section {
@@ -137,7 +137,7 @@ struct AddRemoteHostView: View {
                 } header: {
                     Text("SSH Connection")
                 } footer: {
-                    Text("Username, port, and the key below are used once SSH support lands. They are required today so this host migrates to SSH without re-editing — today's TCP connection does not use them.")
+                    Text("With a key selected below, these are load-bearing: Kestrel connects over SSH to this username at this port and execs kestrel-remote there. The daemon binary must be installed at ~/.kestrel/bin/kestrel-remote on the host.")
                 }
 
                 Section {
@@ -180,7 +180,7 @@ struct AddRemoteHostView: View {
                 } header: {
                     Text("SSH Key")
                 } footer: {
-                    Text("Not used by today's TCP connection; required now so this host migrates to SSH-carried connections without re-editing.")
+                    Text("With a key selected, this host connects over SSH and the key authenticates it — add the public key above to ~/.ssh/authorized_keys on the host. Leave unselected only for the explicit plaintext-TCP setup under Daemon Endpoint.")
                 }
 
                 Section {

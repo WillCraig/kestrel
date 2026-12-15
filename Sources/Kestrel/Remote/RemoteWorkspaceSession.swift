@@ -61,10 +61,14 @@ final class RemoteWorkspaceSession: ObservableObject {
     private var lspStartFailed = false
 
     /// Builds the frame channel for a connect attempt. Tests inject
-    /// a scripted daemon channel; production dials the host's
-    /// daemon endpoint over TCP.
+    /// a scripted daemon channel; production derives the transport
+    /// from the host (SSH when a key is configured, plaintext TCP
+    /// otherwise) via `RemoteFrameChannelFactory`.
     typealias ChannelFactory = (RemoteHost, Int) -> RemoteFrameChannel
 
+    /// Legacy TCP-only factory, kept for callers that explicitly
+    /// want the daemon endpoint. Production connects go through
+    /// `RemoteFrameChannelFactory.makeChannel` (see `connect`).
     static func defaultChannelFactory(host: RemoteHost, daemonPort: Int) -> RemoteFrameChannel {
         TCPRemoteFrameChannel(host: host.host, port: daemonPort)
     }
@@ -78,10 +82,18 @@ final class RemoteWorkspaceSession: ObservableObject {
 
     /// Connects to `host`'s daemon (Hello handshake included). On
     /// success the session is ready for `openFolder(at:)`.
+    ///
+    /// Transport: an injected `channelFactory` wins (tests); otherwise
+    /// the transport is derived from the host via
+    /// `RemoteFrameChannelFactory` using `channelContext` (SSH when
+    /// the host has a key — `daemonPort` then applies to nothing and
+    /// is ignored; plaintext TCP when it does not). A keyed host
+    /// without a context fails visibly as SSH, never over TCP.
     func connect(host: RemoteHost,
                  daemonPort: Int? = nil,
                  authToken: String? = nil,
-                 channelFactory: @escaping ChannelFactory = RemoteWorkspaceSession.defaultChannelFactory) async {
+                 channelContext: RemoteFrameChannelContext? = nil,
+                 channelFactory: ChannelFactory? = nil) async {
         disconnect()
         connectionState = .connecting
         errorMessage = nil
@@ -89,7 +101,13 @@ final class RemoteWorkspaceSession: ObservableObject {
         self.client = client
         do {
             let port = daemonPort ?? host.effectiveDaemonPort
-            try await client.connect(channel: channelFactory(host, port), authToken: authToken)
+            let makeChannel = channelFactory ?? { pendingHost, pendingPort in
+                RemoteFrameChannelFactory.makeChannel(
+                    host: pendingHost,
+                    daemonPortOverride: pendingPort,
+                    context: channelContext)
+            }
+            try await client.connect(channel: makeChannel(host, port), authToken: authToken)
             pendingHost = host
             connectionState = .connected(hostName: host.displayName)
         } catch {

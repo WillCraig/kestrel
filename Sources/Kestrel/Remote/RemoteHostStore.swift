@@ -37,6 +37,12 @@ final class RemoteHostStore: ObservableObject {
     private let keyStore: SSHKeyStoring
     private let tokenStore: RemoteTokenStoring
 
+    /// Known-hosts pins (wave 2B): a separate store with its own
+    /// defaults key, deliberately not folded into `RemoteHost`
+    /// Codable (design §2.6). Defaults to a store over the same
+    /// defaults suite so hosts and pins persist side by side.
+    let knownHostsStore: RemoteKnownHostsStore
+
     private static let hostsKey = "kestrel.remote.hosts.v1"
     private static let keysKey = "kestrel.remote.keys.v1"
 
@@ -54,11 +60,13 @@ final class RemoteHostStore: ObservableObject {
         defaults: UserDefaults = .standard,
         keyStore: SSHKeyStoring = KeychainSSHKeyStore(),
         tokenStore: RemoteTokenStoring = KeychainRemoteTokenStore(),
+        knownHostsStore: RemoteKnownHostsStore? = nil,
         deferLoadUntilNeeded: Bool = false
     ) {
         self.defaults = defaults
         self.keyStore = keyStore
         self.tokenStore = tokenStore
+        self.knownHostsStore = knownHostsStore ?? RemoteKnownHostsStore(defaults: defaults)
         if !deferLoadUntilNeeded {
             ensureLoaded()
         }
@@ -98,6 +106,18 @@ final class RemoteHostStore: ObservableObject {
         ensureLoaded()
         guard let keyID = host.keyID else { return nil }
         return try keyStore.loadPrivateKey(id: keyID)
+    }
+
+    /// Loads a host's SSH identity PEM for the carrier, off the main
+    /// actor (the channel factories run on assorted queues). Like
+    /// the token accessors below this is `nonisolated`: it reads
+    /// only the host's `keyID` and the stateless key store, never
+    /// published state. Returns nil for keyless hosts (plaintext
+    /// TCP) and for a missing Keychain item (SSH then fails
+    /// visibly — see `SSHRemoteFrameChannel`). Never log the value.
+    nonisolated func sshPrivateKeyPEM(for host: RemoteHost) -> String? {
+        guard let keyID = host.keyID else { return nil }
+        return (try? keyStore.loadPrivateKey(id: keyID)) ?? nil
     }
 
     // MARK: - Keys
