@@ -12,24 +12,25 @@
 set -euo pipefail
 
 CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
-# Pinned kestrel-core revision: main fd9161c (2026-12-15), containing
-# the remote-workspace C ABI (`kestrel_remote_workspace_*`, core #202;
-# #40's pin 72f81f5 is an ancestor of this revision), the
-# length-prefixed insert/paste bytes (#373), the editor-path Vim
-# viewport setters (#365) and status/which-key exports with the
-# additive `options` object (#368) on top of the #231 standalone Vim
-# handle the app drives. The editor-path clipboard export (#372) is
-# still open upstream; the app uses the standalone clipboard
-# callbacks, which this pin already carries. Issue #50 bumps the pin
-# from 94c4158 for the dirty-tracking / saved-fingerprint /
-# external-change exports (#484: `kestrel_editor_is_dirty`,
-# `kestrel_editor_mark_saved`, `kestrel_editor_check_external`), the
-# crash-recovery swap store (#480/#481: `kestrel_recovery_*`), and
-# atomic save-to-path + load-info (#495); the header diff against
-# 94c4158 is purely additive.
+# Pinned kestrel-core revision: main d2a4c06 (2026-12-15). Issue #54
+# bumps the pin from fd9161c for the additive C-ABI surface that
+# landed after it: `kestrel_editor_set_language` clearing to plain
+# text for no-grammar path designators (#498, so the shell can call
+# it unconditionally on open-file), the in-file find/replace exports
+# (`kestrel_editor_find_next/prev/count`,
+# `kestrel_editor_replace_next/all`, core #530), the easymotion label
+# exports (`kestrel_vim_easymotion_labels/begin`,
+# `kestrel_vim_set_easymotion_overlay` and the `easymotion_labels`
+# status field, core #550), and the AoC remote-flow exports
+# (run-plan builder/start (#543), Diagnostic queue (#546),
+# line/col jump-to-error (#537)). The header diff against fd9161c
+# is purely additive (new declarations, no signature changes); the
+# older surface this pin already carried (remote workspace #202,
+# dirty tracking #484, recovery #480/#481, atomic save #495,
+# highlightedyank effect #471) is unchanged.
 # Bump deliberately, in its own commit, together with any Swift
 # bridge changes it requires.
-CORE_REF="${KESTREL_CORE_REF:-fd9161ca7f368b5a1f18d1c977bb997af882c65c}"
+CORE_REF="${KESTREL_CORE_REF:-d2a4c0634412f33352f2bc081a52d2e4e078422e}"
 DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 # x86_64-apple-ios is Rust's x86_64 *simulator* triple (there is no x86_64
 # iOS device); the -sim suffix exists only for aarch64.
@@ -111,13 +112,15 @@ lipo -create \
 HEADER_DIR="$WORK/headers"
 mkdir -p "$HEADER_DIR"
 cp "$CORE_DIR/crates/capi/include/kestrel.h" "$HEADER_DIR/kestrel.h"
-# Workaround (issue #41): the pinned header's doc comment for
-# kestrel_editor_vim_set_commentstring contains a literal
+# Workaround (issue #41): older pinned headers' doc comment for
+# kestrel_editor_vim_set_commentstring contained a literal
 # `"/* %s */"`, whose `*/` closes the C comment early and breaks
 # clang module compilation. Break the inner closer in our copy
-# until kestrel-core regenerates the header without it.
-perl -pi -e 's{"\/\* %s \*/"}{"/* %s * /"}' "$HEADER_DIR/kestrel.h"
-grep -q '"\/\* %s \* /"' "$HEADER_DIR/kestrel.h"
+# when present; current pins ship the header without it.
+if grep -qF '"/* %s */"' "$HEADER_DIR/kestrel.h"; then
+  perl -pi -e 's{"\/\* %s \*/"}{"/* %s * /"}' "$HEADER_DIR/kestrel.h"
+  grep -q '"\/\* %s \* /"' "$HEADER_DIR/kestrel.h"
+fi
 cat > "$HEADER_DIR/module.modulemap" <<'EOF'
 framework module KestrelCore {
   umbrella header "kestrel.h"

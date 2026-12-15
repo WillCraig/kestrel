@@ -5,14 +5,15 @@ import Foundation
 /// (core PR #92): case sensitivity, whole-word boundaries (Unicode
 /// alphanumeric + `_`), and regex mode with `^`/`$` as line anchors.
 ///
-/// Swift mirror, like `EditorKeyCommands` and the task model: the C
-/// ABI does not export the find surface yet, so the matching runs
-/// here over the document text the shell already owns, on the same
-/// Character-index units the editor view uses. When
-/// `kestrel_find_*` exports land, `FindReplaceEngine` is replaced
-/// behind these types — the semantics pinned by `FindReplaceTests`
-/// (non-overlapping leftmost matches, zero-length regex matches,
-/// `$1`/`${name}`/`$$` capture expansion) are the core contract.
+/// Swift mirror, like `EditorKeyCommands` and the task model. The
+/// in-file find bar now runs on the core C ABI first (core #530,
+/// via `CoreFindEngine`, issue #54); this mirror remains the
+/// fallback when core cannot run and still backs project search
+/// (which walks files, not a buffer), on the same Character-index
+/// units the editor view uses. The semantics pinned by
+/// `FindReplaceTests` (non-overlapping leftmost matches,
+/// zero-length regex matches, `$1`/`${name}`/`$$` capture
+/// expansion) are the core contract both engines follow.
 ///
 /// Known divergences from the Rust `regex` crate: ICU accepts
 /// backreferences/lookaround that Rust rejects, and case folding

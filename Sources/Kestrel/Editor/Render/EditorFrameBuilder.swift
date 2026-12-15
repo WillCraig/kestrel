@@ -114,6 +114,21 @@ public struct VimModePalette: Equatable {
 /// Coordinates are points in *viewport* space (scroll offset already
 /// applied), origin top-left, y down. Glyph-run `y` is the baseline;
 /// per-glyph `dx`/`dy` are offsets from the run origin.
+/// One easymotion jump label to paint over the buffer at
+/// `characterOffset` (core #550, issue #54): the label's
+/// Characters replace the glyphs starting at that offset (clamped
+/// to the line), over a selection-colour cell. Produced by
+/// `EasymotionLabelPlanner` from a snapshot's scalar labels.
+public struct EasymotionLabelOverlay: Equatable {
+    public var characterOffset: Int
+    public var label: String
+
+    public init(characterOffset: Int, label: String) {
+        self.characterOffset = characterOffset
+        self.label = label
+    }
+}
+
 public struct EditorFrameBuilder {
     public var tabWidth: Int
     public var contentInsetTop: CGFloat
@@ -276,6 +291,10 @@ public struct EditorFrameBuilder {
     ///   - problemUnderlines: run-problem squiggles and gutter markers
     ///     (issue #47, see `RunProblemDisplay`); empty (the default)
     ///     paints none, exactly as before.
+    ///   - easymotionLabels: pending easymotion jump labels (core
+    ///     #550, issue #54); each label's Characters paint over the
+    ///     glyphs at its `characterOffset` on a selection-colour
+    ///     cell. Empty (the default) paints the text unchanged.
     /// - Returns: primitives in paint order: background rect, selection
     ///   rects, problem underlines/gutter markers, visible glyph
     ///   runs, caret.
@@ -293,7 +312,8 @@ public struct EditorFrameBuilder {
         caretColor: UInt32? = nil,
         damage: [DisplayListDamageRect] = [],
         highlightSpans: [SyntaxHighlightSpan] = [],
-        problemUnderlines: [RunProblemUnderline] = []
+        problemUnderlines: [RunProblemUnderline] = [],
+        easymotionLabels: [EasymotionLabelOverlay] = []
     ) -> DisplayListFrame {
         let metrics = metrics ?? EditorFontMetrics.metrics(for: font)
         let lines = splitLines(text)
@@ -343,6 +363,56 @@ public struct EditorFrameBuilder {
                 primitives.append(.rect(x: Float(rect.minX), y: Float(rect.minY),
                                         w: Float(rect.width), h: Float(rect.height),
                                         rgba: theme.selection))
+            }
+        }
+
+        // Easymotion label targets grouped by line (core #550,
+        // issue #54): each label paints over the match's first
+        // glyphs (see the glyph loop below) on a selection-colour
+        // cell. Labels outside the text or on a line break draw
+        // nothing.
+        let textCount = text.count
+        var easymotionByLine: [Int: [(column: Int, label: String)]] = [:]
+        if !easymotionLabels.isEmpty {
+            for label in easymotionLabels
+            where !label.label.isEmpty
+                && label.characterOffset >= 0
+                && label.characterOffset < textCount {
+                var lineIndex = lines.count - 1
+                for (index, line) in lines.enumerated()
+                where label.characterOffset >= line.startCharIndex {
+                    lineIndex = index
+                }
+                let line = lines[lineIndex]
+                let column = label.characterOffset - line.startCharIndex
+                guard column < line.text.count else { continue }
+                easymotionByLine[lineIndex, default: []]
+                    .append((column: column, label: label.label))
+            }
+            for (lineIndex, entries) in easymotionByLine
+            where lineIndex >= firstVisible && lineIndex < lastVisible {
+                let line = lines[lineIndex]
+                for entry in entries {
+                    let start = line.startCharIndex + entry.column
+                    let (_, startColumn) = lineAndDisplayColumn(
+                        forCharIndex: start, lines: lines)
+                    let end = min(
+                        line.startCharIndex + line.text.count,
+                        start + entry.label.count)
+                    let (_, endColumn) = lineAndDisplayColumn(
+                        forCharIndex: end, lines: lines)
+                    let x = leftInset + CGFloat(startColumn) * metrics.charAdvance
+                        - scrollOffset.x
+                    let width = max(
+                        metrics.charAdvance,
+                        CGFloat(endColumn - startColumn) * metrics.charAdvance)
+                    primitives.append(.rect(
+                        x: Float(x),
+                        y: Float(contentInsetTop + CGFloat(lineIndex) * metrics.lineHeight
+                            - scrollOffset.y),
+                        w: Float(width), h: Float(metrics.lineHeight),
+                        rgba: theme.selection))
+                }
             }
         }
 
@@ -435,8 +505,25 @@ public struct EditorFrameBuilder {
                 }
             }
             if line.text.isEmpty { continue }
+            // Easymotion labels (issue #54) substitute their
+            // Characters over the target glyphs, 1:1 and clamped
+            // to the line, so highlight-span offsets (original
+            // Character indices) stay aligned.
+            let displayText: String
+            if let entries = easymotionByLine[lineIndex] {
+                var chars = Array(line.text)
+                for entry in entries {
+                    for (index, character) in entry.label.enumerated()
+                    where entry.column + index < chars.count {
+                        chars[entry.column + index] = character
+                    }
+                }
+                displayText = String(chars)
+            } else {
+                displayText = line.text
+            }
             let runs = coloredRuns(
-                line: line.text, lineStartCharIndex: line.startCharIndex,
+                line: displayText, lineStartCharIndex: line.startCharIndex,
                 spans: highlightSpans, foreground: theme.foreground, font: font)
             for run in runs {
                 primitives.append(.glyphRun(

@@ -56,11 +56,55 @@ final class SyntaxHighlightTests: XCTestCase {
     }
 
     func testBridgeSetLanguageRejectsUnsupportedDesignators() {
+        // Bare designators with no grammar still report failure
+        // (core #498 leaves prior highlights untouched for these).
+        // "" is NOT in this list any more: at the #498 pin it is an
+        // explicit clear-to-plain-text designator and returns true
+        // (see testBridgeSetLanguageClearsHighlightsForPlainText).
         let editor = KestrelEditorHandle(text: javaSource)
         for designator in ["json", "markdown", "md", "blood",
-                           "javascript", "bogus", ""] {
+                           "javascript", "bogus"] {
             XCTAssertFalse(editor.setLanguage(designator), designator)
         }
+    }
+
+    func testBridgeSetLanguageClearsHighlightsForPlainText() throws {
+        // Core #498 (issue #54 pin bump): an explicit no-language
+        // designator — "", "none", "text", "plain-text", "txt" — or
+        // a path/dotted designator with no grammar ("data.json",
+        // ".txt") clears any installed language and reports Ok, so
+        // the shell can call set_language unconditionally on
+        // open-file. Bare unknown names above still fail and leave
+        // prior highlights untouched.
+        let editor = KestrelEditorHandle(text: javaSource)
+        XCTAssertTrue(editor.setLanguage("java"))
+        let colored = try XCTUnwrap(editor.frame(
+            firstRow: 0, rowCount: 8, widthPoints: 100_000))
+        func keywordGlyphs(_ bytes: [UInt8]) throws -> Int {
+            try coreRuns(bytes)
+                .filter { $0.rgba == 0xFF79C6FF }.map { $0.glyphs }.reduce(0, +)
+        }
+        XCTAssertGreaterThan(try keywordGlyphs(colored), 0,
+                             "Java keywords are coloured before the clear")
+
+        for designator in ["", "none", "text", "plain-text", "txt",
+                           "data.json", ".txt", "inputs/day15.txt"] {
+            XCTAssertTrue(editor.setLanguage("java"), designator)
+            XCTAssertTrue(editor.setLanguage(designator), designator)
+            let cleared = try XCTUnwrap(editor.frame(
+                firstRow: 0, rowCount: 8, widthPoints: 100_000))
+            XCTAssertEqual(try keywordGlyphs(cleared), 0,
+                           "\(designator) clears highlighting to plain text")
+        }
+
+        // A bare rejected designator leaves the installed language
+        // (and its colours) untouched.
+        XCTAssertTrue(editor.setLanguage("java"))
+        XCTAssertFalse(editor.setLanguage("json"))
+        let stillColored = try XCTUnwrap(editor.frame(
+            firstRow: 0, rowCount: 8, widthPoints: 100_000))
+        XCTAssertGreaterThan(try keywordGlyphs(stillColored), 0,
+                             "rejected bare designator keeps prior highlights")
     }
 
     func testBridgeLanguageInstallColorsFrameGlyphs() throws {
@@ -390,6 +434,42 @@ final class SyntaxHighlightTests: XCTestCase {
         XCTAssertFalse(runs.contains { $0.rgba == DraculaPalette.pink })
         XCTAssertEqual(runs.map { $0.glyphs.count }.reduce(0, +), 6)
         XCTAssertTrue(runs.allSatisfy { $0.rgba == DraculaPalette.red })
+    }
+
+    func testFrameBuilderPaintsEasymotionLabelsOverGlyphs() {
+        // Core #550 labels (issue #54): the label character
+        // replaces the target glyph 1:1 over a selection-colour
+        // cell, so glyph counts and highlight offsets stay aligned.
+        let text = "one two one"
+        let plain = builder.build(
+            text: text, viewportSize: CGSize(width: 400, height: 100),
+            scrollOffset: .zero, caretCharIndex: 0, selection: nil,
+            font: font, metrics: metrics)
+        let labeled = builder.build(
+            text: text, viewportSize: CGSize(width: 400, height: 100),
+            scrollOffset: .zero, caretCharIndex: 0, selection: nil,
+            font: font, metrics: metrics,
+            easymotionLabels: [
+                EasymotionLabelOverlay(characterOffset: 8, label: "a"),
+            ])
+        let plainGlyphs = glyphRuns(plain)
+        let labeledRuns = glyphRuns(labeled)
+        XCTAssertEqual(
+            plainGlyphs.map { $0.glyphs.count }.reduce(0, +),
+            labeledRuns.map { $0.glyphs.count }.reduce(0, +),
+            "label substitution preserves glyph count")
+        XCTAssertNotEqual(
+            plainGlyphs.flatMap { $0.glyphs.map { $0.glyphID } },
+            labeledRuns.flatMap { $0.glyphs.map { $0.glyphID } },
+            "the label character replaces the target glyph")
+        let selectionRects = labeled.primitives.filter { primitive in
+            if case let .rect(_, _, _, _, rgba) = primitive {
+                return rgba == EditorFrameBuilder.Theme.kestrelNight.selection
+            }
+            return false
+        }
+        XCTAssertEqual(selectionRects.count, 1,
+                       "one selection-colour cell backs the label")
     }
 }
 

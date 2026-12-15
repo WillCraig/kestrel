@@ -6,10 +6,14 @@ import KestrelCore
 /// `kestrel_editor_close`, `kestrel_frame`, `kestrel_editor_text`),
 /// plus the highlight-install exports added for core #329
 /// (`kestrel_editor_set_language`, `kestrel_editor_set_highlights`),
-/// and the dirty-tracking / external-change / save exports added
+/// the dirty-tracking / external-change / save exports added
 /// for core #450/#452 (`kestrel_editor_is_dirty`,
 /// `kestrel_editor_mark_saved`, `kestrel_editor_check_external`,
-/// `kestrel_editor_save_to_path`; issue #50).
+/// `kestrel_editor_save_to_path`; issue #50), and the in-file
+/// find/replace exports from core #530 (`kestrel_editor_find_next`,
+/// `kestrel_editor_find_prev`, `kestrel_editor_find_count`,
+/// `kestrel_editor_replace_next`, `kestrel_editor_replace_all`;
+/// issue #54).
 /// See `scripts/build-core-xcframework.sh` for the pinned core
 /// revision that provides them.
 ///
@@ -87,10 +91,17 @@ final class KestrelEditorHandle {
     /// buffer against its Kestrel Night (Dracula-derived) theme
     /// and refreshes the colours on the next frame after any edit.
     ///
-    /// Designators with no grammar (unknown, `blood`, `json`,
-    /// `markdown`, `javascript`) return false and leave any prior
-    /// highlights untouched, per the core contract. Installing a
-    /// language replaces any manual spans from `setHighlights`.
+    /// Clearing to plain text (core #498): an explicit no-language
+    /// designator (`""`, `"none"`, `"text"`, `"plain-text"`,
+    /// `"plaintext"`/`"plain_text"`/`"txt"`, case-insensitive) or a
+    /// path/dotted designator with no grammar (`"data.json"`,
+    /// `".txt"`, `"inputs/day15.txt"`) clears any installed language
+    /// and highlights and returns true — so callers can invoke this
+    /// unconditionally on open-file. Bare designators with no
+    /// grammar (unknown names, `blood`, `json`, `markdown`,
+    /// `javascript`) return false and leave any prior highlights
+    /// untouched. Installing a language replaces any manual spans
+    /// from `setHighlights`.
     @discardableResult
     func setLanguage(_ designator: String) -> Bool {
         guard let handle else { return false }
@@ -124,6 +135,150 @@ final class KestrelEditorHandle {
             kestrel_editor_set_highlights(
                 handle, buffer.baseAddress, spans.count).rawValue == 0
         }
+    }
+
+    // MARK: - In-file find/replace (core #530, issue #54)
+
+    private func coreFindOptions(_ options: FindOptions) -> KestrelFindOptions {
+        KestrelFindOptions(
+            case_sensitive: options.caseSensitive ? 1 : 0,
+            whole_word: options.wholeWord ? 1 : 0,
+            regex: options.useRegex ? 1 : 0)
+    }
+
+    /// `KestrelStatus.InvalidPattern` — raw value 13, a stable
+    /// append-only ABI discriminant in `kestrel.h` (the Swift
+    /// importer exposes no named member for it).
+    private func isInvalidPattern(_ status: KestrelStatus) -> Bool {
+        status.rawValue == 13
+    }
+
+    private func findStep(
+        status: KestrelStatus, found: Int32, startUTF16: Int, endUTF16: Int
+    ) -> EditorFindStep {
+        if isInvalidPattern(status) {
+            return .invalidPattern
+        }
+        guard status.rawValue == 0 else { return .failed }
+        return found != 0
+            ? .match(utf16Range: startUTF16..<endUTF16)
+            : .noMatch
+    }
+
+    private func replaceOutcome(
+        status: KestrelStatus, replaced: Int
+    ) -> EditorReplaceOutcome {
+        if isInvalidPattern(status) {
+            return .invalidPattern
+        }
+        return status.rawValue == 0 ? .replaced(count: replaced) : .failed
+    }
+
+    /// Finds the next match of `pattern` at or after the current
+    /// selection head (`kestrel_editor_find_next`, core #530),
+    /// moving the editor selection onto it. `wrap` continues from
+    /// the top of the buffer on a miss from the head. An empty
+    /// pattern or an uncompilable regex reports `.invalidPattern`;
+    /// no match (without wrap) is `.noMatch`, not an error.
+    func findNext(
+        pattern: String, options: FindOptions, wrap: Bool
+    ) -> EditorFindStep {
+        guard let handle else { return .failed }
+        var found: Int32 = 0
+        var start = 0
+        var end = 0
+        let status = pattern.withCString { patternPtr in
+            kestrel_editor_find_next(
+                handle, patternPtr, coreFindOptions(options),
+                wrap ? 1 : 0, &found, &start, &end)
+        }
+        return findStep(
+            status: status, found: found, startUTF16: start, endUTF16: end)
+    }
+
+    /// Finds the previous match of `pattern` — the last match
+    /// starting before the selection start
+    /// (`kestrel_editor_find_prev`, core #530), the mirror of
+    /// `findNext(pattern:options:wrap:)`.
+    func findPrev(
+        pattern: String, options: FindOptions, wrap: Bool
+    ) -> EditorFindStep {
+        guard let handle else { return .failed }
+        var found: Int32 = 0
+        var start = 0
+        var end = 0
+        let status = pattern.withCString { patternPtr in
+            kestrel_editor_find_prev(
+                handle, patternPtr, coreFindOptions(options),
+                wrap ? 1 : 0, &found, &start, &end)
+        }
+        return findStep(
+            status: status, found: found, startUTF16: start, endUTF16: end)
+    }
+
+    /// The number of matches of `pattern` in the buffer
+    /// (`kestrel_editor_find_count`, core #530) — the Cmd-F
+    /// counter's total. Nil on an inert handle or a core error
+    /// (including an invalid regex pattern).
+    func findCount(pattern: String, options: FindOptions) -> Int? {
+        guard let handle else { return nil }
+        var count = 0
+        let status = pattern.withCString { patternPtr in
+            kestrel_editor_find_count(
+                handle, patternPtr, coreFindOptions(options), &count)
+        }
+        guard status.rawValue == 0 else { return nil }
+        return count
+    }
+
+    /// Replaces the next occurrence of `pattern` at or after the
+    /// selection start (`kestrel_editor_replace_next`, core #530),
+    /// wrapping to the first occurrence when `wrap` is set. A
+    /// selection sitting on a match is itself replaced. Regex
+    /// replacements expand captures (`$1`, `${name}`, `$$`);
+    /// literal replacements are verbatim. One undo step in core.
+    func replaceNext(
+        pattern: String, options: FindOptions, replacement: String, wrap: Bool
+    ) -> EditorReplaceOutcome {
+        guard let handle else { return .failed }
+        var replaced = 0
+        let status = pattern.withCString { patternPtr in
+            replacement.withCString { replacementPtr in
+                kestrel_editor_replace_next(
+                    handle, patternPtr, coreFindOptions(options),
+                    replacementPtr, wrap ? 1 : 0, &replaced)
+            }
+        }
+        return replaceOutcome(status: status, replaced: replaced)
+    }
+
+    /// Replaces every occurrence of `pattern`
+    /// (`kestrel_editor_replace_all`, core #530) as one core undo
+    /// step, returning how many matches were replaced (0 when
+    /// there were none — buffer and selections untouched).
+    func replaceAll(
+        pattern: String, options: FindOptions, replacement: String
+    ) -> EditorReplaceOutcome {
+        guard let handle else { return .failed }
+        var replaced = 0
+        let status = pattern.withCString { patternPtr in
+            replacement.withCString { replacementPtr in
+                kestrel_editor_replace_all(
+                    handle, patternPtr, coreFindOptions(options),
+                    replacementPtr, &replaced)
+            }
+        }
+        return replaceOutcome(status: status, replaced: replaced)
+    }
+
+    /// Replaces the selection with the UTF-16 range
+    /// `anchor..<head` (`kestrel_editor_set_selection_utf16`).
+    @discardableResult
+    func setSelectionUTF16(_ range: Range<Int>) -> Bool {
+        guard let handle, range.lowerBound >= 0,
+              range.upperBound >= range.lowerBound else { return false }
+        return kestrel_editor_set_selection_utf16(
+            handle, range.lowerBound, range.upperBound).rawValue == 0
     }
 
     /// Encodes one display-list frame (`kestrel_frame`, KDL1 wire
@@ -268,6 +423,26 @@ final class KestrelEditorHandle {
                 handle, buffer.baseAddress, bytes.count).rawValue == 0
         }
     }
+}
+
+/// One step of a core in-file find (core #530): the match's UTF-16
+/// range, an honest no-match, an invalid pattern (empty, or a regex
+/// the core's Rust `regex` crate rejects), or a failed/inert call
+/// (the shell falls back to its Swift mirror then).
+enum EditorFindStep: Equatable {
+    case match(utf16Range: Range<Int>)
+    case noMatch
+    case invalidPattern
+    case failed
+}
+
+/// The outcome of a core replace (core #530): how many matches were
+/// replaced (0 is a result, not an error), an invalid pattern, or a
+/// failed/inert call.
+enum EditorReplaceOutcome: Equatable {
+    case replaced(count: Int)
+    case invalidPattern
+    case failed
 }
 
 extension ExternalChangeVerdict {

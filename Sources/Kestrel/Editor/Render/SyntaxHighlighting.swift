@@ -291,15 +291,19 @@ public final class SyntaxHighlighter {
     /// Highlight spans for `rowCount` logical lines of `text`
     /// starting at `firstLine`, for the document at `filename`
     /// (path, extension, or display name — anything
-    /// `kestrel_editor_set_language` accepts). Empty when there is
-    /// no filename, the language has no grammar, the document is
-    /// oversized, or core reports an error: the caller paints the
-    /// plain foreground, exactly as before highlighting existed.
+    /// `kestrel_editor_set_language` accepts). The language call
+    /// runs unconditionally on every (re)install — a missing
+    /// filename installs `""`, which core #498 clears to plain
+    /// text — so switching documents can never inherit the
+    /// previous document's language. Empty when the language has
+    /// no grammar, the document is oversized, or core reports an
+    /// error: the caller paints the plain foreground, exactly as
+    /// before highlighting existed.
     public func spans(
         text: String, filename: String?, firstLine: Int, rowCount: Int,
         theme: EditorFrameBuilder.Theme = .kestrelNight
     ) -> [SyntaxHighlightSpan] {
-        guard let filename, !filename.isEmpty, firstLine >= 0, rowCount > 0,
+        guard firstLine >= 0, rowCount > 0,
               text.utf8.count <= Self.maximumHighlightBytes
         else { return [] }
 
@@ -322,12 +326,17 @@ public final class SyntaxHighlighter {
     }
 
     /// (Re)seeds the shadow editor with `text` and installs
-    /// `filename`'s language. A rejected designator (no grammar)
-    /// is remembered, not retried per frame.
-    private func install(text: String, filename: String) {
+    /// `filename`'s language, unconditionally (issue #54): a nil
+    /// or empty filename passes `""`, which core #498 clears to
+    /// plain text and reports Ok; path/dotted designators with no
+    /// grammar (`data.json`, `.txt`) likewise clear and report Ok.
+    /// Only a bare unknown designator (`json`, `bogus`) reports
+    /// false — remembered here so it is not retried per frame,
+    /// with spans staying empty (plain foreground) either way.
+    private func install(text: String, filename: String?) {
         editor?.close()
         let fresh = KestrelEditorHandle(text: text)
-        languageInstalled = fresh.isOpen && fresh.setLanguage(filename)
+        languageInstalled = fresh.isOpen && fresh.setLanguage(filename ?? "")
         editor = fresh
         installedText = text
         installedFilename = filename

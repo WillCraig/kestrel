@@ -188,6 +188,12 @@ public final class MetalEditorView: UIView {
     /// after `VimYankFlashPlanner.durationMilliseconds`.
     var vimYankFlashRanges: [Range<Int>]?
     var vimYankFlashWorkItem: DispatchWorkItem?
+    /// Pending easymotion labels (core #550, issue #54) in view
+    /// Character offsets, painted over their target glyphs by
+    /// `EditorFrameBuilder`; nil unless a label session pends.
+    /// Cleared by direct caret moves like the flash above; the
+    /// snapshot applier re-publishes them after its own `setCaret`.
+    var vimEasymotionLabels: [EasymotionLabelOverlay]?
     /// Caret shape from the latest snapshot's mode.
     var vimCaretShape: VimCaretShape = .bar
     /// Latest snapshot's mode (issue #45: tints the caret from
@@ -558,7 +564,8 @@ public final class MetalEditorView: UIView {
                 ? theme.vimPalette.color(for: vimCurrentMode) : nil,
             damage: damage,
             highlightSpans: highlightSpans,
-            problemUnderlines: problemUnderlines)
+            problemUnderlines: problemUnderlines,
+            easymotionLabels: vimEasymotionLabels ?? [])
         guard let blob = try? DisplayListCodec.encode(frame) else { return }
         let c = displayListColorComponents(theme.background)
         renderer.renderToDrawable(
@@ -777,6 +784,10 @@ public final class MetalEditorView: UIView {
         vimYankFlashWorkItem?.cancel()
         vimYankFlashWorkItem = nil
         vimYankFlashRanges = nil
+        // Issue #54: likewise a direct caret move hides any
+        // easymotion labels; the snapshot applier re-publishes
+        // them after its own `setCaret` while a session pends.
+        vimEasymotionLabels = nil
         requestRedraw(.damage([oldCaretDamage, caretDamageRect()] + oldSelectionDamage + selectionDamageRects()))
         updateAccessibility()
         refreshTouchOverlays()

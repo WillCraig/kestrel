@@ -314,6 +314,20 @@ extension MetalEditorView {
         vimCaretShape = snapshot.mode.caretShape
         vimCurrentMode = snapshot.mode
 
+        // Issue #54: publish the pending easymotion labels
+        // (core #550 status field) in view offsets — after the
+        // `setCaret` calls above, which clear them. A session
+        // beginning/ending repaints fully (labels substitute
+        // glyphs); an unchanged set leaves the frame alone.
+        let labelOverlays = EasymotionLabelPlanner.overlays(
+            for: snapshot.easymotionLabels, in: snapshot.text)
+        let newLabels: [EasymotionLabelOverlay]? =
+            labelOverlays.isEmpty ? nil : labelOverlays
+        if newLabels != vimEasymotionLabels {
+            vimEasymotionLabels = newLabels
+            requestRedraw(.full)
+        }
+
         if let unnamed = controllerUnnamedRegisterText(),
            unnamed != vimLastSyncedClipboardText {
             vimLastSyncedClipboardText = unnamed

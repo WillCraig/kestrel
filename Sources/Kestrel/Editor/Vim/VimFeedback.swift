@@ -103,6 +103,33 @@ public enum VimSearchCountPlanner {
     }
 }
 
+/// Plans the easymotion label overlay (core #550, issue #54):
+/// converts the snapshot's scalar-offset labels to the frame
+/// builder's Character-offset overlays. Stale labels (offset past
+/// the text end, empty label) drop out; when two labels land on
+/// the same Character offset the later one wins. Input order is
+/// otherwise preserved (core offers nearest first).
+public enum EasymotionLabelPlanner {
+    public static func overlays(
+        for labels: [VimEasymotionLabel], in text: String
+    ) -> [EasymotionLabelOverlay] {
+        let scalarCount = text.unicodeScalars.count
+        var byOffset: [Int: EasymotionLabelOverlay] = [:]
+        var order: [Int] = []
+        for label in labels where !label.label.isEmpty {
+            guard label.scalarOffset >= 0,
+                  label.scalarOffset < scalarCount else { continue }
+            let characterOffset = VimOffsetConverter.characterOffset(
+                forScalarOffset: label.scalarOffset, in: text)
+            guard characterOffset < text.count else { continue }
+            if byOffset[characterOffset] == nil { order.append(characterOffset) }
+            byOffset[characterOffset] = EasymotionLabelOverlay(
+                characterOffset: characterOffset, label: label.label)
+        }
+        return order.compactMap { byOffset[$0] }
+    }
+}
+
 /// Plans the highlightedyank flash (issue #51): converts the
 /// core's scalar yank ranges to view Character ranges and owns
 /// the on-screen duration. The flash itself is painted by

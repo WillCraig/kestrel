@@ -149,7 +149,10 @@ public final class VimBridge {
             whichKeyHints: Self.decodeHints(hintsJSON),
             registers: register(named: "\"").map { [$0] } ?? [],
             effects: effects,
-            options: status.options?.vimOptions ?? VimOptions())
+            options: status.options?.vimOptions ?? VimOptions(),
+            easymotionLabels: (status.easymotionLabels ?? []).map {
+                VimEasymotionLabel(label: $0.label, scalarOffset: $0.offset)
+            })
     }
 
     /// Feeds one key and returns the resulting snapshot.
@@ -262,6 +265,81 @@ public final class VimBridge {
         }
     }
 
+    /// Opts in/out of the easymotion label overlay
+    /// (`kestrel_vim_set_easymotion_overlay`, core #550): when on,
+    /// a typed sneak gesture (and `<Plug>(easymotion-…)` jumps)
+    /// labels every match and waits for a label keypress instead
+    /// of landing on the first match. The shell enables this at
+    /// install/config-load (see `loadShippedIdeavimrc`); turning
+    /// it off drops any pending label session.
+    @discardableResult
+    public func setEasymotionOverlay(_ enabled: Bool) -> Bool {
+        guard let handle else { return false }
+        return kestrel_vim_set_easymotion_overlay(
+            handle, enabled ? 1 : 0).rawValue == 0
+    }
+
+    /// The pending easymotion labels right now
+    /// (`kestrel_vim_easymotion_labels`, core #550) — the same
+    /// value the status JSON's `easymotion_labels` field carries
+    /// into every snapshot. Nil on a dead handle or FFI error.
+    public func easymotionLabels() -> [VimEasymotionLabel]? {
+        guard let handle else { return nil }
+        let json = stringOut { out in kestrel_vim_easymotion_labels(handle, out) }
+        guard let json else { return nil }
+        return Self.decodeEasymotionLabels(json)
+    }
+
+    /// Begins an easymotion label session for `target` ahead of
+    /// the cursor (`kestrel_vim_easymotion_begin`, core #550) and
+    /// returns the offered labels. With several matches the
+    /// session pends (labels ride the next snapshot's
+    /// `easymotionLabels`); with exactly one the jump already
+    /// happened and with none nothing moved (both return `[]`).
+    /// A pending operator is captured and applies to the chosen
+    /// match. Nil on a dead handle, wrong-length target, or FFI
+    /// error.
+    public func beginEasymotion(
+        kind: VimEasymotionKind, target: String
+    ) -> [VimEasymotionLabel]? {
+        guard let handle else { return nil }
+        let json = target.withCString { targetPtr in
+            stringOut { out in
+                kestrel_vim_easymotion_begin(
+                    handle, Int32(kind.rawValue), targetPtr, out)
+            }
+        }
+        guard let json else { return nil }
+        return Self.decodeEasymotionLabels(json)
+    }
+
+    /// Decodes one easymotion-labels JSON array
+    /// (`[{"label": string, "offset": char offset}, …]`, core
+    /// #550). Internal so unit tests can pin the wire shape
+    /// without a live engine.
+    static func decodeEasymotionLabels(_ json: String) -> [VimEasymotionLabel] {
+        guard let data = json.data(using: .utf8),
+              let dtos = try? JSONDecoder().decode(
+                [EasymotionLabelDTO].self, from: data)
+        else { return [] }
+        return dtos.map {
+            VimEasymotionLabel(label: $0.label, scalarOffset: $0.offset)
+        }
+    }
+
+    /// Feeds one setup ex command directly through the C ABI,
+    /// discarding its effects JSON (nothing lands in
+    /// `pendingEffects`): shell-side opt-ins with no dedicated
+    /// setter export (see `loadShippedIdeavimrc`).
+    private func feedSetupNotation(_ notation: String) {
+        guard let handle else { return }
+        _ = notation.withCString { notationPtr in
+            stringOut { out in
+                kestrel_vim_feed_at(handle, notationPtr, Self.nowMilliseconds(), out)
+            }
+        }
+    }
+
     /// Installs system-clipboard callbacks for
     /// `clipboard=unnamedplus` routing
     /// (`kestrel_vim_set_clipboard_callbacks`): `get` supplies the
@@ -301,14 +379,31 @@ public final class VimBridge {
         let json = text.withCString { textPtr in
             stringOut { out in kestrel_vim_load_ideavimrc(handle, textPtr, out) }
         }
-        return Self.decodeDiagnostics(json)
+        let diagnostics = Self.decodeDiagnostics(json)
+        // The easymotion overlay opt-in is C-API state, not a
+        // vimrc option; re-assert it in case the config load
+        // reset engine state (issue #54). Options the user's
+        // file sets (or leaves at core defaults) stand as loaded.
+        _ = setEasymotionOverlay(true)
+        return diagnostics
     }
 
     /// Reloads Will's shipped ideavimrc ("Reset to Will's defaults").
     public func loadShippedIdeavimrc() -> [VimDiagnostic] {
         guard let handle else { return [] }
         let json = stringOut { out in kestrel_vim_load_shipped_ideavimrc(handle, out) }
-        return Self.decodeDiagnostics(json)
+        let diagnostics = Self.decodeDiagnostics(json)
+        // Shipped-defaults opt-ins (issue #54): core defaults
+        // `highlightedyank` off and the shipped config does not
+        // set it, so the #52 flash would never fire live; the
+        // easymotion overlay (core #550) likewise defaults off.
+        // Turn both on for the shipped config only — a user
+        // vimrc load replaces them with the file's own values.
+        // (`:set` has no dedicated setter export, hence the
+        // direct setup feed; its effects JSON is discarded.)
+        feedSetupNotation(":set highlightedyank<CR>")
+        _ = setEasymotionOverlay(true)
+        return diagnostics
     }
 
     /// Composes the `showcmd` status text from the status parts
@@ -401,6 +496,9 @@ private struct StatusDTO: Decodable {
     var whichKeyDelayMs: Int?
     /// Additive `options` object (core #368); nil on older cores.
     var options: OptionsDTO?
+    /// Additive easymotion labels (core #550:
+    /// `[{"label", "offset"}, …]`); nil on older cores.
+    var easymotionLabels: [EasymotionLabelDTO]?
 
     enum CodingKeys: String, CodingKey {
         case mode, cursor, modified, exInput = "ex_input"
@@ -415,7 +513,15 @@ private struct StatusDTO: Decodable {
         case sneakEnabled = "sneak_enabled"
         case whichKeyDelayMs = "which_key_delay_ms"
         case options
+        case easymotionLabels = "easymotion_labels"
     }
+}
+
+/// Wire mirror of one easymotion label (core #550): the keypress
+/// label and the buffer char (scalar) offset it jumps to.
+private struct EasymotionLabelDTO: Decodable {
+    var label: String
+    var offset: Int
 }
 
 /// Wire mirror of the status JSON `options` object (core
