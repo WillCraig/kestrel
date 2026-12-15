@@ -398,3 +398,19 @@ max_ns_per_iter = 200000000 # measured 49ms
 [[bench]]
 name = "syntax/blood/fallback_highlight_5k_lines"
 max_ns_per_iter = 3000000 # measured 0.59ms (lexer, no tree-sitter parse)
+
+[[bench]]
+name = "editor/frame_keystroke_60line_100k"
+max_ns_per_iter = 2_000_000
+
+[[bench]]
+name = "editor/frame_keystroke_wrapped_60line_100k"
+max_ns_per_iter = 2_000_000
+
+[[bench]]
+name = "editor/frame_cold_60line_100k"
+max_ns_per_iter = 2_000_000
+
+[[bench]]
+name = "editor/undo_multi_cursor_100"
+max_ns_per_iter = 500_000
