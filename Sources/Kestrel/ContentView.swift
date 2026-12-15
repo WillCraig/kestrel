@@ -4,6 +4,7 @@ import SwiftUI
 /// kestrel-core display list with Metal (see the backlog).
 struct ContentView: View {
     @State private var text = "// Welcome to Kestrel\n"
+    @StateObject private var remoteStore = RemoteHostStore()
     private let core = KestrelCore()
 
     var body: some View {
@@ -12,7 +13,16 @@ struct ContentView: View {
                 Label("Files", systemImage: "folder")
                 Label("Search", systemImage: "magnifyingglass")
                 Label("Source Control", systemImage: "arrow.triangle.branch")
-                Label("Remote", systemImage: "server.rack")
+
+                Section("Development") {
+                    NavigationLink {
+                        RemoteHostsView()
+                            .environmentObject(remoteStore)
+                    } label: {
+                        Label("Remote Hosts", systemImage: "server.rack")
+                    }
+                    .accessibilityIdentifier("sidebar.remoteHosts")
+                }
             }
             .navigationTitle("Kestrel")
         } detail: {
