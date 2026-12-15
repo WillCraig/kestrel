@@ -1,0 +1,141 @@
+# Kestrel architecture
+
+Kestrel is a code editor for iPad that aims to be the fastest and most complete one on the
+platform. This repo, **kestrel-core**, is the platform-neutral Rust engine. The iPad app shell
+lives in [WillCraig/kestrel](https://github.com/WillCraig/kestrel) and talks to this engine
+over a C ABI.
+
+## Goals
+
+1. **Speed first.** Every feature ships with a budget and a benchmark.
+2. **Real development on an iPad.** Edit locally; build, run, test and host language servers on a
+   remote Mac or Linux box through `kestrel-remote`.
+3. **Seven languages at launch:** Swift, Blood, Rust, C++, C, Python, TypeScript.
+4. **Git built in:** status, diff gutter, stage, commit, branch, push/pull (SSH and HTTPS).
+5. **Keyboard-first** with hardware keyboard support and an optional Vim mode; touch and Pencil friendly.
+6. **MIT, App Store-shippable.** See LICENSING.md.
+
+## Non-goals (for now)
+
+- Running compilers or language servers *on the iPad* (iOS forbids spawning processes; we go remote).
+  Exception: pure-Rust/WASM tooling embedded in-process may come later.
+- Real-time collaboration, AI chat panels, extension marketplace, a plugin runtime.
+- Android, desktop shells. (The core stays portable, but only iPadOS ships.)
+- Reimplementing Zed. We take ideas, not code.
+
+## Performance budgets
+
+Measured on an M-series iPad; the CI bench smoke only proves benches run. A perf harness issue
+tracks regression gating.
+
+| Metric | Budget |
+|---|---|
+| Keystroke to pixel (p99) | < 8 ms |
+| Scrolling | 120 Hz sustained (8.3 ms frame), no dropped frames on a 100k-line file |
+| Open a 100 MB file to first paint | < 1 s (lazy, chunked load; highlighting can trail) |
+| Open a 10 MB file, fully highlighted | < 500 ms |
+| Fuzzy file finder, 100k paths, per keystroke | < 16 ms |
+| Project search, 1 GB tree (remote) | first result < 200 ms |
+| Incremental reparse after one edit | < 1 ms typical |
+| Cold app launch to editable | < 400 ms |
+| Memory per open 10 MB file | < 3x file size |
+
+## Crate map
+
+| Crate | Role | Depends on |
+|---|---|---|
+| `kestrel-buffer` | Rope storage, edits, anchors, snapshots, line/UTF-16 indexing | ropey |
+| `kestrel-editor` | Selections, multi-cursor, movement, undo tree, edit transactions | buffer |
+| `kestrel-text` | Display columns, shaping interface, soft wrap, line layout cache | — |
+| `kestrel-syntax` | Language registry, tree-sitter parse/highlight/fold/indent | buffer |
+| `kestrel-lsp` | LSP client: framing, lifecycle, completion, diagnostics, navigation | lsp-types |
+| `kestrel-git` | gix-based status, diff, staging, commit, branch, fetch/push | gix |
+| `kestrel-remote-proto` | Remote wire protocol types and framing | serde |
+| `kestrel-remote` | Daemon binary + client transport (SSH via russh, or stdio) | remote-proto |
+| `kestrel-project` | Worktrees, file tree, ignore rules, file watching, local/remote fs trait | — |
+| `kestrel-search` | Fuzzy matcher, file finder index, project text search | — |
+| `kestrel-commands` | Command registry, keystroke parsing, keymap contexts, palette | — |
+| `kestrel-vim` | Vim modes, motions, operators, registers | editor, commands |
+| `kestrel-settings` | Settings file (JSON with comments), defaults, per-language overrides | serde |
+| `kestrel-theme` | Theme model and the default "Kestrel Night" (Dracula Colorful-inspired) | — |
+| `kestrel-render` | GPU-agnostic display list: rects, glyph runs, carets, quads | text, theme |
+| `kestrel-tasks` | Run/build task definitions and execution (local stub, remote real) | remote-proto |
+| `kestrel-terminal` | Streamed output buffer, ANSI/VT parsing, scrollback | — |
+| `kestrel-capi` | C ABI for the Swift shell (`include/kestrel.h`) | everything above |
+| `kestrel-bench` | Criterion benches and the perf harness fixtures | — |
+
+Rules: lower crates never depend on higher ones; only `kestrel-capi` knows about FFI;
+nothing in core depends on UIKit, Metal or Swift.
+
+## Threading model
+
+- **Main/UI thread (Swift):** input events, calls into the core, presents frames. Never blocks on I/O.
+- **Core foreground (same thread as caller):** applies edits and produces the display list for the
+  visible viewport only. Must fit the 8 ms budget; no allocation-heavy work.
+- **Background executor:** a small fixed thread pool (rayon or a custom executor) for parsing,
+  highlighting, search, git status, file loading. Works on **immutable snapshots** of buffers
+  (cheap rope clones), and results are tagged with the buffer version they came from; stale results are dropped.
+- **I/O tasks:** one async runtime (tokio, current-thread or small multi-thread) for LSP pipes, the
+  remote connection and file watching.
+- Cross-thread communication is message passing; no locks are held across frames.
+
+## FFI contract (core ↔ Swift)
+
+- Plain C ABI in `kestrel-capi`; header at `crates/capi/include/kestrel.h` (cbindgen generation is
+  tracked in the backlog). UniFFI may be layered on later for ergonomic, non-hot APIs.
+- All handles are opaque pointers created and freed by the core (`kestrel_*_new` / `kestrel_*_free`).
+- Strings cross as NUL-terminated UTF-8 in, and core-owned `(ptr, len)` slices out, valid until the next
+  call on the same handle unless documented.
+- Positions cross the boundary as **UTF-16 offsets** for UIKit text input (UITextInput) and as
+  **char offsets** internally; the buffer keeps both indexes.
+- No panics cross the boundary: every exported function catches unwinds and returns an error code.
+- Frames: the shell calls `kestrel_frame(viewport, scale)` and receives a display-list blob it walks
+  with Metal. Glyph rasterization uses CoreText on iOS behind a shaping trait in `kestrel-text`.
+- Callbacks (async results, diagnostics, terminal output) are delivered by the shell polling an
+  event queue once per frame — no Swift closures called from background Rust threads.
+
+## Remote protocol
+
+The iPad cannot spawn processes, so builds, runs, tests, language servers and terminals execute on
+a host running **`kestrel-remote`** (macOS or Linux).
+
+- **Transport:** SSH (russh) to the host, which launches `kestrel-remote --stdio`; or a direct TCP+TLS
+  socket for LAN use later. Auth via SSH keys stored in the iPad Keychain.
+- **Framing:** 4-byte big-endian length + JSON (`kestrel-remote-proto`). A binary encoding (e.g.
+  postcard) can replace JSON behind the same framing once the schema settles.
+- **Handshake:** client sends `Ping`; daemon replies `Pong { protocol, version }`. Major-version mismatch
+  aborts with a clear message.
+- **Multiplexing:** every request carries an `id`; streamed responses (`Output`) reference it and end
+  with `Exit` or `Error`. Cancellation via `Cancel { id }`.
+- **Capabilities:** `Exec` (run/build/test), `Pty` (interactive terminal), `Lsp` (spawn and pipe a
+  language server; LSP JSON flows inside frames), `Fs` (read/write/list/watch for remote projects),
+  `Search` (ripgrep-style search executed on the host).
+- **Security:** the daemon only runs as the SSH user, never listens on a public port by default, and
+  restricts `Fs` to configured roots.
+
+## Language support matrix
+
+| Language | Grammar (planned) | LSP server (runs remotely) | Build/run task |
+|---|---|---|---|
+| Swift | tree-sitter-swift (alex-pinkus, MIT) | sourcekit-lsp | `swift build` / `swift run` / xcodebuild |
+| Blood | *none yet* — slot reserved, compiler not public | TBD (blood-lang.org) | TBD |
+| Rust | tree-sitter-rust (MIT) | rust-analyzer | `cargo build/run/test` |
+| C++ | tree-sitter-cpp (MIT) | clangd | CMake / make / custom |
+| C | tree-sitter-c (MIT) | clangd | make / custom |
+| Python | tree-sitter-python (MIT) | pyright or basedpyright / pylsp | `python` / `pytest` |
+| TypeScript | tree-sitter-typescript (MIT) | typescript-language-server | `node` / `bun` / `npm run` |
+
+Blood: when Kit Langton publishes the compiler, add a grammar (ours or upstream, permissive only) and
+an LSP entry. Until then the registry returns `GrammarStatus::AwaitingUpstream`.
+
+## Large files
+
+Files over a threshold (default 8 MB) open in **large-file mode**: chunked lazy load into the rope,
+highlighting limited to the viewport ± margin, no soft wrap by default, LSP disabled unless asked.
+
+## Testing strategy
+
+- Every crate has unit tests; behaviour-level tests over implementation tests.
+- Property tests (proptest) for rope, selections and undo invariants.
+- cargo-fuzz targets for the rope, LSP framing and remote framing.
+- Criterion benches for anything on the frame path; CI runs a bench smoke (`cargo test --benches`).

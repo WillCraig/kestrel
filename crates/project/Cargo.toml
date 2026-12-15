@@ -1,0 +1,14 @@
+[package]
+name = "kestrel-project"
+description = "Project, worktree and filesystem model for Kestrel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+
+[lints]
+workspace = true

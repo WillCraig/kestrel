@@ -1,0 +1,22 @@
+[package]
+name = "kestrel-bench"
+description = "Criterion benchmarks and perf harness for Kestrel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+kestrel-buffer = { path = "../buffer" }
+
+[dev-dependencies]
+criterion = { workspace = true }
+kestrel-search = { path = "../search" }
+
+[[bench]]
+name = "core"
+harness = false
+
+[lints]
+workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "kestrel-terminal"
+description = "Terminal output streaming and buffering for Kestrel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+
+[lints]
+workspace = true

@@ -1,0 +1,93 @@
+//! Editor core: selections, multi-cursor editing, movement and the undo tree.
+
+pub use kestrel_buffer::Buffer;
+
+/// A selection in char offsets. "head" is where the cursor is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    pub anchor: usize,
+    pub head: usize,
+}
+
+impl Selection {
+    pub fn cursor(at: usize) -> Self {
+        Self {
+            anchor: at,
+            head: at,
+        }
+    }
+    pub fn start(&self) -> usize {
+        self.anchor.min(self.head)
+    }
+    pub fn end(&self) -> usize {
+        self.anchor.max(self.head)
+    }
+}
+
+/// A sorted, non-overlapping set of selections (multi-cursor).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SelectionSet {
+    selections: Vec<Selection>,
+}
+
+impl SelectionSet {
+    /// Adds a selection, merging any it overlaps or touches.
+    pub fn add(&mut self, sel: Selection) {
+        self.selections.push(sel);
+        self.selections.sort_by_key(|s| s.start());
+        let mut merged: Vec<Selection> = Vec::with_capacity(self.selections.len());
+        for s in self.selections.drain(..) {
+            match merged.last_mut() {
+                Some(last) if s.start() <= last.end() => {
+                    let end = last.end().max(s.end());
+                    *last = Selection {
+                        anchor: last.start(),
+                        head: end,
+                    };
+                }
+                _ => merged.push(s),
+            }
+        }
+        self.selections = merged;
+    }
+
+    pub fn as_slice(&self) -> &[Selection] {
+        &self.selections
+    }
+
+    pub fn len(&self) -> usize {
+        self.selections.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.selections.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_selections_merge() {
+        let mut set = SelectionSet::default();
+        set.add(Selection {
+            anchor: 10,
+            head: 4,
+        });
+        set.add(Selection::cursor(20));
+        set.add(Selection {
+            anchor: 8,
+            head: 12,
+        });
+        assert_eq!(set.len(), 2);
+        assert_eq!(
+            set.as_slice()[0],
+            Selection {
+                anchor: 4,
+                head: 12
+            }
+        );
+        assert_eq!(set.as_slice()[1], Selection::cursor(20));
+    }
+}

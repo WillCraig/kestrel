@@ -1,0 +1,14 @@
+[package]
+name = "kestrel-tasks"
+description = "Run and build tasks for Kestrel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+
+[lints]
+workspace = true

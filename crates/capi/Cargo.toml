@@ -1,0 +1,17 @@
+[package]
+name = "kestrel-capi"
+description = "C ABI for the Kestrel iPad shell"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+kestrel-buffer = { path = "../buffer" }
+
+[lints]
+workspace = true

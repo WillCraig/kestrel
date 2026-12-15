@@ -1,0 +1,14 @@
+[package]
+name = "kestrel-editor"
+description = "Editing core: selections, multi-cursor, undo for Kestrel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+kestrel-buffer = { path = "../buffer" }
+
+[lints]
+workspace = true

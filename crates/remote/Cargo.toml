@@ -1,0 +1,18 @@
+[package]
+name = "kestrel-remote"
+description = "kestrel-remote daemon: remote builds, run, LSP and terminals"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "kestrel-remote"
+path = "src/main.rs"
+
+[dependencies]
+kestrel-remote-proto = { path = "../remote-proto" }
+
+[lints]
+workspace = true
