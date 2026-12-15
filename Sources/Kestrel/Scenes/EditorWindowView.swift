@@ -31,6 +31,14 @@ public struct EditorWindowView: View {
     @State private var showSidebarSheet = false
     @State private var didRestore = false
     @State private var lastLayoutMode: AdaptiveLayoutMode = .regular
+    /// Resolved Scratchpad root, so session capture knows when this
+    /// window is rooted there (issue #71).
+    @State private var scratchpadRoot: URL?
+    /// Set by the hot action until the workspace switch lands on the
+    /// Scratchpad root (or the unsaved-changes prompt is cancelled).
+    @State private var pendingScratchpadRestore = false
+    private let scratchpadStore = ScratchpadStore()
+    private let scratchpadSessions = ScratchpadSessionStore()
     /// Large-file banners the user dismissed, keyed by file path.
     /// Dismissing only hides the banner; features stay paused.
     @State private var dismissedLargeFileBanners: Set<String> = []
@@ -319,6 +327,14 @@ public struct EditorWindowView: View {
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
                     Button {
+                        openScratchpad()
+                    } label: {
+                        Label("Open Scratchpad", systemImage: "square.and.pencil")
+                    }
+                    .keyboardShortcut("j", modifiers: [.command, .shift])
+                    .accessibilityLabel("Open Scratchpad")
+                    .accessibilityHint("Opens the Scratchpad folder and restores its tabs")
+                    Button {
                         showFolderPicker = true
                     } label: {
                         Label("Open Folder", systemImage: "folder.badge.plus")
@@ -542,6 +558,13 @@ public struct EditorWindowView: View {
                 // a previous run (after session restore, so a
                 // restored dirty buffer wins the refusal guard).
                 presentRecoveriesIfNeeded()
+                if let pending = ScratchpadQuickActionCenter.shared.takePending() {
+                    handleScratchpadQuickAction(pending)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .kestrelScratchpadQuickAction)) { note in
+                guard let action = ScratchpadQuickActionCenter.action(from: note) else { return }
+                handleScratchpadQuickAction(action)
             }
             .onChange(of: mode) { _, newMode in
                 lastLayoutMode = newMode
@@ -694,6 +717,7 @@ public struct EditorWindowView: View {
                         performPendingWorkspaceOpen()
                     } else {
                         pendingWorkspaceOpen = nil
+                        pendingScratchpadRestore = false
                         workspaceSession.errorMessage =
                             "Couldn't save all unsaved changes. "
                             + "Resolve the flagged tabs (a file may have changed on disk), then try again."
@@ -706,7 +730,10 @@ public struct EditorWindowView: View {
             ) {
                 performPendingWorkspaceOpen()
             }
-            Button("Cancel", role: .cancel) { pendingWorkspaceOpen = nil }
+            Button("Cancel", role: .cancel) {
+                pendingWorkspaceOpen = nil
+                pendingScratchpadRestore = false
+            }
         } message: {
             Text(workspaceSwitchMessage)
         }
@@ -855,12 +882,13 @@ public struct EditorWindowView: View {
             }
         }
         .remoteHostKeyPromptSheet(coordinator: hostKeyPrompts)
-        .onChange(of: workspaceSession.openWorkspace?.url) { _, _ in
+        .onChange(of: workspaceSession.openWorkspace?.url) { _, newURL in
             refreshAvailableTasks()
             // Issue #43: a new folder starts with an empty tree and
             // a fresh watch set.
             treeStore.reset()
             updateDirectoryWatch()
+            restoreScratchpadSessionIfRequested(opened: newURL)
         }
         .onChange(of: treeStore.expandedDirectoryPaths) { _, _ in
             updateDirectoryWatch()
@@ -1680,6 +1708,13 @@ public struct EditorWindowView: View {
                 action: { rerunLastTask() }))
         }
         registry.register(EditorCommand(
+            id: ScratchpadCommand.openID,
+            title: ScratchpadCommand.openTitle,
+            systemImage: "square.and.pencil",
+            shortcutDisplay: ScratchpadCommand.openShortcut,
+            category: "Scratchpad",
+            action: { openScratchpad() }))
+        registry.register(EditorCommand(
             id: "go-to-file",
             title: "Go to File…",
             systemImage: "doc.magnifyingglass",
@@ -2055,9 +2090,73 @@ public struct EditorWindowView: View {
             + "Open tabs stay open either way."
     }
 
+    /// ⌘⇧J, the palette command, and the Home Screen quick action.
+    /// A subfolder of the Scratchpad opened as its own workspace
+    /// returns to the Scratchpad root. Already being there is a no-op.
+    private func openScratchpad() {
+        Task { @MainActor in
+            let root: URL
+            do {
+                root = try await scratchpadStore.resolve().location.url
+            } catch {
+                workspaceSession.errorMessage = error.localizedDescription
+                return
+            }
+            scratchpadRoot = root
+            switch ScratchpadHotAction.effect(
+                currentWorkspace: workspaceSession.openWorkspace?.url,
+                scratchpadRoot: root
+            ) {
+            case .none:
+                captureScratchpadSession()
+            case .openAndRestore:
+                pendingScratchpadRestore = true
+                requestOpenFolder(root)
+                let landed = ScratchpadHotAction.relationship(
+                    currentWorkspace: workspaceSession.openWorkspace?.url,
+                    scratchpadRoot: root) == .root
+                if pendingWorkspaceOpen == nil, !landed {
+                    pendingScratchpadRestore = false
+                }
+            }
+        }
+    }
+
+    /// Home Screen quick actions. New Scratch File shares this path
+    /// until issue #73 creates the timestamped file.
+    private func handleScratchpadQuickAction(_ action: ScratchpadQuickAction) {
+        switch action {
+        case .open, .newFile:
+            openScratchpad()
+        }
+    }
+
+    /// Writes the Scratchpad session when this window is rooted at it,
+    /// so a later hot action can restore those tabs and the cursor.
+    private func captureScratchpadSession() {
+        guard let root = scratchpadRoot,
+              ScratchpadHotAction.relationship(
+                currentWorkspace: workspaceSession.openWorkspace?.url,
+                scratchpadRoot: root) == .root
+        else { return }
+        scratchpadSessions.save(model.restorationState(layoutMode: lastLayoutMode))
+    }
+
+    private func restoreScratchpadSessionIfRequested(opened: URL?) {
+        guard pendingScratchpadRestore, let opened, let root = scratchpadRoot else { return }
+        guard ScratchpadHotAction.relationship(
+            currentWorkspace: opened, scratchpadRoot: root) == .root
+        else { return }
+        pendingScratchpadRestore = false
+        if let session = scratchpadSessions.load() {
+            model.apply(session)
+        }
+    }
+
     /// Opens a picked folder, prompting first when the current
     /// folder holds unsaved edits.
     private func requestOpenFolder(_ url: URL) {
+        captureScratchpadSession()
         let current = workspaceSession.openWorkspace?.url.standardizedFileURL
         guard current != url.standardizedFileURL,
               !model.dirtyDocuments(under: workspaceSession.openWorkspace?.url).isEmpty
@@ -2072,6 +2171,7 @@ public struct EditorWindowView: View {
     /// Opens a recent workspace, prompting first when needed.
     /// Re-opening the folder already open never prompts.
     private func requestOpenRecent(_ recent: RecentWorkspace) {
+        captureScratchpadSession()
         guard workspaceSession.openWorkspace?.recentID != recent.id,
               !model.dirtyDocuments(under: workspaceSession.openWorkspace?.url).isEmpty
         else {
@@ -2084,6 +2184,7 @@ public struct EditorWindowView: View {
 
     /// Closes the workspace, prompting first when it holds unsaved edits.
     private func requestCloseWorkspace() {
+        captureScratchpadSession()
         guard !model.dirtyDocuments(under: workspaceSession.openWorkspace?.url).isEmpty
         else {
             workspaceSession.closeWorkspace()
@@ -2699,6 +2800,7 @@ public struct EditorWindowView: View {
 
     private func persist() {
         sceneRestorationJSON = model.restorationState(layoutMode: lastLayoutMode).encodedJSONString
+        captureScratchpadSession()
     }
 
     // MARK: - Vim (issue #16)

@@ -51,6 +51,16 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        # Home Screen quick actions (issue #71). Types match
+        # ScratchpadQuickAction. New Scratch File is routed; the
+        # timestamped file itself is issue #73.
+        UIApplicationShortcutItems:
+          - UIApplicationShortcutItemType: com.willcraig.kestrel.scratchpad.open
+            UIApplicationShortcutItemTitle: Scratchpad
+            UIApplicationShortcutItemIconType: UIApplicationShortcutIconTypeCompose
+          - UIApplicationShortcutItemType: com.willcraig.kestrel.scratchpad.new-file
+            UIApplicationShortcutItemTitle: New Scratch File
+            UIApplicationShortcutItemIconType: UIApplicationShortcutIconTypeAdd
     dependencies:
       # Built by scripts/build-core-xcframework.sh (gitignored; regenerate
       # after cloning). Static library — linked into the app, not embedded.

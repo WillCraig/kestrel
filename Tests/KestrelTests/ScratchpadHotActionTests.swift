@@ -1,0 +1,143 @@
+import XCTest
+
+@testable import Kestrel
+
+/// Hot-action decisions, the Scratchpad's own session, and quick-action
+/// routing (issue #71). ⌘J stays the Run panel; ⌘⇧J is not in the editor
+/// keymap and Vim does not consume command-modified keys.
+final class ScratchpadHotActionTests: XCTestCase {
+    private var scratchpad: URL {
+        URL(fileURLWithPath: "/icloud/Documents/Scratchpad", isDirectory: true)
+    }
+
+    func testNoWorkspaceOpensTheScratchpadRoot() {
+        XCTAssertEqual(
+            ScratchpadHotAction.relationship(currentWorkspace: nil, scratchpadRoot: scratchpad),
+            .outside)
+        XCTAssertEqual(
+            ScratchpadHotAction.effect(currentWorkspace: nil, scratchpadRoot: scratchpad),
+            .openAndRestore)
+    }
+
+    func testAlreadyAtScratchpadRootIsANoOp() {
+        let withSlash = URL(fileURLWithPath: "/icloud/Documents/Scratchpad/", isDirectory: true)
+        XCTAssertEqual(
+            ScratchpadHotAction.relationship(currentWorkspace: withSlash, scratchpadRoot: scratchpad),
+            .root)
+        XCTAssertEqual(
+            ScratchpadHotAction.effect(currentWorkspace: scratchpad, scratchpadRoot: withSlash),
+            .none)
+    }
+
+    func testSubfolderOpenedAsWorkspaceReturnsToTheRoot() {
+        let project = scratchpad.appendingPathComponent("aoc-2026", isDirectory: true)
+        XCTAssertEqual(
+            ScratchpadHotAction.relationship(currentWorkspace: project, scratchpadRoot: scratchpad),
+            .descendant)
+        XCTAssertEqual(
+            ScratchpadHotAction.effect(currentWorkspace: project, scratchpadRoot: scratchpad),
+            .openAndRestore)
+    }
+
+    func testPrefixThatIsNotASubfolderStaysOutside() {
+        let sibling = URL(fileURLWithPath: "/icloud/Documents/Scratchpad-notes", isDirectory: true)
+        XCTAssertEqual(
+            ScratchpadHotAction.relationship(currentWorkspace: sibling, scratchpadRoot: scratchpad),
+            .outside)
+        XCTAssertEqual(
+            ScratchpadHotAction.effect(currentWorkspace: sibling, scratchpadRoot: scratchpad),
+            .openAndRestore)
+    }
+
+    func testUnrelatedWorkspaceOpensTheScratchpad() {
+        let project = URL(fileURLWithPath: "/local/Projects/kestrel", isDirectory: true)
+        XCTAssertEqual(
+            ScratchpadHotAction.effect(currentWorkspace: project, scratchpadRoot: scratchpad),
+            .openAndRestore)
+    }
+
+    func testSessionRoundTripKeepsTabsSelectionAndCursor() throws {
+        let suite = "ScratchpadSessionTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ScratchpadSessionStore(defaults: defaults)
+        XCTAssertNil(store.load())
+
+        let saved = EditorSceneRestorationState(
+            selectedFilePath: "/icloud/Documents/Scratchpad/notes.txt",
+            openFilePaths: [
+                "/icloud/Documents/Scratchpad/notes.txt",
+                "/icloud/Documents/Scratchpad/aoc-2026/main.txt",
+            ],
+            documentTexts: ["/icloud/Documents/Scratchpad/notes.txt": "draft"],
+            cursorLine: 12,
+            cursorColumn: 4,
+            sidebarVisible: false)
+        store.save(saved)
+        XCTAssertEqual(store.load(), saved)
+    }
+
+    func testOpenCommandIdentityAndQuickActionTypes() {
+        XCTAssertEqual(ScratchpadCommand.openID, "open-scratchpad")
+        XCTAssertEqual(ScratchpadCommand.openTitle, "Open Scratchpad")
+        XCTAssertEqual(ScratchpadCommand.openShortcut, "⌘⇧J")
+        XCTAssertEqual(
+            ScratchpadQuickAction(shortcutType: ScratchpadQuickAction.open.rawValue),
+            .open)
+        XCTAssertEqual(
+            ScratchpadQuickAction(shortcutType: ScratchpadQuickAction.newFile.rawValue),
+            .newFile)
+        XCTAssertNil(ScratchpadQuickAction(shortcutType: "com.willcraig.kestrel.other"))
+    }
+
+    func testQuickActionDeliveredWhileRunningIsTakenOnce() {
+        let notifications = NotificationCenter()
+        let center = ScratchpadQuickActionCenter(notificationCenter: notifications)
+        var delivered: ScratchpadQuickAction?
+        let token = notifications.addObserver(
+            forName: .kestrelScratchpadQuickAction,
+            object: nil,
+            queue: nil
+        ) { note in
+            delivered = ScratchpadQuickActionCenter.action(from: note)
+        }
+
+        center.deliver(.open)
+        XCTAssertEqual(delivered, .open)
+        XCTAssertEqual(center.takePending(), .open)
+        XCTAssertNil(center.takePending())
+        notifications.removeObserver(token)
+    }
+
+    func testLaunchQuickActionIsRememberedUntilTheWindowTakesIt() {
+        let center = ScratchpadQuickActionCenter(notificationCenter: NotificationCenter())
+        center.rememberForLaunch(.newFile)
+        XCTAssertEqual(center.takePending(), .newFile)
+        XCTAssertNil(center.takePending())
+    }
+
+    func testCommandShiftJIsNotAnEditorKeyBindingAndVimLetsItThrough() {
+        let commandShiftJ = EditorKeyCommands.all.contains { binding in
+            binding.keystroke.uiInput == "j"
+                && binding.keystroke.modifiers.contains(.command)
+                && binding.keystroke.modifiers.contains(.shift)
+        }
+        XCTAssertFalse(commandShiftJ)
+
+        let context = VimRouteContext(
+            vimEnabled: true, mode: .normal, hasMarkedText: false, cmdline: nil)
+        XCTAssertEqual(
+            VimKeyPlanner.routeUnboundCommand(
+                input: "j",
+                modifiers: [.command, .shift],
+                context: context),
+            .fallThrough)
+        XCTAssertEqual(
+            VimKeyPlanner.routePress(
+                charactersIgnoringModifiers: "j",
+                isControl: false,
+                isCommand: true,
+                context: context),
+            .fallThrough)
+    }
+}
