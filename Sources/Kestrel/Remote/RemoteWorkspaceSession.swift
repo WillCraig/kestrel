@@ -268,6 +268,75 @@ final class RemoteWorkspaceSession: ObservableObject {
         try await requireClient().writeFile(path: path, data: text, atomic: true)
     }
 
+    /// Opens the first readable remote file among `candidates`
+    /// into `model` (Vim `gf`/`:e` inside a remote workspace,
+    /// wave 2d): each candidate is stat'ed and read through the
+    /// daemon (`fs_read`, with the same large-file preview tier
+    /// the sidebar open uses), and the winner lands as a genuine
+    /// remote document — edits and saves round-trip through this
+    /// session via `EditorWindowModel.remoteTextSaver`, never a
+    /// local temp file. Already-open candidates are focused
+    /// without clobbering unsaved edits. Returns the opened host
+    /// path, or nil when no candidate could be read (missing,
+    /// forbidden, a directory, …) or no workspace is open; the
+    /// caller surfaces one message, mirroring the local failure.
+    @discardableResult
+    func openFirstReadableRemoteFile(
+        candidates: [String],
+        into model: EditorWindowModel
+    ) async -> String? {
+        guard let workspace = openWorkspace else { return nil }
+        for candidate in candidates where !candidate.isEmpty {
+            if model.document(forPath: candidate) != nil {
+                model.openRemoteTextFile(
+                    atRemotePath: candidate,
+                    text: model.document(forPath: candidate)?.text ?? "",
+                    hostID: workspace.host.id,
+                    hostName: workspace.host.displayName)
+                return candidate
+            }
+            do {
+                let stat = try await stat(at: candidate)
+                guard stat.kind != .directory else { continue }
+                let fileBytes = stat.size ?? 0
+                model.memoryWatchdog.pollOnce()
+                let assessment = LargeFileAssessor.assess(
+                    fileBytes: fileBytes,
+                    availableBytes: model.memoryWatchdog.availableBytes,
+                    thresholds: model.memoryWatchdog.thresholds,
+                    limits: model.largeFileLimits)
+                let text: String
+                let holdsFullText: Bool
+                if assessment.degradation == .previewOnly {
+                    text = try await readText(
+                        at: candidate, maxBytes: assessment.previewByteLimit).text
+                    holdsFullText = false
+                } else {
+                    text = try await readText(at: candidate)
+                    holdsFullText = true
+                }
+                model.openRemoteTextFile(
+                    atRemotePath: candidate,
+                    text: text,
+                    hostID: workspace.host.id,
+                    hostName: workspace.host.displayName,
+                    fileBytes: fileBytes,
+                    degradation: holdsFullText ? assessment.degradation : .previewOnly,
+                    largeFileAssessment: assessment,
+                    holdsFullText: holdsFullText)
+                if let lsp = await ensureLsp(forFileAt: candidate) {
+                    try? await lsp.didOpen(path: candidate, text: text)
+                }
+                return candidate
+            } catch {
+                // Missing/forbidden/unreadable candidate: try the
+                // next resolution, like the local planner loop.
+                continue
+            }
+        }
+        return nil
+    }
+
     // MARK: - Search
 
     /// Host-side project search under the open workspace root. Collects
