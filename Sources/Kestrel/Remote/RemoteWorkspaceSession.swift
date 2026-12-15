@@ -60,12 +60,13 @@ final class RemoteWorkspaceSession: ObservableObject {
     /// opening files does not respawn a broken server every tap.
     private var lspStartFailed = false
 
-    /// Builds the byte transport for a connect attempt. Tests inject a
-    /// pipe; production dials the host's daemon endpoint over TCP.
-    typealias TransportFactory = (RemoteHost, Int) -> RemoteByteTransport
+    /// Builds the frame channel for a connect attempt. Tests inject
+    /// a scripted daemon channel; production dials the host's
+    /// daemon endpoint over TCP.
+    typealias ChannelFactory = (RemoteHost, Int) -> RemoteFrameChannel
 
-    static func defaultTransportFactory(host: RemoteHost, daemonPort: Int) -> RemoteByteTransport {
-        TCPRemoteTransport(host: host.host, port: daemonPort)
+    static func defaultChannelFactory(host: RemoteHost, daemonPort: Int) -> RemoteFrameChannel {
+        TCPRemoteFrameChannel(host: host.host, port: daemonPort)
     }
 
     var isConnected: Bool {
@@ -79,7 +80,7 @@ final class RemoteWorkspaceSession: ObservableObject {
     /// success the session is ready for `openFolder(at:)`.
     func connect(host: RemoteHost,
                  daemonPort: Int? = nil,
-                 transportFactory: @escaping TransportFactory = RemoteWorkspaceSession.defaultTransportFactory) async {
+                 channelFactory: @escaping ChannelFactory = RemoteWorkspaceSession.defaultChannelFactory) async {
         disconnect()
         connectionState = .connecting
         errorMessage = nil
@@ -87,7 +88,7 @@ final class RemoteWorkspaceSession: ObservableObject {
         self.client = client
         do {
             let port = daemonPort ?? host.effectiveDaemonPort
-            try await client.connect(transport: transportFactory(host, port))
+            try await client.connect(channel: channelFactory(host, port))
             pendingHost = host
             connectionState = .connected(hostName: host.displayName)
         } catch {

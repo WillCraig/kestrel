@@ -177,23 +177,28 @@ host too — diagnostics in the inspector, completions at the caret
 (Java via `jdtls` for Advent of Code Gradle repos, plus Python,
 TypeScript/JavaScript, Swift, Rust, C/C++ and Go servers by file type).
 
-The Swift client (`Sources/Kestrel/Remote/`) speaks kestrel-core's
-`remote-proto` v1 wire format directly — length-prefixed JSON frames
-over a byte transport (`RemoteDaemonClient`, `RemoteProto`) — because
-the C ABI does not export the core russh client yet. Until it does,
-expose the daemon on the host's LAN and point the host's daemon port
-at it, e.g. on the Mac/Linux host:
+The wire protocol lives in kestrel-core: `RemoteDaemonClient`
+(`Sources/Kestrel/Remote/`) drives the core remote workspace
+(`kestrel_remote_workspace_*` C ABI, core #202 — the same frame-bridge
+pattern as the task runner, #34) over a `RemoteFrameChannel` (#34's
+seam); the core builds every `remote-proto` v1 frame, routes daemon
+responses by request id, and streams typed events back. Until the
+in-core SSH carrier lands, the channel is TCP to a daemon endpoint —
+expose the daemon on the host and point the host's daemon port at it,
+e.g. on the Mac/Linux host:
 
 ```sh
 socat TCP-LISTEN:7899,fork,reuseaddr \
   EXEC:"kestrel-remote --stdio --root /path/to/advent-of-code-2026"
 ```
 
-(An SSH-forwarded stdio endpoint works the same way.) The transport
-seam is the only piece that changes when the in-core SSH channel lands
-behind the C ABI: workspace, watch, search and LSP layers stay put.
-`Remote Hosts → Test` runs a real handshake against the endpoint and
-reports the negotiated capabilities.
+(An SSH-forwarded stdio endpoint works the same way, and is the
+intended setup: `ssh -L 7899:127.0.0.1:7899 <host>`.) The channel is
+the only piece that changes when the SSH carrier lands behind the
+same seam: workspace, watch, search and LSP layers stay put — task
+runs (#34) already share it. `Remote Hosts → Test` runs a real
+handshake against the endpoint and reports the negotiated
+capabilities.
 ## Source control
 
 `Sources/Kestrel/SourceControl/` (issue #12) is the Git panel: the

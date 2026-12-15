@@ -149,6 +149,9 @@ struct RemoteWorkspacePickerView: View {
     }
 
     private func seedDefaults() {
+        // The window store defers its JSON load until needed
+        // (issue #9); reading `hosts` alone would stay empty.
+        hostStore.ensureLoaded()
         guard !didSeedDefaults else { return }
         didSeedDefaults = true
         if let host = selectedHost {

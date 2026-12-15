@@ -924,19 +924,21 @@ public struct EditorWindowView: View {
 
     /// Live task transport for `host` (issue #30): drives the core
     /// task runner over a `RemoteFrameChannel` to the host's
-    /// `kestrel-remote` daemon. The SSH channel implementation
-    /// lands with the remote-connection layer (issue #24); until
-    /// `remoteFrameChannel(for:)` vends one, runs finish with an
-    /// honest `unavailable` naming the exact command.
+    /// `kestrel-remote` daemon. `remoteFrameChannel(for:)` vends
+    /// the TCP channel (issue #24); a host whose daemon endpoint
+    /// is unreachable finishes runs with an honest `unavailable`
+    /// naming the exact command.
     private func makeExecTransport(host: RemoteHost) -> RemoteExecTransport {
         CapiExecTransport(host: host, channelProvider: remoteFrameChannel(for:))
     }
 
-    /// Frame channel factory for task runs. Returns `nil` until the
-    /// SSH connection layer (issue #24) can vend a channel to the
-    /// host's daemon; the transport treats `nil` as unavailable.
+    /// Frame channel factory for task runs: one TCP channel to the
+    /// host's daemon endpoint per run (issue #24, the same carrier
+    /// the remote workspace session uses). The transport treats a
+    /// channel that never connects as `unavailable` with the
+    /// reason attached.
     private func remoteFrameChannel(for host: RemoteHost) -> RemoteFrameChannel? {
-        nil
+        TCPRemoteFrameChannel(host: host.host, port: host.effectiveDaemonPort)
     }
 
     /// Jumps to a problem's location: opens (or focuses) the file
@@ -1078,8 +1080,9 @@ public struct EditorWindowView: View {
         guard let selected = model.selectedDocument else { return }
         if await model.saveDocumentAsync(forPath: selected.path) {
             EditorAccessibilityAnnouncer.announce("Saved \(selected.displayName).")
-            if selected.isRemote, let lsp = remoteSession.lspSession, lsp.isReady {
-                try? await lsp.didChange(path: selected.path, text: selected.text)
+            if selected.isRemote, let lsp = remoteSession.lspSession, lsp.isReady,
+               let freshText = model.document(forPath: selected.path)?.text {
+                try? await lsp.didChange(path: selected.path, text: freshText)
             }
         } else {
             workspaceSession.errorMessage = "Couldn't save “\(selected.displayName)”."

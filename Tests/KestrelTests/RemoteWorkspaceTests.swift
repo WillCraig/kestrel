@@ -35,134 +35,132 @@ private func waitUntil(timeout: TimeInterval = 5,
     return condition()
 }
 
-// MARK: - Codec tests
+// MARK: - Core bridge tests
 
-final class RemoteProtoCodecTests: XCTestCase {
-    private func payloadJSON(of frame: Data) throws -> [String: Any] {
-        let payload = frame.dropFirst(4)
-        return try XCTUnwrap(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+/// Pins the Swift side of the `kestrel_remote_workspace_*` C ABI:
+/// frame shapes the core builds, and the typed events the core
+/// queues for daemon response frames (the same wire shapes
+/// `ScriptedDaemonChannel` below speaks).
+final class CoreRemoteWorkspaceBridgeTests: XCTestCase {
+    private func json(of frame: Data) throws -> [String: Any] {
+        try XCTUnwrap(RemoteProtoFrame.decodeJSON(frame))
     }
 
-    func testHelloFrameShapeAndRoundTrip() throws {
-        let request = RemoteRequest.hello(
-            id: 1, protocolVersion: 1, version: "0.1.0",
-            capabilities: .workspace)
-        let frame = try RemoteFrameCodec.encode(request)
-        // Big-endian length prefix matches the payload byte count.
-        let declared = frame.prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
-        XCTAssertEqual(Int(declared), frame.count - 4)
-
-        let json = try payloadJSON(of: frame)
+    func testHelloFrameShape() throws {
+        let workspace = CoreRemoteWorkspace()
+        let hello = try workspace.hello(version: "0.1.0", capabilitiesJSON: nil)
+        XCTAssertNotEqual(hello.id, 0)
+        let json = try self.json(of: hello.frame)
         XCTAssertEqual(json["type"] as? String, "hello")
-        XCTAssertEqual((json["id"] as? NSNumber)?.intValue, 1)
+        XCTAssertEqual((json["id"] as? NSNumber)?.uint64Value, hello.id)
         XCTAssertEqual((json["protocol"] as? NSNumber)?.intValue, 1)
         let caps = try XCTUnwrap(json["capabilities"] as? [String: Any])
+        // Nil capabilities advertises the core workspace surface set.
         XCTAssertEqual((caps["fs_read"] as? NSNumber)?.boolValue, true)
         XCTAssertEqual((caps["lsp"] as? NSNumber)?.boolValue, true)
-
-        let decoded = try JSONDecoder().decode(RemoteRequest.self, from: frame.dropFirst(4))
-        XCTAssertEqual(decoded, request)
+        XCTAssertEqual((caps["pty"] as? NSNumber)?.boolValue, false)
     }
 
     func testFsWriteFrameShape() throws {
-        let frame = try RemoteFrameCodec.encode(
-            RemoteRequest.fsWrite(id: 7, path: "/w/a.txt", data: "héllo", atomic: true))
-        let json = try payloadJSON(of: frame)
+        let workspace = CoreRemoteWorkspace()
+        let built = try workspace.fsWrite(path: "/w/a.txt", data: "héllo", atomic: true)
+        let json = try self.json(of: built.frame)
         XCTAssertEqual(json["type"] as? String, "fs_write")
+        XCTAssertEqual((json["id"] as? NSNumber)?.uint64Value, built.id)
         XCTAssertEqual(json["data"] as? String, "héllo")
         XCTAssertEqual((json["atomic"] as? NSNumber)?.boolValue, true)
     }
 
-    func testDecoderHandlesFragmentationAndBatching() throws {
-        var decoder = RemoteFrameDecoder()
-        let first = try RemoteFrameCodec.encode(RemoteRequest.fsStat(id: 3, path: "/w/a"))
-        let second = try RemoteFrameCodec.encode(RemoteRequest.lspClose(id: 4))
-        // Split inside the length prefix, then inside the payload.
-        decoder.append(first.prefix(2))
-        XCTAssertNil(try decoder.nextPayload())
-        decoder.append(first.dropFirst(2).prefix(5))
-        XCTAssertNil(try decoder.nextPayload())
-        decoder.append(first.dropFirst(7))
-        decoder.append(second)
-        let payload1 = try XCTUnwrap(try decoder.nextPayload())
-        let payload2 = try XCTUnwrap(try decoder.nextPayload())
-        XCTAssertNil(try decoder.nextPayload())
-        XCTAssertEqual(try JSONDecoder().decode(RemoteRequest.self, from: payload1),
-                       .fsStat(id: 3, path: "/w/a"))
-        XCTAssertEqual(try JSONDecoder().decode(RemoteRequest.self, from: payload2),
-                       .lspClose(id: 4))
-    }
+    func testFeedDecodesFsListResultAndStatusTracksPending() throws {
+        let workspace = CoreRemoteWorkspace()
+        let built = try workspace.fsList(path: "/remote/ws", includeHidden: true)
+        XCTAssertEqual(try workspace.status().pendingCount, 1)
+        XCTAssertEqual(try workspace.status().nextID, built.id + 1)
 
-    func testDecoderRejectsOversizeFrame() {
-        var decoder = RemoteFrameDecoder()
-        var header = Data()
-        let length = UInt32(RemoteProto.maxFrameBytes + 1)
-        withUnsafeBytes(of: length.bigEndian) { header.append(contentsOf: $0) }
-        decoder.append(header)
-        XCTAssertThrowsError(try decoder.nextPayload()) { error in
-            XCTAssertEqual(error as? RemoteFrameError,
-                           .tooLarge(declared: RemoteProto.maxFrameBytes + 1))
+        let frame = RemoteProtoFrame.encode(json: [
+            "type": "fs_list_result", "id": built.id, "path": "/remote/ws",
+            "entries": [
+                ["name": "Day01.java", "path": "/remote/ws/Day01.java", "kind": "file",
+                 "size": 42, "modified_unix_secs": 1700000000],
+                ["name": "lib", "path": "/remote/ws/lib", "kind": "directory"],
+            ],
+        ])
+        let events = try workspace.feed(frame: frame)
+        guard case .fsList(let id, let path, let entries) = events.first else {
+            return XCTFail("expected fsList event, got \(events)")
         }
-    }
-
-    func testDecodeFsListResultFrame() throws {
-        let json = """
-        {"type":"fs_list_result","id":5,"path":"/remote/ws","entries":[
-          {"name":"Day01.java","path":"/remote/ws/Day01.java","kind":"file","size":42,"modified_unix_secs":1700000000},
-          {"name":"lib","path":"/remote/ws/lib","kind":"directory"}
-        ]}
-        """
-        let response = try RemoteResponse.decode(payload: Data(json.utf8))
-        guard case .fsListResult(let id, let path, let entries) = response else {
-            return XCTFail("expected fsListResult, got \(response)")
-        }
-        XCTAssertEqual(id, 5)
+        XCTAssertEqual(id, built.id)
         XCTAssertEqual(path, "/remote/ws")
         XCTAssertEqual(entries.count, 2)
         XCTAssertEqual(entries[0].kind, .file)
         XCTAssertEqual(entries[0].size, 42)
         XCTAssertEqual(entries[1].kind, .directory)
         XCTAssertNil(entries[1].size)
+        // Terminal reply leaves the pending set.
+        XCTAssertEqual(try workspace.status().pendingCount, 0)
     }
 
-    func testDecodeSearchResultAndRenamedWatchEvent() throws {
-        let search = """
-        {"type":"search_result","id":9,"hit":{"path":"/remote/ws/Day01.java","line":3,"column":5,"text":"// TODO fix"}}
-        """
-        let searchResponse = try RemoteResponse.decode(payload: Data(search.utf8))
-        guard case .searchResult(let id, let hit) = searchResponse else {
-            return XCTFail("expected searchResult, got \(searchResponse)")
+    func testFeedDecodesSearchHitAndRenamedWatchEvent() throws {
+        let workspace = CoreRemoteWorkspace()
+        let search = try workspace.search(
+            root: "/remote/ws", pattern: "TODO", regex: false,
+            caseSensitive: true, glob: nil, maxResults: -1)
+        let hitFrame = RemoteProtoFrame.encode(json: [
+            "type": "search_result", "id": search.id,
+            "hit": ["path": "/remote/ws/Day01.java", "line": 3, "column": 5, "text": "// TODO fix"],
+        ])
+        let hitEvents = try workspace.feed(frame: hitFrame)
+        guard case .searchHit(let id, let hit) = hitEvents.first else {
+            return XCTFail("expected searchHit event, got \(hitEvents)")
         }
-        XCTAssertEqual(id, 9)
+        XCTAssertEqual(id, search.id)
         XCTAssertEqual(hit.line, 3)
         XCTAssertEqual(hit.column, 5)
         XCTAssertEqual(hit.text, "// TODO fix")
+        // Search stays pending until its terminal exit.
+        XCTAssertEqual(try workspace.status().searchIDs, [search.id])
 
-        let watch = """
-        {"type":"fs_watch_event","id":2,"event":{"type":"renamed","from":"/w/a","to":"/w/b"}}
-        """
-        let watchResponse = try RemoteResponse.decode(payload: Data(watch.utf8))
-        guard case .fsWatchEvent(_, let event) = watchResponse else {
-            return XCTFail("expected fsWatchEvent, got \(watchResponse)")
+        let watch = try workspace.fsWatch(path: "/remote/ws", recursive: true)
+        let watchFrame = RemoteProtoFrame.encode(json: [
+            "type": "fs_watch_event", "id": watch.id,
+            "event": ["type": "renamed", "from": "/w/a", "to": "/w/b"],
+        ])
+        let watchEvents = try workspace.feed(frame: watchFrame)
+        guard case .fsWatch(_, let event) = watchEvents.first else {
+            return XCTFail("expected fsWatch event, got \(watchEvents)")
         }
         XCTAssertEqual(event, .renamed(from: "/w/a", to: "/w/b"))
         XCTAssertEqual(event.affectedPaths, ["/w/a", "/w/b"])
+        XCTAssertEqual(try workspace.status().watchIDs, [watch.id])
     }
 
-    func testUnknownResponseTypeAndErrorCodeDegradeGracefully() throws {
-        let unknown = try RemoteResponse.decode(
-            payload: Data(#"{"type":"from_the_future","id":9}"#.utf8))
-        XCTAssertEqual(unknown, .unknown(typeName: "from_the_future", id: 9))
-
-        let error = try RemoteResponse.decode(
-            payload: Data(#"{"type":"error","id":1,"code":"brand_new_code","message":"boom"}"#.utf8))
-        XCTAssertEqual(error, .error(id: 1, code: .internalError, message: "boom"))
+    func testFeedIgnoresForeignIDAndRejectsGarbage() throws {
+        let workspace = CoreRemoteWorkspace()
+        let foreign = RemoteProtoFrame.encode(json: [
+            "type": "fs_list_result", "id": 999, "path": "/remote/ws", "entries": [],
+        ])
+        XCTAssertTrue(try workspace.feed(frame: foreign).isEmpty)
+        XCTAssertThrowsError(try workspace.feed(frame: RemoteProtoFrame.framed(payload: Data("not json".utf8))))
     }
 
-    func testMalformedFrameThrows() {
-        XCTAssertThrowsError(try RemoteResponse.decode(payload: Data("not json".utf8)))
-        XCTAssertThrowsError(try RemoteResponse.decode(
-            payload: Data(#"{"type":"fs_read_result","id":1}"#.utf8)))
+    func testFeedRejectsUnknownErrorCodeAndMapsKnownOnes() throws {
+        let workspace = CoreRemoteWorkspace()
+        let built = try workspace.fsStat(path: "/remote/ws/Day01.java")
+        // The proto error-code enum is closed: a frame from a newer
+        // daemon is malformed input — feed throws and the handle is
+        // untouched (the request stays pending).
+        let future = RemoteProtoFrame.encode(json: [
+            "type": "error", "id": built.id, "code": "brand_new_code", "message": "boom",
+        ])
+        XCTAssertThrowsError(try workspace.feed(frame: future))
+        XCTAssertEqual(try workspace.status().pendingCount, 1)
+
+        let known = RemoteProtoFrame.encode(json: [
+            "type": "error", "id": built.id, "code": "not_found", "message": "no such path",
+        ])
+        let events = try workspace.feed(frame: known)
+        XCTAssertEqual(events, [.error(id: built.id, code: .notFound, message: "no such path")])
+        XCTAssertEqual(try workspace.status().pendingCount, 0)
     }
 }
 
@@ -212,36 +210,38 @@ final class RemoteHelpersTests: XCTestCase {
 
 // MARK: - Fake daemon (test double speaking real protocol v1 frames)
 
-/// In-process `kestrel-remote` stand-in: framed protocol v1 over a pipe
-/// transport, roots-confined in-memory filesystem, notify-style watch
-/// events, host search, and a scripted fake LSP server (TODO-line
-/// diagnostics + fixed completions). Lives only in tests; the app
-/// target contains no fake.
-final class FakeDaemon {
+/// In-process `kestrel-remote` stand-in behind the `RemoteFrameChannel`
+/// seam (#34): roots-confined in-memory filesystem, watch events,
+/// host search, and a scripted fake LSP server (TODO-line
+/// diagnostics + fixed completions). Client frames are decoded as
+/// JSON and answered with genuine protocol v1 response frames, so
+/// the core workspace state machine is exercised end to end.
+/// Lives only in tests; the app target contains no fake.
+final class ScriptedDaemonChannel: RemoteFrameChannel {
+    var onData: ((Data) -> Void)?
+    var onClose: ((String?) -> Void)?
+
     let root: String
-    private let transport: PipeRemoteTransport
-    private let queue = DispatchQueue(label: "com.willcraig.kestrel.fakeDaemon")
-    private var decoder = RemoteFrameDecoder()
+    private let queue = DispatchQueue(label: "com.willcraig.kestrel.fakeDaemonChannel")
     private var files: [String: String]
     private var dirs: Set<String>
     private var watchers: [(id: UInt64, path: String, recursive: Bool)] = []
+    private var activeSearches: Set<UInt64> = []
     private var lspBuffers: [UInt64: Data] = [:]
     private(set) var receivedCancels: [UInt64] = []
 
-    init(transport: PipeRemoteTransport, root: String,
-         files: [String: String], dirs: Set<String>) {
-        self.transport = transport
+    init(root: String, files: [String: String], dirs: Set<String>) {
         self.root = root
         self.files = files
         self.dirs = dirs
     }
 
-    func start() {
-        transport.onData = { [weak self] data in
-            guard let self else { return }
-            queue.async { self.handle(data) }
-        }
+    func sendFrame(_ frame: Data) {
+        guard let json = RemoteProtoFrame.decodeJSON(frame) else { return }
+        queue.async { [weak self] in self?.handle(json) }
     }
+
+    func close() {}
 
     // Test-facing state access (serial queue).
 
@@ -268,53 +268,66 @@ final class FakeDaemon {
 
     // MARK: Frame handling
 
-    private func handle(_ data: Data) {
-        decoder.append(data)
-        while let payload = try? decoder.nextPayload() {
-            guard let request = try? JSONDecoder().decode(RemoteRequest.self, from: payload) else { continue }
-            handle(request)
+    private func handle(_ json: [String: Any]) {
+        guard let type = json["type"] as? String else { return }
+        let id = (json["id"] as? NSNumber)?.uint64Value ?? 0
+        func string(_ key: String) -> String { json[key] as? String ?? "" }
+        func flag(_ key: String) -> Bool { (json[key] as? NSNumber)?.boolValue ?? false }
+        func nonNegativeInt(_ key: String) -> Int? {
+            guard let number = json[key] as? NSNumber else { return nil }
+            let value = number.intValue
+            return value >= 0 ? value : nil
         }
-    }
-
-    private func handle(_ request: RemoteRequest) {
-        switch request {
-        case .hello(let id, let proto, _, let caps):
+        switch type {
+        case "hello":
+            let proto = (json["protocol"] as? NSNumber)?.intValue ?? 0
             guard proto == 1 else {
-                send(["type": "error", "id": id, "code": "unsupported_protocol",
-                      "message": "unsupported protocol \(proto)"])
+                sendError(id: id, code: "unsupported_protocol", message: "unsupported protocol \(proto)")
                 return
             }
             // Advertise everything; negotiation is the intersection
             // with what the client asked for (mirrors the real daemon).
-            let negotiated: [String: Any] = [
-                "exec": caps.exec, "pty": caps.pty, "lsp": caps.lsp && true,
-                "fs_read": caps.fsRead && true, "fs_write": caps.fsWrite && true,
-                "fs_watch": caps.fsWatch && true, "search": caps.search && true,
-            ]
+            let caps = json["capabilities"] as? [String: Any] ?? [:]
+            func asked(_ key: String) -> Bool { (caps[key] as? NSNumber)?.boolValue ?? false }
             send(["type": "pong", "id": id, "protocol": 1, "version": "0.9.9-fake",
-                  "capabilities": negotiated])
-        case .cancel(let id, let target):
+                  "capabilities": [
+                    "exec": asked("exec"), "pty": asked("pty"), "lsp": asked("lsp"),
+                    "fs_read": asked("fs_read"), "fs_write": asked("fs_write"),
+                    "fs_watch": asked("fs_watch"), "search": asked("search"),
+                  ]])
+        case "cancel":
+            let target = (json["target"] as? NSNumber)?.uint64Value ?? 0
             receivedCancels.append(target)
+            let wasWatching = watchers.contains { $0.id == target }
             watchers.removeAll { $0.id == target }
+            let wasSearching = activeSearches.remove(target) != nil
+            let wasLsp = lspBuffers[target] != nil
+            lspBuffers.removeValue(forKey: target)
             send(["type": "ack", "id": id])
-        case .fsRead(let id, let path, let offset, let maxBytes):
+            if wasWatching || wasSearching || wasLsp {
+                sendError(id: target, code: "cancelled", message: "cancelled by client")
+            }
+        case "fs_read":
+            let path = string("path")
             guard isInside(path) else { return sendError(id: id, code: "forbidden", message: "outside root") }
             guard let contents = files[path] else {
                 return sendError(id: id, code: "not_found", message: "no such file")
             }
             let bytes = Array(contents.utf8)
-            let start = min(Int(offset ?? 0), bytes.count)
-            let end = maxBytes.map { min(bytes.count, start + $0) } ?? bytes.count
+            let start = min(nonNegativeInt("offset") ?? 0, bytes.count)
+            let end = nonNegativeInt("max_bytes").map { min(bytes.count, start + $0) } ?? bytes.count
             let slice = String(decoding: bytes[start..<end], as: UTF8.self)
             send(["type": "fs_read_result", "id": id, "path": path, "data": slice,
                   "eof": end >= bytes.count])
-        case .fsWrite(let id, let path, let data, _):
+        case "fs_write":
+            let path = string("path")
             guard isInside(path) else { return sendError(id: id, code: "forbidden", message: "outside root") }
             let existed = files[path] != nil
-            files[path] = data
+            files[path] = string("data")
             send(["type": "ack", "id": id])
             notifyWatchers(path: path, created: !existed)
-        case .fsList(let id, let path, let includeHidden):
+        case "fs_list":
+            let path = string("path")
             guard isInside(path) else { return sendError(id: id, code: "forbidden", message: "outside root") }
             guard dirs.contains(path) else {
                 return sendError(id: id, code: "not_found", message: "no such directory")
@@ -327,11 +340,12 @@ final class FakeDaemon {
                 entries.append(entry(name: base(file), path: file, kind: "file",
                                      size: contents.utf8.count))
             }
-            if !includeHidden {
+            if !flag("include_hidden") {
                 entries.removeAll { (($0["name"] as? String) ?? "").hasPrefix(".") }
             }
             send(["type": "fs_list_result", "id": id, "path": path, "entries": entries])
-        case .fsStat(let id, let path):
+        case "fs_stat":
+            let path = string("path")
             guard isInside(path) else { return sendError(id: id, code: "forbidden", message: "outside root") }
             if dirs.contains(path) {
                 send(["type": "fs_stat_result", "id": id, "stat": [
@@ -345,23 +359,31 @@ final class FakeDaemon {
             } else {
                 sendError(id: id, code: "not_found", message: "no such path")
             }
-        case .fsWatch(let id, let path, let recursive):
+        case "fs_watch":
+            let path = string("path")
             guard isInside(path) else { return sendError(id: id, code: "forbidden", message: "outside root") }
-            watchers.append((id: id, path: path, recursive: recursive))
-        case .search(let id, let searchRoot, let pattern, let regex, let caseSensitive, let glob, let maxResults):
+            watchers.append((id: id, path: path, recursive: flag("recursive")))
+        case "search":
+            let searchRoot = string("root")
             guard isInside(searchRoot) else { return sendError(id: id, code: "forbidden", message: "outside root") }
-            handleSearch(id: id, root: searchRoot, pattern: pattern, regex: regex,
-                         caseSensitive: caseSensitive, glob: glob, maxResults: maxResults)
-        case .lspSpawn(let id, _, _, _):
+            activeSearches.insert(id)
+            handleSearch(id: id, root: searchRoot, pattern: string("pattern"),
+                         regex: flag("regex"), caseSensitive: flag("case_sensitive"),
+                         glob: json["glob"] as? String,
+                         maxResults: nonNegativeInt("max_results"))
+            activeSearches.remove(id)
+        case "lsp_spawn":
             lspBuffers[id] = Data()
             send(["type": "lsp_spawned", "id": id])
-        case .lspData(let id, let data):
+        case "lsp_data":
             guard lspBuffers[id] != nil else { return }
-            lspBuffers[id]?.append(Data(data.utf8))
+            lspBuffers[id]?.append(Data(string("data").utf8))
             drainLsp(id: id)
-        case .lspClose(let id):
+        case "lsp_close":
             lspBuffers.removeValue(forKey: id)
             send(["type": "exit", "id": id, "code": 0])
+        default:
+            break
         }
     }
 
@@ -571,13 +593,32 @@ final class FakeDaemon {
     }
 
     private func send(_ object: [String: Any]) {
-        guard let body = try? JSONSerialization.data(withJSONObject: object) else { return }
-        var frame = Data(capacity: body.count + 4)
-        let length = UInt32(body.count)
-        withUnsafeBytes(of: length.bigEndian) { frame.append(contentsOf: $0) }
-        frame.append(body)
-        try? transport.sendSynchronously(frame)
+        onData?(RemoteProtoFrame.encode(json: object))
     }
+}
+
+/// Channel whose peer is gone before the handshake: `onClose`
+/// fires as soon as a handler is installed, like a refused TCP
+/// connect surfacing to a consumer that attached just in time.
+final class ImmediateCloseChannel: RemoteFrameChannel {
+    private var pendingReason: String?
+
+    var onData: ((Data) -> Void)?
+    var onClose: ((String?) -> Void)? {
+        didSet {
+            if let reason = pendingReason {
+                pendingReason = nil
+                onClose?(reason)
+            }
+        }
+    }
+
+    init(reason: String = "connection refused (fake)") {
+        pendingReason = reason
+    }
+
+    func sendFrame(_ frame: Data) {}
+    func close() {}
 }
 
 // MARK: - Client tests
@@ -585,19 +626,17 @@ final class FakeDaemon {
 final class RemoteDaemonClientTests: XCTestCase {
     private let root = "/remote/ws"
 
-    private func makeConnectedClient() async throws -> (RemoteDaemonClient, FakeDaemon) {
-        let (clientEnd, daemonEnd) = PipeRemoteTransport.pair()
-        let fake = FakeDaemon(
-            transport: daemonEnd, root: root,
+    private func makeConnectedClient() async throws -> (RemoteDaemonClient, ScriptedDaemonChannel) {
+        let fake = ScriptedDaemonChannel(
+            root: root,
             files: [
                 "/remote/ws/Day01.java": "class Day01 {\n  // TODO parse input\n}\n",
                 "/remote/ws/lib/Util.java": "final class Util {}\n// TODO helper\n",
                 "/remote/ws/.hidden": "secret\n",
             ],
             dirs: ["/remote/ws", "/remote/ws/lib"])
-        fake.start()
         let client = RemoteDaemonClient()
-        try await client.connect(transport: clientEnd)
+        try await client.connect(channel: fake)
         return (client, fake)
     }
 
@@ -650,13 +689,11 @@ final class RemoteDaemonClientTests: XCTestCase {
     }
 
     func testCapabilityGatingBlocksUnnegotiatedFeatures() async throws {
-        let (clientEnd, daemonEnd) = PipeRemoteTransport.pair()
-        let fake = FakeDaemon(transport: daemonEnd, root: root,
-                              files: ["/remote/ws/a.txt": "hi\n"], dirs: [root])
-        fake.start()
+        let fake = ScriptedDaemonChannel(root: root,
+                                     files: ["/remote/ws/a.txt": "hi\n"], dirs: [root])
         let client = RemoteDaemonClient()
         try await client.connect(
-            transport: clientEnd,
+            channel: fake,
             capabilities: RemoteCapabilities(fsRead: true))
         do {
             try await client.writeFile(path: "/remote/ws/a.txt", data: "x")
@@ -729,20 +766,18 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
                           roots: ["/remote/ws"])
     }
 
-    private func makeSession(files: [String: String]) -> (RemoteWorkspaceSession, FakeDaemon, PipeRemoteTransport) {
-        let (clientEnd, daemonEnd) = PipeRemoteTransport.pair()
-        let fake = FakeDaemon(transport: daemonEnd, root: root, files: files,
-                              dirs: [root, "/remote/ws/lib"])
-        fake.start()
+    private func makeSession(files: [String: String]) -> (RemoteWorkspaceSession, ScriptedDaemonChannel) {
+        let fake = ScriptedDaemonChannel(root: root, files: files,
+                                     dirs: [root, "/remote/ws/lib"])
         let session = RemoteWorkspaceSession()
-        // The factory ignores host/port and hands back the pipe end the
-        // test controls; the fake daemon is already listening on it.
-        return (session, fake, clientEnd)
+        return (session, fake)
     }
 
     private func connectSession(_ session: RemoteWorkspaceSession,
-                                clientEnd: PipeRemoteTransport) async {
-        await session.connect(host: host) { _, _ in clientEnd }
+                                fake: ScriptedDaemonChannel) async {
+        // The factory ignores host/port and hands back the test's
+        // fake daemon channel.
+        await session.connect(host: host) { _, _ in fake }
     }
 
     func testIsPathInsideRootsTable() {
@@ -756,11 +791,11 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
     }
 
     func testSessionOpenBrowseEditSaveSearch() async throws {
-        let (session, fake, end) = makeSession(files: [
+        let (session, fake) = makeSession(files: [
             "/remote/ws/Day01.java": "class Day01 {\n  // TODO parse input\n}\n",
             "/remote/ws/lib/Util.java": "final class Util {}\n",
         ])
-        await connectSession(session, clientEnd: end)
+        await connectSession(session, fake: fake)
         XCTAssertEqual(session.connectionState, .connected(hostName: "AoC Mac"))
 
         await session.openFolder(at: root)
@@ -786,8 +821,8 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
     }
 
     func testOpenFolderOutsideRootsIsRejectedLocally() async {
-        let (session, _, end) = makeSession(files: [:])
-        await connectSession(session, clientEnd: end)
+        let (session, fake) = makeSession(files: [:])
+        await connectSession(session, fake: fake)
         await session.openFolder(at: "/elsewhere")
         XCTAssertNil(session.openWorkspace)
         XCTAssertTrue(session.errorMessage?.contains("outside") == true, "\(session.errorMessage ?? "")")
@@ -795,10 +830,10 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
     }
 
     func testWatchRefreshesListingsAndNotifies() async throws {
-        let (session, fake, end) = makeSession(files: [
+        let (session, fake) = makeSession(files: [
             "/remote/ws/Day01.java": "class Day01 {}\n",
         ])
-        await connectSession(session, clientEnd: end)
+        await connectSession(session, fake: fake)
         await session.openFolder(at: root)
 
         var changed: [String] = []
@@ -818,10 +853,10 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
     }
 
     func testLspSessionDiagnosticsAndCompletions() async throws {
-        let (session, _, end) = makeSession(files: [
+        let (session, fake) = makeSession(files: [
             "/remote/ws/Day01.java": "class Day01 {\n  // TODO parse input\n}\n",
         ])
-        await connectSession(session, clientEnd: end)
+        await connectSession(session, fake: fake)
         await session.openFolder(at: root)
 
         let spawned = await session.ensureLsp(forFileAt: "/remote/ws/Day01.java")
@@ -853,8 +888,8 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
     }
 
     func testEnsureLspSkipsUnknownFileTypes() async {
-        let (session, _, end) = makeSession(files: ["/remote/ws/input.txt": "1\n2\n"])
-        await connectSession(session, clientEnd: end)
+        let (session, fake) = makeSession(files: ["/remote/ws/input.txt": "1\n2\n"])
+        await connectSession(session, fake: fake)
         await session.openFolder(at: root)
         let lsp = await session.ensureLsp(forFileAt: "/remote/ws/input.txt")
         XCTAssertNil(lsp)
@@ -865,19 +900,15 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
         let deadHost = RemoteHost(name: "Dead", host: "macbook.local", username: "will",
                                   roots: [root])
         // Unreachable: peer closes immediately, handshake fails.
-        let (clientEnd, daemonEnd) = PipeRemoteTransport.pair()
-        daemonEnd.close()
-        let unreachableTester = LiveRemoteConnectionTester { _ in clientEnd }
+        let unreachableTester = LiveRemoteConnectionTester { _ in ImmediateCloseChannel() }
         let unreachable = await unreachableTester.test(host: deadHost, key: nil)
         guard case .unreachable = unreachable else {
             return XCTFail("expected unreachable, got \(unreachable)")
         }
 
         // Connected: fake daemon answers the real handshake.
-        let (liveEnd, fakeEnd) = PipeRemoteTransport.pair()
-        let fake = FakeDaemon(transport: fakeEnd, root: root, files: [:], dirs: [root])
-        fake.start()
-        let liveTester = LiveRemoteConnectionTester { _ in liveEnd }
+        let fake = ScriptedDaemonChannel(root: root, files: [:], dirs: [root])
+        let liveTester = LiveRemoteConnectionTester { _ in fake }
         let connected = await liveTester.test(host: deadHost, key: nil)
         guard case .connected(let detail) = connected else {
             return XCTFail("expected connected, got \(connected)")

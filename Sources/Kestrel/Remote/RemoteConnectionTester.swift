@@ -83,16 +83,16 @@ struct PlaceholderRemoteConnectionTester: RemoteConnectionTesting {
 }
 
 /// Live tester: dials the host's daemon endpoint over TCP and completes
-/// the real protocol handshake (`Hello` → `Pong`), reporting the daemon
-/// version and negotiated capabilities. This is the test behind the
-/// Remote Hosts "Test" button; the SSH-carried handshake joins it once
-/// the core client crosses the C ABI, behind the same
-/// ``RemoteConnectionTesting`` seam.
+/// the real protocol handshake (`Hello` → `Pong`) through the core
+/// remote workspace, reporting the daemon version and negotiated
+/// capabilities. This is the test behind the Remote Hosts "Test"
+/// button; an SSH-carried channel drops in behind the same
+/// `RemoteFrameChannel` seam without changing the handshake.
 struct LiveRemoteConnectionTester: RemoteConnectionTesting {
-    /// Builds the byte transport for one host. Injected in tests with an
-    /// in-memory pipe to a fake daemon.
-    var transportFactory: (RemoteHost) -> RemoteByteTransport =
-        { TCPRemoteTransport(host: $0.host, port: $0.effectiveDaemonPort) }
+    /// Builds the frame channel for one host. Injected in tests with
+    /// a scripted fake daemon channel.
+    var channelFactory: (RemoteHost) -> RemoteFrameChannel =
+        { TCPRemoteFrameChannel(host: $0.host, port: $0.effectiveDaemonPort) }
 
     func test(host: RemoteHost, key: SSHKeyMetadata?) async -> ConnectionTestResult {
         // Field validation only: the live wire test needs no key (a
@@ -104,7 +104,7 @@ struct LiveRemoteConnectionTester: RemoteConnectionTesting {
         guard errors.isEmpty else { return .invalid(errors) }
         let client = RemoteDaemonClient()
         do {
-            try await client.connect(transport: transportFactory(host))
+            try await client.connect(channel: channelFactory(host))
             let version = await client.daemonVersion ?? "unknown version"
             let capabilities = await client.negotiatedCapabilities
             await client.disconnect()
