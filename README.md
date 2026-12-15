@@ -116,6 +116,27 @@ banner says which features are paused, and the preview is read-only and
 unsavable so it cannot overwrite the file. See `LargeFileTests` for the
 threshold table.
 
+## Source control
+
+`Sources/Kestrel/SourceControl/` (issue #12) is the Git panel: the
+sidebar's **Source Control** item (badged with the change count)
+opens a panel with Staged / Changes / Untracked groups, status
+badges, tap-through unified diffs with per-hunk stage / unstage /
+discard, stage/unstage by file or swipe, commit with message and
+amend (reword included), and a branch picker (checkout, create,
+delete, ahead/behind against the configured upstream).
+
+The engine mirrors kestrel-core's `kestrel-git` contracts (status
+axes, exact-rename detection, hunk text transforms, commit-object
+construction) in Swift — loose + packed object reading, delta
+chains, index v2/v3/v4 parsing — because the C ABI does not export
+the git engine yet, the same swap-under arrangement as
+`EditorFrameBuilder`. When the exports land, `GitRepository` is
+replaced behind the same types. Push/pull/fetch hang off the
+`GitRemoteTransport` seam and stay disabled (with an explanation)
+until kestrel-core's transport export (#192) lands; no hooks,
+filters, or EOL conversion are applied — blobs are hashed raw,
+matching core staging semantics.
 ## Run, build and test on a remote host
 
 `Sources/Kestrel/Tasks/` (issue #25) wires kestrel-core's task model

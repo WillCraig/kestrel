@@ -53,6 +53,9 @@ public struct EditorWindowView: View {
     }
 
     @StateObject private var remoteStore = RemoteHostStore(deferLoadUntilNeeded: true)
+    // Additive change for issue #12: the source-control model lives
+    // with the window so the sidebar badge and panel share state.
+    @StateObject private var sourceControl = SourceControlModel()
     @StateObject private var workspaceSession = WorkspaceSession()
     /// Run/build/test state for this window (issue #25): output
     /// streaming, problems, rerun-last.
@@ -374,6 +377,22 @@ public struct EditorWindowView: View {
                 }
             }
             Section("Development") {
+                // Additive change for issue #12: source-control panel
+                // (Sources/Kestrel/SourceControl/) driven by the open
+                // workspace folder.
+                NavigationLink {
+                    SourceControlPanel(
+                        model: sourceControl,
+                        workspaceRoot: workspaceSession.openWorkspace?.url
+                    ) {
+                        showFolderPicker = true
+                    }
+                } label: {
+                    Label("Source Control", systemImage: "arrow.triangle.branch")
+                }
+                .badge(sourceControl.changeCount)
+                .accessibilityIdentifier("sidebar.sourceControl")
+                .accessibilityLabel("Source Control, \(sourceControl.changeCount) changes")
                 NavigationLink {
                     RemoteHostsView()
                         .environmentObject(remoteStore)
