@@ -27,14 +27,17 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+    dependencies:
+      # Built by scripts/build-core-xcframework.sh (gitignored; regenerate
+      # after cloning). Static library — linked into the app, not embedded.
+      - framework: Frameworks/KestrelCore.xcframework
+        embed: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.kestrel
         TARGETED_DEVICE_FAMILY: "2"
         ENABLE_PREVIEWS: YES
-    scheme:
-      testTargets:
-        - KestrelTests
+
   KestrelTests:
     type: bundle.unit-test
     platform: iOS
@@ -46,3 +49,16 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.kestrel.tests
         GENERATE_INFOPLIST_FILE: YES
+
+schemes:
+  Kestrel:
+    build:
+      targets:
+        Kestrel: all
+        KestrelTests: test
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - KestrelTests
