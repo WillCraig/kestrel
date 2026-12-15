@@ -205,9 +205,37 @@ public final class EditorWindowModel: ObservableObject {
         return document
     }
 
+    /// The previously selected document (for Vim's buffer-alternate,
+    /// issue #16). Additive: updated by `select(path:)`.
+    @Published public private(set) var previousFileID: String?
+
     public func select(path: String) {
         guard document(forPath: path) != nil else { return }
+        if let current = selectedFileID, current != path {
+            previousFileID = current
+        }
         selectedFileID = path
+    }
+
+    /// Closes a document (Vim `:bd`, issue #16 — additive). The
+    /// last remaining document cannot be closed (the window always
+    /// shows something); closing the selected document selects its
+    /// neighbour. Returns false when nothing was closed.
+    @discardableResult
+    public func closeDocument(forPath path: String) -> Bool {
+        guard documents.count > 1,
+              let index = documents.firstIndex(where: { $0.path == path }) else {
+            return false
+        }
+        let wasSelected = selectedFileID == path
+        documents.remove(at: index)
+        if previousFileID == path { previousFileID = nil }
+        if wasSelected {
+            let next = documents[min(index, documents.count - 1)]
+            previousFileID = nil
+            selectedFileID = next.id
+        }
+        return true
     }
 
     public func updateText(_ text: String, forPath path: String) {
