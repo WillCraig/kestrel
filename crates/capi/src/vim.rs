@@ -34,9 +34,12 @@
 //! [`kestrel_vim_poll_at`] write a JSON array of effects:
 //! `{"kind":"write","path":string|null,"range":[first,last]|null}`
 //! (`range` is the 0-based inclusive line range of a ranged write
-//! like `:1,2w`, #645; `null` = whole buffer),
+//! like `:1,2w`, #645; `null` = whole buffer; a bare `:w` carries
+//! the current filename when one is set, #684 — `null` only for an
+//! unnamed buffer),
 //! `{"kind":"quit"}`,
-//! `{"kind":"write_quit","only_if_modified":bool,"force":bool,"path":string|null,"range":[first,last]|null}`,
+//! `{"kind":"write_quit","only_if_modified":bool,"force":bool,"path":string|null,"range":[first,last]|null}`
+//! (same bare-form filename rule),
 //! `{"kind":"edit","path":string|null,"force":bool}`,
 //! `{"kind":"open_file","path":string,"raw":string}` (`gf` on the
 //! file name under the cursor, #531: `path` is resolved against
