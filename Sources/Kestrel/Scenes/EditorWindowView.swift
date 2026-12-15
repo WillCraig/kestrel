@@ -25,6 +25,9 @@ public struct EditorWindowView: View {
     @State private var lastLayoutMode: AdaptiveLayoutMode = .regular
 
     @StateObject private var remoteStore = RemoteHostStore()
+    @StateObject private var workspaceSession = WorkspaceSession()
+    @State private var showFolderPicker = false
+    @State private var didRestoreWorkspace = false
     private let core = KestrelCore()
 
     public init(initialFile: FileReference? = nil) {
@@ -94,6 +97,27 @@ public struct EditorWindowView: View {
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
                     Button {
+                        showFolderPicker = true
+                    } label: {
+                        Label("Open Folder", systemImage: "folder.badge.plus")
+                    }
+                    .accessibilityLabel("Open folder")
+                    .accessibilityHint("Choose a folder from Files to open as a workspace")
+
+                    if let selected = model.selectedDocument,
+                       selected.isDirty,
+                       selected.path.hasPrefix("/") {
+                        Button {
+                            saveSelectedDocument()
+                        } label: {
+                            Label("Save", systemImage: "square.and.arrow.down")
+                        }
+                        .keyboardShortcut("s", modifiers: .command)
+                        .accessibilityLabel("Save file")
+                        .accessibilityHint("Writes changes back to \(selected.displayName)")
+                    }
+
+                    Button {
                         openWindow(id: SceneID.editor.rawValue)
                     } label: {
                         Label("New Window", systemImage: "macwindow.badge.plus")
@@ -120,6 +144,7 @@ public struct EditorWindowView: View {
             }
             .onAppear {
                 restoreIfNeeded()
+                restoreWorkspaceIfNeeded()
                 lastLayoutMode = mode
             }
             .onChange(of: mode) { _, newMode in
@@ -135,6 +160,27 @@ public struct EditorWindowView: View {
             }
         }
         }
+        .sheet(isPresented: $showFolderPicker) {
+            WorkspaceFolderPicker(
+                onPick: { url in
+                    showFolderPicker = false
+                    workspaceSession.openFolder(at: url)
+                },
+                onCancel: { showFolderPicker = false }
+            )
+        }
+        .alert(
+            "Workspace",
+            isPresented: Binding(
+                get: { workspaceSession.errorMessage != nil },
+                set: { if !$0 { workspaceSession.clearError() } }
+            ),
+            presenting: workspaceSession.errorMessage
+        ) { _ in
+            Button("OK", role: .cancel) { workspaceSession.clearError() }
+        } message: { message in
+            Text(message)
+        }
         .preferredColorScheme(.dark)
     }
 
@@ -145,6 +191,18 @@ public struct EditorWindowView: View {
             get: { model.selectedFileID },
             set: { if let id = $0 { model.select(path: id) } }
         )) {
+            if workspaceSession.openWorkspace != nil {
+                WorkspaceTreeSection(
+                    session: workspaceSession,
+                    onOpenFolder: { showFolderPicker = true },
+                    onSelectFile: openWorkspaceFile
+                )
+            } else {
+                WorkspaceEmptySection(session: workspaceSession) {
+                    showFolderPicker = true
+                }
+                RecentWorkspacesSection(session: workspaceSession)
+            }
             Section("Advent of Code") {
                 ForEach(model.documents) { document in
                     Label(document.displayName, systemImage: document.reference.symbolName)
@@ -284,6 +342,26 @@ public struct EditorWindowView: View {
 
     private func openFileInNewWindow(_ file: FileReference) {
         openWindow(id: SceneID.editor.rawValue, value: file)
+    }
+
+    private func restoreWorkspaceIfNeeded() {
+        guard !didRestoreWorkspace else { return }
+        didRestoreWorkspace = true
+        workspaceSession.restoreMostRecent()
+    }
+
+    private func openWorkspaceFile(_ url: URL) {
+        workspaceSession.select(fileURL: url)
+        if !model.openTextFile(at: url) {
+            workspaceSession.errorMessage = "“\(url.lastPathComponent)” isn't readable UTF-8 text, so Kestrel can't edit it here."
+        }
+    }
+
+    private func saveSelectedDocument() {
+        guard let selected = model.selectedDocument else { return }
+        if !model.saveDocument(forPath: selected.path) {
+            workspaceSession.errorMessage = "Couldn't save “\(selected.displayName)”."
+        }
     }
 
     private func restoreIfNeeded() {

@@ -34,7 +34,10 @@ CI builds for the iOS Simulator on GitHub-hosted `macos-latest` with `CODE_SIGNI
 
 Scaffold. The bridge (`Sources/Kestrel/Bridge`) calls the real kestrel-capi C ABI
 (version, buffer insert/count) from the linked XCFramework; text read-back lands when the
-C ABI grows it. See kestrel-core's ARCHITECTURE.md and CONTRIBUTING.md —
+C ABI grows it. Workspaces (`Sources/Kestrel/Workspace`) open any folder from Files via
+the document picker, persist security-scoped bookmarks with stale recovery and a recents
+list, browse real folder contents, and edit/save text files in the opened folder. See
+kestrel-core's ARCHITECTURE.md and CONTRIBUTING.md —
 the same agent rules (issue first, `gh issue develop`, `Closes #N`, no Zed code) apply here.
 UI changes need simulator screenshots in the PR and XCUITest coverage.
 

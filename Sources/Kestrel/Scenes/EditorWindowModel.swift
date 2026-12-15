@@ -159,6 +159,47 @@ public final class EditorWindowModel: ObservableObject {
         return document
     }
 
+    /// Opens a real UTF-8 file from disk clean (not dirty), or focuses it
+    /// if already open (preserving unsaved edits). Returns false if the
+    /// file can't be read as UTF-8 text. Used for workspace files, whose
+    /// folder access is held by `WorkspaceSession` (issue #10).
+    @discardableResult
+    public func openTextFile(at url: URL) -> Bool {
+        if let existing = document(forPath: url.path) {
+            selectedFileID = existing.id
+            return true
+        }
+        guard let contents = try? String(contentsOf: url, encoding: .utf8) else {
+            return false
+        }
+        documents.append(EditorDocument(path: url.path, text: contents))
+        selectedFileID = url.path
+        return true
+    }
+
+    /// Writes a document's text back to its path atomically and clears its
+    /// dirty flag. Only absolute paths (real workspace files) are saved —
+    /// starter-sample documents use relative paths with no backing file.
+    /// Returns false if there is no such document or the write fails.
+    @discardableResult
+    public func saveDocument(forPath path: String) -> Bool {
+        guard path.hasPrefix("/"),
+              let index = documents.firstIndex(where: { $0.path == path }) else {
+            return false
+        }
+        do {
+            try documents[index].text.write(
+                to: URL(fileURLWithPath: path),
+                atomically: true,
+                encoding: .utf8
+            )
+            documents[index].isDirty = false
+            return true
+        } catch {
+            return false
+        }
+    }
+
     public func restorationState(layoutMode: AdaptiveLayoutMode? = nil) -> EditorSceneRestorationState {
         var dirtyTexts: [String: String] = [:]
         for document in documents where document.isDirty {
