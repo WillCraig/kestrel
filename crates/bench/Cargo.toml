@@ -75,5 +75,10 @@ harness = false
 name = "syntax_highlight"
 harness = false
 
+
+[[bench]]
+name = "fs"
+harness = false
+
 [lints]
 workspace = true

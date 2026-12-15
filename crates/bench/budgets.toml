@@ -487,3 +487,19 @@ name = "terminal/ingest_10mb_cargo_output"
 # One iteration ingests ~10 MB of cargo build output into the styled grid.
 # Measured 118ms (~81 MiB/s) on a linux x86_64 VM (see PR #86).
 max_ns_per_iter = 2_000_000_000
+
+[[bench]]
+name = "fs/fakefs_write_read_4k"
+max_ns_per_iter = 1000000
+
+[[bench]]
+name = "fs/fakefs_read_dir_1000"
+max_ns_per_iter = 10000000
+
+[[bench]]
+name = "fs/localfs_write_atomic_64k"
+max_ns_per_iter = 25000000
+
+[[bench]]
+name = "fs/localfs_read_64k"
+max_ns_per_iter = 5000000
