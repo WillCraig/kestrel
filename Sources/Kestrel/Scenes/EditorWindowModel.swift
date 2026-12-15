@@ -1,4 +1,6 @@
+import Combine
 import Foundation
+import os
 
 /// One editable document in a single editor window. Each window scene owns
 /// its own model instance, so two Stage Manager windows never share text.
@@ -6,17 +8,50 @@ public struct EditorDocument: Identifiable, Equatable {
     public var path: String
     public var text: String
     public var isDirty: Bool = false
+    /// Size of the backing file in bytes, or 0 for documents with no
+    /// backing file (starter samples). Set when a real file is loaded.
+    public var fileBytes: UInt64 = 0
+    /// Degradation tier from the last large-file assessment (issue #13).
+    public var degradation: LargeFileDegradation = .none
+    /// Assessment made when the file was loaded (or last re-evaluated
+    /// under memory pressure); drives the large-file banner.
+    public var largeFileAssessment: LargeFileAssessment?
+    /// Whether `text` holds the file's complete contents. False only
+    /// for preview-only documents, whose `text` is a bounded head
+    /// preview: those are read-only, unsavable, and excluded from
+    /// restoration, so a preview can never overwrite a large file.
+    public var holdsFullText: Bool = true
 
     public var id: String { path }
 
-    public init(path: String, text: String, isDirty: Bool = false) {
+    public init(
+        path: String,
+        text: String,
+        isDirty: Bool = false,
+        fileBytes: UInt64 = 0,
+        degradation: LargeFileDegradation = .none,
+        largeFileAssessment: LargeFileAssessment? = nil,
+        holdsFullText: Bool = true
+    ) {
         self.path = path
         self.text = text
         self.isDirty = isDirty
+        self.fileBytes = fileBytes
+        self.degradation = degradation
+        self.largeFileAssessment = largeFileAssessment
+        self.holdsFullText = holdsFullText
     }
 
     public var reference: FileReference { FileReference(path: path) }
     public var displayName: String { reference.displayName }
+
+    /// Whether this document renders as a read-only preview instead of
+    /// an editable text editor: preview tier without the full text.
+    /// A document demoted to the preview tier by memory pressure while
+    /// holding unsaved edits keeps its full text and stays editable.
+    public var isPreviewOnly: Bool {
+        degradation == .previewOnly && !holdsFullText
+    }
 }
 
 /// Everything needed to restore one editor scene after it is relaunched by
@@ -84,10 +119,27 @@ public final class EditorWindowModel: ObservableObject {
     @Published public var cursorLine: Int = 1
     @Published public var cursorColumn: Int = 1
 
+    /// Memory watchdog feeding large-file assessments (issue #13).
+    /// Shared by default; injectable so tests control available memory.
+    public let memoryWatchdog: MemoryWatchdog
+    /// Shell-side full-text/preview limits for this window's loads.
+    public let largeFileLimits: LargeFileLimits
+
+    private var cancellables = Set<AnyCancellable>()
+    private let signposter = OSSignposter(
+        subsystem: "com.willcraig.kestrel", category: "LargeFile")
+
     public static let userActivityType = "com.willcraig.kestrel.editorScene"
     public static let userActivityRestorationKey = "restorationState"
 
-    public init(restoration: EditorSceneRestorationState? = nil, initialFile: FileReference? = nil) {
+    public init(
+        restoration: EditorSceneRestorationState? = nil,
+        initialFile: FileReference? = nil,
+        memoryWatchdog: MemoryWatchdog = .shared,
+        largeFileLimits: LargeFileLimits = .default
+    ) {
+        self.memoryWatchdog = memoryWatchdog
+        self.largeFileLimits = largeFileLimits
         let texts = restoration?.documentTexts ?? [:]
         documents = SampleProject.documents(documentTexts: texts)
         sidebarVisible = restoration?.sidebarVisible ?? true
@@ -106,6 +158,16 @@ public final class EditorWindowModel: ObservableObject {
         if restoration?.selectedFilePath != nil, documents.contains(where: { $0.id == restoration?.selectedFilePath }) {
             selectedFileID = restoration?.selectedFilePath
         }
+        // Re-assess every backed document whenever memory headroom
+        // changes, so a file that was fine at open degrades (and its
+        // banner appears) before jetsam instead of after (issue #13).
+        memoryWatchdog.$level
+            .sink { [weak self] level in
+                guard let self else { return }
+                self.applyMemoryPressure(
+                    level: level, availableBytes: self.memoryWatchdog.availableBytes)
+            }
+            .store(in: &cancellables)
     }
 
     public var selectedDocument: EditorDocument? {
@@ -116,12 +178,26 @@ public final class EditorWindowModel: ObservableObject {
         documents.first { $0.path == path }
     }
 
-    /// Opens (or focuses) a file in this window and selects it.
+    /// Opens (or focuses) a file in this window and selects it. When
+    /// `reference.path` is a readable file on disk (e.g. a file handed
+    /// to a new window scene), its contents load through the same
+    /// bounded large-file path as `importFile(at:)`; unknown paths keep
+    /// the previous empty-document behaviour.
     @discardableResult
     public func open(_ reference: FileReference) -> EditorDocument {
         if let existing = document(forPath: reference.path) {
             selectedFileID = existing.id
             return existing
+        }
+        let url = URL(fileURLWithPath: reference.path)
+        if reference.path.hasPrefix("/"), LargeFileLoader.fileSize(at: url) != nil {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            if let loaded = loadDocument(at: url) {
+                documents.append(loaded)
+                selectedFileID = loaded.id
+                return loaded
+            }
         }
         let document = EditorDocument(path: reference.path, text: "")
         documents.append(document)
@@ -136,6 +212,9 @@ public final class EditorWindowModel: ObservableObject {
 
     public func updateText(_ text: String, forPath path: String) {
         guard let index = documents.firstIndex(where: { $0.path == path }) else { return }
+        // Preview-only documents hold a bounded excerpt, not the file:
+        // edits to them would be edits to a fiction (issue #13).
+        guard !documents[index].isPreviewOnly else { return }
         if documents[index].text != text {
             documents[index].text = text
             documents[index].isDirty = true
@@ -144,6 +223,9 @@ public final class EditorWindowModel: ObservableObject {
 
     /// Imports a file dropped from the Files app (or another window) into
     /// this window's document list. Returns nil for unreadable files.
+    /// Large files load as bounded previews instead of whole-file
+    /// strings (issue #13); small files keep the previous behaviour,
+    /// including arriving dirty.
     @discardableResult
     public func importFile(at url: URL) -> EditorDocument? {
         if let existing = document(forPath: url.path) {
@@ -152,16 +234,147 @@ public final class EditorWindowModel: ObservableObject {
         }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-        let document = EditorDocument(path: url.path, text: contents, isDirty: true)
+        guard var document = loadDocument(at: url) else { return nil }
+        if document.holdsFullText {
+            document.isDirty = true
+        }
         documents.append(document)
         selectedFileID = document.id
         return document
     }
 
+    /// Opens a real UTF-8 file from disk clean (not dirty), or focuses it
+    /// if already open (preserving unsaved edits). Returns false if the
+    /// file can't be read as UTF-8 text. Used for workspace files, whose
+    /// folder access is held by `WorkspaceSession` (issue #10). Large
+    /// files open as bounded read-only previews (issue #13) rather
+    /// than whole-file strings.
+    @discardableResult
+    public func openTextFile(at url: URL) -> Bool {
+        if let existing = document(forPath: url.path) {
+            selectedFileID = existing.id
+            return true
+        }
+        guard let document = loadDocument(at: url) else {
+            return false
+        }
+        documents.append(document)
+        selectedFileID = url.path
+        return true
+    }
+
+    /// Loads a file through the large-file assessment (issue #13): the
+    /// size is stat'ed first, then the file is read fully only when
+    /// the assessment allows it, else a bounded preview is read.
+    /// Returns nil for unreadable files. Full-text loads remain
+    /// strict UTF-8; previews decode lossily like the core loader.
+    private func loadDocument(at url: URL) -> EditorDocument? {
+        guard let fileBytes = LargeFileLoader.fileSize(at: url) else { return nil }
+        // Fresh sample: the classification is only as good as the
+        // headroom number behind it, and the poller may be idle
+        // between windows.
+        memoryWatchdog.pollOnce()
+        let assessment = LargeFileAssessor.assess(
+            fileBytes: fileBytes,
+            availableBytes: memoryWatchdog.availableBytes,
+            thresholds: memoryWatchdog.thresholds,
+            limits: largeFileLimits)
+        return signposter.withIntervalSignpost("OpenFile") {
+            if assessment.degradation == .previewOnly {
+                guard let preview = LargeFileLoader.preview(
+                    at: url, maxBytes: assessment.previewByteLimit)
+                else { return nil }
+                return EditorDocument(
+                    path: url.path,
+                    text: preview.text,
+                    isDirty: false,
+                    fileBytes: fileBytes,
+                    degradation: assessment.degradation,
+                    largeFileAssessment: assessment,
+                    holdsFullText: false)
+            }
+            guard let contents = try? String(contentsOf: url, encoding: .utf8) else {
+                return nil
+            }
+            return EditorDocument(
+                path: url.path,
+                text: contents,
+                isDirty: false,
+                fileBytes: fileBytes,
+                degradation: assessment.degradation,
+                largeFileAssessment: assessment,
+                holdsFullText: true)
+        }
+    }
+
+    /// Re-evaluates every backed document against the current memory
+    /// level (issue #13). Documents can degrade further; clean,
+    /// non-selected documents that drop to the preview tier have their
+    /// text trimmed to a bounded preview so the memory is actually
+    /// released. Dirty documents are never trimmed — unsaved work is
+    /// never destroyed to save memory. Previews are sticky: a document
+    /// whose full text was released stays preview-only even if memory
+    /// later recovers.
+    public func applyMemoryPressure(level: MemoryPressureLevel, availableBytes: UInt64) {
+        for index in documents.indices where documents[index].fileBytes > 0 {
+            var assessment = LargeFileAssessor.assess(
+                fileBytes: documents[index].fileBytes,
+                availableBytes: availableBytes,
+                thresholds: memoryWatchdog.thresholds,
+                limits: largeFileLimits)
+            if !documents[index].holdsFullText && assessment.degradation != .previewOnly {
+                // Sticky preview: the excerpt in `text` is all we hold,
+                // so recovering memory must not reclassify this as an
+                // editable full-text document (issue #13).
+                assessment = assessment.withDegradation(.previewOnly)
+            }
+            documents[index].largeFileAssessment = assessment
+            documents[index].degradation = assessment.degradation
+            guard assessment.degradation == .previewOnly,
+                  documents[index].holdsFullText,
+                  !documents[index].isDirty,
+                  documents[index].id != selectedFileID,
+                  documents[index].text.utf8.count > assessment.previewByteLimit
+            else { continue }
+            documents[index].text = LargeFileLoader.trimmedPreviewText(
+                documents[index].text,
+                maxBytes: assessment.previewByteLimit,
+                isTruncated: true)
+            documents[index].holdsFullText = false
+        }
+    }
+
+    /// Writes a document's text back to its path atomically and clears its
+    /// dirty flag. Only absolute paths (real workspace files) are saved —
+    /// starter-sample documents use relative paths with no backing file.
+    /// Returns false if there is no such document or the write fails.
+    /// Preview-only documents are refused: saving a bounded preview
+    /// over a large file would destroy everything past the preview.
+    @discardableResult
+    public func saveDocument(forPath path: String) -> Bool {
+        guard path.hasPrefix("/"),
+              let index = documents.firstIndex(where: { $0.path == path }),
+              !documents[index].isPreviewOnly else {
+            return false
+        }
+        do {
+            try documents[index].text.write(
+                to: URL(fileURLWithPath: path),
+                atomically: true,
+                encoding: .utf8
+            )
+            documents[index].isDirty = false
+            return true
+        } catch {
+            return false
+        }
+    }
+
     public func restorationState(layoutMode: AdaptiveLayoutMode? = nil) -> EditorSceneRestorationState {
         var dirtyTexts: [String: String] = [:]
-        for document in documents where document.isDirty {
+        // Preview excerpts are never edits worth restoring (and would
+        // bloat scene storage); unsaved full-text edits still restore.
+        for document in documents where document.isDirty && document.holdsFullText {
             dirtyTexts[document.path] = document.text
         }
         return EditorSceneRestorationState(

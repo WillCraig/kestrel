@@ -23,8 +23,14 @@ public struct EditorWindowView: View {
     @State private var showSidebarSheet = false
     @State private var didRestore = false
     @State private var lastLayoutMode: AdaptiveLayoutMode = .regular
+    /// Large-file banners the user dismissed, keyed by file path.
+    /// Dismissing only hides the banner; features stay paused.
+    @State private var dismissedLargeFileBanners: Set<String> = []
 
     @StateObject private var remoteStore = RemoteHostStore()
+    @StateObject private var workspaceSession = WorkspaceSession()
+    @State private var showFolderPicker = false
+    @State private var didRestoreWorkspace = false
     private let core = KestrelCore()
 
     public init(initialFile: FileReference? = nil) {
@@ -94,6 +100,27 @@ public struct EditorWindowView: View {
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
                     Button {
+                        showFolderPicker = true
+                    } label: {
+                        Label("Open Folder", systemImage: "folder.badge.plus")
+                    }
+                    .accessibilityLabel("Open folder")
+                    .accessibilityHint("Choose a folder from Files to open as a workspace")
+
+                    if let selected = model.selectedDocument,
+                       selected.isDirty,
+                       selected.path.hasPrefix("/") {
+                        Button {
+                            saveSelectedDocument()
+                        } label: {
+                            Label("Save", systemImage: "square.and.arrow.down")
+                        }
+                        .keyboardShortcut("s", modifiers: .command)
+                        .accessibilityLabel("Save file")
+                        .accessibilityHint("Writes changes back to \(selected.displayName)")
+                    }
+
+                    Button {
                         openWindow(id: SceneID.editor.rawValue)
                     } label: {
                         Label("New Window", systemImage: "macwindow.badge.plus")
@@ -120,7 +147,11 @@ public struct EditorWindowView: View {
             }
             .onAppear {
                 restoreIfNeeded()
+                restoreWorkspaceIfNeeded()
                 lastLayoutMode = mode
+                // Memory watchdog (issue #13): start the shared poller
+                // so large-file tiers can degrade before jetsam.
+                model.memoryWatchdog.startPolling()
             }
             .onChange(of: mode) { _, newMode in
                 lastLayoutMode = newMode
@@ -135,6 +166,27 @@ public struct EditorWindowView: View {
             }
         }
         }
+        .sheet(isPresented: $showFolderPicker) {
+            WorkspaceFolderPicker(
+                onPick: { url in
+                    showFolderPicker = false
+                    workspaceSession.openFolder(at: url)
+                },
+                onCancel: { showFolderPicker = false }
+            )
+        }
+        .alert(
+            "Workspace",
+            isPresented: Binding(
+                get: { workspaceSession.errorMessage != nil },
+                set: { if !$0 { workspaceSession.clearError() } }
+            ),
+            presenting: workspaceSession.errorMessage
+        ) { _ in
+            Button("OK", role: .cancel) { workspaceSession.clearError() }
+        } message: { message in
+            Text(message)
+        }
         .preferredColorScheme(.dark)
     }
 
@@ -145,6 +197,18 @@ public struct EditorWindowView: View {
             get: { model.selectedFileID },
             set: { if let id = $0 { model.select(path: id) } }
         )) {
+            if workspaceSession.openWorkspace != nil {
+                WorkspaceTreeSection(
+                    session: workspaceSession,
+                    onOpenFolder: { showFolderPicker = true },
+                    onSelectFile: openWorkspaceFile
+                )
+            } else {
+                WorkspaceEmptySection(session: workspaceSession) {
+                    showFolderPicker = true
+                }
+                RecentWorkspacesSection(session: workspaceSession)
+            }
             Section("Advent of Code") {
                 ForEach(model.documents) { document in
                     Label(document.displayName, systemImage: document.reference.symbolName)
@@ -224,11 +288,31 @@ public struct EditorWindowView: View {
 
     @ViewBuilder
     private var editorPane: some View {
+        VStack(spacing: 0) {
+            if let document = model.selectedDocument,
+               document.degradation != .none,
+               let assessment = document.largeFileAssessment,
+               !dismissedLargeFileBanners.contains(document.path) {
+                LargeFileBannerView(assessment: assessment) {
+                    dismissedLargeFileBanners.insert(document.path)
+                }
+                Divider()
+            }
+            editorContent
+        }
+    }
+
+    @ViewBuilder
+    private var editorContent: some View {
         if let document = model.selectedDocument {
-            // Additive change for issue #3: the Metal editor (Sources/
-            // Kestrel/Editor/Render/) replaces TextEditor when Metal is
-            // available; TextEditor remains the no-Metal fallback.
-            if MetalEditorAvailability.isAvailable {
+            if document.isPreviewOnly {
+                previewPane(document: document)
+            } else if MetalEditorAvailability.isAvailable {
+                // Additive change for issue #3: the Metal editor
+                // (Sources/Kestrel/Editor/Render/) replaces TextEditor
+                // when Metal is available; TextEditor remains the
+                // no-Metal fallback below. Preview-only documents
+                // (issue #13) keep their bounded preview above.
                 MetalEditorRepresentable(
                     text: Binding(
                         get: { document.text },
@@ -260,14 +344,49 @@ public struct EditorWindowView: View {
         }
     }
 
+    /// Read-only bounded preview for preview-only documents (issue
+    /// #13). Deliberately a plain `Text` in a scroll view, not a
+    /// `TextEditor`: no full-text layout or editing state is created
+    /// for a file whose text mostly stays on disk.
+    private func previewPane(document: EditorDocument) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(document.text)
+                    .font(.system(.body, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text("Preview only — showing the first "
+                    + "\(LargeFileAssessment.formattedBytes(UInt64(document.text.utf8.count))) "
+                    + "of \(LargeFileAssessment.formattedBytes(document.fileBytes)). "
+                    + "The rest of the file stays on disk.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding()
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .foregroundStyle(Color(red: 0xf8 / 255, green: 0xf8 / 255, blue: 0xf2 / 255))
+        .accessibilityLabel("\(document.displayName) preview, read-only. "
+            + "Large files open as a bounded preview so they cannot run out of memory.")
+        .accessibilityIdentifier("largeFilePreview")
+    }
+
     private func inspector(mode: AdaptiveLayoutMode) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Inspector").font(.headline)
             if let document = model.selectedDocument {
                 LabeledContent("File", value: document.path)
-                LabeledContent("Lines", value: "\(document.text.components(separatedBy: "\n").count)")
+                LabeledContent(document.isPreviewOnly ? "Lines (preview)" : "Lines",
+                               value: "\(document.text.components(separatedBy: "\n").count)")
                 LabeledContent("Characters", value: "\(document.text.count)")
                 LabeledContent("State", value: document.isDirty ? "Edited" : "Unchanged")
+                if document.fileBytes > 0 {
+                    LabeledContent("File size",
+                                   value: LargeFileAssessment.formattedBytes(document.fileBytes))
+                    if document.degradation != .none {
+                        LabeledContent("Editor mode", value: document.degradation.displayName)
+                    }
+                }
             }
             LabeledContent("Layout", value: mode.rawValue)
             LabeledContent("Core", value: core.version)
@@ -302,6 +421,26 @@ public struct EditorWindowView: View {
 
     private func openFileInNewWindow(_ file: FileReference) {
         openWindow(id: SceneID.editor.rawValue, value: file)
+    }
+
+    private func restoreWorkspaceIfNeeded() {
+        guard !didRestoreWorkspace else { return }
+        didRestoreWorkspace = true
+        workspaceSession.restoreMostRecent()
+    }
+
+    private func openWorkspaceFile(_ url: URL) {
+        workspaceSession.select(fileURL: url)
+        if !model.openTextFile(at: url) {
+            workspaceSession.errorMessage = "“\(url.lastPathComponent)” isn't readable UTF-8 text, so Kestrel can't edit it here."
+        }
+    }
+
+    private func saveSelectedDocument() {
+        guard let selected = model.selectedDocument else { return }
+        if !model.saveDocument(forPath: selected.path) {
+            workspaceSession.errorMessage = "Couldn't save “\(selected.displayName)”."
+        }
     }
 
     private func restoreIfNeeded() {

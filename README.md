@@ -35,7 +35,9 @@ CI builds for the iOS Simulator on GitHub-hosted `macos-latest` with `CODE_SIGNI
 Scaffold, plus a working Metal editor surface (issue #3). The bridge
 (`Sources/Kestrel/Bridge`) calls the real kestrel-capi C ABI
 (version, buffer insert/count) from the linked XCFramework; text read-back lands when the
-C ABI grows it.
+C ABI grows it. Workspaces (`Sources/Kestrel/Workspace`) open any folder from Files via
+the document picker, persist security-scoped bookmarks with stale recovery and a recents
+list, browse real folder contents, and edit/save text files in the opened folder.
 
 The editor pane is drawn by `Sources/Kestrel/Editor/Render/`: a `CAMetalLayer` view
 (`MetalEditorView`, 120 Hz `CADisplayLink`, damage-rect partial redraw into a retained
@@ -48,5 +50,19 @@ touching the renderer when it lands. `TextEditor` remains as the fallback when M
 unavailable. See kestrel-core's ARCHITECTURE.md and CONTRIBUTING.md —
 the same agent rules (issue first, `gh issue develop`, `Closes #N`, no Zed code) apply here.
 UI changes need simulator screenshots in the PR and XCUITest coverage.
+
+## Large files and memory
+
+Opening a huge file must never get the app jetsammed. `MemoryWatchdog`
+(`Sources/Kestrel/Perf`) polls `os_proc_available_memory()` and reacts to
+system memory warnings; `LargeFileAssessor` (`Sources/Kestrel/Editor/LargeFile`)
+feeds that level into the core large-file policy (8 MiB threshold: soft wrap
+off, viewport-only highlighting, no LSP by default — mirrored in Swift until
+the C ABI exposes buffer loading). Low memory halves the threshold, critical
+memory quarters it and demotes large files to previews. Files of 32 MiB or
+more never enter memory whole: only a bounded 512 KiB preview is read, the
+banner says which features are paused, and the preview is read-only and
+unsavable so it cannot overwrite the file. See `LargeFileTests` for the
+threshold table.
 
 License: MIT. See LICENSING.md.
