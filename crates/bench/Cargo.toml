@@ -19,5 +19,9 @@ kestrel-text = { path = "../text" }
 name = "core"
 harness = false
 
+[[bench]]
+name = "wrap"
+harness = false
+
 [lints]
 workspace = true
