@@ -1286,6 +1286,7 @@ dependencies = [
 name = "kestrel-lsp"
 version = "0.1.0"
 dependencies = [
+ "kestrel-buffer",
  "kestrel-settings",
  "kestrel-syntax",
  "lsp-types",
