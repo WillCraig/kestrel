@@ -75,6 +75,14 @@ public struct EditorWindowView: View {
     @State private var didScheduleDeferredStartup = false
     private let core = KestrelCore()
 
+    // Vim mode (issue #16): UI mirror + settings, the live Metal
+    // view, and the picked-vimrc store.
+    @StateObject private var vimUI = VimUIState()
+    @State private var metalEditorRef = MetalEditorViewRef()
+    @State private var showVimrcPicker = false
+    private let vimrcStore = VimrcStore()
+    @Environment(\.dismiss) private var dismissWindow
+
     public init(initialFile: FileReference? = nil) {
         self.initialFile = initialFile
         _model = StateObject(wrappedValue: EditorWindowModel(initialFile: initialFile))
@@ -102,11 +110,31 @@ public struct EditorWindowView: View {
                     }
                     editorPane
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        // Issue #16: Which-Key popup floats over
+                        // the editor's bottom-leading corner while
+                        // a leader prefix is pending.
+                        .overlay(alignment: .bottomLeading) {
+                            whichKeyPopup
+                        }
                     if inspectorVisible, mode == .regular || mode == .externalLarge {
                         Divider()
                         inspector(mode: mode)
                             .frame(width: mode.inspectorWidth)
                     }
+                }
+                // Issue #16: engine output list, then the ex/search
+                // cmdline, above the status bar (Vim layout).
+                if vimUI.isEnabled, !vimUI.outputLines.isEmpty,
+                   let outputTitle = vimUI.outputTitle {
+                    VimOutputPanelView(
+                        title: outputTitle, lines: vimUI.outputLines) {
+                        vimUI.dismissOutput()
+                    }
+                    Divider()
+                }
+                if vimUI.isEnabled, let cmdline = vimUI.cmdlineDisplayText {
+                    VimExLineView(displayText: cmdline)
+                    Divider()
                 }
                 if showRunPanel {
                     Divider()
@@ -279,6 +307,11 @@ public struct EditorWindowView: View {
                 if phase == .background || phase == .inactive {
                     persist()
                 }
+                // Issue #16: reload the vimrc when its file changed
+                // while the app was away.
+                if phase == .active, let text = vimrcStore.vimrcTextIfChanged() {
+                    vimUI.requestVimrcLoad(text: text)
+                }
             }
         }
         }
@@ -290,6 +323,13 @@ public struct EditorWindowView: View {
                 },
                 onCancel: { showFolderPicker = false }
             )
+        }
+        .fileImporter(
+            isPresented: $showVimrcPicker,
+            allowedContentTypes: [.plainText],
+            allowsMultipleSelection: false
+        ) { result in
+            handleVimrcPick(result)
         }
         .sheet(isPresented: $showTaskPicker) {
             TaskPickerView(
@@ -495,6 +535,12 @@ public struct EditorWindowView: View {
                         model.cursorLine = line + 1
                         model.cursorColumn = column + 1
                     },
+                    vimUI: vimUI,
+                    vimFilename: document.path.hasPrefix("/") ? document.path : nil,
+                    onVimEffects: { effects, snapshot in
+                        handleVimEffects(effects, snapshot: snapshot)
+                    },
+                    viewRef: metalEditorRef,
                     pendingReveal: revealRequest
                 )
                 .id(document.path)
@@ -564,6 +610,47 @@ public struct EditorWindowView: View {
             }
             inspectorRow("Layout", mode.rawValue)
             inspectorRow("Core", core.version)
+            Divider()
+            // Vim settings (issue #16): the toggle persists through
+            // `VimUIState` (default ON); the vimrc actions load a
+            // user file from Files (security-scoped bookmark) or
+            // reset to Will's shipped ideavimrc.
+            Text("Vim").font(.headline)
+            Toggle("Vim Mode", isOn: $vimUI.isEnabled)
+                .accessibilityLabel("Vim mode")
+                .accessibilityHint("Routes keyboard input through the Vim engine")
+            if vimUI.isEnabled {
+                if !vimUI.modeIndicatorText.isEmpty {
+                    inspectorRow("Mode", vimUI.modeIndicatorText)
+                }
+                Button {
+                    showVimrcPicker = true
+                } label: {
+                    Label("Load vimrc from Files…", systemImage: "doc.badge.plus")
+                }
+                .accessibilityHint("Choose your ideavimrc; it reloads on change")
+                Button {
+                    vimrcStore.clearBookmark()
+                    vimUI.requestVimrcReset()
+                } label: {
+                    Label("Reset to Will's defaults", systemImage: "arrow.counterclockwise")
+                }
+                .accessibilityHint("Reloads the shipped ideavimrc and forgets your file")
+                if !vimUI.vimrcWarnings.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Label("vimrc parsed with warnings", systemImage: "exclamationmark.triangle")
+                            .font(.caption.weight(.semibold))
+                        ForEach(Array(vimUI.vimrcWarnings.enumerated()), id: \.offset) { _, warning in
+                            Text(warning.displayText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(
+                        "vimrc warnings: \(vimUI.vimrcWarnings.map(\.displayText).joined(separator: ", "))")
+                }
+            }
             Spacer()
         }
         .padding()
@@ -607,6 +694,11 @@ public struct EditorWindowView: View {
                     }
                 }
                 HStack(spacing: 14) {
+                    if vimUI.isEnabled {
+                        VimModeIndicatorView(
+                            indicatorText: vimUI.modeIndicatorText,
+                            showcmdText: vimUI.showcmdText)
+                    }
                     Text("Ln \(model.cursorLine), Col \(model.cursorColumn)")
                     Text(mode.rawValue).foregroundStyle(.secondary)
                 }
@@ -624,6 +716,11 @@ public struct EditorWindowView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             HStack(spacing: 14) {
+                if vimUI.isEnabled {
+                    VimModeIndicatorView(
+                        indicatorText: vimUI.modeIndicatorText,
+                        showcmdText: vimUI.showcmdText)
+                }
                 if let document = model.selectedDocument {
                     Text(document.path)
                         .lineLimit(1)
@@ -848,6 +945,14 @@ public struct EditorWindowView: View {
         deferred.register(name: "StartMemoryWatchdog", priority: 20) { [model] in
             model.memoryWatchdog.startPolling()
         }
+        // Issue #16: a previously picked vimrc loads after the
+        // first frame (bookmark resolution can stall on a slow
+        // provider; it has no place near launch).
+        deferred.register(name: "LoadVimrc", priority: 30) { [vimUI, vimrcStore] in
+            if let text = vimrcStore.vimrcTextIfChanged() {
+                vimUI.requestVimrcLoad(text: text)
+            }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
             LaunchProfiler.shared.markFirstFrame()
             DeferredStartupTasks.shared.runDeferredTasks()
@@ -861,16 +966,18 @@ public struct EditorWindowView: View {
         }
     }
 
-    private func saveSelectedDocument() {
-        guard let selected = model.selectedDocument else { return }
+    @discardableResult
+    private func saveSelectedDocument() -> Bool {
+        guard let selected = model.selectedDocument else { return false }
         if model.saveDocument(forPath: selected.path) {
             // Issue #5: a successful save has no visual trace
             // beyond the dirty marker clearing — announce it so
             // VoiceOver users get the same confirmation.
             EditorAccessibilityAnnouncer.announce("Saved \(selected.displayName).")
-        } else {
-            workspaceSession.errorMessage = "Couldn't save “\(selected.displayName)”."
+            return true
         }
+        workspaceSession.errorMessage = "Couldn't save “\(selected.displayName)”."
+        return false
     }
 
     private func restoreIfNeeded() {
@@ -887,6 +994,225 @@ public struct EditorWindowView: View {
 
     private func persist() {
         sceneRestorationJSON = model.restorationState(layoutMode: lastLayoutMode).encodedJSONString
+    }
+
+    // MARK: - Vim (issue #16)
+
+    /// The Which-Key popup content, overlaid on the editor while a
+    /// leader prefix is pending (after the core delay).
+    @ViewBuilder
+    private var whichKeyPopup: some View {
+        if vimUI.isEnabled, vimUI.showWhichKeyPopup, !vimUI.whichKeyHints.isEmpty {
+            VimWhichKeyPopupView(hints: vimUI.whichKeyHints) { hint in
+                vimUI.dismissWhichKeyPopup()
+                if let key = Self.vimKey(forWhichKeyHint: hint) {
+                    vimUI.feed(key)
+                }
+            }
+            .padding(12)
+            .transition(.opacity)
+        }
+    }
+
+    /// Maps a hint's next-key notation to the key to feed. Hints in
+    /// Will's config are single characters after the leader; the
+    /// named specials cover the rest.
+    static func vimKey(forWhichKeyHint hint: VimWhichKeyHint) -> VimKey? {
+        switch hint.nextKey {
+        case "<Esc>": return .esc
+        case "<CR>": return .enter
+        case "<Space>": return .char(" ")
+        case "<Tab>": return .tab
+        case "<BS>": return .backspace
+        default:
+            guard hint.nextKey.count == 1, let character = hint.nextKey.first else { return nil }
+            return .char(character)
+        }
+    }
+
+    /// Executes engine effects: file/window effects act on the
+    /// model, listings/messages fill the output panel.
+    private func handleVimEffects(_ effects: [VimEffect], snapshot: VimSnapshot?) {
+        for effect in effects {
+            switch effect {
+            case .message(let message):
+                vimUI.showMessage(message)
+            case .write(let path):
+                if saveDocumentForVimWrite(path: path) {
+                    metalEditorRef.view?.markVimSaved()
+                } else {
+                    metalEditorRef.view?.markVimModified()
+                    vimUI.showMessage("Couldn't write the file.")
+                }
+            case .writeQuit(let onlyIfModified, let force, let path):
+                _ = force
+                let needsWrite = !onlyIfModified || (model.selectedDocument?.isDirty ?? false)
+                if needsWrite, !saveDocumentForVimWrite(path: path) {
+                    metalEditorRef.view?.markVimModified()
+                    vimUI.showMessage("Couldn't write the file — not quitting.")
+                    continue
+                }
+                metalEditorRef.view?.markVimSaved()
+                dismissWindow()
+            case .quit:
+                if model.selectedDocument?.isDirty == true {
+                    vimUI.showMessage("No write since last change (:q!).")
+                } else {
+                    dismissWindow()
+                }
+            case .edit(let path, _):
+                openDocumentForVimEdit(path: path)
+            case .command(let identifier):
+                handleVimCommand(identifier, snapshot: snapshot)
+            }
+        }
+    }
+
+    /// `:w [path]` — saves the selected document (to `path` when
+    /// one is given and resolves elsewhere). Returns success.
+    private func saveDocumentForVimWrite(path: String?) -> Bool {
+        guard let document = model.selectedDocument else { return false }
+        guard let path, !path.isEmpty else {
+            return saveSelectedDocument()
+        }
+        guard let url = resolveVimPath(path) else { return false }
+        if url.path == document.path {
+            return saveSelectedDocument()
+        }
+        do {
+            try document.text.write(to: url, atomically: true, encoding: .utf8)
+            EditorAccessibilityAnnouncer.announce("Written to \(url.lastPathComponent).")
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// `:e [path]` — opens the resolved file (focusing it if open).
+    private func openDocumentForVimEdit(path: String?) {
+        guard let path, !path.isEmpty else {
+            // Bare `:e` reloads the current file; our document is
+            // already its in-memory twin, so re-selecting is the
+            // faithful no-op — except preview-only/sample docs,
+            // which have nothing to reload from.
+            vimUI.showMessage("Nothing to reload for this buffer.")
+            return
+        }
+        guard let url = resolveVimPath(path), model.openTextFile(at: url) else {
+            vimUI.showMessage("Cannot open “\(path)” — not a readable UTF-8 file here.")
+            return
+        }
+        EditorAccessibilityAnnouncer.announce("Opened \(url.lastPathComponent).")
+    }
+
+    /// Resolves an ex-command path: absolute as-is, relative to the
+    /// selected file's folder, else the workspace root.
+    private func resolveVimPath(_ path: String) -> URL? {
+        if path.hasPrefix("/") {
+            return URL(fileURLWithPath: path)
+        }
+        if let selected = model.selectedDocument, selected.path.hasPrefix("/") {
+            let directory = URL(fileURLWithPath: selected.path).deletingLastPathComponent()
+            return directory.appendingPathComponent(path)
+        }
+        if let root = workspaceSession.openWorkspace?.url {
+            return root.appendingPathComponent(path)
+        }
+        return nil
+    }
+
+    /// Registry/listing command ids from the core (`:registers`,
+    /// `<Action>` translations, …). Ids the shell cannot serve yet
+    /// say so honestly instead of failing silently.
+    private func handleVimCommand(_ identifier: String, snapshot: VimSnapshot?) {
+        switch identifier {
+        case "vim.showRegisters":
+            let registers = metalEditorRef.view?.vimController?.registersListing()
+                ?? snapshot?.registers ?? []
+            let lines = registers.map { register in
+                let excerpt = register.text.replacingOccurrences(of: "\n", with: " ")
+                let trimmed = excerpt.count > 60
+                    ? String(excerpt.prefix(60)) + "…"
+                    : excerpt
+                return "\(register.name)  \(register.kind)  \(trimmed)"
+            }
+            vimUI.showOutput(
+                title: "Registers",
+                lines: lines.isEmpty ? ["No registers have content yet."] : lines)
+        case "vim.showMarks":
+            vimUI.showOutput(
+                title: "Marks",
+                lines: ["Marks are not tracked by the engine yet."])
+        case "vim.showJumps":
+            vimUI.showOutput(
+                title: "Jumps",
+                lines: ["The jump list is not tracked by the engine yet."])
+        case "vim.listMappings", "vim.listLeaderMappings":
+            let hints = snapshot?.whichKeyHints ?? []
+            let lines = hints.map { "\($0.nextKey)  \($0.description)" }
+            vimUI.showOutput(
+                title: "Mappings",
+                lines: lines.isEmpty ? ["No mappings are pending."] : lines)
+        case "vim.commandHistory":
+            vimUI.showOutput(
+                title: "Command History",
+                lines: historyLines(metalEditorRef.view?.vimController?.exHistory.entries ?? []))
+        case "vim.searchHistory":
+            vimUI.showOutput(
+                title: "Search History",
+                lines: historyLines(metalEditorRef.view?.vimController?.searchHistory.entries ?? []))
+        case "vim.clearSearchHighlight":
+            break
+        case "buffer.close":
+            if let selected = model.selectedDocument {
+                if selected.isDirty {
+                    vimUI.showMessage("Buffer has unsaved changes (:bd!).")
+                } else {
+                    model.closeDocument(forPath: selected.path)
+                }
+            }
+        case "buffer.alternate":
+            if let previous = model.previousFileID, model.document(forPath: previous) != nil {
+                model.select(path: previous)
+            } else {
+                vimUI.showMessage("No alternate buffer.")
+            }
+        case "editor.saveAll":
+            _ = saveSelectedDocument()
+        case "explorer.toggle":
+            let shown = sidebarOverride ?? model.sidebarVisible
+            sidebarOverride = !shown
+            model.sidebarVisible = !shown
+        default:
+            vimUI.showMessage("Command \(identifier) is not available in the iPad shell yet.")
+        }
+    }
+
+    private func historyLines(_ entries: [String]) -> [String] {
+        guard !entries.isEmpty else { return ["History is empty this session."] }
+        return Array(entries.reversed().enumerated()).map { index, entry in
+            "  \(index + 1)  \(entry)"
+        }
+    }
+
+    /// Handles the Files pick for a user vimrc: bookmarks it
+    /// (security-scoped) and loads it into the engine now.
+    private func handleVimrcPick(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            do {
+                try vimrcStore.saveBookmark(for: url)
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let text = try String(contentsOf: url, encoding: .utf8)
+                vimUI.requestVimrcLoad(text: text)
+            } catch {
+                workspaceSession.errorMessage = "Couldn't load that vimrc file."
+            }
+        case .failure:
+            break
+        }
     }
 }
 
