@@ -64,6 +64,55 @@ keymap (`EditorKeyCommands`, in kestrel-core's keystroke grammar)
 that generates the `UIKeyCommand`s — including hold-Cmd
 discoverability titles — and their dispatch from one table.
 
+## Vim mode
+
+`Sources/Kestrel/Editor/Vim/` (issue #16) puts a full Vim UI on the
+Metal editor. All Vim semantics live in kestrel-core: the shell
+feeds the engine hardware-key notation through the standalone
+`kestrel_vim_*` handle API (core #231 — `kestrel_vim_feed_at`,
+`kestrel_vim_text`/`kestrel_vim_status`/`kestrel_vim_which_key_hints`/
+`kestrel_vim_register`, plus `kestrel_vim_set_text` from core #249 for
+pushing outside-Vim edits back in without losing registers) and
+applies the returned text/status/effects to the Swift view. Swift
+owns only platform glue: key routing (`VimKeyPlanner`, pure and
+unit-tested), the status bar, Which-Key popup, ex line, output
+panel, and effect execution (`:w`/`:q`/`:e`, messages, listings).
+The editor-handle bridge names from core #236
+(`kestrel_editor_vim_feed`, `kestrel_editor_vim_mode`,
+`kestrel_editor_vim_enabled`) are intentionally not used yet: that
+bridge does not surface effects/status/which-key, and the Swift
+view still owns the buffer text — the #231 loop above is the
+documented shell contract until the view moves onto
+`kestrel_editor_open`.
+
+Routing while Vim is on (default ON; toggle in the inspector):
+plain/Shift/Ctrl/Alt keys and multi-key sequences go to the engine;
+any Cmd chord stays on the app keymap. Esc reaches the engine from
+the Esc key, from Ctrl-[, and from a Caps Lock key remapped to
+Escape in iPadOS Settings → General → Keyboard → Hardware Keyboard
+(those presses arrive as U+001B via `UIPress`, no delay). Arrows,
+Home/End, and paging are engine keys per mode (Insert-mode word
+deletes and Select-mode word moves stay Swift-side, then sync
+back). The status bar shows the core-driven mode
+(`-- NORMAL --`, `-- INSERT --`, `-- VISUAL --`, …) and `showcmd`;
+the caret changes shape by mode (block/bar/underline/hollow).
+After the leader (Space), the Which-Key popup appears at the
+core's configured delay with `g:WhichKeyDesc_*` descriptions.
+`:`/`/`/`?` open the ex line with incsearch highlighting,
+Up/Down history recall, and Tab completion of the command word;
+`:registers`/`:marks` output lands in a panel above the status
+bar. Yanks mirror to the pasteboard via the unnamed register.
+Your vimrc loads from Files (security-scoped bookmark, reloads on
+change, diagnostics shown with line numbers); “Reset to Will's
+defaults” reloads the shipped ideavimrc.
+
+Known limits: marks/jumps are not tracked by the engine yet
+(the panel says so); the cmdline is append/pop only at the core
+(history recall rewrites the buffer shell-side); pasteboard
+callbacks exist in core but are not wired yet (Cmd-V paste syncs
+via `set_text`); core cursor offsets are Unicode scalars, bridged
+to the view's grapheme offsets by `VimOffsetConverter`.
+
 ## Touch and Pencil selection
 
 `Sources/Kestrel/Editor/Touch/` (issue #6) owns selection
@@ -158,15 +207,26 @@ workspace folder tasks run in (`$ROOT`).
 Runs stream into the panel's **Output** tab and are parsed live into
 the **Problems** tab (Swift/clang/GCC/Rust/TypeScript/Python/Java
 diagnostic shapes, ANSI-stripped, chunk-split safe); tapping a
-problem opens its file at the reported line/column. The exec
-transport is a protocol seam (`RemoteExecTransport`): the live SSH
-implementation lands when the core exec client is linked through
-the C ABI — until then `PendingWireExecTransport` says so in the
-panel instead of faking a run (the same honest seam as
-`PlaceholderRemoteConnectionTester`). The C ABI does not export the
-tasks surface yet, so task config, defaults and matchers are Swift
-mirrors of the core logic (the `EditorKeyCommands` precedent), pinned
-by `TaskRunnerTests`.
+problem opens its file at the reported line/column.
+
+Execution is live through kestrel-capi (issue #30):
+`CapiExecTransport` drives the core `KestrelTaskRunner`
+(`kestrel_task_runner_*` C ABI, rebuilt from current kestrel-core
+main) — the core expands the task, builds the daemon `Exec` frame,
+streams output and matched problems back as events, and finishes
+with a run summary; cancel sends the core `Cancel` frame. Frames
+travel over a `RemoteFrameChannel` to the `kestrel-remote` daemon
+on the selected host (4-byte length-prefixed JSON, `Hello`
+handshake advertising `exec`). The SSH channel implementation
+lands with the remote-connection layer (issue #24); until a
+provider vends a channel, runs finish with an honest
+`unavailable` naming the exact command that would run. Task
+config, defaults and the matcher mirror remain Swift-side
+(`Sources/Kestrel/Tasks/TaskSpec.swift` etc., the
+`EditorKeyCommands` precedent for discovery/UI), pinned by
+`TaskRunnerTests`; the core-ABI path is pinned by
+`CoreTaskRunnerTests` against `FakeDaemonChannel`, a fake daemon
+speaking the genuine wire format.
 ## Accessibility
 
 `Sources/Kestrel/Accessibility/` (issue #5) gives VoiceOver users

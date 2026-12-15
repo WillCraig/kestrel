@@ -1,0 +1,374 @@
+import Foundation
+import KestrelCore
+import os
+
+/// Swift bridge to the kestrel-core Vim engine C ABI (the
+/// standalone `kestrel_vim_*` handle API from core #231; the
+/// editor-handle bridge `kestrel_editor_vim_feed` /
+/// `kestrel_editor_vim_mode` / `kestrel_editor_vim_enabled` from
+/// core #236 is deliberately not used yet — it does not surface
+/// effects/status/which-key, and the Swift view still owns the
+/// buffer text, so the documented #231 shell loop applies:
+/// feed notation, read text + status + hints back, apply).
+///
+/// This type owns the handle's lifetime, encodes `VimKey`s as
+/// notation strings for `kestrel_vim_feed_at`, and assembles one
+/// `VimSnapshot` per feed from the separate `kestrel_vim_text` /
+/// `kestrel_vim_status` / `kestrel_vim_which_key_hints` /
+/// `kestrel_vim_register` calls (effects JSON from the feed poll
+/// is stashed and drained into the next snapshot).
+///
+/// Not thread-safe: use from the main thread, like `KestrelCore`.
+/// Feed and snapshot intervals are signposted (`VimFeed` /
+/// `VimSnapshot`, subsystem `com.willcraig.kestrel`, category
+/// `Vim`) — this is the frame-adjacent hot path.
+public final class VimBridge {
+    private var handle: OpaquePointer?
+    private let signposter = OSSignposter(
+        subsystem: "com.willcraig.kestrel", category: "Vim")
+    /// Effects decoded from the last feed/poll, drained by the
+    /// next `snapshot()` call.
+    private var pendingEffects: [VimEffect] = []
+
+    /// Whether the engine handle was created.
+    public var isAlive: Bool { handle != nil }
+
+    /// Creates an engine over `text` and applies Will's shipped
+    /// ideavimrc (the standalone handle starts from `VimState::new`
+    /// defaults, so the shell loads the shipped config explicitly).
+    /// `filename` seeds `%` / `:e %` via `kestrel_vim_set_filename`.
+    public init(text: String, filename: String? = nil) {
+        handle = text.withCString { kestrel_vim_new($0) }
+        if handle != nil {
+            _ = loadShippedIdeavimrc()
+            if let filename {
+                _ = setFilename(filename)
+            }
+        }
+    }
+
+    deinit {
+        if let handle {
+            kestrel_vim_close(handle)
+        }
+    }
+
+    /// Monotonic millisecond clock for the engine's fake clock
+    /// (mapping timeouts, Which-Key delay are measured against it).
+    public static func nowMilliseconds() -> UInt64 {
+        DispatchTime.now().uptimeNanoseconds / 1_000_000
+    }
+
+    /// Feeds one key as notation. Returns false on a dead handle or
+    /// an FFI error (the view then falls back to plain Swift editing).
+    @discardableResult
+    public func feed(_ key: VimKey, atMilliseconds atMs: UInt64) -> Bool {
+        guard let handle else { return false }
+        let json = key.notation.withCString { notationPtr in
+            stringOut { out in kestrel_vim_feed_at(handle, notationPtr, atMs, out) }
+        }
+        guard let json else { return false }
+        pendingEffects.append(contentsOf: Self.decodeEffects(json))
+        return true
+    }
+
+    /// Advances the engine clock, expiring mapping timeouts (a lone
+    /// buffered Insert `j` lands as text after `timeoutlen`).
+    @discardableResult
+    public func poll(atMilliseconds atMs: UInt64) -> Bool {
+        guard let handle else { return false }
+        let json = stringOut { out in kestrel_vim_poll_at(handle, atMs, out) }
+        guard let json else { return false }
+        pendingEffects.append(contentsOf: Self.decodeEffects(json))
+        return true
+    }
+
+    /// Assembles the current snapshot (text + status + hints +
+    /// the unnamed register, plus any effects drained since the
+    /// last snapshot). Nil on a dead handle or undecodable output
+    /// (a version-skewed core must not wedge the editor).
+    public func snapshot() -> VimSnapshot? {
+        guard let handle else { return nil }
+        let interval = signposter.beginInterval("VimSnapshot")
+        defer { signposter.endInterval("VimSnapshot", interval) }
+        guard let text = stringOut({ out in kestrel_vim_text(handle, out) }),
+              let statusJSON = stringOut({ out in kestrel_vim_status(handle, out) }),
+              let status = Self.decodeStatus(statusJSON),
+              let hintsJSON = stringOut({ out in kestrel_vim_which_key_hints(handle, out) })
+        else { return nil }
+
+        let effects = pendingEffects
+        pendingEffects = []
+        return VimSnapshot(
+            mode: VimMode(coreString: status.mode),
+            text: text,
+            cursor: status.cursor,
+            modified: status.modified,
+            showMode: status.showMode,
+            showCmd: status.showCmd,
+            showcmdText: Self.showcmdText(
+                typedCount: status.typedCount,
+                pendingOperator: status.pendingOperator,
+                pendingMapping: status.pendingMapping),
+            pendingKeys: status.pendingMapping,
+            pendingOperator: status.pendingOperator,
+            typedCount: status.typedCount,
+            exInput: status.exInput,
+            searchInput: status.searchInput.map {
+                VimSearchInput(isForward: $0.direction != "backward", text: $0.text)
+            },
+            incsearchRange: status.incsearchPreview.flatMap { pair in
+                pair.count == 2 ? pair[0]..<pair[1] : nil
+            },
+            visualSelections: status.visualSelections.compactMap { pair in
+                pair.count == 2 ? pair[0]..<pair[1] : nil
+            },
+            sneakEnabled: status.sneakEnabled,
+            whichKeyDelayMs: status.whichKeyDelayMs ?? 200,
+            whichKeyHints: Self.decodeHints(hintsJSON),
+            registers: register(named: "\"").map { [$0] } ?? [],
+            effects: effects)
+    }
+
+    /// Feeds one key and returns the resulting snapshot.
+    public func feedAndSnapshot(_ key: VimKey, atMilliseconds atMs: UInt64) -> VimSnapshot? {
+        let interval = signposter.beginInterval("VimFeed")
+        defer { signposter.endInterval("VimFeed", interval) }
+        guard feed(key, atMilliseconds: atMs) else { return nil }
+        return snapshot()
+    }
+
+    /// Fetches one register by its single-character name (`a`–`z`,
+    /// `A`–`Z`, `0`–`9`, `-`, `+`, `*`, `/`, `%`, `"`, `_`); nil when
+    /// the register is empty or invalid.
+    public func register(named name: String) -> VimRegisterInfo? {
+        guard let handle else { return nil }
+        let json = name.withCString { namePtr in
+            stringOut { out in kestrel_vim_register(handle, namePtr, out) }
+        }
+        guard let json, json != "null",
+              let data = json.data(using: .utf8),
+              let dto = try? JSONDecoder().decode(RegisterDTO.self, from: data)
+        else { return nil }
+        return VimRegisterInfo(
+            name: name, text: dto.text, kind: dto.kind,
+            truncated: dto.text.count > 1024)
+    }
+
+    /// Replaces the engine text (shell-side edits: touch/Pencil,
+    /// Cmd-Z undo, Cmd-V paste) keeping mode/registers — see
+    /// `kestrel_vim_set_text`. `cursorScalarOffset` is a core char
+    /// (scalar) offset, applied exactly (no Normal clamp).
+    @discardableResult
+    public func setText(_ text: String, cursorScalarOffset: Int) -> Bool {
+        guard let handle else { return false }
+        return text.withCString {
+            kestrel_vim_set_text(handle, $0, cursorScalarOffset).rawValue == 0
+        }
+    }
+
+    /// Moves the engine cursor to a core scalar offset (shell taps).
+    /// The core clamps per its mode rules (`kestrel_vim_set_cursor`).
+    @discardableResult
+    public func setCursor(scalarOffset: Int) -> Bool {
+        guard let handle else { return false }
+        return kestrel_vim_set_cursor(handle, scalarOffset).rawValue == 0
+    }
+
+    /// Sets the engine's current file name (`%`, `:e %`).
+    @discardableResult
+    public func setFilename(_ name: String) -> Bool {
+        guard let handle else { return false }
+        return name.withCString {
+            kestrel_vim_set_filename(handle, $0).rawValue == 0
+        }
+    }
+
+    /// Marks the buffer clean after a `:w` write completed.
+    public func markSaved() {
+        guard let handle else { return }
+        kestrel_vim_mark_saved(handle)
+    }
+
+    /// Marks the buffer modified again. The engine clears its
+    /// modified flag when a write effect fires, so the shell calls
+    /// this when the actual file write fails (the status bar must
+    /// not claim "saved" for a write that never reached disk).
+    public func markModified() {
+        guard let handle else { return }
+        kestrel_vim_mark_modified(handle)
+    }
+
+    /// Loads a user ideavimrc, returning parse diagnostics with
+    /// 1-based line numbers (empty when the file parsed clean).
+    public func loadIdeavimrc(_ text: String) -> [VimDiagnostic] {
+        guard let handle else { return [] }
+        let json = text.withCString { textPtr in
+            stringOut { out in kestrel_vim_load_ideavimrc(handle, textPtr, out) }
+        }
+        return Self.decodeDiagnostics(json)
+    }
+
+    /// Reloads Will's shipped ideavimrc ("Reset to Will's defaults").
+    public func loadShippedIdeavimrc() -> [VimDiagnostic] {
+        guard let handle else { return [] }
+        let json = stringOut { out in kestrel_vim_load_shipped_ideavimrc(handle, out) }
+        return Self.decodeDiagnostics(json)
+    }
+
+    /// Composes the `showcmd` status text from the status parts
+    /// (the core #231 status JSON has no pre-composed string):
+    /// typed count, then operator spelling, then the buffered
+    /// mapping prefix — e.g. `2dw`, ` g`, `"a`.
+    public static func showcmdText(
+        typedCount: Int?, pendingOperator: String?, pendingMapping: String
+    ) -> String {
+        var text = ""
+        if let typedCount { text += String(typedCount) }
+        if let pendingOperator { text += pendingOperator }
+        text += pendingMapping
+        return text
+    }
+
+    // MARK: - FFI string-out plumbing
+
+    /// Runs one out-string export and returns the owned string
+    /// (freed exactly once), or nil on a non-Ok status.
+    private func stringOut(
+        _ call: (UnsafeMutablePointer<KestrelString>) -> KestrelStatus
+    ) -> String? {
+        var out = KestrelString(ptr: nil, len: 0)
+        guard call(&out).rawValue == 0 else { return nil }
+        defer { kestrel_string_free(&out) }
+        guard out.len > 0, let ptr = out.ptr else { return "" }
+        return String(decoding: Data(bytes: ptr, count: out.len), as: UTF8.self)
+    }
+
+    private static func decodeDiagnostics(_ json: String?) -> [VimDiagnostic] {
+        guard let json, let data = json.data(using: .utf8),
+              let dtos = try? JSONDecoder().decode([DiagnosticDTO].self, from: data)
+        else { return [] }
+        return dtos.map { VimDiagnostic(line: $0.line, message: $0.message) }
+    }
+
+    private static func decodeStatus(_ json: String) -> StatusDTO? {
+        guard let data = json.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(StatusDTO.self, from: data)
+    }
+
+    private static func decodeHints(_ json: String) -> [VimWhichKeyHint] {
+        guard let data = json.data(using: .utf8),
+              let dtos = try? JSONDecoder().decode([HintDTO].self, from: data)
+        else { return [] }
+        return dtos.compactMap { dto in
+            guard !dto.hidden else { return nil }
+            return VimWhichKeyHint(
+                keysDisplay: dto.keysDisplay,
+                nextKey: dto.nextKey ?? "",
+                description: dto.description,
+                isGroup: dto.isGroup)
+        }
+    }
+
+    private static func decodeEffects(_ json: String) -> [VimEffect] {
+        guard let data = json.data(using: .utf8),
+              let dtos = try? JSONDecoder().decode([EffectDTO].self, from: data)
+        else { return [] }
+        return dtos.compactMap(\.effect)
+    }
+}
+
+// MARK: - JSON DTOs (wire mirror of capi vim.rs, core #231)
+
+private struct DiagnosticDTO: Decodable {
+    var line: Int
+    var message: String
+}
+
+private struct StatusDTO: Decodable {
+    var mode: String
+    var cursor: Int
+    var modified: Bool
+    var pendingOperator: String?
+    var typedCount: Int?
+    var searchInput: SearchInputDTO?
+    var incsearchPreview: [Int]?
+    var exInput: String?
+    var visualSelections: [[Int]]
+    var pendingMapping: String
+    var showMode: Bool
+    var showCmd: Bool
+    var sneakEnabled: Bool
+    var whichKeyDelayMs: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case mode, cursor, modified, exInput = "ex_input"
+        case pendingOperator = "pending_operator"
+        case typedCount = "typed_count"
+        case searchInput = "search_input"
+        case incsearchPreview = "incsearch_preview"
+        case visualSelections = "visual_selections"
+        case pendingMapping = "pending_mapping"
+        case showMode = "show_mode"
+        case showCmd = "show_cmd"
+        case sneakEnabled = "sneak_enabled"
+        case whichKeyDelayMs = "which_key_delay_ms"
+    }
+}
+
+private struct SearchInputDTO: Decodable {
+    var direction: String
+    var text: String
+}
+
+private struct HintDTO: Decodable {
+    var name: String
+    var keysDisplay: String
+    var description: String
+    var hidden: Bool
+    var isGroup: Bool
+    var nextKey: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name, description, hidden, isGroup = "is_group"
+        case keysDisplay = "keys_display"
+        case nextKey = "next_key"
+    }
+}
+
+private struct RegisterDTO: Decodable {
+    var text: String
+    var kind: String
+    var width: Int?
+}
+
+private struct EffectDTO: Decodable {
+    var kind: String
+    var path: String?
+    var onlyIfModified: Bool?
+    var force: Bool?
+    /// Message text (`{"kind":"message","text":…}`).
+    var text: String?
+    /// Registry command id (`{"kind":"command","id":…}`).
+    var id: String?
+
+    enum CodingKeys: String, CodingKey {
+        case kind, path, force, text, id
+        case onlyIfModified = "only_if_modified"
+    }
+
+    var effect: VimEffect? {
+        switch kind {
+        case "write": return .write(path: path)
+        case "quit": return .quit
+        case "write_quit":
+            return .writeQuit(
+                onlyIfModified: onlyIfModified ?? false,
+                force: force ?? false, path: path)
+        case "edit": return .edit(path: path, force: force ?? false)
+        case "message": return .message(text ?? "")
+        case "command": return .command(id ?? "")
+        default: return nil
+        }
+    }
+}

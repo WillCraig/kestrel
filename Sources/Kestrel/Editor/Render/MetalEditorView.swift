@@ -62,6 +62,12 @@ public final class MetalEditorView: UIView {
             if !suppressTextRedraw {
                 requestRedraw(.full)
             }
+            // Issue #16 (additive): external sets (binding writes,
+            // undo restore) bypass the edit paths below, so sync
+            // them into the Vim engine here.
+            if !suppressTextRedraw {
+                syncTextToVimIfNeeded()
+            }
         }
     }
 
@@ -103,6 +109,41 @@ public final class MetalEditorView: UIView {
     /// Where spoken announcements go (issue #5). Production posts
     /// VoiceOver announcements; tests substitute a spy.
     public var accessibilityAnnouncer: AccessibilityAnnouncer = SystemAccessibilityAnnouncer()
+
+    // MARK: - Vim mode (issue #16, additive)
+
+    /// Whether hardware/software keys route through the core Vim
+    /// engine. Off by default in the view; the SwiftUI host binds
+    /// the persisted setting (default ON) into it. Toggling on
+    /// lazily creates the engine controller; toggling off keeps it
+    /// (resynced from the shell text on re-enable).
+    public var vimEnabled: Bool = false {
+        didSet { handleVimEnabledChanged(from: oldValue) }
+    }
+
+    /// Document path handed to the engine for `%`/comment syntax.
+    public var vimFilename: String?
+
+    /// Called with every engine snapshot (SwiftUI chrome mirror).
+    public var onVimSnapshot: ((VimSnapshot) -> Void)?
+
+    /// Called with drained effects plus their snapshot (nil snapshot
+    /// for message-only events from key routing).
+    public var onVimEffects: (([VimEffect], VimSnapshot?) -> Void)?
+
+    /// The engine bridge owner; nil until Vim is first enabled.
+    var vimController: VimController?
+    /// True while applying a snapshot to this view (sync hooks off).
+    var applyingVimSync = false
+    /// Extra painted selection ranges from the engine (visual
+    /// block segments, incsearch preview); cleared by `setCaret`.
+    var vimAdditionalSelectionRanges: [Range<Int>]?
+    /// Caret shape from the latest snapshot's mode.
+    var vimCaretShape: VimCaretShape = .bar
+    /// Mapping-timeout poll timer (Insert `jj` flush).
+    var vimPollTimer: Timer?
+    /// Last unnamed-register text mirrored to the pasteboard.
+    var vimLastSyncedClipboardText: String?
 
     /// Whether a Metal device is available (the SwiftUI host falls
     /// back to `TextEditor` when it is not).
@@ -379,10 +420,11 @@ public final class MetalEditorView: UIView {
             scrollOffset: scrollOffset,
             caretCharIndex: caretCharIndex,
             selection: columnSelectionRanges == nil ? selectedRange : nil,
-            additionalSelectionRanges: columnSelectionRanges ?? [],
+            additionalSelectionRanges: columnSelectionRanges ?? vimAdditionalSelectionRanges ?? [],
             font: ctFont,
             metrics: fontMetrics,
             theme: theme,
+            caretShape: vimCaretShape,
             damage: damage)
         guard let blob = try? DisplayListCodec.encode(frame) else { return }
         let c = displayListColorComponents(theme.background)
@@ -512,6 +554,16 @@ public final class MetalEditorView: UIView {
         handleTouchCancelled(touches)
     }
 
+    /// Issue #16 (additive): Esc-family hardware presses (Esc key,
+    /// Caps Lock remapped to Esc, Ctrl-[) reach the Vim engine.
+    /// All other presses keep the default handling.
+    public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        if let press = presses.first, handleVimPress(press) {
+            return
+        }
+        super.pressesBegan(presses, with: event)
+    }
+
     func charIndex(forPoint point: CGPoint) -> Int {
         TouchSelectionPlanner.charIndex(
             forPoint: point, in: text, builder: builder,
@@ -561,9 +613,17 @@ public final class MetalEditorView: UIView {
         // A linear caret move ends any column selection (issue #7);
         // the column-drag path re-publishes its ranges after this.
         columnSelectionRanges = nil
+        // Issue #16 (additive): engine-painted ranges are likewise
+        // superseded by a direct caret move; the Vim snapshot
+        // applier re-publishes them after its own `setCaret`.
+        vimAdditionalSelectionRanges = nil
         requestRedraw(.damage([oldCaretDamage, caretDamageRect()] + oldSelectionDamage + selectionDamageRects()))
         updateAccessibility()
         refreshTouchOverlays()
+        // Issue #16 (additive): shell caret moves (taps, routed
+        // arrows) sync into the engine; guarded off while applying
+        // a snapshot.
+        syncCursorToVimIfNeeded()
         if !alreadyReported {
             onTextChange?(text, caretCharIndex)
         }
@@ -610,6 +670,9 @@ public final class MetalEditorView: UIView {
             let after = Snapshot(text: newText, caret: newCaret, anchor: nil)
             registerUndoable(from: before, to: after)
         }
+        // Issue #16 (additive): edits that bypassed the engine
+        // (touch/Pencil, IME, routed Swift edits) sync back here.
+        syncTextToVimIfNeeded()
     }
 
     private struct Snapshot {
@@ -637,6 +700,8 @@ public final class MetalEditorView: UIView {
         refreshTouchOverlays()
         onTextChange?(text, caretCharIndex)
         registerUndoable(from: inverse, to: snapshot)
+        // Issue #16 (additive): undo/redo restores sync to the engine.
+        syncTextToVimIfNeeded()
     }
 
     // MARK: - Dynamic Type
@@ -660,6 +725,12 @@ public final class MetalEditorView: UIView {
         // landing in the editor announces problems immediately.
         accessibilityValue = EditorAccessibilityPlanner.accessibilityValue(
             caretCharIndex: caretCharIndex, in: text, diagnostics: diagnostics)
+        // Issue #16 (additive): VoiceOver announces the Vim mode
+        // with the caret position when Vim is on.
+        if vimEnabled, let snapshot = vimController?.lastSnapshot, snapshot.showMode {
+            accessibilityValue = (accessibilityValue ?? "")
+                + ". \(snapshot.mode.indicatorText) mode."
+        }
         accessibilityHint = "Tap to place cursor. Double-tap to select word. Drag to select text. Trackpad: click, double-click a word, triple-click a line; Shift-click extends; Option-drag selects columns. Use the Diagnostics and Symbols rotors, or swipe up and down, to jump between problems and declarations."
         // Note (issue #5): the stored custom-actions array is
         // refreshed in `installAccessibilitySupport` and when
@@ -674,6 +745,9 @@ public final class MetalEditorView: UIView {
     public var hasText: Bool { !selectedRange.isEmpty || caretCharIndex > 0 }
 
     public func insertText(_ textToInsert: String) {
+        // Issue #16 (additive): with Vim on (and no IME composition
+        // active), typed text goes to the core engine instead.
+        if handleVimInsertTextIfNeeded(textToInsert) { return }
         // Dictation/typed text arriving mid-composition commits the
         // composition first, so the insertion never lands inside the
         // marked span (issue #4).
@@ -684,6 +758,8 @@ public final class MetalEditorView: UIView {
     }
 
     public func deleteBackward() {
+        // Issue #16 (additive): Backspace is an engine key in Vim.
+        if handleVimDeleteBackwardIfNeeded() { return }
         commitMarkedTextIfNeeded()
         if deleteColumnSelection() { return }
         let range = selectedRange
@@ -701,8 +777,16 @@ public final class MetalEditorView: UIView {
     /// commands registered here and their dispatch, so the hold-Cmd
     /// discoverability list cannot drift from behaviour.
     public override var keyCommands: [UIKeyCommand]? {
-        EditorKeyCommands.makeUIKeyCommands(
+        var commands = EditorKeyCommands.makeUIKeyCommands(
             actionSelector: #selector(handleEditorKeyCommand(_:)))
+        // Issue #16 (additive): Ctrl/Alt+letter commands exist only
+        // while Vim is on, so the plain app keymap is unchanged
+        // when it is off.
+        if vimEnabled {
+            commands.append(contentsOf: VimLetterKeyCommands.makeUIKeyCommands(
+                actionSelector: #selector(handleEditorKeyCommand(_:))))
+        }
+        return commands
     }
 
     func extendAnchorIfNeeded(from sender: UIKeyCommand?) -> Int? {
@@ -970,6 +1054,8 @@ extension MetalEditorView {
         let before = Snapshot(text: oldText, caret: ranges[0].lowerBound, anchor: nil)
         let after = Snapshot(text: newText, caret: newCaret, anchor: nil)
         registerUndoable(from: before, to: after)
+        // Issue #16 (additive): column edits sync to the engine.
+        syncTextToVimIfNeeded()
     }
 
     /// `offset` clamped to the scrollable content bounds, without

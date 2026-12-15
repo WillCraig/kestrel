@@ -6,9 +6,16 @@ import SwiftUI
 /// open window follows.
 public struct EditorSettingsView: View {
     @ObservedObject private var store: EditorSettingsStore
+    /// Live Vim on/off state (issue #16). `VimUIState.isEnabled`
+    /// is the source of truth (its own persistence, default ON);
+    /// the settings store's `vimEnabled` only mirrors it so the
+    /// persisted blob stays truthful. The window view keeps the
+    /// mirror in sync on every change.
+    @ObservedObject private var vimUI: VimUIState
 
-    public init(store: EditorSettingsStore) {
+    public init(store: EditorSettingsStore, vimUI: VimUIState) {
         self.store = store
+        self.vimUI = vimUI
     }
 
     /// Slider proxy: nil (follow Dynamic Type) presents as the
@@ -70,7 +77,7 @@ public struct EditorSettingsView: View {
             }
 
             Section("Keyboard & Motion") {
-                Toggle(isOn: $store.vimEnabled) {
+                Toggle(isOn: $vimUI.isEnabled) {
                     Label("Vim Mode", systemImage: "keyboard")
                 }
                 .accessibilityLabel("Vim mode")

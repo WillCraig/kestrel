@@ -212,12 +212,19 @@ public final class EditorWindowModel: ObservableObject {
         return document
     }
 
+    /// The previously selected document (for Vim's buffer-alternate,
+    /// issue #16). Additive: updated by `select(path:)`.
+    @Published public private(set) var previousFileID: String?
+
     public func select(path: String) {
         guard document(forPath: path) != nil else { return }
+        if let current = selectedFileID, current != path {
+            previousFileID = current
+        }
         selectedFileID = path
     }
 
-    // MARK: - Tab switching & closing (issue #32)
+    // MARK: - Tab switching & closing (issues #16/#32)
 
     /// Index of the selected document, or nil when nothing is
     /// selected (no documents open).
@@ -226,24 +233,26 @@ public final class EditorWindowModel: ObservableObject {
         return documents.firstIndex(where: { $0.id == selectedFileID })
     }
 
-    /// Selects the next tab, wrapping past the end (⌘]).
+    /// Selects the next tab, wrapping past the end (⌘]). Routes
+    /// through `select(path:)` so Vim's buffer-alternate
+    /// (`previousFileID`, issue #16) tracks tab switches too.
     public func selectNextDocument() {
         guard !documents.isEmpty else { return }
         guard let current = selectedDocumentIndex else {
-            selectedFileID = documents.first?.id
+            if let first = documents.first { select(path: first.path) }
             return
         }
-        selectedFileID = documents[(current + 1) % documents.count].id
+        select(path: documents[(current + 1) % documents.count].path)
     }
 
     /// Selects the previous tab, wrapping past the start (⌘[).
     public func selectPreviousDocument() {
         guard !documents.isEmpty else { return }
         guard let current = selectedDocumentIndex else {
-            selectedFileID = documents.first?.id
+            if let first = documents.first { select(path: first.path) }
             return
         }
-        selectedFileID = documents[(current - 1 + documents.count) % documents.count].id
+        select(path: documents[(current - 1 + documents.count) % documents.count].path)
     }
 
     /// Selects the tab at a 0-based `index` (⌘1…⌘9). Out-of-range
@@ -252,41 +261,39 @@ public final class EditorWindowModel: ObservableObject {
     /// by selecting tab 3.
     public func selectDocument(atIndex index: Int) {
         guard documents.indices.contains(index) else { return }
-        selectedFileID = documents[index].id
+        select(path: documents[index].path)
     }
 
-    /// Closes a tab (⌘W). Closing the selected tab selects its
-    /// right neighbour, or the new last tab when the closed tab was
-    /// last; closing the final tab leaves the window with no
-    /// document (the empty state). Closing a background tab keeps
-    /// the current selection. Returns false when no such tab exists.
-    /// Unsaved-edit confirmation is the view's job — this only
-    /// mutates model state.
+    /// Closes a document (Vim `:bd`, issue #16; ⌘W via
+    /// `closeSelectedDocument`, issue #32). The last remaining
+    /// document cannot be closed (the window always shows
+    /// something — main's rule, kept over #32's close-to-empty);
+    /// closing the selected document selects its neighbour.
+    /// Unsaved-edit confirmation is the view's job. Returns
+    /// false when nothing was closed.
     @discardableResult
-    public func closeDocument(path: String) -> Bool {
-        guard let index = documents.firstIndex(where: { $0.path == path }) else {
+    public func closeDocument(forPath path: String) -> Bool {
+        guard documents.count > 1,
+              let index = documents.firstIndex(where: { $0.path == path }) else {
             return false
         }
         let wasSelected = selectedFileID == path
         documents.remove(at: index)
+        if previousFileID == path { previousFileID = nil }
         if wasSelected {
-            if documents.isEmpty {
-                selectedFileID = nil
-            } else if index < documents.count {
-                selectedFileID = documents[index].id
-            } else {
-                selectedFileID = documents[documents.count - 1].id
-            }
+            let next = documents[min(index, documents.count - 1)]
+            previousFileID = nil
+            selectedFileID = next.id
         }
         return true
     }
 
-    /// Closes the selected tab (⌘W). Returns false when nothing is
-    /// selected.
+    /// Closes the selected tab (⌘W). Returns false when nothing
+    /// is selected or only one tab remains.
     @discardableResult
     public func closeSelectedDocument() -> Bool {
         guard let path = selectedDocument?.path else { return false }
-        return closeDocument(path: path)
+        return closeDocument(forPath: path)
     }
 
     public func updateText(_ text: String, forPath path: String) {

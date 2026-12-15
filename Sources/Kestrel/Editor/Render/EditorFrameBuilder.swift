@@ -144,6 +144,7 @@ public struct EditorFrameBuilder {
         font: CTFont,
         metrics: EditorFontMetrics? = nil,
         theme: Theme = .kestrelNight,
+        caretShape: VimCaretShape = .bar,
         damage: [DisplayListDamageRect] = []
     ) -> DisplayListFrame {
         let metrics = metrics ?? EditorFontMetrics.metrics(for: font)
@@ -176,6 +177,29 @@ public struct EditorFrameBuilder {
             }
         }
 
+        // Caret cell, computed up front so block/hollow shapes can
+        // paint under the glyphs (issue #16, Vim cursor shapes).
+        let caretCell = caretRect(text: text, lines: lines, caretCharIndex: caretCharIndex,
+                                  scrollOffset: scrollOffset, metrics: metrics)
+        switch caretShape {
+        case .block:
+            primitives.append(.rect(x: Float(caretCell.minX), y: Float(caretCell.minY),
+                                    w: Float(caretCell.width), h: Float(caretCell.height),
+                                    rgba: theme.selection))
+        case .hollowBlock:
+            let thickness: Float = 1.5
+            let x = Float(caretCell.minX), y = Float(caretCell.minY)
+            let w = Float(caretCell.width), h = Float(caretCell.height)
+            primitives.append(.rect(x: x, y: y, w: w, h: thickness, rgba: theme.caret))
+            primitives.append(.rect(x: x, y: y + h - thickness, w: w, h: thickness,
+                                    rgba: theme.caret))
+            primitives.append(.rect(x: x, y: y, w: thickness, h: h, rgba: theme.caret))
+            primitives.append(.rect(x: x + w - thickness, y: y, w: thickness, h: h,
+                                    rgba: theme.caret))
+        case .bar, .underline:
+            break
+        }
+
         for lineIndex in firstVisible..<lastVisible {
             let line = lines[lineIndex].text
             if line.isEmpty { continue }
@@ -193,11 +217,22 @@ public struct EditorFrameBuilder {
             }
         }
 
-        // Caret last, on top of everything.
-        let caretRect = caretRect(text: text, lines: lines, caretCharIndex: caretCharIndex,
-                                  scrollOffset: scrollOffset, metrics: metrics)
-        primitives.append(.caret(x: Float(caretRect.minX), y: Float(caretRect.minY),
-                                 h: Float(caretRect.height), rgba: theme.caret))
+        // Caret last, on top of everything. Block/hollow painted
+        // their cell under the glyphs above; bar is the wire caret
+        // primitive; underline is a thin rect at the cell baseline.
+        switch caretShape {
+        case .bar:
+            primitives.append(.caret(x: Float(caretCell.minX), y: Float(caretCell.minY),
+                                     h: Float(caretCell.height), rgba: theme.caret))
+        case .underline:
+            let thickness: Float = 2
+            primitives.append(.rect(
+                x: Float(caretCell.minX),
+                y: Float(caretCell.maxY) - thickness,
+                w: Float(caretCell.width), h: thickness, rgba: theme.caret))
+        case .block, .hollowBlock:
+            break
+        }
 
         return DisplayListFrame(damage: damage, primitives: primitives)
     }

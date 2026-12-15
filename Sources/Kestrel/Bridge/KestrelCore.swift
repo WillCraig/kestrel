@@ -7,7 +7,7 @@ import KestrelCore
 ///
 /// Wraps the current C surface: `kestrel_version`, buffer create/free,
 /// insert-at-char-index, and character count. Since the pinned core
-/// moved to `1c0a076` (issue #32), `kestrel_buffer_insert` and
+/// moved to `36fbc7f` (main's pin), `kestrel_buffer_insert` and
 /// `kestrel_buffer_free` report a `KestrelStatus` instead of
 /// bool/void; `insert` maps `.ok` back to the `Bool` its callers
 /// already use, and every failure leaves the buffer unchanged (core
@@ -61,9 +61,10 @@ final class KestrelCore {
     @discardableResult
     func insert(_ text: String, atCharIndex charIndex: Int) -> Bool {
         guard let buffer, charIndex >= 0 else { return false }
-        // `KestrelStatus::Ok` (raw value 0, stable ABI in kestrel.h).
+        // The pinned core now returns a `KestrelStatus` (was Bool in
+        // the originally pinned header); map Ok to the Bool API.
         return text.withCString {
-            kestrel_buffer_insert(buffer, charIndex, $0) == KestrelStatus(rawValue: 0)
+            kestrel_buffer_insert(buffer, charIndex, $0).rawValue == 0
         }
     }
 

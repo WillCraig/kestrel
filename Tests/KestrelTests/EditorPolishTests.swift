@@ -304,7 +304,7 @@ final class EditorPolishTests: XCTestCase {
         let model = makeModel()
         // Close the middle tab while it is selected → right neighbour.
         model.select(path: SampleProject.inputPath)
-        XCTAssertTrue(model.closeDocument(path: SampleProject.inputPath))
+        XCTAssertTrue(model.closeDocument(forPath: SampleProject.inputPath))
         XCTAssertEqual(model.selectedFileID, SampleProject.notesPath)
         XCTAssertEqual(model.documents.count, 2)
         // Close the last tab while selected → new last tab.
@@ -313,14 +313,19 @@ final class EditorPolishTests: XCTestCase {
         // Close a background tab → selection unchanged.
         model.open(FileReference(path: "/tmp/tab-close-check.swift"))
         XCTAssertEqual(model.selectedFileID, "/tmp/tab-close-check.swift")
-        XCTAssertTrue(model.closeDocument(path: SampleProject.solutionPath))
+        XCTAssertTrue(model.closeDocument(forPath: SampleProject.solutionPath))
         XCTAssertEqual(model.selectedFileID, "/tmp/tab-close-check.swift")
-        // Unknown tab and final tab.
-        XCTAssertFalse(model.closeDocument(path: "/nope.swift"))
-        XCTAssertTrue(model.closeSelectedDocument())
-        XCTAssertNil(model.selectedFileID)
+        // Unknown tab refuses.
+        XCTAssertFalse(model.closeDocument(forPath: "/nope.swift"))
+        // The final tab cannot be closed (main's rule from the
+        // Vim :bd work, issue #16: the window always shows
+        // something) — kept over #32's original close-to-empty.
+        XCTAssertFalse(model.closeSelectedDocument())
+        XCTAssertEqual(model.documents.map(\.path), ["/tmp/tab-close-check.swift"])
+        XCTAssertEqual(model.selectedFileID, "/tmp/tab-close-check.swift")
         model.selectNextDocument()
-        XCTAssertNil(model.selectedFileID, "no tabs: switching is a safe no-op")
+        XCTAssertEqual(model.selectedFileID, "/tmp/tab-close-check.swift",
+                       "single tab: next wraps to itself")
     }
 
     func testOpeningAFileRecordsItInRecents() throws {

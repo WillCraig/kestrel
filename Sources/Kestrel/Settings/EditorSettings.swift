@@ -83,8 +83,12 @@ public struct EditorSettings: Codable, Equatable {
     /// Dynamic Type (the pre-#32 behaviour).
     public var fontSize: Double?
     public var theme: EditorThemeKind = .automatic
-    /// Vim mode on/off. Persisted here so the toggle survives
-    /// relaunch; the Vim input handling itself is issue #16.
+    /// Vim mode on/off mirror. The source of truth is
+    /// `VimUIState.isEnabled` (issue #16: own persistence,
+    /// default ON), which the settings UI and palette toggle
+    /// directly; the window view mirrors every change into this
+    /// field so the persisted blob stays truthful. Kept in the
+    /// blob for Codable stability.
     public var vimEnabled: Bool = false
     /// Animate scroll-to-caret (problem jumps, quick-open landings)
     /// instead of jumping instantly. Reduce Motion always wins in

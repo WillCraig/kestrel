@@ -1,0 +1,352 @@
+import UIKit
+import os
+
+/// Signposts for the Vim hot paths (issue #16 perf bar), kept at
+/// file scope because extensions cannot store properties.
+private let vimSignposter = OSSignposter(
+    subsystem: "com.willcraig.kestrel", category: "Vim")
+
+/// Vim-mode glue on `MetalEditorView` (issue #16): key routing
+/// execution, snapshot application (text diff, caret/selection,
+/// cursor shape, clipboard sync), shell→core sync for edits that
+/// bypass the engine, and the mapping-timeout poll timer. All
+/// decisions come from the pure `VimKeyPlanner`; all engine
+/// semantics live in kestrel-core.
+extension MetalEditorView {
+
+    // MARK: - Lifecycle
+
+    /// Installs (or, on re-enable, resyncs) the engine controller
+    /// after `vimEnabled` changed. The engine is created lazily so
+    /// windows that never enable Vim pay nothing at launch (#9).
+    func handleVimEnabledChanged(from oldValue: Bool) {
+        guard vimEnabled != oldValue else { return }
+        if vimEnabled {
+            installVimControllerIfNeeded()
+            if let controller = vimController {
+                // Resync after a disabled period: the shell text is
+                // authoritative again.
+                if let snapshot = controller.syncExternalText(
+                    text, caretCharacterIndex: caretCharIndex) {
+                    applyVimSnapshot(snapshot)
+                }
+            }
+        } else {
+            stopVimPollTimer()
+        }
+        // `keyCommands` gains/loses the Vim letter commands with the
+        // toggle; UIKit re-queries on the next press, but ask for a
+        // refresh anyway so discoverability stays current.
+        setNeedsLayout()
+    }
+
+    func installVimControllerIfNeeded() {
+        guard vimController == nil else { return }
+        let controller = VimController(text: text, filename: vimFilename)
+        vimController = controller
+        guard controller.isAlive, let snapshot = controller.lastSnapshot else {
+            // Core unavailable (older XCFramework): stay on the
+            // plain Swift path rather than dead-keying the editor.
+            vimController = nil
+            return
+        }
+        applyVimSnapshot(snapshot)
+    }
+
+    /// Loads a user vimrc (nil text = reset to Will's shipped
+    /// defaults) and returns its parse diagnostics.
+    @discardableResult
+    public func loadVimrc(_ text: String?) -> [VimDiagnostic] {
+        installVimControllerIfNeeded()
+        guard let controller = vimController else { return [] }
+        let diagnostics = text.map { controller.loadIdeavimrc($0) }
+            ?? controller.loadShippedIdeavimrc()
+        if let snapshot = controller.refresh() {
+            applyVimSnapshot(snapshot)
+        }
+        return diagnostics
+    }
+
+    /// Marks the buffer saved after a `:w` write completed.
+    public func markVimSaved() {
+        guard let controller = vimController else { return }
+        controller.markSaved()
+        if let snapshot = controller.refresh() {
+            applyVimSnapshot(snapshot)
+        }
+    }
+
+    /// The shell's `:w` file write failed: tell the engine the
+    /// buffer is still modified so the status bar stays honest.
+    public func markVimModified() {
+        guard let controller = vimController else { return }
+        controller.markModified()
+        if let snapshot = controller.refresh() {
+            applyVimSnapshot(snapshot)
+        }
+    }
+
+    // MARK: - External feed entry (Which-Key choices)
+
+    /// Feeds one key from the SwiftUI chrome (Which-Key popup
+    /// choices). Returns whether Vim handled it.
+    @discardableResult
+    public func feedVimKey(_ key: VimKey) -> Bool {
+        guard vimEnabled, vimController != nil else { return false }
+        feedKeysToVim([key])
+        return true
+    }
+
+    // MARK: - Routing entry points (called from the main class)
+
+    func vimRouteContext() -> VimRouteContext {
+        VimRouteContext(
+            vimEnabled: vimEnabled,
+            snapshot: vimController?.lastSnapshot,
+            hasMarkedText: markedComposition != nil)
+    }
+
+    /// `insertText` interception. True when Vim consumed the event.
+    func handleVimInsertTextIfNeeded(_ textToInsert: String) -> Bool {
+        guard vimEnabled, vimController != nil else { return false }
+        return executeVimRoute(VimKeyPlanner.routeInsertText(
+            textToInsert, context: vimRouteContext()))
+    }
+
+    /// `deleteBackward` interception.
+    func handleVimDeleteBackwardIfNeeded() -> Bool {
+        guard vimEnabled, vimController != nil else { return false }
+        return executeVimRoute(VimKeyPlanner.routeDeleteBackward(context: vimRouteContext()))
+    }
+
+    /// Hardware-key press interception (Esc family only; see
+    /// `VimKeyPlanner.routePress`).
+    func handleVimPress(_ press: UIPress) -> Bool {
+        guard vimEnabled, vimController != nil else { return false }
+        let characters = press.key?.charactersIgnoringModifiers ?? ""
+        return executeVimRoute(VimKeyPlanner.routePress(
+            charactersIgnoringModifiers: characters,
+            isControl: press.key?.modifierFlags.contains(.control) ?? false,
+            isCommand: press.key?.modifierFlags.contains(.command) ?? false,
+            context: vimRouteContext()))
+    }
+
+    /// `handleEditorKeyCommand` interception. True when Vim
+    /// consumed the command (Cmd bindings and Vim-off fall through
+    /// to the existing dispatch untouched).
+    func handleVimKeyCommandIfNeeded(_ sender: UIKeyCommand) -> Bool {
+        guard vimEnabled, vimController != nil else { return false }
+        let context = vimRouteContext()
+        let modifiers = Self.vimModifiers(from: sender.modifierFlags)
+        if let binding = EditorKeyCommands.binding(for: sender) {
+            return executeVimRoute(VimKeyPlanner.routeKeyBinding(
+                action: binding.action, modifiers: modifiers, context: context))
+        }
+        return executeVimRoute(VimKeyPlanner.routeUnboundCommand(
+            input: sender.input ?? "", modifiers: modifiers, context: context))
+    }
+
+    static func vimModifiers(from flags: UIKeyModifierFlags) -> EditorKeyModifiers {
+        var modifiers: EditorKeyModifiers = []
+        if flags.contains(.command) { modifiers.insert(.command) }
+        if flags.contains(.control) { modifiers.insert(.control) }
+        if flags.contains(.alternate) { modifiers.insert(.alternate) }
+        if flags.contains(.shift) { modifiers.insert(.shift) }
+        return modifiers
+    }
+
+    // MARK: - Route execution
+
+    private func executeVimRoute(_ action: VimRouteAction) -> Bool {
+        switch action {
+        case .fallThrough:
+            return false
+        case .feed(let keys):
+            feedKeysToVim(keys)
+            return true
+        case .swiftEdit(let edit):
+            performVimSwiftEdit(edit)
+            return true
+        case .historyPrevious:
+            if let snapshot = vimController?.cmdlineHistory(previous: true) {
+                applyVimSnapshot(snapshot)
+            }
+            return true
+        case .historyNext:
+            if let snapshot = vimController?.cmdlineHistory(previous: false) {
+                applyVimSnapshot(snapshot)
+            }
+            return true
+        case .completeCmdline:
+            if let snapshot = vimController?.completeCmdline() {
+                applyVimSnapshot(snapshot)
+            }
+            return true
+        case .ignore(let message):
+            if let message {
+                onVimEffects?([.message(message)], vimController?.lastSnapshot)
+            }
+            return true
+        }
+    }
+
+    /// The view's pre-existing handlers for keys the engine grammar
+    /// lacks (Insert-mode word deletes, Delete key, paging). Each
+    /// ends in the sync hook, pushing the result back to the core.
+    private func performVimSwiftEdit(_ edit: VimSwiftEdit) {
+        commitMarkedTextIfNeeded()
+        switch edit {
+        case .deleteWordBackward: deleteWordBackward()
+        case .deleteWordForward: deleteWordForward()
+        case .deleteToLineStart: deleteToLineStart()
+        case .deleteForwardChar: deleteForward(nil)
+        case .wordLeft: moveWordLeft(nil)
+        case .wordRight: moveWordRight(nil)
+        case .lineStart: moveToLineStart(nil)
+        case .lineEnd: moveToLineEnd(nil)
+        case .pageUp: movePage(by: -1, extend: false)
+        case .pageDown: movePage(by: 1, extend: false)
+        }
+    }
+
+    private func feedKeysToVim(_ keys: [VimKey]) {
+        guard let controller = vimController else { return }
+        var effects: [VimEffect] = []
+        var last: VimSnapshot?
+        for key in keys {
+            guard let snapshot = controller.feed(key) else { return }
+            effects.append(contentsOf: snapshot.effects)
+            last = snapshot
+        }
+        if let last {
+            applyVimSnapshot(last, accumulatedEffects: effects)
+        }
+    }
+
+    // MARK: - Snapshot application
+
+    /// Applies one engine snapshot: single-diff text edit (one
+    /// undo group), caret + visual/incsearch selections, cursor
+    /// shape, clipboard sync, poll-timer upkeep, and publishing to
+    /// the SwiftUI chrome and effect handler.
+    func applyVimSnapshot(_ snapshot: VimSnapshot, accumulatedEffects: [VimEffect] = []) {
+        let interval = vimSignposter.beginInterval("VimApply")
+        defer { vimSignposter.endInterval("VimApply", interval) }
+        applyingVimSync = true
+        defer { applyingVimSync = false }
+
+        if snapshot.text != text,
+           let diff = VimTextDiff.edit(old: text, new: snapshot.text) {
+            performEdit(range: diff.range, insertion: diff.insertion)
+        }
+
+        let caret = VimOffsetConverter.characterOffset(
+            forScalarOffset: snapshot.cursor, in: snapshot.text)
+        let convertedSelections = snapshot.visualSelections.map {
+            VimOffsetConverter.characterRange(forScalarRange: $0, in: snapshot.text)
+        }
+        var additional: [Range<Int>]
+        if convertedSelections.count == 1, let only = convertedSelections.first,
+           only.lowerBound != caret {
+            // Single charwise range with the head away from the
+            // anchor: the view's own anchor/caret selection paints
+            // it exactly.
+            applyCaretSelection(index: caret, anchor: only.lowerBound)
+            additional = []
+        } else {
+            // Collapsed caret; every segment (blockwise rows, or a
+            // range whose head sits at its anchor) paints as an
+            // additional selection range.
+            applyCaretSelection(index: caret, anchor: nil)
+            additional = convertedSelections
+        }
+        if let incsearch = snapshot.incsearchRange {
+            let converted = VimOffsetConverter.characterRange(
+                forScalarRange: incsearch, in: snapshot.text)
+            if !converted.isEmpty { additional.append(converted) }
+        }
+        vimAdditionalSelectionRanges = additional.isEmpty ? nil : additional
+        vimCaretShape = snapshot.mode.caretShape
+
+        if let unnamed = controllerUnnamedRegisterText(),
+           unnamed != vimLastSyncedClipboardText {
+            vimLastSyncedClipboardText = unnamed
+            UIPasteboard.general.string = unnamed
+        }
+
+        updateVimPollTimer(snapshot: snapshot)
+
+        var published = snapshot
+        if !accumulatedEffects.isEmpty || !snapshot.effects.isEmpty {
+            published.effects = accumulatedEffects + snapshot.effects
+        }
+        onVimSnapshot?(published)
+        if !published.effects.isEmpty {
+            onVimEffects?(published.effects, published)
+        }
+    }
+
+    private func controllerUnnamedRegisterText() -> String? {
+        vimController?.lastSnapshot?.registers.first { $0.name == "\"" }?.text
+    }
+
+    // MARK: - Mapping-timeout poll timer
+
+    private func updateVimPollTimer(snapshot: VimSnapshot) {
+        if snapshot.pendingKeys.isEmpty {
+            stopVimPollTimer()
+            return
+        }
+        guard vimPollTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            guard let self, let controller = vimController else { return }
+            if let polled = controller.poll() {
+                applyVimSnapshot(polled)
+            }
+            if controller.hasPendingMapping == false {
+                stopVimPollTimer()
+            }
+        }
+        timer.tolerance = 0.02
+        RunLoop.main.add(timer, forMode: .common)
+        vimPollTimer = timer
+    }
+
+    private func stopVimPollTimer() {
+        vimPollTimer?.invalidate()
+        vimPollTimer = nil
+    }
+
+    // MARK: - Shell → core sync (non-engine edits)
+
+    /// Pushes the view's text/caret into the engine after an edit
+    /// that bypassed it (touch/Pencil, undo/redo, Cmd paste/cut,
+    /// IME commits). No-op while applying a snapshot or while the
+    /// texts already agree.
+    func syncTextToVimIfNeeded() {
+        guard vimEnabled, let controller = vimController, !applyingVimSync else { return }
+        guard controller.lastSnapshot?.text != text else { return }
+        if let snapshot = controller.syncExternalText(
+            text, caretCharacterIndex: caretCharIndex) {
+            applyVimSnapshot(snapshot)
+        }
+    }
+
+    /// Pushes a caret-only move (tap, Swift-routed arrow) into the
+    /// engine and re-applies so visual selections track the head.
+    func syncCursorToVimIfNeeded() {
+        guard vimEnabled, let controller = vimController, !applyingVimSync else { return }
+        guard let last = controller.lastSnapshot else { return }
+        let coreCaret = VimOffsetConverter.characterOffset(
+            forScalarOffset: last.cursor, in: last.text)
+        guard coreCaret != caretCharIndex || last.text != text else { return }
+        if last.text != text {
+            syncTextToVimIfNeeded()
+            return
+        }
+        controller.syncExternalCursor(caretCharIndex, in: text)
+        if let snapshot = controller.refresh() {
+            applyVimSnapshot(snapshot)
+        }
+    }
+}
