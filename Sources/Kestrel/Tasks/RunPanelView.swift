@@ -1,0 +1,471 @@
+import SwiftUI
+
+/// Bottom run panel (issue #25): streamed task output on one tab,
+/// parsed problems on the other. Tapping a located problem jumps
+/// the editor caret to it via `onJumpToProblem`.
+struct RunPanelView: View {
+    @ObservedObject var runner: TaskRunViewModel
+    /// Remote hosts available to run on (from `RemoteHostStore`).
+    var hosts: [RemoteHost]
+    @Binding var selectedHostID: UUID?
+    /// Remote workspace folder tasks run in (`$ROOT`); bound to
+    /// app storage by the window so it persists across launches.
+    @Binding var remoteFolder: String
+    var onJumpToProblem: (TaskProblem) -> Void
+    var onClose: () -> Void
+    /// Opens Remote Hosts settings (shown when no host exists).
+    var onConfigureHosts: () -> Void
+
+    @State private var selectedTab: PanelTab = .output
+
+    private enum PanelTab: String, CaseIterable {
+        case output = "Output"
+        case problems = "Problems"
+    }
+
+    init(
+        runner: TaskRunViewModel,
+        hosts: [RemoteHost],
+        selectedHostID: Binding<UUID?>,
+        remoteFolder: Binding<String>,
+        onJumpToProblem: @escaping (TaskProblem) -> Void,
+        onClose: @escaping () -> Void,
+        onConfigureHosts: @escaping () -> Void
+    ) {
+        self.runner = runner
+        self.hosts = hosts
+        _selectedHostID = selectedHostID
+        _remoteFolder = remoteFolder
+        self.onJumpToProblem = onJumpToProblem
+        self.onClose = onClose
+        self.onConfigureHosts = onConfigureHosts
+    }
+
+    private var selectedHost: RemoteHost? {
+        hosts.first { $0.id == selectedHostID } ?? hosts.first
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            Picker("Run panel", selection: $selectedTab) {
+                Text("Output").tag(PanelTab.output)
+                Text("Problems (\(runner.problems.count))").tag(PanelTab.problems)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .accessibilityLabel("Run panel tab")
+
+            tabContent
+            Divider()
+            footer
+        }
+        .background(Color(red: 0x1e / 255, green: 0x1e / 255, blue: 0x2a / 255))
+        .accessibilityLabel("Run panel")
+        .accessibilityIdentifier("runPanel")
+    }
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            Image(systemName: runner.isRunning ? "play.circle.fill" : "terminal")
+                .foregroundStyle(runner.isRunning ? Color.green : Color.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(runner.currentLabel ?? "No task run yet")
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                if let status = runner.statusText {
+                    Text(status)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer()
+            if runner.isRunning {
+                Button {
+                    runner.cancel()
+                } label: {
+                    Label("Cancel", systemImage: "stop.fill")
+                }
+                .accessibilityLabel("Cancel running task")
+                .accessibilityIdentifier("runPanel.cancel")
+            }
+            Button {
+                runner.clear()
+            } label: {
+                Label("Clear", systemImage: "clear.fill")
+            }
+            .disabled(runner.isRunning)
+            .accessibilityLabel("Clear run output")
+            .accessibilityIdentifier("runPanel.clear")
+            Button {
+                onClose()
+            } label: {
+                Label("Hide panel", systemImage: "xmark")
+            }
+            .accessibilityLabel("Hide run panel")
+            .accessibilityIdentifier("runPanel.close")
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 10)
+        .padding(.top, 6)
+    }
+
+    @ViewBuilder
+    private var tabContent: some View {
+        switch selectedTab {
+        case .output:
+            outputTab
+        case .problems:
+            problemsTab
+        }
+    }
+
+    private var outputTab: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(runner.outputLines) { line in
+                        Text(line.text.isEmpty ? " " : line.text)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(line.stream == .stderr ? Color.orange : Color.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                            .id(line.id)
+                    }
+                    ForEach(Array(runner.partialLines.enumerated()), id: \.offset) { _, partial in
+                        Text(partial.text)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(partial.stream == .stderr ? Color.orange : Color.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    if runner.outputLines.isEmpty && runner.partialLines.isEmpty {
+                        Text("Output appears here when a task runs. Use the Run menu (⌘R) or the command palette (⌘⇧P).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 8)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+            }
+            .onChange(of: runner.outputLines.count) { _, _ in
+                if let last = runner.outputLines.last {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        proxy.scrollTo(last.id, anchor: .bottom)
+                    }
+                }
+            }
+        }
+        .accessibilityLabel("Task output")
+        .accessibilityIdentifier("runPanel.output")
+    }
+
+    private var problemsTab: some View {
+        Group {
+            if runner.problems.isEmpty {
+                ContentUnavailableView(
+                    "No Problems",
+                    systemImage: "checkmark.circle",
+                    description: Text("Compiler and test errors from task runs appear here."))
+                    .frame(maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(runner.problems.enumerated()), id: \.offset) { _, problem in
+                            problemRow(problem)
+                        }
+                    }
+                }
+            }
+        }
+        .accessibilityLabel("Problems")
+        .accessibilityIdentifier("runPanel.problems")
+    }
+
+    private func problemRow(_ problem: TaskProblem) -> some View {
+        Button {
+            onJumpToProblem(problem)
+        } label: {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: severitySymbol(problem.severity))
+                    .foregroundStyle(severityColor(problem.severity))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(problem.message)
+                        .font(.caption)
+                        .multilineTextAlignment(.leading)
+                    if let location = problem.locationText {
+                        Text(location)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    } else if let code = problem.code {
+                        Text(code)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if problem.hasLocation {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!problem.hasLocation)
+        .accessibilityLabel(problemAccessibilityLabel(problem))
+        .accessibilityHint(problem.hasLocation ? "Opens the file at that location" : "")
+    }
+
+    private func severitySymbol(_ severity: ProblemSeverity) -> String {
+        switch severity {
+        case .error: return "exclamationmark.circle.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .note: return "info.circle.fill"
+        }
+    }
+
+    private func severityColor(_ severity: ProblemSeverity) -> Color {
+        switch severity {
+        case .error: return .red
+        case .warning: return .orange
+        case .note: return .blue
+        }
+    }
+
+    private func problemAccessibilityLabel(_ problem: TaskProblem) -> String {
+        var label = "\(problem.severity.rawValue) — \(problem.message)"
+        if let location = problem.locationText {
+            label += ". At \(location)"
+        }
+        return label
+    }
+
+    private var footer: some View {
+        HStack(spacing: 10) {
+            if hosts.isEmpty {
+                Button {
+                    onConfigureHosts()
+                } label: {
+                    Label("Configure a remote host", systemImage: "server.rack")
+                }
+                .font(.caption)
+                .accessibilityIdentifier("runPanel.configureHosts")
+            } else {
+                Menu {
+                    ForEach(hosts) { host in
+                        Button {
+                            selectedHostID = host.id
+                        } label: {
+                            Label(host.displayName, systemImage: host.id == selectedHost?.id ? "checkmark" : "server.rack")
+                        }
+                    }
+                } label: {
+                    Label(selectedHost?.displayName ?? "No host", systemImage: "server.rack")
+                        .font(.caption)
+                }
+                .accessibilityLabel("Remote host: \(selectedHost?.displayName ?? "none")")
+                .accessibilityIdentifier("runPanel.hostPicker")
+
+                TextField("Remote folder", text: $remoteFolder)
+                    .font(.system(.caption, design: .monospaced))
+                    .disableAutocorrection(true)
+                    .autocapitalization(.none)
+                    .accessibilityLabel("Remote workspace folder")
+                    .accessibilityIdentifier("runPanel.remoteFolder")
+                    .accessibilityHint("Folder on the host that tasks run in, for example ~/advent-of-code-2026. Defaults to the host's first workspace root.")
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+    }
+}
+
+/// Task picker sheet (issue #25): every available task grouped by
+/// lifecycle group, tap to run. `errorMessage` explains a present
+/// but invalid `.kestrel/tasks.json`.
+struct TaskPickerView: View {
+    var tasks: [TaskSpec]
+    var errorMessage: String?
+    var onPick: (TaskSpec) -> Void
+    var onCancel: () -> Void
+
+    init(
+        tasks: [TaskSpec],
+        errorMessage: String? = nil,
+        onPick: @escaping (TaskSpec) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.tasks = tasks
+        self.errorMessage = errorMessage
+        self.onPick = onPick
+        self.onCancel = onCancel
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let errorMessage {
+                    ContentUnavailableView(
+                        "Tasks File Problem",
+                        systemImage: "doc.badge.gearshape",
+                        description: Text(errorMessage))
+                } else if tasks.isEmpty {
+                    ContentUnavailableView(
+                        "No Tasks",
+                        systemImage: "play.slash",
+                        description: Text("Add a `.kestrel/tasks.json` to the workspace folder, or open a folder with a recognised project marker (for example gradlew, Package.swift, pyproject.toml)."))
+                } else {
+                    List {
+                        ForEach(TaskGroup.allCases, id: \.self) { group in
+                            let groupTasks = tasks.filter { $0.group == group }
+                            if !groupTasks.isEmpty {
+                                Section(group.sectionTitle) {
+                                    ForEach(Array(groupTasks.enumerated()), id: \.offset) { _, task in
+                                        taskRow(task)
+                                    }
+                                }
+                            }
+                        }
+                        let ungrouped = tasks.filter { $0.group == nil }
+                        if !ungrouped.isEmpty {
+                            Section("Other") {
+                                ForEach(Array(ungrouped.enumerated()), id: \.offset) { _, task in
+                                    taskRow(task)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Run Task")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", action: onCancel)
+                }
+            }
+        }
+        .accessibilityIdentifier("taskPicker")
+    }
+
+    private func taskRow(_ task: TaskSpec) -> some View {
+        Button {
+            onPick(task)
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(task.label)
+                Text(task.commandLinePreview)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .accessibilityLabel("Run \(task.label)")
+    }
+}
+
+/// One command-palette entry (issue #25).
+public struct PaletteCommand: Identifiable {
+    public let id: String
+    public var title: String
+    public var subtitle: String?
+    public var systemImage: String
+    public var action: () -> Void
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String? = nil,
+        systemImage: String,
+        action: @escaping () -> Void
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.systemImage = systemImage
+        self.action = action
+    }
+}
+
+/// Command palette sheet (⌘⇧P, issue #25): searchable list of run
+/// commands — every discovered task plus panel actions — tap (or
+/// press Return on the first match) to run.
+struct CommandPaletteView: View {
+    var commands: [PaletteCommand]
+    var onDismiss: () -> Void
+
+    @State private var query = ""
+
+    init(commands: [PaletteCommand], onDismiss: @escaping () -> Void) {
+        self.commands = commands
+        self.onDismiss = onDismiss
+    }
+
+    private var filtered: [PaletteCommand] {
+        let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !needle.isEmpty else { return commands }
+        return commands.filter {
+            $0.title.lowercased().contains(needle)
+                || ($0.subtitle?.lowercased().contains(needle) ?? false)
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                TextField("Type a command or task name", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .padding()
+                    .autocorrectionDisabled()
+                    .accessibilityLabel("Command search")
+                    .accessibilityIdentifier("commandPalette.search")
+                if filtered.isEmpty {
+                    ContentUnavailableView(
+                        "No Matching Commands",
+                        systemImage: "magnifyingglass",
+                        description: Text("Try a task label like “Test”, or open the workspace folder settings."))
+                        .frame(maxHeight: .infinity)
+                } else {
+                    List(filtered) { command in
+                        Button {
+                            command.action()
+                            onDismiss()
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: command.systemImage)
+                                    .foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(command.title)
+                                    if let subtitle = command.subtitle {
+                                        Text(subtitle)
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                            }
+                        }
+                        .accessibilityLabel(command.title)
+                    }
+                }
+            }
+            .navigationTitle("Commands")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel", action: onDismiss)
+                }
+            }
+        }
+        .accessibilityIdentifier("commandPalette")
+    }
+}
