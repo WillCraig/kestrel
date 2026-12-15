@@ -1218,6 +1218,7 @@ dependencies = [
  "kestrel-search",
  "kestrel-settings",
  "kestrel-syntax",
+ "kestrel-tasks",
  "kestrel-text",
  "kestrel-theme",
  "kestrel-vim",
@@ -1359,6 +1360,7 @@ dependencies = [
 name = "kestrel-tasks"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "serde",
  "serde_json",
 ]

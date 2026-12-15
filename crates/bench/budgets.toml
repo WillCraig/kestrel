@@ -465,3 +465,15 @@ max_ns_per_iter = 100
 name = "capi/text_out_100k_lines"
 # Measured ~17.9 ms (allocates + copies + frees ~4 MB).
 max_ns_per_iter = 100_000_000
+
+[[bench]]
+name = "tasks/parse_50_tasks"
+max_ns_per_iter = 1000000
+
+[[bench]]
+name = "tasks/expand_50_tasks"
+max_ns_per_iter = 500000
+
+[[bench]]
+name = "tasks/detect_10k_paths"
+max_ns_per_iter = 5000000
