@@ -125,6 +125,11 @@ enum RemoteHelloFrame {
     static let helloID: UInt64 = 0
     static let protocolVersion = RemoteProto.protocolVersion
 
+    /// - Parameter authToken: the host's daemon token, when one is
+    ///   configured. Sent only when non-empty, as the additive
+    ///   `auth_token` field a `--require-token` daemon checks before
+    ///   granting `exec`; tokenless hosts keep the byte-identical
+    ///   frame they always sent.
     static func make(
         version: String = "0.1.0",
         capabilities: [String: Any] = [
@@ -136,15 +141,20 @@ enum RemoteHelloFrame {
             "fs_watch": false,
             "search": false,
             "fs_mutate": false,
-        ]
+        ],
+        authToken: String? = nil
     ) -> Data {
-        RemoteProtoFrame.encode(json: [
+        var json: [String: Any] = [
             "type": "hello",
             "id": helloID,
             "protocol": protocolVersion,
             "version": version,
             "capabilities": capabilities,
-        ])
+        ]
+        if let authToken, !authToken.isEmpty {
+            json["auth_token"] = authToken
+        }
+        return RemoteProtoFrame.encode(json: json)
     }
 }
 

@@ -73,11 +73,28 @@ final class CoreRemoteWorkspace {
     /// is a capabilities object (`exec`, `pty`, `lsp`, `fs_read`,
     /// `fs_write`, `fs_watch`, `search`, `fs_mutate`), or `nil` for
     /// the core's workspace surface set (everything except `pty`).
-    func hello(version: String, capabilitiesJSON: String?) throws -> (frame: Data, id: UInt64) {
+    /// A non-empty `authToken` (the host's daemon token, when one is
+    /// configured) rides in the Hello's additive `auth_token` field
+    /// via `kestrel_remote_hello_with_options`; absent/empty keeps
+    /// the plain `kestrel_remote_hello` frame byte-identical.
+    func hello(version: String, capabilitiesJSON: String?, authToken: String? = nil) throws -> (frame: Data, id: UInt64) {
         let ws = try requireHandle()
         var frame = KestrelString(ptr: nil, len: 0)
         var requestID: UInt64 = 0
+        let token = authToken.flatMap { $0.isEmpty ? nil : $0 }
         let status: KestrelStatus = version.withCString { versionPtr in
+            if let token {
+                return token.withCString { tokenPtr in
+                    if let capabilitiesJSON {
+                        return capabilitiesJSON.withCString { capsPtr in
+                            kestrel_remote_hello_with_options(
+                                ws, versionPtr, capsPtr, tokenPtr, &frame, &requestID)
+                        }
+                    }
+                    return kestrel_remote_hello_with_options(
+                        ws, versionPtr, nil, tokenPtr, &frame, &requestID)
+                }
+            }
             if let capabilitiesJSON {
                 return capabilitiesJSON.withCString { capsPtr in
                     kestrel_remote_hello(ws, versionPtr, capsPtr, &frame, &requestID)

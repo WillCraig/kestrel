@@ -35,6 +35,7 @@ final class RemoteHostStore: ObservableObject {
 
     private let defaults: UserDefaults
     private let keyStore: SSHKeyStoring
+    private let tokenStore: RemoteTokenStoring
 
     private static let hostsKey = "kestrel.remote.hosts.v1"
     private static let keysKey = "kestrel.remote.keys.v1"
@@ -52,10 +53,12 @@ final class RemoteHostStore: ObservableObject {
     init(
         defaults: UserDefaults = .standard,
         keyStore: SSHKeyStoring = KeychainSSHKeyStore(),
+        tokenStore: RemoteTokenStoring = KeychainRemoteTokenStore(),
         deferLoadUntilNeeded: Bool = false
     ) {
         self.defaults = defaults
         self.keyStore = keyStore
+        self.tokenStore = tokenStore
         if !deferLoadUntilNeeded {
             ensureLoaded()
         }
@@ -144,6 +147,54 @@ final class RemoteHostStore: ObservableObject {
         persist()
     }
 
+    // MARK: - Daemon tokens (Keychain only, never persisted metadata)
+    //
+    // The token API is `nonisolated`: it touches no published state,
+    // and the connect paths that need a host's token are not all on
+    // the main actor (the task transport resolves it on its session
+    // queue). The backing stores keep no mutable state of their own
+    // (SecItem calls are thread-safe), so this is safe.
+
+    /// The stored daemon token for a host, or `nil`. Never log it.
+    nonisolated func daemonToken(for host: RemoteHost) -> String? {
+        daemonToken(forHostID: host.id)
+    }
+
+    nonisolated func daemonToken(forHostID id: UUID) -> String? {
+        (try? tokenStore.loadToken(id: id)) ?? nil
+    }
+
+    nonisolated func hasDaemonToken(for host: RemoteHost) -> Bool {
+        daemonToken(for: host) != nil
+    }
+
+    /// Saves (or, for an empty value, clears) a host's daemon token.
+    /// Values are normalized (paste artefacts trimmed) and must meet
+    /// the daemon's startup floor or a validation error is thrown.
+    nonisolated func setDaemonToken(_ token: String, for host: RemoteHost) throws {
+        let normalized = RemoteDaemonToken.normalized(token)
+        guard !normalized.isEmpty else {
+            try tokenStore.deleteToken(id: host.id)
+            return
+        }
+        guard RemoteDaemonToken.isAcceptable(normalized) else {
+            throw RemoteStoreError.validation([
+                "Daemon token is too short: use at least \(RemoteDaemonToken.minimumLength) characters (32 or more recommended), matching the host's KESTREL_REMOTE_TOKEN."
+            ])
+        }
+        try tokenStore.saveToken(normalized, id: host.id)
+    }
+
+    /// Generates a fresh token for a host, stores it, and returns it
+    /// (the caller copies it to the pasteboard for the host setup).
+    /// Regenerating invalidates the previous token immediately.
+    @discardableResult
+    nonisolated func generateDaemonToken(for host: RemoteHost) throws -> String {
+        let token = try RemoteDaemonToken.generate()
+        try tokenStore.saveToken(token, id: host.id)
+        return token
+    }
+
     // MARK: - Hosts
 
     /// Validates and saves a host (insert or replace by `id`).
@@ -165,6 +216,10 @@ final class RemoteHostStore: ObservableObject {
     func deleteHost(id: UUID) {
         ensureLoaded()
         hosts.removeAll { $0.id == id }
+        // The host's daemon token dies with the host: leaving a
+        // usable shared secret behind in the Keychain after the
+        // settings that explain it are gone would be a leak.
+        try? tokenStore.deleteToken(id: id)
         persist()
     }
 

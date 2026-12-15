@@ -119,7 +119,7 @@ struct RemoteWorkspacePickerView: View {
         } header: {
             Text("Host")
         } footer: {
-            Text("The daemon endpoint on the host. Leave the port blank to use the host's saved setting.")
+            Text("The daemon endpoint on the host. Leave the port blank to use the host's saved setting. This connection is plaintext TCP unless an SSH forward carries it: anyone who can reach the endpoint and knows the daemon token can run commands on the host. Prefer the loopback + SSH-forward setup (see Remote Hosts) — the token comes from the host's settings there.")
         }
     }
 
@@ -165,7 +165,10 @@ struct RemoteWorkspacePickerView: View {
         guard let host = selectedHost else { return }
         isConnecting = true
         defer { isConnecting = false }
-        await session.connect(host: host, daemonPort: daemonPortOverride)
+        await session.connect(
+            host: host,
+            daemonPort: daemonPortOverride,
+            authToken: hostStore.daemonToken(for: host))
         guard session.isConnected else { return }
         await session.openFolder(at: cleanedPath)
         guard session.openWorkspace != nil else { return }
