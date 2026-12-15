@@ -24,6 +24,7 @@ public struct EditorWindowView: View {
     @State private var didRestore = false
     @State private var lastLayoutMode: AdaptiveLayoutMode = .regular
 
+    @StateObject private var remoteStore = RemoteHostStore()
     private let core = KestrelCore()
 
     public init(initialFile: FileReference? = nil) {
@@ -163,6 +164,15 @@ public struct EditorWindowView: View {
                         }
                         .accessibilityLabel(document.displayName)
                 }
+            }
+            Section("Development") {
+                NavigationLink {
+                    RemoteHostsView()
+                        .environmentObject(remoteStore)
+                } label: {
+                    Label("Remote Hosts", systemImage: "server.rack")
+                }
+                .accessibilityIdentifier("sidebar.remoteHosts")
             }
             Section("Window") {
                 Button {
