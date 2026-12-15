@@ -32,8 +32,15 @@ public struct MomentumScroller: Equatable {
     }
 
     /// Starts (or replaces) a momentum scroll from a scroll velocity.
-    /// A velocity below `minimumSpeed` starts nothing.
-    public mutating func begin(velocity: CGPoint) {
+    /// A velocity below `minimumSpeed` starts nothing. With
+    /// Reduce Motion on (issue #5) nothing starts either: the
+    /// glide is exactly the vestibular motion that setting
+    /// disables, so the scroll stops where the finger lifted.
+    public mutating func begin(velocity: CGPoint, reduceMotionEnabled: Bool = false) {
+        guard !reduceMotionEnabled else {
+            self.velocity = .zero
+            return
+        }
         self.velocity = velocity
         if !isActive { self.velocity = .zero }
     }

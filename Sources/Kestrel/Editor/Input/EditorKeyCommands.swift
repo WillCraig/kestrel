@@ -12,6 +12,10 @@ public enum EditorKeyAction: String, CaseIterable {
     case selectAll
     case deleteForward, deleteWordBackward, deleteWordForward, deleteToLineStart
     case undo, redo, cut, copy, paste
+    /// Accessibility jumps (issue #5): the keyboard equivalents of
+    /// the Diagnostics/Symbols VoiceOver rotors, so Full Keyboard
+    /// Access users reach the same stops without a rotor gesture.
+    case nextDiagnostic, previousDiagnostic, nextSymbol, previousSymbol
 }
 
 /// Modifier set mirroring `kestrel-commands`' `Modifiers` in
@@ -170,6 +174,13 @@ public enum EditorKeyCommands {
         RawBinding(keystroke: "cmd-x", action: .cut, title: "Cut"),
         RawBinding(keystroke: "cmd-c", action: .copy, title: "Copy"),
         RawBinding(keystroke: "cmd-v", action: .paste, title: "Paste"),
+        // Accessibility jumps (issue #5). Ctrl+G/Shift is the
+        // "go to problem" convention; Ctrl+arrows jump declarations
+        // (Cmd+arrows already own line/document edges above).
+        RawBinding(keystroke: "ctrl-g", action: .nextDiagnostic, title: "Next Diagnostic"),
+        RawBinding(keystroke: "ctrl-shift-g", action: .previousDiagnostic, title: "Previous Diagnostic"),
+        RawBinding(keystroke: "ctrl-down", action: .nextSymbol, title: "Next Symbol"),
+        RawBinding(keystroke: "ctrl-up", action: .previousSymbol, title: "Previous Symbol"),
     ]
 
     /// Every binding in the keymap, parsed from core grammar. A raw

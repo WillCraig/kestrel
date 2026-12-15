@@ -39,15 +39,41 @@ final class RemoteHostStore: ObservableObject {
     private static let hostsKey = "kestrel.remote.hosts.v1"
     private static let keysKey = "kestrel.remote.keys.v1"
 
-    init(defaults: UserDefaults = .standard, keyStore: SSHKeyStoring = KeychainSSHKeyStore()) {
+    private var didLoadPersistedMetadata = false
+
+    /// Whether persisted hosts/keys have been loaded from defaults.
+    var isLoaded: Bool { didLoadPersistedMetadata }
+
+    /// - Parameter deferLoadUntilNeeded: when true, the JSON decode
+    ///   of persisted hosts/keys is postponed until `ensureLoaded()`
+    ///   (issue #9: every editor window creates a store, but only the
+    ///   Remote Hosts screen needs the data before the first frame).
+    ///   Defaults to loading eagerly, preserving existing behaviour.
+    init(
+        defaults: UserDefaults = .standard,
+        keyStore: SSHKeyStoring = KeychainSSHKeyStore(),
+        deferLoadUntilNeeded: Bool = false
+    ) {
         self.defaults = defaults
         self.keyStore = keyStore
+        if !deferLoadUntilNeeded {
+            ensureLoaded()
+        }
+    }
+
+    /// Loads persisted hosts/keys exactly once. Every public entry
+    /// point calls this first, so deferred stores are correct from
+    /// any call site; the settings view also calls it on appear.
+    func ensureLoaded() {
+        guard !didLoadPersistedMetadata else { return }
+        didLoadPersistedMetadata = true
         load()
     }
 
     // MARK: - Metadata lookup
 
     func key(id: UUID?) -> SSHKeyMetadata? {
+        ensureLoaded()
         guard let id else { return nil }
         return keys.first { $0.id == id }
     }
@@ -61,10 +87,12 @@ final class RemoteHostStore: ObservableObject {
     /// the kestrel-core SSH client (`Identity::from_openssh`). Returns
     /// `nil` when the key is missing. Never log the returned value.
     func loadPrivateKeyPEM(id: UUID) throws -> String? {
-        try keyStore.loadPrivateKey(id: id)
+        ensureLoaded()
+        return try keyStore.loadPrivateKey(id: id)
     }
 
     func loadPrivateKeyPEM(for host: RemoteHost) throws -> String? {
+        ensureLoaded()
         guard let keyID = host.keyID else { return nil }
         return try keyStore.loadPrivateKey(id: keyID)
     }
@@ -75,6 +103,7 @@ final class RemoteHostStore: ObservableObject {
     /// key in the Keychain. Returns the public metadata.
     @discardableResult
     func generateKey(label: String? = nil) throws -> SSHKeyMetadata {
+        ensureLoaded()
         let name = cleanLabel(label) ?? "Kestrel key \(keys.count + 1)"
         let identity = Ed25519OpenSSH.generate(comment: "kestrel-\(name)")
         return try storeIdentity(identity, label: name)
@@ -83,6 +112,7 @@ final class RemoteHostStore: ObservableObject {
     /// Imports an unencrypted OpenSSH Ed25519 private key into the Keychain.
     @discardableResult
     func importKey(label: String? = nil, privateKeyPEM pem: String) throws -> SSHKeyMetadata {
+        ensureLoaded()
         let identity = try Ed25519OpenSSH.parse(privateKeyPEM: pem)
         let name = cleanLabel(label) ?? "Imported key \(keys.count + 1)"
         return try storeIdentity(identity, label: name)
@@ -104,6 +134,7 @@ final class RemoteHostStore: ObservableObject {
 
     /// Deletes a key, refusing while any host still references it.
     func deleteKey(id: UUID) throws {
+        ensureLoaded()
         let users = hosts.filter { $0.keyID == id }
         guard users.isEmpty else {
             throw RemoteStoreError.keyInUse(hostNames: users.map(\.displayName))
@@ -117,6 +148,7 @@ final class RemoteHostStore: ObservableObject {
 
     /// Validates and saves a host (insert or replace by `id`).
     func saveHost(_ host: RemoteHost) throws {
+        ensureLoaded()
         let errors = RemoteHostValidation.errors(for: host)
         guard errors.isEmpty else { throw RemoteStoreError.validation(errors) }
         if let keyID = host.keyID, key(id: keyID) == nil {
@@ -131,6 +163,7 @@ final class RemoteHostStore: ObservableObject {
     }
 
     func deleteHost(id: UUID) {
+        ensureLoaded()
         hosts.removeAll { $0.id == id }
         persist()
     }
