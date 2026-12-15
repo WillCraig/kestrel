@@ -15,6 +15,35 @@ over a C ABI.
 5. **Keyboard-first** with hardware keyboard support and an optional Vim mode; touch and Pencil friendly.
 6. **MIT, App Store-shippable.** See LICENSING.md.
 
+## The bar: best editor on iPad, period
+
+Kestrel exists to beat every editor on iPad, not to match them:
+
+| Competitor | What they do well | Where Kestrel must win |
+|---|---|---|
+| **Zed** (desktop; no iPad app) | GPU-rendered UI, SumTree rope, tree-sitter, multibuffers, remote dev | Bring Zed-class latency and remote dev *to iPad*, MIT-licensed, touch- and Pencil-native |
+| **Nova** (Panic, Mac) | Polished native UI, tasks, remote servers | Native iPad editor with Nova-grade polish plus a real LSP stack and git built in |
+| **Textastic** (iPad) | Fast native text editing, SFTP, broad syntax | Full LSP (completion, diagnostics, navigation), multi-cursor, Vim mode, remote build/run, git, huge-file handling |
+| Code App / Runestone-based editors | Tree-sitter text view, local runtimes | Lower keystroke latency, GPU rendering, 100 MB files, a remote daemon instead of sandboxed runtimes |
+
+Every release is judged against these on the same iPad: keystroke latency, scroll smoothness,
+time to open a large file, startup time, and feature completeness. If a competitor is faster at
+something, that is a bug.
+
+### World-class requirements (not optional)
+
+- **Accessibility:** full VoiceOver for the editor (lines, selections, diagnostics announced), Dynamic
+  Type for UI chrome, Reduce Motion, a high-contrast theme variant, Full Keyboard Access.
+- **Touch and Apple Pencil:** precise caret placement, selection handles with magnifier, Pencil
+  tap-to-place and drag-to-select, Scribble off in code, Pencil hover preview.
+- **Trackpad and mouse:** pointer interactions, I-beam cursor, momentum scrolling at 120 Hz,
+  context menus, click-drag, shift-click, option-drag column select.
+- **Multitasking:** Stage Manager resizable windows, multiple scenes, external display support
+  (an independent editor window on the external screen), Split View and Slide Over.
+- **Hardware keyboard:** every command bindable, discoverability overlay (hold Cmd), Vim mode.
+- **Crash-free large files:** 100 MB+ files open without jetsam kills; a memory watchdog degrades
+  features instead of crashing.
+
 ## Non-goals (for now)
 
 - Running compilers or language servers *on the iPad* (iOS forbids spawning processes; we go remote).
@@ -37,8 +66,27 @@ tracks regression gating.
 | Fuzzy file finder, 100k paths, per keystroke | < 16 ms |
 | Project search, 1 GB tree (remote) | first result < 200 ms |
 | Incremental reparse after one edit | < 1 ms typical |
-| Cold app launch to editable | < 400 ms |
+| Cold app launch to editable (startup budget) | < 400 ms; warm < 150 ms |
+| Restore last session (10 tabs) | < 600 ms |
+| Completion popup after trigger (local index) | < 30 ms; remote LSP results stream in |
+| Memory ceiling with a 100 MB file open | < 400 MB resident, never jetsam |
 | Memory per open 10 MB file | < 3x file size |
+
+### Benchmark gate in CI
+
+Budgets are enforced, not aspirational:
+
+1. **Absolute budgets:** `crates/bench/budgets.toml` lists each benchmark with a max time for
+   GitHub-hosted runners. CI fails if any bench exceeds its budget.
+2. **Regression gate on PRs:** CI runs the criterion suite on the PR head and on `main` in the same
+   job, compares them statistically, and **fails the PR on a regression over 5%** (noise-adjusted)
+   for any frame-path benchmark (buffer edits, layout, display-list build, highlight update, fuzzy
+   search). Results go to the job summary.
+3. **On-device numbers:** keystroke-to-pixel, scroll frame time and startup are measured on a real
+   iPad with os_signpost and Instruments and recorded per release; CI cannot measure these.
+4. Overriding the gate needs a written justification in the PR and Will's approval.
+
+Until the gate lands (tracked in the backlog), CI runs a bench smoke proving every bench compiles and runs once.
 
 ## Crate map
 
