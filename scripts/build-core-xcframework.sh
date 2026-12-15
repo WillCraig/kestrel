@@ -12,9 +12,13 @@
 set -euo pipefail
 
 CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
-# Pinned kestrel-core revision (main, 2026-12-15). Bump deliberately, in its
-# own commit, together with any Swift bridge changes it requires.
-CORE_REF="${KESTREL_CORE_REF:-ca702dcd2f9be305642c6d8614f1ea551663a252}"
+# Pinned kestrel-core revision: main 36fbc7f (2026-12-15), containing the #249 merge
+# (vim arrow/Home/End keys, exact cursor + text sync, capi
+# kestrel_vim_set_text) on top of main's #231 standalone Vim handle
+# and #236 editor bridge.
+# Bump deliberately, in its own commit, together with any Swift
+# bridge changes it requires.
+CORE_REF="${KESTREL_CORE_REF:-36fbc7f2c8cd888bcdc9cf040a304f7948c792fa}"
 DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 # x86_64-apple-ios is Rust's x86_64 *simulator* triple (there is no x86_64
 # iOS device); the -sim suffix exists only for aarch64.

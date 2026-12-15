@@ -4,8 +4,10 @@ import XCTest
 /// Issue #25: task config parsing/expansion, built-in defaults,
 /// problem-matcher mapping, and the run view model. Expected
 /// values mirror `kestrel_tasks` (spec/defaults/problems/run) in
-/// kestrel-core — the C ABI does not export that surface yet, so
-/// these tests pin the Swift mirror to the core contract.
+/// kestrel-core; these tests pin the Swift mirror (discovery,
+/// defaults, fallback parsing for scripted runs) to the core
+/// contract. The live core-ABI path is covered separately by
+/// `CoreTaskRunnerTests` (issue #30).
 final class TaskRunnerTests: XCTestCase {
 
     // MARK: - Tasks file parsing
@@ -414,12 +416,13 @@ final class TaskRunnerTests: XCTestCase {
         viewModel.run(spec: spec, context: TaskContext(root: "~/aoc"), root: "~/aoc", transport: transport)
         await awaitFinished(viewModel)
 
-        XCTAssertEqual(transport.requests.count, 1)
-        XCTAssertEqual(transport.requests[0].program, "./gradlew")
+        XCTAssertEqual(transport.executions.count, 1)
+        XCTAssertEqual(transport.executions[0].task.command, "./gradlew")
         // No task cwd override: nil on the wire means the daemon
         // runs the task in the workspace root (~/aoc, retained by
         // the runner for cwd-relative resolution).
-        XCTAssertNil(transport.requests[0].cwd)
+        XCTAssertNil(transport.executions[0].task.cwd)
+        XCTAssertEqual(transport.executions[0].root, "~/aoc")
         XCTAssertEqual(viewModel.outputLines.map(\.text),
                        ["> Task :compileJava", "src/Main.java:14: error: ';' expected", "BUILD FAILED"])
         XCTAssertEqual(viewModel.outputLines.map(\.stream), [.stdout, .stderr, .stdout])
@@ -445,9 +448,10 @@ final class TaskRunnerTests: XCTestCase {
 
         XCTAssertTrue(viewModel.rerunLast(transport: transport))
         await awaitFinished(viewModel)
-        XCTAssertEqual(transport.requests.count, 2)
-        XCTAssertEqual(transport.requests[1].args, ["day01.py"]) // expanded verbatim, not re-expanded
-        XCTAssertEqual(transport.requests[1].id, transport.requests[0].id + 1)
+        XCTAssertEqual(transport.executions.count, 2)
+        XCTAssertEqual(transport.executions[1].task.args, ["day01.py"]) // expanded verbatim, not re-expanded
+        XCTAssertEqual(transport.executions[1].file, "day01.py")
+        XCTAssertEqual(transport.executions[1].line, 3)
         XCTAssertEqual(viewModel.outputLines.map(\.text), ["ok"]) // fresh scrollback per run
     }
 
@@ -492,9 +496,34 @@ final class TaskRunnerTests: XCTestCase {
     }
 
     @MainActor
-    func testPendingWireTransportIsHonest() async {
+    func testCoreProblemsReplaceMirrorParserResults() async {
+        // When a transport reports problems itself (the live core
+        // path), the panel shows those — not whatever the Swift
+        // mirror parser would find in the same output.
+        let coreProblem = TaskProblem(
+            severity: .error, message: "';' expected",
+            file: "src/Main.java", line: 14, kind: .java)
         let viewModel = TaskRunViewModel()
-        let transport = PendingWireExecTransport(hostDisplayName: "will@macbook.local")
+        let transport = ScriptedExecTransport(
+            chunks: [(.stderr, "src/Other.java:1: error: mirror would find this\n")],
+            outcome: .exited(1),
+            problems: [coreProblem])
+        viewModel.run(
+            expanded: ExpandedTask(label: "Java: Build (Gradle)", command: "./gradlew", args: ["build"]),
+            root: "/w", transport: transport)
+        await awaitFinished(viewModel)
+        XCTAssertEqual(viewModel.problems, [coreProblem])
+    }
+
+    @MainActor
+    func testCapiTransportWithoutChannelIsHonest() async {
+        // No frame channel vended (SSH layer not linked yet): the
+        // live transport must say so plainly, name the command,
+        // and finish `unavailable` — never fake a run.
+        let viewModel = TaskRunViewModel()
+        let host = RemoteHost(
+            name: "Builder", host: "builder.local", username: "will")
+        let transport = CapiExecTransport(host: host, channelProvider: { _ in nil })
         viewModel.run(
             expanded: ExpandedTask(label: "Java: Test (Gradle)", command: "./gradlew", args: ["test"]),
             root: "~/aoc", transport: transport)
@@ -507,6 +536,9 @@ final class TaskRunnerTests: XCTestCase {
         }
         XCTAssertTrue(
             viewModel.outputLines.contains { $0.text.contains("can't run tasks") },
+            "\(viewModel.outputLines.map(\.text))")
+        XCTAssertTrue(
+            viewModel.outputLines.contains { $0.text.contains("./gradlew test") },
             "\(viewModel.outputLines.map(\.text))")
     }
 
@@ -607,13 +639,15 @@ final class TaskRunnerTests: XCTestCase {
                          args: ["-O", "day01.rs", "-o", "day01.rs.kestrel-run"], group: .build),
             ExpandedTask(label: "Rust: Run day01.rs", command: "day01.rs.kestrel-run",
                          group: .run, stdin: "7\n8\n", timeoutMs: 120_000),
-        ], root: "/w", transport: transport)
+        ], root: "/w", file: "day01.rs", line: 3, transport: transport)
         await awaitFinished(viewModel)
 
-        XCTAssertEqual(transport.requests.map(\.program), ["rustc", "day01.rs.kestrel-run"])
-        XCTAssertNil(transport.requests[0].stdin)
-        XCTAssertEqual(transport.requests[1].stdin, "7\n8\n")
-        XCTAssertEqual(transport.requests[1].timeoutMs, 120_000)
+        XCTAssertEqual(
+            transport.executions.map(\.task.command), ["rustc", "day01.rs.kestrel-run"])
+        XCTAssertEqual(transport.executions.map(\.file), ["day01.rs", "day01.rs"])
+        XCTAssertNil(transport.executions[0].task.stdin)
+        XCTAssertEqual(transport.executions[1].task.stdin, "7\n8\n")
+        XCTAssertEqual(transport.executions[1].task.timeoutMs, 120_000)
         XCTAssertEqual(viewModel.outputLines.map(\.text), ["built", "Part 1: 42"])
         XCTAssertEqual(viewModel.currentLabel, "Rust: Run day01.rs")
         XCTAssertTrue(viewModel.outcome?.succeeded ?? false)
@@ -630,12 +664,52 @@ final class TaskRunnerTests: XCTestCase {
         viewModel.run(steps: [
             ExpandedTask(label: "Rust: Build day01.rs", command: "rustc", args: ["day01.rs"], group: .build),
             ExpandedTask(label: "Rust: Run day01.rs", command: "day01.rs.kestrel-run", group: .run),
-        ], root: "/w", transport: transport)
+        ], root: "/w", file: nil, line: nil, transport: transport)
         await awaitFinished(viewModel)
 
-        XCTAssertEqual(transport.requests.count, 1, "run step must not start after a failed compile")
+        XCTAssertEqual(transport.executions.count, 1, "run step must not start after a failed compile")
         XCTAssertEqual(viewModel.outcome, .exited(1))
         XCTAssertEqual(viewModel.problems.first?.file, "src/day01.rs")
         XCTAssertEqual(viewModel.problems.first?.line, 3)
+    }
+
+    @MainActor
+    func testViewModelPlanAccumulatesCoreProblemsAcrossSteps() async {
+        // Issue #31 on #34's transport: problems reported by the
+        // transport (core matchers live) accumulate across plan
+        // steps instead of the later step replacing the earlier.
+        func problem(_ file: String, _ line: Int, _ message: String) -> TaskProblem {
+            TaskProblem(severity: .error, message: message, file: file, line: line, kind: .rust)
+        }
+        let viewModel = TaskRunViewModel()
+        let transport = ScriptedExecTransport(script: [
+            (chunks: [(.stderr, "warning: unused\n")],
+             problems: [problem("day01.rs", 3, "compile note")], outcome: .exited(0)),
+            (chunks: [(.stdout, "Part 1: 42\n")],
+             problems: [problem("day01.rs", 9, "run failure")], outcome: .exited(1)),
+        ])
+        let steps = [
+            ExpandedTask(label: "Build", command: "rustc", group: .build),
+            ExpandedTask(label: "Run", command: "day01.rs.kestrel-run", group: .run),
+        ]
+        viewModel.run(steps: steps, root: "/w", file: nil, line: nil, transport: transport)
+        await awaitFinished(viewModel)
+
+        XCTAssertEqual(viewModel.problems.map(\.message), ["compile note", "run failure"])
+        XCTAssertEqual(viewModel.outcome, .exited(1))
+
+        // Rerun repeats the whole retained plan (both steps).
+        // (A fresh scripted transport: the drained queue's
+        // fallback replays the last entry, which would mask the
+        // compile step's outcome.)
+        let rerunTransport = ScriptedExecTransport(script: [
+            (chunks: [], problems: [], outcome: .exited(0)),
+            (chunks: [], problems: [], outcome: .exited(0)),
+        ])
+        XCTAssertTrue(viewModel.rerunLast(transport: rerunTransport))
+        await awaitFinished(viewModel)
+        XCTAssertEqual(
+            rerunTransport.executions.map(\.task.command),
+            ["rustc", "day01.rs.kestrel-run"])
     }
 }

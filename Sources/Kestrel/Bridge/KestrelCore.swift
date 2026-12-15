@@ -57,10 +57,11 @@ final class KestrelCore {
     @discardableResult
     func insert(_ text: String, atCharIndex charIndex: Int) -> Bool {
         guard let buffer, charIndex >= 0 else { return false }
-        // The current kestrel-core ABI reports a `KestrelStatus`
-        // (`Ok` = 0) rather than a Bool; any non-Ok status leaves
-        // the buffer unchanged, per the core contract.
-        return text.withCString { kestrel_buffer_insert(buffer, charIndex, $0).rawValue == 0 }
+        // The pinned core now returns a `KestrelStatus` (was Bool in
+        // the originally pinned header); map Ok to the Bool API.
+        return text.withCString {
+            kestrel_buffer_insert(buffer, charIndex, $0).rawValue == 0
+        }
     }
 
     /// Number of characters in the engine buffer.
