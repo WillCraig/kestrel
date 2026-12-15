@@ -1,0 +1,537 @@
+import Foundation
+
+/// Errors surfaced by ``RemoteDaemonClient`` to the workspace UI.
+enum RemoteClientError: Error, Equatable, LocalizedError {
+    case notConnected
+    case alreadyConnected
+    case capabilityNotNegotiated(RemoteCapability)
+    case daemon(code: RemoteErrorCode, message: String)
+    case closed(String?)
+    case transport(String)
+    case protocolViolation(String)
+    case unexpectedResponse(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notConnected:
+            return "Not connected to a remote host."
+        case .alreadyConnected:
+            return "Already connected to a remote host."
+        case .capabilityNotNegotiated(let capability):
+            return "\(capability.displayName) isn't available on this host. Update kestrel-remote on the host, or pick another host."
+        case .daemon(_, let message):
+            return message.isEmpty ? "The remote host reported an error." : message
+        case .closed(let detail):
+            return detail ?? "The remote connection closed."
+        case .transport(let detail):
+            return detail
+        case .protocolViolation(let detail):
+            return "Remote protocol error: \(detail)"
+        case .unexpectedResponse(let detail):
+            return "Unexpected response from the remote host (\(detail))."
+        }
+    }
+
+    /// Builds the client error for a daemon `error` response.
+    static func daemonError(code: RemoteErrorCode, message: String) -> RemoteClientError {
+        .daemon(code: code, message: message)
+    }
+}
+
+/// Events from a spawned remote language server session.
+enum RemoteLspEvent: Equatable {
+    case spawned
+    case data(String)
+    case exited(code: Int32)
+}
+
+/// Client for one `kestrel-remote` daemon session.
+///
+/// The wire protocol itself lives in kestrel-core: this actor
+/// drives the core remote workspace (`CoreRemoteWorkspace`, the
+/// `kestrel_remote_workspace_*` C ABI) — the core builds every
+/// request frame, routes daemon responses by id, and streams
+/// typed events back — while this type owns the session around it:
+/// the `RemoteFrameChannel` byte seam (#34), capability gating
+/// against the negotiated handshake, unary waiters, and the typed
+/// async streams the workspace/LSP layers consume. All mutable
+/// state is actor-isolated, which also serialises every call into
+/// the (not thread-safe) core handle.
+actor RemoteDaemonClient {
+    /// Port a directly reachable daemon endpoint listens on by default
+    /// (the host-side forwarder the picker documents; SSH-carried
+    /// sessions ignore it).
+    static let defaultPort = 7899
+
+    private var channel: RemoteFrameChannel?
+    private var workspace: CoreRemoteWorkspace?
+    private var splitter = FrameSplitter()
+    private var waiters: [UInt64: CheckedContinuation<CoreRemoteEvent, Error>] = [:]
+    private var streams: [UInt64: AsyncStream<CoreRemoteEvent>.Continuation] = [:]
+    private var spawnWaiters: [UInt64: CheckedContinuation<Void, Error>] = [:]
+    private var sessionClosed = true
+
+    /// Capabilities the daemon enabled for this session (post-intersection).
+    private(set) var negotiatedCapabilities: RemoteCapabilities?
+    /// Daemon implementation version from the handshake `pong`.
+    private(set) var daemonVersion: String?
+    /// Negotiated protocol major from the handshake.
+    private(set) var negotiatedProtocolVersion: UInt32?
+
+    var isConnected: Bool { channel != nil && workspace != nil && !sessionClosed }
+
+    private static var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+    }
+
+    // MARK: - Session lifecycle
+
+    /// Connects the channel and runs the `Hello`/`Pong` handshake
+    /// through the core workspace. Throws without leaving
+    /// half-open state behind on any failure.
+    func connect(channel: RemoteFrameChannel,
+                 capabilities: RemoteCapabilities = .workspace) async throws {
+        guard !isConnected else { throw RemoteClientError.alreadyConnected }
+        let workspace = CoreRemoteWorkspace()
+        guard workspace.isValid else {
+            throw RemoteClientError.transport("The core remote workspace could not be created.")
+        }
+        self.channel = channel
+        self.workspace = workspace
+        sessionClosed = false
+        splitter.reset()
+        channel.onData = { [weak self] data in
+            Task { await self?.handleIncoming(data) }
+        }
+        channel.onClose = { [weak self] reason in
+            Task { await self?.handleClose(reason) }
+        }
+        do {
+            let hello = try build {
+                try workspace.hello(
+                    version: Self.appVersion,
+                    capabilitiesJSON: Self.capabilitiesJSON(capabilities))
+            }
+            let event = try await callUnary(id: hello.id) { [channel] in
+                channel.sendFrame(hello.frame)
+            }
+            guard case .pong(_, let protocolVersion, let version, let negotiated) = event else {
+                throw RemoteClientError.unexpectedResponse("handshake")
+            }
+            negotiatedProtocolVersion = protocolVersion
+            daemonVersion = version
+            negotiatedCapabilities = negotiated
+        } catch {
+            failAllSessions(with: error)
+            tearDownConnection()
+            throw error
+        }
+    }
+
+    /// Ends the session: pending calls fail, streams finish, channel closes.
+    func disconnect() {
+        guard channel != nil else { return }
+        sessionClosed = true
+        failAllSessions(with: RemoteClientError.closed(nil))
+        tearDownConnection()
+    }
+
+    private func tearDownConnection() {
+        let closing = channel
+        channel = nil
+        workspace = nil
+        closing?.close()
+    }
+
+    // MARK: - Unary operations
+
+    func listDirectory(path: String) async throws -> [RemoteFsEntry] {
+        try requireCapability(.fsRead)
+        let built = try build { try requireWorkspace().fsList(path: path, includeHidden: true) }
+        let event = try await sendAndWait(built)
+        guard case .fsList(_, _, let entries) = event else {
+            throw RemoteClientError.unexpectedResponse("fs_list_result")
+        }
+        return entries
+    }
+
+    func readFile(path: String, offset: UInt64? = nil, maxBytes: Int? = nil) async throws
+        -> (path: String, data: String, eof: Bool) {
+        try requireCapability(.fsRead)
+        let built = try build {
+            try requireWorkspace().fsRead(
+                path: path,
+                offset: offset.map { Int64(clamping: $0) } ?? -1,
+                maxBytes: maxBytes.map { Int64($0) } ?? -1)
+        }
+        let event = try await sendAndWait(built)
+        guard case .fsRead(_, let readPath, let data, let eof) = event else {
+            throw RemoteClientError.unexpectedResponse("fs_read_result")
+        }
+        return (readPath, data, eof)
+    }
+
+    func writeFile(path: String, data: String, atomic: Bool = true) async throws {
+        try requireCapability(.fsWrite)
+        let built = try build {
+            try requireWorkspace().fsWrite(path: path, data: data, atomic: atomic)
+        }
+        _ = try await sendAndWait(built)
+    }
+
+    func stat(path: String) async throws -> RemoteFsStat {
+        try requireCapability(.fsRead)
+        let built = try build { try requireWorkspace().fsStat(path: path) }
+        let event = try await sendAndWait(built)
+        guard case .fsStat(_, let stat) = event else {
+            throw RemoteClientError.unexpectedResponse("fs_stat_result")
+        }
+        return stat
+    }
+
+    // MARK: - Streamed operations
+
+    /// Subscribes to changes under `path`. Cancelling iteration sends
+    /// `Cancel` for the subscription (clean end); a daemon error ends
+    /// the stream throwing ``RemoteClientError/daemon(code:message:)``.
+    func watch(path: String, recursive: Bool = true) throws -> AsyncThrowingStream<RemoteWatchEvent, Error> {
+        try requireCapability(.fsWatch)
+        let built = try build { try requireWorkspace().fsWatch(path: path, recursive: recursive) }
+        let raw = registerStream(id: built.id)
+        sendFrame(built.frame)
+        return makeTypedStream(id: built.id, raw: raw) { event, yield, finish in
+            switch event {
+            case .fsWatch(_, let watchEvent):
+                yield(watchEvent)
+            case .exit:
+                finish(nil)
+            case .error(_, let code, let message):
+                if code == .cancelled { finish(nil) }
+                else { finish(RemoteClientError.daemon(code: code, message: message)) }
+            default:
+                break
+            }
+        }
+    }
+
+    /// Runs a host-side text search, streaming hits. Cancelling
+    /// iteration sends `Cancel`.
+    func search(root: String, pattern: String, regex: Bool, caseSensitive: Bool,
+                glob: String? = nil, maxResults: Int? = nil)
+        throws -> AsyncThrowingStream<RemoteSearchHit, Error> {
+        try requireCapability(.search)
+        let built = try build {
+            try requireWorkspace().search(
+                root: root, pattern: pattern, regex: regex,
+                caseSensitive: caseSensitive, glob: glob,
+                maxResults: maxResults.map { Int64($0) } ?? -1)
+        }
+        let raw = registerStream(id: built.id)
+        sendFrame(built.frame)
+        return makeTypedStream(id: built.id, raw: raw) { event, yield, finish in
+            switch event {
+            case .searchHit(_, let hit):
+                yield(hit)
+            case .exit:
+                finish(nil)
+            case .error(_, let code, let message):
+                if code == .cancelled { finish(nil) }
+                else { finish(RemoteClientError.daemon(code: code, message: message)) }
+            default:
+                break
+            }
+        }
+    }
+
+    /// Spawns a language server on the host and returns its session ID
+    /// plus the typed event stream (`spawned`, then `data` chunks).
+    /// Awaiting this call includes waiting for `lsp_spawned`.
+    func spawnLsp(program: String, args: [String], cwd: String?)
+        async throws -> (id: UInt64, events: AsyncThrowingStream<RemoteLspEvent, Error>) {
+        try requireCapability(.lsp)
+        let built = try build {
+            try requireWorkspace().lspSpawn(program: program, args: args, cwd: cwd, env: nil)
+        }
+        let raw = registerStream(id: built.id)
+        let events: AsyncThrowingStream<RemoteLspEvent, Error> = makeTypedStream(id: built.id, raw: raw) { event, yield, finish in
+            switch event {
+            case .lspSpawned:
+                yield(.spawned)
+            case .lspData(_, let data):
+                yield(.data(data))
+            case .exit(_, let code):
+                yield(.exited(code: code))
+                finish(nil)
+            case .error(_, let code, let message):
+                if code == .cancelled { finish(nil) }
+                else { finish(RemoteClientError.daemon(code: code, message: message)) }
+            default:
+                break
+            }
+        }
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                spawnWaiters[built.id] = continuation
+                sendFrame(built.frame)
+            }
+        } catch {
+            spawnWaiters.removeValue(forKey: built.id)
+            if let continuation = streams.removeValue(forKey: built.id) { continuation.finish() }
+            throw error
+        }
+        return (built.id, events)
+    }
+
+    /// Writes raw LSP bytes (a complete or partial stdio chunk) to a
+    /// spawned server's stdin. No direct reply.
+    func sendLspData(id: UInt64, data: String) async throws {
+        guard isConnected else { throw RemoteClientError.notConnected }
+        let frame = try build { try requireWorkspace().lspData(sessionID: id, data: data) }
+        sendFrame(frame)
+    }
+
+    /// Asks a language server session to terminate; its event stream
+    /// ends with `exited` (or an error) from the daemon.
+    func closeLsp(id: UInt64) async throws {
+        guard isConnected else { throw RemoteClientError.notConnected }
+        let frame = try build { try requireWorkspace().lspClose(sessionID: id) }
+        sendFrame(frame)
+    }
+
+    // MARK: - Capability gating
+
+    private func requireCapability(_ capability: RemoteCapability) throws {
+        guard isConnected else { throw RemoteClientError.notConnected }
+        guard let negotiatedCapabilities, negotiatedCapabilities.isEnabled(capability) else {
+            throw RemoteClientError.capabilityNotNegotiated(capability)
+        }
+    }
+
+    private func requireWorkspace() throws -> CoreRemoteWorkspace {
+        guard isConnected, let workspace else { throw RemoteClientError.notConnected }
+        return workspace
+    }
+
+    // MARK: - Request plumbing
+
+    /// Runs a core frame builder, mapping core failures onto client
+    /// errors (the core's message is the human-readable part).
+    private func build<T>(_ make: () throws -> T) throws -> T {
+        do {
+            return try make()
+        } catch let error as CoreRemoteWorkspaceError {
+            throw Self.clientError(from: error)
+        } catch {
+            throw RemoteClientError.transport(error.localizedDescription)
+        }
+    }
+
+    private static func clientError(from error: CoreRemoteWorkspaceError) -> RemoteClientError {
+        switch error {
+        case .nullHandle:
+            return .transport("The core remote workspace could not be created.")
+        case .core(_, let message):
+            return .protocolViolation(message)
+        }
+    }
+
+    private func sendFrame(_ frame: Data) {
+        channel?.sendFrame(frame)
+    }
+
+    /// Registers the waiter for `id`, sends the built frame, and
+    /// awaits the terminal event. Registration precedes the send,
+    /// and both happen before the first suspension point, so a
+    /// fast reply can never race the waiter.
+    private func callUnary(id: UInt64, send: @escaping () -> Void) async throws -> CoreRemoteEvent {
+        guard isConnected else { throw RemoteClientError.notConnected }
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CoreRemoteEvent, Error>) in
+            waiters[id] = continuation
+            send()
+        }
+    }
+
+    private func sendAndWait(_ built: (frame: Data, id: UInt64)) async throws -> CoreRemoteEvent {
+        let channel = self.channel
+        return try await callUnary(id: built.id) { [channel] in
+            channel?.sendFrame(built.frame)
+        }
+    }
+
+    private static func capabilitiesJSON(_ capabilities: RemoteCapabilities) -> String {
+        guard let data = try? JSONEncoder().encode(capabilities),
+              let text = String(data: data, encoding: .utf8) else { return "{}" }
+        return text
+    }
+
+    // MARK: - Incoming routing
+
+    private func handleIncoming(_ data: Data) {
+        guard let workspace else { return }
+        let frames: [Data]
+        do {
+            frames = try splitter.push(data)
+        } catch {
+            failSession(with: RemoteClientError.protocolViolation(
+                "the host sent data that isn't a Kestrel frame stream"))
+            return
+        }
+        for frame in frames {
+            let events: [CoreRemoteEvent]
+            do {
+                events = try workspace.feed(frame: frame)
+            } catch let error as CoreRemoteWorkspaceError {
+                failSession(with: Self.clientError(from: error))
+                return
+            } catch {
+                failSession(with: RemoteClientError.transport(error.localizedDescription))
+                return
+            }
+            for event in events {
+                route(event)
+            }
+        }
+    }
+
+    private func route(_ event: CoreRemoteEvent) {
+        let id = event.id
+        if event.isTerminal, let waiter = waiters.removeValue(forKey: id) {
+            switch event {
+            case .error(_, let code, let message):
+                waiter.resume(throwing: RemoteClientError.daemon(code: code, message: message))
+            default:
+                waiter.resume(returning: event)
+            }
+            return
+        }
+        if let continuation = streams[id] {
+            continuation.yield(event)
+            if event.isTerminal {
+                continuation.finish()
+                streams.removeValue(forKey: id)
+            }
+            return
+        }
+        // Spawn handshakes also surface as stream events (handled by
+        // the LSP pump); late or unmatched frames (cancel acks,
+        // foreign ids the core ignored) are dropped by design.
+    }
+
+    private func handleClose(_ reason: String?) {
+        guard !sessionClosed else { return }
+        sessionClosed = true
+        failAllSessions(with: RemoteClientError.closed(reason))
+        channel = nil
+        workspace = nil
+    }
+
+    /// Protocol failures poison the session: fail every pending
+    /// operation loudly instead of desyncing silently.
+    private func failSession(with error: Error) {
+        sessionClosed = true
+        failAllSessions(with: error)
+        tearDownConnection()
+    }
+
+    private func failAllSessions(with error: Error) {
+        let pendingWaiters = waiters
+        waiters.removeAll()
+        for waiter in pendingWaiters.values { waiter.resume(throwing: error) }
+        let pendingSpawns = spawnWaiters
+        spawnWaiters.removeAll()
+        for waiter in pendingSpawns.values { waiter.resume(throwing: error) }
+        let pendingStreams = streams
+        streams.removeAll()
+        for continuation in pendingStreams.values { continuation.finish() }
+    }
+
+    // MARK: - Stream registration and typed forwarding
+
+    private func registerStream(id: UInt64) -> AsyncStream<CoreRemoteEvent> {
+        final class Box { var continuation: AsyncStream<CoreRemoteEvent>.Continuation? }
+        let box = Box()
+        let raw = AsyncStream<CoreRemoteEvent> { continuation in
+            box.continuation = continuation
+        }
+        if let continuation = box.continuation {
+            streams[id] = continuation
+        }
+        return raw
+    }
+
+    func cancelStream(id: UInt64) async {
+        if let continuation = streams.removeValue(forKey: id) {
+            continuation.finish()
+        }
+        guard isConnected, let workspace else { return }
+        if let built = try? workspace.cancel(targetID: id) {
+            sendFrame(built.frame)
+        }
+    }
+
+    /// Bridges a raw event stream into a typed throwing stream. The
+    /// `handle` closure yields values or finishes (throwing on daemon
+    /// errors); if the raw stream ends without a terminal event the
+    /// typed stream finishes throwing `closed`, so a dropped connection
+    /// never looks like a clean end.
+    private func makeTypedStream<Output>(
+        id: UInt64,
+        raw: AsyncStream<CoreRemoteEvent>,
+        handle: @escaping (CoreRemoteEvent,
+                           (Output) -> Void,
+                           (Error?) -> Void) -> Void
+    ) -> AsyncThrowingStream<Output, Error> {
+        AsyncThrowingStream { continuation in
+            var sawTerminal = false
+            let task = Task { [weak self] in
+                for await event in raw {
+                    if event.isTerminal { sawTerminal = true }
+                    if case .lspSpawned = event {
+                        await self?.resumeSpawnWaiter(id: id, success: true)
+                    }
+                    handle(event, { continuation.yield($0) }, { error in
+                        if let error {
+                            continuation.finish(throwing: error)
+                        } else {
+                            continuation.finish()
+                        }
+                    })
+                    if event.isTerminal {
+                        // Terminal errors/exits already finished the
+                        // typed stream via `handle`; a spawn failure
+                        // before `spawned` must also unblock spawnLsp.
+                        if case .error(_, let code, let message) = event {
+                            await self?.resumeSpawnWaiter(
+                                id: id, success: false,
+                                error: RemoteClientError.daemon(code: code, message: message))
+                        } else if case .exit = event {
+                            await self?.resumeSpawnWaiter(
+                                id: id, success: false,
+                                error: RemoteClientError.closed("language server exited during spawn"))
+                        }
+                        break
+                    }
+                }
+                if !sawTerminal {
+                    continuation.finish(throwing: RemoteClientError.closed(nil))
+                    await self?.resumeSpawnWaiter(
+                        id: id, success: false,
+                        error: RemoteClientError.closed(nil))
+                }
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+                Task { [weak self] in await self?.cancelStream(id: id) }
+            }
+        }
+    }
+
+    private func resumeSpawnWaiter(id: UInt64, success: Bool, error: Error? = nil) {
+        guard let waiter = spawnWaiters.removeValue(forKey: id) else { return }
+        if success {
+            waiter.resume()
+        } else {
+            waiter.resume(throwing: error ?? RemoteClientError.closed(nil))
+        }
+    }
+}

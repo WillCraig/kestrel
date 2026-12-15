@@ -9,10 +9,10 @@ import Foundation
 /// kestrel-core PR #235 + #237), which turns the task into a daemon
 /// `Exec` frame, streams output back, matches problems in the
 /// core, and finishes with a run summary. Frames travel over a
-/// `RemoteFrameChannel` (see `RemoteFrameChannel.swift`); the SSH
-/// channel implementation lands with the remote-connection layer
-/// (issue #24), so until a provider vends a channel the transport
-/// reports `unavailable` honestly — it never fakes a run.
+/// `RemoteFrameChannel` (see `RemoteFrameChannel.swift`); the
+/// provider vends the TCP daemon channel (issue #24), so a host
+/// with no reachable endpoint reports `unavailable` honestly —
+/// it never fakes a run.
 /// `ScriptedExecTransport` remains the test/preview double. For
 /// scripted/replayed runs the view model falls back to the Swift
 /// `ProblemParser` mirror (`ProblemMatcher.swift`); runs whose

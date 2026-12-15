@@ -18,7 +18,7 @@ struct RemoteHostsView: View {
     @State private var testingIDs: Set<UUID> = []
     @State private var copiedKeyID: UUID?
 
-    private let tester: RemoteConnectionTesting = PlaceholderRemoteConnectionTester()
+    private let tester: RemoteConnectionTesting = LiveRemoteConnectionTester()
 
     var body: some View {
         NavigationStack {
@@ -57,7 +57,7 @@ struct RemoteHostsView: View {
                 } header: {
                     Text("Hosts")
                 } footer: {
-                    Text("Hosts run builds, tests, and language servers for Kestrel. The live connection test arrives with the kestrel-core SSH client.")
+                    Text("Hosts run builds, tests, and language servers for Kestrel. Test dials the host's daemon endpoint and completes the handshake.")
                 }
 
                 Section {

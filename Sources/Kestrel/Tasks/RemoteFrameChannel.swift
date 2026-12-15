@@ -18,9 +18,10 @@ import Foundation
 /// - `onClose` reports the channel going away (`nil` reason = clean
 ///   EOF).
 ///
-/// The live SSH implementation (russh-backed in the core client,
-/// `kestrel-remote` crate) lands with the remote-connection layer
-/// (issue #24); until a provider returns a channel,
+/// The live carrier is `TCPRemoteFrameChannel` (issue #24) to the
+/// host's daemon endpoint, shared with the remote workspace
+/// client; an SSH-carried channel drops in behind this same seam
+/// later. Until a provider returns a channel,
 /// `CapiExecTransport` reports the run as `unavailable` instead of
 /// faking output. `FakeDaemonChannel` below speaks the genuine wire
 /// format for tests and previews.

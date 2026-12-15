@@ -517,9 +517,9 @@ final class TaskRunnerTests: XCTestCase {
 
     @MainActor
     func testCapiTransportWithoutChannelIsHonest() async {
-        // No frame channel vended (SSH layer not linked yet): the
-        // live transport must say so plainly, name the command,
-        // and finish `unavailable` — never fake a run.
+        // No frame channel vended: the live transport must say so
+        // plainly, name the command, and finish `unavailable` —
+        // never fake a run.
         let viewModel = TaskRunViewModel()
         let host = RemoteHost(
             name: "Builder", host: "builder.local", username: "will")
