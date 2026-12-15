@@ -143,5 +143,48 @@ the measured high-contrast theme (`kestrelNightHighContrast`) in
 the canvas and chrome together, and Reduce Motion disables the
 momentum-scroll glide. See `AccessibilityTests` for the contrast
 ratios and rotor behaviour.
+## Startup performance
+
+Cold launch to an editable editor must stay under 400 ms, warm
+under 150 ms, measured on device (`Sources/Kestrel/Perf/`, issue
+#9). `LaunchProfiler` signposts four intervals — `Launch`, `CoreInit`,
+`FirstFrame`, `SessionRestore` (subsystem `com.willcraig.kestrel`,
+category `Launch`) — and `StartupBudgetEvaluator` gates them
+(400/150 ms total; 100 ms each for core init and session restore).
+Anything the first frame does not need is lazy or deferred:
+the core buffer is created on first use (`KestrelCore`), the remote
+host/key JSON decodes only when Remote Hosts opens
+(`RemoteHostStore(deferLoadUntilNeeded:)`), and workspace bookmark
+resolution plus the memory-watchdog timer run after the first
+frame (`DeferredStartupTasks`). Every launch appends its total to
+the rolling on-device baseline in UserDefaults
+(`kestrel.launchBaseline.v1`; `--kestrel-warm-launch` files a warm
+sample, any other process start is cold).
+
+### Measuring on device with Instruments
+
+1. Plug in the iPad, choose it as the run destination, and build
+   **Release** (Debug numbers do not gate the budget).
+2. Instruments → **Time Profiler** with **Points of Interest**
+   enabled. Launch Kestrel from Instruments: the `Launch`,
+   `CoreInit`, `FirstFrame` and `SessionRestore` signpost intervals
+   appear by subsystem/category, and `DeferredTask:<name>` spans
+   show what was kept off the first frame.
+3. Cold: quit Kestrel from the app switcher first (or reboot), then
+   launch from Instruments. Warm: background Kestrel, wait for the
+   process to be suspended, then reopen it. Take the median of
+   5 runs; a single loaded launch is not a regression.
+4. No device handy: the Simulator numbers are in the issue #9 PR,
+   and `xcrun simctl spawn <device> log show --predicate
+   'subsystem == "com.willcraig.kestrel" AND category == "Launch"'`
+   prints the same in-app totals (`launch complete: total=…ms …`)
+   after a `simctl launch`. Treat simulator times as an upper bound
+   (the simulator shares the host), never as the gate.
+5. `UITests/LaunchTests.swift` holds the
+   `XCTApplicationLaunchMetric` gate and its baseline procedure; it
+   is not wired into a UI-test target yet (see the file header).
+
+Unit coverage for the budget/baseline/deferred logic (fake-clock
+driven, no device needed) lives in `LaunchPerformanceTests`.
 
 License: MIT. See LICENSING.md.

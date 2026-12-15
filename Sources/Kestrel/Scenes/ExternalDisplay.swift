@@ -44,11 +44,15 @@ final class ExternalDisplaySceneDelegate: NSObject, UISceneDelegate {
     ) {
         guard let windowScene = scene as? UIWindowScene else { return }
 
-        if let restored = EditorWindowModel.loadRestoration(
-            from: .standard,
-            key: Self.persistenceKey(for: scene)
-        ) {
-            model.apply(restored)
+        // Signposted like the main scene's restore (issue #9);
+        // first recorded duration wins across scenes.
+        LaunchProfiler.shared.withInterval(.sessionRestore) {
+            if let restored = EditorWindowModel.loadRestoration(
+                from: .standard,
+                key: Self.persistenceKey(for: scene)
+            ) {
+                model.apply(restored)
+            }
         }
         if let userActivity = connectionOptions.userActivities.first,
            let restored = EditorWindowModel.restorationState(from: userActivity) {
