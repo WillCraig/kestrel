@@ -442,3 +442,18 @@ max_ns_per_iter = 20000
 [[bench]]
 name = "commands/parse_sequence"
 max_ns_per_iter = 20000
+
+[[bench]]
+name = "capi/insert_1char_100k_lines"
+# Measured ~153 ns; the Swift shell crosses this per keystroke.
+max_ns_per_iter = 2_000
+
+[[bench]]
+name = "capi/len_chars_100k_lines"
+# Measured ~3 ns.
+max_ns_per_iter = 100
+
+[[bench]]
+name = "capi/text_out_100k_lines"
+# Measured ~17.9 ms (allocates + copies + frees ~4 MB).
+max_ns_per_iter = 100_000_000
