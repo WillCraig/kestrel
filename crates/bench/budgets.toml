@@ -430,3 +430,15 @@ max_ns_per_iter = 50000
 [[bench]]
 name = "vim/visual_block_delete"
 max_ns_per_iter = 100000
+
+[[bench]]
+name = "commands/dispatch_bound"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "commands/dispatch_chord"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "commands/parse_sequence"
+max_ns_per_iter = 20000

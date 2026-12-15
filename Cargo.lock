@@ -1206,6 +1206,7 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "kestrel-buffer",
+ "kestrel-commands",
  "kestrel-editor",
  "kestrel-git",
  "kestrel-lsp",
@@ -1240,6 +1241,11 @@ dependencies = [
 [[package]]
 name = "kestrel-commands"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "kestrel-editor"

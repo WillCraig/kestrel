@@ -24,6 +24,7 @@ kestrel-lsp = { path = "../crates/lsp" }
 serde_json = "1"
 kestrel-git = { path = "../crates/git" }
 kestrel-vim = { path = "../crates/vim" }
+kestrel-commands = { path = "../crates/commands" }
 
 # Standalone workspace so `cargo test --workspace` at the repo root ignores
 # the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
@@ -144,3 +145,7 @@ name = "vim_visual"
 path = "fuzz_targets/vim_visual.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "keymap_json"
+path = "targets/keymap_json.rs"
