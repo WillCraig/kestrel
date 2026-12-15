@@ -39,6 +39,13 @@ public struct EditorDocument: Identifiable, Equatable {
     /// preview: those are read-only, unsavable, and excluded from
     /// restoration, so a preview can never overwrite a large file.
     public var holdsFullText: Bool = true
+    /// On-disk identity (mtime + size) captured when this document
+    /// was loaded or last saved (issue #43). A mismatch at save time
+    /// means the file changed outside Kestrel, so the save pauses
+    /// for an explicit overwrite/reload choice instead of silently
+    /// clobbering the external edit. Nil for documents with no
+    /// known on-disk base (samples, restored buffers, remote).
+    public var diskFingerprint: DiskFingerprint?
 
     public var id: String { path }
 
@@ -50,7 +57,8 @@ public struct EditorDocument: Identifiable, Equatable {
         fileBytes: UInt64 = 0,
         degradation: LargeFileDegradation = .none,
         largeFileAssessment: LargeFileAssessment? = nil,
-        holdsFullText: Bool = true
+        holdsFullText: Bool = true,
+        diskFingerprint: DiskFingerprint? = nil
     ) {
         self.path = path
         self.text = text
@@ -60,6 +68,7 @@ public struct EditorDocument: Identifiable, Equatable {
         self.degradation = degradation
         self.largeFileAssessment = largeFileAssessment
         self.holdsFullText = holdsFullText
+        self.diskFingerprint = diskFingerprint
     }
 
     public var reference: FileReference { FileReference(path: path) }
@@ -450,11 +459,12 @@ public final class EditorWindowModel: ObservableObject {
             thresholds: memoryWatchdog.thresholds,
             limits: largeFileLimits)
         return signposter.withIntervalSignpost("OpenFile") {
+            let document: EditorDocument
             if assessment.degradation == .previewOnly {
                 guard let preview = LargeFileLoader.preview(
                     at: url, maxBytes: assessment.previewByteLimit)
                 else { return nil }
-                return EditorDocument(
+                document = EditorDocument(
                     path: url.path,
                     text: preview.text,
                     isDirty: false,
@@ -462,18 +472,24 @@ public final class EditorWindowModel: ObservableObject {
                     degradation: assessment.degradation,
                     largeFileAssessment: assessment,
                     holdsFullText: false)
+            } else {
+                guard let contents = try? String(contentsOf: url, encoding: .utf8) else {
+                    return nil
+                }
+                document = EditorDocument(
+                    path: url.path,
+                    text: contents,
+                    isDirty: false,
+                    fileBytes: fileBytes,
+                    degradation: assessment.degradation,
+                    largeFileAssessment: assessment,
+                    holdsFullText: true)
             }
-            guard let contents = try? String(contentsOf: url, encoding: .utf8) else {
-                return nil
-            }
-            return EditorDocument(
-                path: url.path,
-                text: contents,
-                isDirty: false,
-                fileBytes: fileBytes,
-                degradation: assessment.degradation,
-                largeFileAssessment: assessment,
-                holdsFullText: true)
+            // Stamp the on-disk identity this buffer was read from
+            // (issue #43) so later saves can detect external edits.
+            var stamped = document
+            stamped.diskFingerprint = DiskFingerprint.current(for: url)
+            return stamped
         }
     }
 
@@ -520,8 +536,18 @@ public final class EditorWindowModel: ObservableObject {
     /// Returns false if there is no such document or the write fails.
     /// Preview-only documents are refused: saving a bounded preview
     /// over a large file would destroy everything past the preview.
+    ///
+    /// The write itself is temp-file + fsync + rename
+    /// (`AtomicFileWriter`, issue #43), so the on-disk file is never
+    /// observed half-written. Before writing, the document's
+    /// captured `diskFingerprint` is compared with the file now on
+    /// disk: if the file changed outside Kestrel since the buffer
+    /// was read, the save is refused (returns false, buffer and
+    /// disk both untouched) unless `forceOverwrite` is set after an
+    /// explicit user choice. A file deleted externally is not a
+    /// conflict — saving recreates it from the buffer.
     @discardableResult
-    public func saveDocument(forPath path: String) -> Bool {
+    public func saveDocument(forPath path: String, forceOverwrite: Bool = false) -> Bool {
         guard path.hasPrefix("/"),
               let index = documents.firstIndex(where: { $0.path == path }),
               !documents[index].isPreviewOnly,
@@ -531,17 +557,207 @@ public final class EditorWindowModel: ObservableObject {
             // through `saveDocumentAsync` and `remoteTextSaver`.
             return false
         }
+        let url = URL(fileURLWithPath: path)
+        if !forceOverwrite,
+           let captured = documents[index].diskFingerprint,
+           let current = DiskFingerprint.current(for: url),
+           current != captured {
+            return false
+        }
         do {
-            try documents[index].text.write(
-                to: URL(fileURLWithPath: path),
-                atomically: true,
-                encoding: .utf8
-            )
+            try AtomicFileWriter.write(text: documents[index].text, to: url)
             documents[index].isDirty = false
+            if let fingerprint = DiskFingerprint.current(for: url) {
+                documents[index].diskFingerprint = fingerprint
+                documents[index].fileBytes = fingerprint.sizeBytes
+            }
             return true
         } catch {
             return false
         }
+    }
+
+    /// Whether the document's backing file changed on disk since
+    /// the buffer was loaded or last saved (issue #43). Deleted
+    /// files report false: recreating them from the buffer on save
+    /// loses nothing. Remote, preview and sample documents never
+    /// report an external change here.
+    public func hasExternalChange(forPath path: String) -> Bool {
+        guard path.hasPrefix("/"),
+              let document = document(forPath: path),
+              !document.isRemote,
+              document.holdsFullText,
+              let captured = document.diskFingerprint,
+              let current = DiskFingerprint.current(for: URL(fileURLWithPath: path))
+        else { return false }
+        return current != captured
+    }
+
+    /// Reloads a local document from disk, discarding buffer edits
+    /// and clearing the dirty flag (issue #43). Used for clean
+    /// documents after an external change and for the "Reload Disk
+    /// Version" half of a save conflict. Refuses remote, preview
+    /// and preview-bound loads so a huge file can't clobber an
+    /// editable buffer with a bounded excerpt.
+    @discardableResult
+    public func reloadDocumentFromDisk(forPath path: String) -> Bool {
+        guard path.hasPrefix("/"),
+              let index = documents.firstIndex(where: { $0.path == path }),
+              !documents[index].isRemote,
+              documents[index].holdsFullText,
+              !documents[index].isPreviewOnly,
+              let loaded = loadDocument(at: URL(fileURLWithPath: path)),
+              loaded.holdsFullText
+        else { return false }
+        documents[index].text = loaded.text
+        documents[index].isDirty = false
+        documents[index].fileBytes = loaded.fileBytes
+        documents[index].degradation = loaded.degradation
+        documents[index].largeFileAssessment = loaded.largeFileAssessment
+        documents[index].diskFingerprint = loaded.diskFingerprint
+        return true
+    }
+
+    /// Reloads every clean local document whose file changed on
+    /// disk (issue #43 external-change refresh). Dirty documents
+    /// are never touched — their buffers win, and saving them
+    /// surfaces the conflict instead. Returns the reloaded paths.
+    @discardableResult
+    public func refreshCleanDocumentsFromDisk(under directory: URL? = nil) -> [String] {
+        let rootPath = directory?.standardizedFileURL.path
+        var reloaded: [String] = []
+        for document in documents {
+            guard !document.isDirty,
+                  !document.isRemote,
+                  document.holdsFullText,
+                  document.path.hasPrefix("/")
+            else { continue }
+            if let rootPath,
+               document.path != rootPath,
+               !document.path.hasPrefix(rootPath + "/") {
+                continue
+            }
+            if hasExternalChange(forPath: document.path),
+               reloadDocumentFromDisk(forPath: document.path) {
+                reloaded.append(document.path)
+            }
+        }
+        return reloaded
+    }
+
+    /// Saves every savable dirty local document. Returns the paths
+    /// that could not be saved (conflicts included) so callers can
+    /// tell a clean sweep from a partial one (issue #43).
+    @discardableResult
+    public func saveAllLocalDocuments() -> [String] {
+        var failed: [String] = []
+        for document in documents where document.isDirty {
+            guard !document.isRemote,
+                  !document.isPreviewOnly,
+                  document.path.hasPrefix("/")
+            else {
+                failed.append(document.path)
+                continue
+            }
+            if !saveDocument(forPath: document.path) {
+                failed.append(document.path)
+            }
+        }
+        return failed
+    }
+
+    /// Dirty local documents the unsaved-changes policy counts
+    /// under `workspaceURL` (nil = anywhere) — issue #43.
+    public func dirtyDocuments(under workspaceURL: URL?) -> [EditorDocument] {
+        UnsavedChangesPolicy.dirtyLocalDocuments(documents, under: workspaceURL)
+    }
+
+    // MARK: - File-browser operations on open documents (issue #43)
+
+    /// Documents pointing at `path` or inside the folder at `path`
+    /// (local documents only — a remote host path that happens to
+    /// spell the same string is a different file).
+    public func documents(atOrUnder path: String) -> [EditorDocument] {
+        let prefix = path.hasSuffix("/") ? path : path + "/"
+        return documents.filter {
+            !$0.isRemote && ($0.path == path || $0.path.hasPrefix(prefix))
+        }
+    }
+
+    /// Re-points an open document at its renamed path, preserving
+    /// buffer text and dirty state. Selection and Vim-alternate
+    /// follow the rename. Returns false when the document is
+    /// missing, remote, or the new path is already open.
+    @discardableResult
+    public func renameDocument(from oldPath: String, to newPath: String) -> Bool {
+        guard let index = documents.firstIndex(where: { $0.path == oldPath }),
+              !documents[index].isRemote,
+              document(forPath: newPath) == nil
+        else { return false }
+        documents[index].path = newPath
+        if selectedFileID == oldPath { selectedFileID = newPath }
+        if previousFileID == oldPath { previousFileID = newPath }
+        return true
+    }
+
+    /// Re-points every open document under a renamed folder at the
+    /// folder's new path, preserving buffers and dirty state.
+    /// Returns how many documents moved.
+    @discardableResult
+    public func renameDocumentsUnder(
+        _ oldDirectoryPath: String,
+        to newDirectoryPath: String
+    ) -> Int {
+        let oldPrefix = oldDirectoryPath.hasSuffix("/") ? oldDirectoryPath : oldDirectoryPath + "/"
+        let newPrefix = newDirectoryPath.hasSuffix("/") ? newDirectoryPath : newDirectoryPath + "/"
+        var moved = 0
+        for index in documents.indices {
+            let path = documents[index].path
+            guard !documents[index].isRemote, path.hasPrefix(oldPrefix) else { continue }
+            let newPath = newPrefix + String(path.dropFirst(oldPrefix.count))
+            guard document(forPath: newPath) == nil else { continue }
+            documents[index].path = newPath
+            moved += 1
+        }
+        if let selectedFileID, selectedFileID.hasPrefix(oldPrefix) {
+            self.selectedFileID = newPrefix + String(selectedFileID.dropFirst(oldPrefix.count))
+        }
+        if let previousFileID, previousFileID.hasPrefix(oldPrefix) {
+            self.previousFileID = newPrefix + String(previousFileID.dropFirst(oldPrefix.count))
+        }
+        return moved
+    }
+
+    /// Closes every local document at or under `path` after the
+    /// file-browser deleted it from disk (issue #43). Unlike
+    /// `closeDocument(forPath:)` this may empty the window — the
+    /// file is gone, so its tab must not linger as a phantom —
+    /// and it selects the deleted tab's neighbour when possible.
+    /// Returns the closed paths.
+    @discardableResult
+    public func closeDocuments(atOrUnder path: String) -> [String] {
+        let prefix = path.hasSuffix("/") ? path : path + "/"
+        func isAffected(_ document: EditorDocument) -> Bool {
+            !document.isRemote && (document.path == path || document.path.hasPrefix(prefix))
+        }
+        let removedPaths = documents.filter(isAffected).map(\.path)
+        guard !removedPaths.isEmpty else { return [] }
+        let selectedIndex = selectedDocumentIndex
+        let selectedRemoved = selectedFileID.map(removedPaths.contains) ?? false
+        documents.removeAll(where: isAffected)
+        if let previous = previousFileID, removedPaths.contains(previous) {
+            self.previousFileID = nil
+        }
+        if selectedRemoved {
+            if documents.isEmpty {
+                selectedFileID = nil
+            } else if let selectedIndex {
+                selectedFileID = documents[min(selectedIndex, documents.count - 1)].id
+            } else {
+                selectedFileID = documents.first?.id
+            }
+        }
+        return removedPaths
     }
 
     /// Saves any document, routing remote ones through
