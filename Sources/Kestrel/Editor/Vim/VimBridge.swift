@@ -365,7 +365,11 @@ public final class VimBridge {
         }
     }
 
-    private static func decodeEffects(_ json: String) -> [VimEffect] {
+    /// Decodes one effects JSON array (the `kestrel_vim_feed_at` /
+    /// `kestrel_vim_poll_at` out payload). Internal so unit tests
+    /// can pin the wire shapes (including additive kinds a pinned
+    /// core may not emit yet) without a live engine.
+    static func decodeEffects(_ json: String) -> [VimEffect] {
         guard let data = json.data(using: .utf8),
               let dtos = try? JSONDecoder().decode([EffectDTO].self, from: data)
         else { return [] }
@@ -482,9 +486,12 @@ private struct EffectDTO: Decodable {
     var text: String?
     /// Registry command id (`{"kind":"command","id":…}`).
     var id: String?
+    /// Yank ranges (`{"kind":"yank_highlight","ranges":[[s,e],…]}`,
+    /// core #471; absent on older cores).
+    var ranges: [[Int]]?
 
     enum CodingKeys: String, CodingKey {
-        case kind, path, force, text, id
+        case kind, path, force, text, id, ranges
         case onlyIfModified = "only_if_modified"
     }
 
@@ -499,6 +506,12 @@ private struct EffectDTO: Decodable {
         case "edit": return .edit(path: path, force: force ?? false)
         case "message": return .message(text ?? "")
         case "command": return .command(id ?? "")
+        case "yank_highlight":
+            let ranges = (ranges ?? []).compactMap { pair -> Range<Int>? in
+                guard pair.count == 2, pair[0] <= pair[1] else { return nil }
+                return pair[0]..<pair[1]
+            }
+            return ranges.isEmpty ? nil : .yankHighlight(ranges: ranges)
         default: return nil
         }
     }

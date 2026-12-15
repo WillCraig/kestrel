@@ -125,6 +125,9 @@ Up/Down history recall, and Tab completion of the command word;
 bar. With `clipboard=unnamedplus` (issue #41), core clipboard
 callbacks bridge yanks to `UIPasteboard` and puts read it back;
 yanks also mirror via the unnamed register as a fallback. The
+status bar also shows the search match position (`1 of 12`,
+issue #51) during incsearch and after `n`/`N` land on a match.
+The
 shell keeps the engine's page/wrap sizes matched to the viewport
 (`page_lines`/`wrap_width` on resize and font change), pushes a
 detected indent step as `shiftwidth` and a per-extension
@@ -134,7 +137,15 @@ Your vimrc loads from Files (security-scoped bookmark, reloads on
 change, diagnostics shown with line numbers); “Reset to Will's
 defaults” reloads the shipped ideavimrc.
 
-Known limits: marks/jumps are not tracked by the engine yet
+Known limits: the highlightedyank flash (issue #51) decodes
+core #471's `yank_highlight` effect and paints it for ~400 ms;
+it lights up live once the pinned core passes that merge
+(the current pin predates it). Easymotion jump labels await
+core exports (core #473: candidates + label resolution; the
+engine lands on the first match today). The search count is
+literal for plain patterns — regex patterns show no count
+until the core exports one. Marks/jumps are not tracked by the
+engine yet
 (the panel says so); the cmdline is append/pop only at the core
 (history recall rewrites the buffer shell-side); Cmd-V paste
 syncs via `set_text` (a C-string export, so pasted text truncates
