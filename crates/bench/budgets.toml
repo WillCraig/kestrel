@@ -334,11 +334,11 @@ max_ns_per_iter = 1000000000
 
 [[bench]]
 name = "syntax/parse_highlight_10k_lines"
-max_ns_per_iter = 2000000000
+max_ns_per_iter = 600000000 # measured ~106ms after event-sort overlap resolution (issue #126; was ~155ms)
 
 [[bench]]
 name = "syntax/highlight_viewport_50_lines"
-max_ns_per_iter = 100000000
+max_ns_per_iter = 2000000 # measured ~208µs after event-sort overlap resolution (issue #126; was ~283µs)
 
 # Issue #35: one-char edit in a 10k-line file, incremental reparse +
 # viewport rehighlight + commit. Measured ~8.15ms with criterion
