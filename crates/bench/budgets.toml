@@ -14,6 +14,12 @@
 # them), leaving headroom for slower/shared CI runners. Tighten as
 # runner numbers accumulate; overriding a budget needs a written
 # justification in the PR and Will's approval (ARCHITECTURE.md).
+#
+# The workloads/* entries (added by #30) follow the same schema; their
+# source of truth is the BenchBudget consts in src/workloads.rs, and a
+# unit test there fails if those consts and this file drift apart.
+# Their budgets are ~10-50x the measured means from the #30 PR, sized
+# as ceilings for shared GitHub-hosted runners.
 
 [[bench]]
 name = "index/char_to_point_1m"
@@ -59,6 +65,30 @@ max_ns_per_iter = 100000000
 [[bench]]
 name = "buffer/anchor_resolve_10k_no_edits"
 max_ns_per_iter = 5000000
+
+[[bench]]
+name = "workloads/typing_replay_1000_keystrokes"
+max_ns_per_iter = 5000000 # measured 107µs
+
+[[bench]]
+name = "workloads/scroll_sweep_100k_lines"
+max_ns_per_iter = 500000000 # measured 57.3ms
+
+[[bench]]
+name = "workloads/open_100mb_log_chunked"
+max_ns_per_iter = 1000000000 # measured 56.2ms
+
+[[bench]]
+name = "workloads/multi_cursor_edit_1000_cursors"
+max_ns_per_iter = 25000000 # measured 950µs
+
+[[bench]]
+name = "workloads/fuzzy_search_50k_paths"
+max_ns_per_iter = 100000000 # measured 9.37ms
+
+[[bench]]
+name = "workloads/log_search_10mb"
+max_ns_per_iter = 50000000 # measured 2.00ms
 
 [[bench]]
 name = "text/layout_viewport_60_cold"

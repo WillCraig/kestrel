@@ -1140,6 +1140,7 @@ dependencies = [
  "kestrel-settings",
  "kestrel-text",
  "kestrel-theme",
+ "proptest",
 ]
 
 [[package]]

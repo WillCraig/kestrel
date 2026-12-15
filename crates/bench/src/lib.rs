@@ -1,4 +1,7 @@
 //! Benchmark fixtures shared by the criterion benches in benches/.
+//! Realistic editor workloads live in [`workloads`].
+
+pub mod workloads;
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};

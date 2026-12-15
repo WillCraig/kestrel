@@ -22,6 +22,7 @@ kestrel-remote-proto = { path = "../remote-proto" }
 kestrel-theme = { path = "../theme" }
 kestrel-settings = { path = "../settings" }
 kestrel-remote = { path = "../remote" }
+proptest = { workspace = true }
 
 [[bench]]
 name = "core"
@@ -43,6 +44,11 @@ harness = false
 
 [[bench]]
 name = "remote"
+harness = false
+
+
+[[bench]]
+name = "workloads"
 harness = false
 
 [lints]
