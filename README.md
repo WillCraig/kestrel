@@ -47,7 +47,12 @@ backing texture) that walks the kestrel-core display-list wire format v1 (`KDL1`
 builder (`EditorFrameBuilder`) currently produces those blobs from the document text by
 shaping visible lines with CoreText — platform glue that swaps for the core call without
 touching the renderer when it lands. `TextEditor` remains as the fallback when Metal is
-unavailable. See kestrel-core's ARCHITECTURE.md and CONTRIBUTING.md —
+unavailable. Syntax highlighting (issue #39) mirrors the document into a shadow
+core editor (`Bridge/KestrelEditorHandle.swift`), installs its language via core's
+`kestrel_editor_set_language` highlight-install export on document open, and paints
+the colours decoded from `kestrel_frame` glyph runs (`Editor/Render/SyntaxHighlighting.swift`)
+in the Dracula-derived palette; languages without a core grammar (and very large
+files) stay in the plain foreground. See kestrel-core's ARCHITECTURE.md and CONTRIBUTING.md —
 the same agent rules (issue first, `gh issue develop`, `Closes #N`, no Zed code) apply here.
 UI changes need simulator screenshots in the PR and XCUITest coverage.
 
