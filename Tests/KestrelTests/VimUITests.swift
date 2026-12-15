@@ -561,6 +561,142 @@ final class VimUITests: XCTestCase {
         XCTAssertEqual(bridge.loadShippedIdeavimrc().isEmpty, true,
                        "Will's shipped defaults parse clean")
     }
+
+    // MARK: - Issue #41: options, viewport setters, clipboard
+
+    func testViewportMetricsCompute() {
+        let metrics = VimViewportMetrics.compute(
+            viewportWidth: 400, viewportHeight: 800,
+            lineHeight: 20, charAdvance: 10)
+        XCTAssertEqual(metrics, VimViewportMetrics(pageLines: 40, wrapWidthColumns: 40))
+        XCTAssertNil(VimViewportMetrics.compute(
+            viewportWidth: 0, viewportHeight: 800,
+            lineHeight: 20, charAdvance: 10))
+        XCTAssertNil(VimViewportMetrics.compute(
+            viewportWidth: 400, viewportHeight: 800,
+            lineHeight: 0, charAdvance: 10))
+    }
+
+    func testIndentDetector() {
+        XCTAssertEqual(
+            VimIndentDetector.detectedShiftwidth(
+                in: "class A {\n    void f() {\n        x();\n    }\n}"),
+            4)
+        XCTAssertEqual(
+            VimIndentDetector.detectedShiftwidth(
+                in: "def f():\n  x()\n  if y:\n    z()"),
+            2)
+        XCTAssertNil(VimIndentDetector.detectedShiftwidth(in: "no\nindent\nhere"))
+        XCTAssertNil(VimIndentDetector.detectedShiftwidth(in: "a\n\tb\n\t\tc"),
+                     "tab-indented files keep the engine default")
+    }
+
+    func testCommentstringMapping() {
+        XCTAssertEqual(VimCommentstring.forFilename("Day01.java"), "// %s")
+        XCTAssertEqual(VimCommentstring.forFilename("sol.PY"), "# %s")
+        XCTAssertEqual(VimCommentstring.forFilename("index.html"), "<!-- %s -->")
+        XCTAssertNil(VimCommentstring.forFilename("notes.txt"))
+    }
+
+    func testBridgeStatusOptions() throws {
+        let bridge = VimBridge(text: "hello")
+        _ = bridge.loadIdeavimrc("set number\nset timeoutlen=250\nset scrolloff=3")
+        let snapshot = try XCTUnwrap(bridge.snapshot())
+        XCTAssertTrue(snapshot.options.number)
+        XCTAssertEqual(snapshot.options.timeoutlen, 250)
+        XCTAssertEqual(snapshot.options.scrolloff, 3)
+    }
+
+    private func lineIndex(ofScalarOffset offset: Int, in text: String) -> Int {
+        var scalars = 0
+        var line = 0
+        for character in text {
+            if scalars >= offset { break }
+            scalars += character.unicodeScalars.count
+            if character == "\n" { line += 1 }
+        }
+        return line
+    }
+
+    func testBridgePageLinesSetterSizesCtrlF() throws {
+        let text = (0..<30).map { "line\($0)" }.joined(separator: "\n")
+        let bridge = VimBridge(text: text)
+        XCTAssertTrue(bridge.setPageLines(5))
+        let snapshot = try XCTUnwrap(bridge.feedAndSnapshot(
+            .ctrl("f"), atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertEqual(lineIndex(ofScalarOffset: snapshot.cursor, in: snapshot.text), 5,
+                       "<C-f> pages by the shell-supplied page size, not the core default 10")
+    }
+
+    func testBridgeWrapWidthSetterSizesGj() throws {
+        let bridge = VimBridge(text: String(repeating: "0123456789", count: 4))
+        _ = bridge.loadIdeavimrc("set wrap")
+        XCTAssertTrue(bridge.setWrapWidthColumns(10))
+        _ = bridge.feedAndSnapshot(
+            .char("g"), atMilliseconds: VimBridge.nowMilliseconds())
+        let snapshot = try XCTUnwrap(bridge.feedAndSnapshot(
+            .char("j"), atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertEqual(snapshot.cursor, 10,
+                       "gj moves one display line (10 columns) under wrap")
+    }
+
+    func testBridgeShiftwidthSetterSizesIndent() throws {
+        let bridge = VimBridge(text: "ab\ncd")
+        XCTAssertTrue(bridge.setShiftwidth(2))
+        let snapshot = try XCTUnwrap(feedChars(bridge, ">>"))
+        XCTAssertTrue(snapshot.text.hasPrefix("  ab"),
+                      ">> indents by the shell-supplied shiftwidth, not the default 8")
+    }
+
+    func testBridgeCommentstringSetterDrivesGcc() throws {
+        let bridge = VimBridge(text: "code")
+        XCTAssertTrue(bridge.setCommentstring("# %s"))
+        let snapshot = try XCTUnwrap(feedChars(bridge, "gcc"))
+        XCTAssertEqual(snapshot.text, "# code")
+    }
+
+    func testBridgeClipboardCallbacksRoundtrip() throws {
+        final class FakeClipboard { var stored: String? }
+        let fake = FakeClipboard()
+        let bridge = VimBridge(text: "hello world")
+        XCTAssertTrue(bridge.installClipboard(
+            get: { fake.stored }, set: { fake.stored = $0 }))
+        _ = bridge.loadIdeavimrc("set clipboard=unnamedplus")
+
+        _ = feedChars(bridge, "yiw")
+        XCTAssertEqual(fake.stored, "hello",
+                       "unnamedplus yank reaches the system clipboard backend")
+
+        fake.stored = "Seeded"
+        let put = try XCTUnwrap(bridge.feedAndSnapshot(
+            .char("p"), atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertTrue(put.text.contains("Seeded"),
+                      "put reads text copied outside the editor")
+
+        bridge.clearClipboardCallbacks()
+        fake.stored = nil
+        _ = feedChars(bridge, "yy")
+        XCTAssertNil(fake.stored,
+                     "clearing callbacks restores the in-memory clipboard")
+    }
+
+    func testApplySnapshotPublishesOptions() {
+        let suite = UserDefaults(suiteName: "VimUITests-\(UUID().uuidString)")!
+        let state = VimUIState(defaults: suite)
+        let snapshot = VimSnapshot(
+            mode: .normal, text: "x", cursor: 0, modified: false,
+            showMode: true, showCmd: true, showcmdText: "",
+            pendingKeys: "", pendingOperator: nil, typedCount: nil,
+            exInput: nil, searchInput: nil, incsearchRange: nil,
+            visualSelections: [], sneakEnabled: false,
+            whichKeyDelayMs: 200, whichKeyHints: [], registers: [],
+            effects: [],
+            options: VimOptions(number: true, relativeNumber: true, scrolloff: 5))
+        state.apply(snapshot: snapshot)
+        XCTAssertTrue(state.vimOptions.number)
+        XCTAssertTrue(state.vimOptions.relativeNumber)
+        XCTAssertEqual(state.vimOptions.scrolloff, 5)
+    }
 }
 
 private extension VimRouteAction {

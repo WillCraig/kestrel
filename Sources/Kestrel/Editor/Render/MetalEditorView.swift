@@ -174,6 +174,9 @@ public final class MetalEditorView: UIView {
     var vimPollTimer: Timer?
     /// Last unnamed-register text mirrored to the pasteboard.
     var vimLastSyncedClipboardText: String?
+    /// Last viewport metrics pushed to the Vim engine (issue
+    /// #41); layout/font changes re-push when they differ.
+    var vimLastSyncedViewport: VimViewportMetrics?
 
     /// Whether a Metal device is available (the SwiftUI host falls
     /// back to `TextEditor` when it is not).
@@ -246,6 +249,11 @@ public final class MetalEditorView: UIView {
         cachedContentText = nil
         clampScrollOffset()
         refreshTouchOverlays()
+        // Issue #41: char advance/line height just changed, so
+        // the Vim page/wrap sizes must be recomputed now (the
+        // bounds may be unchanged, so layoutSubviews may not
+        // fire for this).
+        syncVimViewportIfNeeded(force: true)
         requestRedraw(.full)
     }
 
@@ -413,6 +421,9 @@ public final class MetalEditorView: UIView {
         }
         clampScrollOffset()
         refreshTouchOverlays()
+        // Issue #41: keep the Vim engine's page/wrap sizes
+        // matched to the viewport (no-op when Vim is off).
+        syncVimViewportIfNeeded()
         requestRedraw(.full)
     }
 

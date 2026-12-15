@@ -34,6 +34,9 @@ public final class VimUIState: ObservableObject {
     }
 
     @Published public private(set) var mode: VimMode = .normal
+    /// Engine options in force (`options` status object, issue
+    /// #41): number/relativenumber/wrap/scrolloff/timeouts.
+    @Published public private(set) var vimOptions = VimOptions()
     /// `-- NORMAL --` etc. Empty when `showmode` is off or Vim is off.
     @Published public private(set) var modeIndicatorText: String = ""
     /// Pending count/operator/keys (`showcmd`), trimmed for display.
@@ -79,6 +82,7 @@ public final class VimUIState: ObservableObject {
     /// the pending state.
     public func apply(snapshot: VimSnapshot) {
         mode = snapshot.mode
+        vimOptions = snapshot.options
         modified = snapshot.modified
         modeIndicatorText = isEnabled && snapshot.showMode ? snapshot.mode.indicatorText : ""
         showcmdText = isEnabled && snapshot.showCmd
