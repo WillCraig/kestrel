@@ -12,13 +12,16 @@
 set -euo pipefail
 
 CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
-# Pinned kestrel-core revision: main 36fbc7f (2026-12-15), containing the #249 merge
-# (vim arrow/Home/End keys, exact cursor + text sync, capi
-# kestrel_vim_set_text) on top of main's #231 standalone Vim handle
-# and #236 editor bridge.
+# Pinned kestrel-core revision: 7149e94 (2026-12-15), the head of core
+# PR #364 (cursor/editor-highlight-install-af45, "capi: highlight-install
+# exports — set_language + set_highlights", Closes core #329), based on
+# main 50df6f1. It adds `kestrel_editor_set_language` /
+# `kestrel_editor_set_highlights` (issue #39 wires them into the shell)
+# on top of main's #249 vim merge, #231 standalone Vim handle and #236
+# editor bridge. Bump to the merged main SHA once #364 lands.
 # Bump deliberately, in its own commit, together with any Swift
 # bridge changes it requires.
-CORE_REF="${KESTREL_CORE_REF:-36fbc7f2c8cd888bcdc9cf040a304f7948c792fa}"
+CORE_REF="${KESTREL_CORE_REF:-7149e94c4c33e4b789b92091e4584d657a9da3bc}"
 DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 # x86_64-apple-ios is Rust's x86_64 *simulator* triple (there is no x86_64
 # iOS device); the -sim suffix exists only for aarch64.

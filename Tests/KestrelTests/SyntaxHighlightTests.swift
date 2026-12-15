@@ -1,0 +1,447 @@
+import CoreText
+import Metal
+import UIKit
+import XCTest
+
+@testable import Kestrel
+
+/// Unit tests for syntax highlighting (issue #39): the
+/// `KestrelEditorHandle` bridge over core's highlight-install C ABI
+/// (#329), the pure `CoreHighlightExtractor` / `SyntaxPalette`
+/// mapping, `SyntaxHighlighter` (document-open install path), and
+/// `EditorFrameBuilder` glyph-run colouring. No XCUITests.
+final class SyntaxHighlightTests: XCTestCase {
+    private let builder = EditorFrameBuilder()
+    private lazy var font: CTFont = MetalEditorView.ctFont(
+        from: UIFont.monospacedSystemFont(ofSize: 17, weight: .regular))
+    private lazy var metrics = EditorFontMetrics.metrics(for: font)
+
+    private let javaSource = """
+    public class Day01 {
+        // read the input
+        String label = "day one";
+        public static void main(String[] args) {
+            int total = 0;
+            if (total == 0) total += 42;
+        }
+    }
+    """
+
+    // MARK: - Bridge (kestrel_editor_set_language / set_highlights)
+
+    /// Decodes a core frame blob into (rgba, glyphCount) runs.
+    private func coreRuns(_ bytes: [UInt8]) throws -> [(rgba: UInt32, glyphs: Int)] {
+        var reader = try DisplayListReader(bytes: bytes)
+        var runs: [(UInt32, Int)] = []
+        while let primitive = reader.nextPrimitive() {
+            if case let .glyphRun(_, _, rgba, _, count) = primitive {
+                runs.append((rgba, count))
+            }
+        }
+        return runs
+    }
+
+    func testBridgeOpensEditorSeededWithText() {
+        let editor = KestrelEditorHandle(text: "héllo\nworld")
+        XCTAssertTrue(editor.isOpen)
+        XCTAssertEqual(editor.text, "héllo\nworld")
+    }
+
+    func testBridgeSetLanguageAcceptsNamesExtensionsAndPaths() {
+        let editor = KestrelEditorHandle(text: javaSource)
+        for designator in ["java", ".java", "Java", "src/Day01.java",
+                           "rs", "C++", "TypeScript", "swift", "python"] {
+            XCTAssertTrue(editor.setLanguage(designator), designator)
+        }
+    }
+
+    func testBridgeSetLanguageRejectsUnsupportedDesignators() {
+        let editor = KestrelEditorHandle(text: javaSource)
+        for designator in ["json", "markdown", "md", "blood",
+                           "javascript", "bogus", ""] {
+            XCTAssertFalse(editor.setLanguage(designator), designator)
+        }
+    }
+
+    func testBridgeLanguageInstallColorsFrameGlyphs() throws {
+        let editor = KestrelEditorHandle(text: javaSource)
+        let plain = try XCTUnwrap(editor.frame(
+            firstRow: 0, rowCount: 8, widthPoints: 100_000))
+        let plainRuns = try coreRuns(plain)
+        XCTAssertEqual(
+            plainRuns.filter { $0.rgba == 0xFF79C6FF }.map { $0.glyphs }.reduce(0, +),
+            0, "no keyword-coloured glyphs before install")
+
+        XCTAssertTrue(editor.setLanguage("java"))
+        let colored = try XCTUnwrap(editor.frame(
+            firstRow: 0, rowCount: 8, widthPoints: 100_000))
+        let coloredRuns = try coreRuns(colored)
+        let keywordGlyphs = coloredRuns
+            .filter { $0.rgba == 0xFF79C6FF }.map { $0.glyphs }.reduce(0, +)
+        XCTAssertGreaterThanOrEqual(keywordGlyphs, 16,
+            "public/class/static/void/if keywords are pink after install")
+        // Plain-behind-colour: foreground glyphs still exist.
+        XCTAssertGreaterThan(
+            coloredRuns.filter { $0.rgba == 0xF8F8F2FF }.map { $0.glyphs }.reduce(0, +), 0)
+    }
+
+    func testBridgeSetHighlightsInstallsManualSpansAndClears() throws {
+        let editor = KestrelEditorHandle(text: "hello world")
+        XCTAssertTrue(editor.setHighlights(
+            byteSpans: [(startByte: 0, endByte: 5, rgba: 0xFF0000FF)]))
+        let bytes = try XCTUnwrap(editor.frame(
+            firstRow: 0, rowCount: 1, widthPoints: 100_000))
+        let redGlyphs = try coreRuns(bytes)
+            .filter { $0.rgba == 0xFF0000FF }.map { $0.glyphs }.reduce(0, +)
+        XCTAssertEqual(redGlyphs, 5)
+
+        XCTAssertTrue(editor.setHighlights(byteSpans: []))
+        let cleared = try XCTUnwrap(editor.frame(
+            firstRow: 0, rowCount: 1, widthPoints: 100_000))
+        XCTAssertEqual(try coreRuns(cleared)
+            .filter { $0.rgba == 0xFF0000FF }.map { $0.glyphs }.reduce(0, +), 0,
+            "count 0 clears manual highlighting")
+    }
+
+    // MARK: - Palette mapping
+
+    func testPaletteMapsEveryCoreNightTokenToDracula() {
+        // kestrel-night.json scope colours (core theme), as packed
+        // 0xRRGGBBAA by kestrel_frame after set_language("java").
+        let nightTokens: [UInt32] = [
+            0x6272A4FF, // comment
+            0xF8F8F2FF, // punctuation / foreground
+            0xFF79C6FF, // keyword, operator, storage, tag
+            0x8BE9FDFF, // type, escape
+            0x50FA7BFF, // function
+            0xF1FA8CFF, // string, attribute
+            0xFFB86CFF, // regexp, constant
+            0xBD93F9FF, // numeric
+            0xFF5555FF, // macro, invalid
+            0x6CB6FFFF, // parameter (Night blue)
+            0x57E6D9FF, // property (Night teal)
+        ]
+        for token in nightTokens {
+            let mapped = SyntaxPalette.color(forCoreRGBA: token)
+            XCTAssertEqual(mapped, token, "token \(token) maps onto its Dracula twin")
+            XCTAssertEqual(mapped & 0xFF, 0xFF, "mapped token stays opaque")
+            XCTAssertNotEqual(mapped, DraculaPalette.background)
+        }
+        XCTAssertEqual(SyntaxPalette.color(forCoreRGBA: 0xFF79C6FF), DraculaPalette.pink)
+        XCTAssertEqual(SyntaxPalette.color(forCoreRGBA: 0x6272A4FF), DraculaPalette.comment)
+        XCTAssertEqual(SyntaxPalette.color(forCoreRGBA: 0x6CB6FFFF), SyntaxPalette.blue)
+        XCTAssertEqual(SyntaxPalette.color(forCoreRGBA: 0x57E6D9FF), SyntaxPalette.teal)
+    }
+
+    func testPalettePassesUnknownColorsThroughUnchanged() {
+        XCTAssertEqual(SyntaxPalette.color(forCoreRGBA: 0x12345678), 0x12345678)
+        XCTAssertEqual(SyntaxPalette.color(forCoreRGBA: 0x00000000), 0)
+    }
+
+    // MARK: - Extractor (pure, synthetic frames)
+
+    private func glyph(_ scalar: UInt32, dx: Float = 0) -> EncodedGlyph {
+        EncodedGlyph(glyphID: scalar, dx: dx, dy: 0)
+    }
+
+    /// A KDL1 blob shaped like a core frame: background, gutter,
+    /// then per row text runs followed by a gutter run at x < 30.
+    private func syntheticFrame(rows: [[(UInt32, [EncodedGlyph])]]) throws -> [UInt8] {
+        var primitives: [DisplayListPrimitive] = [
+            .rect(x: 0, y: 0, w: 200, h: 100, rgba: DraculaPalette.background),
+            .rect(x: 0, y: 0, w: 30, h: 100, rgba: 0x21222CFF),
+        ]
+        for (rowIndex, row) in rows.enumerated() {
+            let y = Float(10 + rowIndex * 20)
+            var x: Float = 30
+            for (rgba, glyphs) in row {
+                primitives.append(.glyphRun(x: x, y: y, rgba: rgba, glyphs: glyphs))
+                x += 10 * Float(glyphs.count)
+            }
+            // Gutter line number run: digits, left of the gutter edge.
+            primitives.append(.glyphRun(
+                x: 5, y: y, rgba: DraculaPalette.comment,
+                glyphs: [glyph(49, dx: 0)]))
+        }
+        return try DisplayListCodec.encode(DisplayListFrame(primitives: primitives))
+    }
+
+    func testExtractorMapsGlyphColorsToDocumentSpans() throws {
+        // "abc": pink a+b, foreground c (no span), gutter ignored.
+        let bytes = try syntheticFrame(rows: [[
+            (DraculaPalette.pink, [glyph(97), glyph(98, dx: 10)]),
+            (DraculaPalette.foreground, [glyph(99, dx: 20)])
+        ]])
+        let spans = CoreHighlightExtractor.spans(
+            frameBytes: bytes, text: "abc", firstLine: 0)
+        XCTAssertEqual(spans, [
+            SyntaxHighlightSpan(range: 0..<2, rgba: DraculaPalette.pink),
+        ])
+    }
+
+    func testExtractorExcludesGutterRunsAndCountsEmptyLines() throws {
+        let pink = DraculaPalette.pink
+        let bytes = try syntheticFrame(rows: [
+            [(pink, [glyph(97)])], // "a"
+            [],                     // empty line: gutter run only
+            [(pink, [glyph(98)])], // "b"
+        ])
+        let spans = CoreHighlightExtractor.spans(
+            frameBytes: bytes, text: "a\n\nb", firstLine: 0)
+        XCTAssertEqual(spans, [
+            SyntaxHighlightSpan(range: 0..<1, rgba: pink),
+            SyntaxHighlightSpan(range: 3..<4, rgba: pink),
+        ])
+    }
+
+    func testExtractorSkipsLinesWhoseGlyphsDoNotZip() throws {
+        // Glyph scalars disagree with the text ("xy" vs "ab").
+        let bytes = try syntheticFrame(rows: [[
+            (DraculaPalette.pink, [glyph(120), glyph(121)])
+        ]])
+        XCTAssertEqual(CoreHighlightExtractor.spans(
+            frameBytes: bytes, text: "ab", firstLine: 0), [])
+        // Count disagrees (one glyph for two characters).
+        let short = try syntheticFrame(rows: [[
+            (DraculaPalette.pink, [glyph(97)])
+        ]])
+        XCTAssertEqual(CoreHighlightExtractor.spans(
+            frameBytes: short, text: "ab", firstLine: 0), [])
+        // Garbage bytes never trap.
+        XCTAssertEqual(CoreHighlightExtractor.spans(
+            frameBytes: [1, 2, 3], text: "ab", firstLine: 0), [])
+    }
+
+    func testExtractorRespectsFirstLineOffset() throws {
+        let bytes = try syntheticFrame(rows: [[
+            (DraculaPalette.pink, [glyph(98)]) // "b" on line 1
+        ]])
+        let spans = CoreHighlightExtractor.spans(
+            frameBytes: bytes, text: "a\nb", firstLine: 1)
+        XCTAssertEqual(spans, [
+            SyntaxHighlightSpan(range: 2..<3, rgba: DraculaPalette.pink),
+        ])
+    }
+
+    // MARK: - Highlighter (document-open install path, real core)
+
+    private func slice(_ text: String, _ range: Range<Int>) -> String {
+        let start = text.index(text.startIndex, offsetBy: range.lowerBound)
+        let end = text.index(text.startIndex, offsetBy: range.upperBound)
+        return String(text[start..<end])
+    }
+
+    private func spanCovering(_ text: String, _ needle: String,
+                              in spans: [SyntaxHighlightSpan]) -> SyntaxHighlightSpan? {
+        guard let needleRange = text.range(of: needle) else { return nil }
+        let range = text.distance(from: text.startIndex, to: needleRange.lowerBound)
+            ..< text.distance(from: text.startIndex, to: needleRange.upperBound)
+        return spans.first { $0.range == range }
+    }
+
+    func testHighlighterColorsJavaKeywordsCommentsStringsNumbers() {
+        let highlighter = SyntaxHighlighter()
+        let spans = highlighter.spans(
+            text: javaSource, filename: "Day01.java", firstLine: 0, rowCount: 8)
+        XCTAssertFalse(spans.isEmpty)
+        XCTAssertEqual(spanCovering(javaSource, "public", in: spans)?.rgba,
+                       DraculaPalette.pink, "keyword colour")
+        XCTAssertEqual(spanCovering(javaSource, "class", in: spans)?.rgba,
+                       DraculaPalette.pink, "keyword colour")
+        XCTAssertEqual(spanCovering(javaSource, "// read the input", in: spans)?.rgba,
+                       DraculaPalette.comment, "comment colour")
+        XCTAssertEqual(spanCovering(javaSource, "\"day one\"", in: spans)?.rgba,
+                       DraculaPalette.yellow, "string colour")
+        XCTAssertEqual(spanCovering(javaSource, "String", in: spans)?.rgba,
+                       DraculaPalette.cyan, "type colour")
+        // Note: Java number literals capture as @number in core,
+        // and the Kestrel Night theme has no `number` rule yet
+        // (its numeric rule is constant.numeric), so core paints
+        // them foreground today — a kestrel-core theme follow-up,
+        // not something the shell palette can distinguish.
+        // Every span slices real source text and stays in bounds.
+        for span in spans {
+            XCTAssertLessThanOrEqual(span.range.upperBound, javaSource.count)
+            _ = slice(javaSource, span.range)
+        }
+    }
+
+    func testHighlighterAcceptsFullPathAndExtensionDesignators() {
+        let byPath = SyntaxHighlighter().spans(
+            text: javaSource, filename: "/Users/willy/aoc/Day01.java",
+            firstLine: 0, rowCount: 8)
+        XCTAssertFalse(byPath.isEmpty, "absolute path installs Java")
+        let byExtension = SyntaxHighlighter().spans(
+            text: "fn main() {}", filename: ".rs", firstLine: 0, rowCount: 1)
+        XCTAssertFalse(byExtension.isEmpty, "bare extension installs Rust")
+    }
+
+    func testHighlighterReturnsPlainForUnsupportedOrMissingFilename() {
+        let highlighter = SyntaxHighlighter()
+        XCTAssertEqual(highlighter.spans(
+            text: javaSource, filename: "notes.md",
+            firstLine: 0, rowCount: 8), [])
+        XCTAssertEqual(highlighter.spans(
+            text: javaSource, filename: nil, firstLine: 0, rowCount: 8), [])
+        XCTAssertEqual(highlighter.spans(
+            text: javaSource, filename: "data.json",
+            firstLine: 0, rowCount: 8), [])
+    }
+
+    func testHighlighterRefreshesAfterEdit() {
+        let highlighter = SyntaxHighlighter()
+        let before = highlighter.spans(
+            text: "class A {}", filename: "A.java", firstLine: 0, rowCount: 1)
+        XCTAssertEqual(spanCovering("class A {}", "class", in: before)?.rgba,
+                       DraculaPalette.pink)
+        let edited = "class A { String s = \"x\"; }"
+        let after = highlighter.spans(
+            text: edited, filename: "A.java", firstLine: 0, rowCount: 1)
+        XCTAssertEqual(spanCovering(edited, "\"x\"", in: after)?.rgba,
+                       DraculaPalette.yellow,
+                       "edited text re-highlights (cache invalidated by text)")
+    }
+
+    func testHighlighterWindowLimitsSpansToVisibleRows() {
+        let text = "// title\n\npublic class B {}"
+        let spans = SyntaxHighlighter().spans(
+            text: text, filename: "B.java", firstLine: 2, rowCount: 1)
+        XCTAssertFalse(spans.isEmpty)
+        for span in spans {
+            XCTAssertGreaterThanOrEqual(span.range.lowerBound, 10,
+                                        "only line 3 (offset 10) is in the window")
+        }
+        XCTAssertEqual(spanCovering(text, "public", in: spans)?.rgba,
+                       DraculaPalette.pink)
+    }
+
+    func testHighlighterSkipsOversizedDocuments() {
+        let huge = String(repeating: "public class A {}\n",
+                          count: SyntaxHighlighter.maximumHighlightBytes / 16 + 1)
+        XCTAssertGreaterThan(huge.utf8.count, SyntaxHighlighter.maximumHighlightBytes)
+        XCTAssertEqual(SyntaxHighlighter().spans(
+            text: huge, filename: "A.java", firstLine: 0, rowCount: 4), [])
+    }
+
+    // MARK: - Frame builder glyph colouring
+
+    private func glyphRuns(
+        _ frame: DisplayListFrame
+    ) -> [(x: Float, y: Float, rgba: UInt32, glyphs: [EncodedGlyph])] {
+        frame.primitives.compactMap { primitive in
+            guard case let .glyphRun(x, y, rgba, glyphs) = primitive else { return nil }
+            return (x, y, rgba, glyphs)
+        }
+    }
+
+    func testFrameBuilderColorsSpannedGlyphsAndLeavesRestForeground() {
+        let text = "public class Foo {}"
+        let frame = builder.build(
+            text: text, viewportSize: CGSize(width: 400, height: 100),
+            scrollOffset: .zero, caretCharIndex: 0, selection: nil,
+            font: font, metrics: metrics,
+            highlightSpans: [SyntaxHighlightSpan(
+                range: 0..<6, rgba: DraculaPalette.pink)])
+        let runs = glyphRuns(frame)
+        let pinkGlyphs = runs.filter { $0.rgba == DraculaPalette.pink }
+            .map { $0.glyphs.count }.reduce(0, +)
+        XCTAssertEqual(pinkGlyphs, 6, "exactly 'public' is pink")
+        XCTAssertEqual(runs.map { $0.glyphs.count }.reduce(0, +), text.count,
+                       "every character still shapes exactly one glyph")
+        XCTAssertTrue(runs.contains {
+            $0.rgba == EditorFrameBuilder.Theme.kestrelNight.foreground
+        })
+    }
+
+    func testFrameBuilderWithoutSpansPaintsAllForeground() {
+        let frame = builder.build(
+            text: "public class Foo {}", viewportSize: CGSize(width: 400, height: 100),
+            scrollOffset: .zero, caretCharIndex: 0, selection: nil,
+            font: font, metrics: metrics)
+        XCTAssertTrue(glyphRuns(frame).allSatisfy {
+            $0.rgba == EditorFrameBuilder.Theme.kestrelNight.foreground
+        })
+    }
+
+    func testFrameBuilderSpanAfterTabStartsPastTheTab() {
+        let frame = builder.build(
+            text: "\tpublic", viewportSize: CGSize(width: 400, height: 100),
+            scrollOffset: .zero, caretCharIndex: 0, selection: nil,
+            font: font, metrics: metrics,
+            highlightSpans: [SyntaxHighlightSpan(
+                range: 1..<7, rgba: DraculaPalette.pink)])
+        let pink = glyphRuns(frame).filter { $0.rgba == DraculaPalette.pink }
+        XCTAssertEqual(pink.map { $0.glyphs.count }.reduce(0, +), 6)
+        let firstX = pink.first.map { $0.x + ($0.glyphs.first?.dx ?? 0) } ?? 0
+        XCTAssertGreaterThan(firstX, Float(3 * metrics.charAdvance),
+                             "pink glyphs start one tab stop (4 cols) in")
+    }
+
+    func testFrameBuilderLaterSpanWinsOnOverlap() {
+        let frame = builder.build(
+            text: "public", viewportSize: CGSize(width: 400, height: 100),
+            scrollOffset: .zero, caretCharIndex: 0, selection: nil,
+            font: font, metrics: metrics,
+            highlightSpans: [
+                SyntaxHighlightSpan(range: 0..<6, rgba: DraculaPalette.pink),
+                SyntaxHighlightSpan(range: 0..<6, rgba: DraculaPalette.red),
+            ])
+        let runs = glyphRuns(frame)
+        XCTAssertFalse(runs.contains { $0.rgba == DraculaPalette.pink })
+        XCTAssertEqual(runs.map { $0.glyphs.count }.reduce(0, +), 6)
+        XCTAssertTrue(runs.allSatisfy { $0.rgba == DraculaPalette.red })
+    }
+}
+
+/// End-to-end pixel check (issue #39): a span-coloured run must
+/// rasterize in its span colour, not the theme foreground.
+final class SyntaxHighlightRenderTests: XCTestCase {
+    func testSpannedGlyphsRenderInSpanColor() throws {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
+        let renderer = try XCTUnwrap(MetalDisplayListRenderer(device: device))
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: 200, height: 64, mipmapped: false)
+        descriptor.usage = [.renderTarget, .shaderRead]
+        descriptor.storageMode = .shared
+        let target = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+
+        let font = MetalEditorView.ctFont(
+            from: UIFont.monospacedSystemFont(ofSize: 17, weight: .regular))
+        let metrics = EditorFontMetrics.metrics(for: font)
+        let frame = EditorFrameBuilder().build(
+            text: "public", viewportSize: CGSize(width: 200, height: 64),
+            scrollOffset: .zero, caretCharIndex: 6, selection: nil,
+            font: font, metrics: metrics,
+            highlightSpans: [SyntaxHighlightSpan(
+                range: 0..<6, rgba: DraculaPalette.pink)])
+        XCTAssertTrue(renderer.renderOffscreen(
+            frameBytes: try DisplayListCodec.encode(frame), into: target,
+            font: font, scale: 2,
+            clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)))
+
+        var bytes = [UInt8](repeating: 0, count: 200 * 64 * 4)
+        bytes.withUnsafeMutableBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return }
+            target.getBytes(base, bytesPerRow: 200 * 4,
+                            from: MTLRegionMake2D(0, 0, 200, 64), mipmapLevel: 0)
+        }
+        // Dracula pink is (255, 121, 198); blended over the dark
+        // background #(40,42,54), well-covered ink pixels stay
+        // bright in R and B with G well below R.
+        var pinkPixels = 0
+        var foregroundPixels = 0
+        for i in stride(from: 0, to: bytes.count, by: 4) {
+            let r = Int(bytes[i + 2]), g = Int(bytes[i + 1]), b = Int(bytes[i])
+            if r > 180, b > 140, g < 200 { pinkPixels += 1 }
+            // Foreground-white ink is counted only left of the
+            // caret (painted theme.caret white at the end of
+            // "public"); the spanned glyphs themselves must not
+            // rasterize in the plain foreground.
+            let column = (i / 4) % 200
+            if column < 110, r > 200, g > 200, b > 200 { foregroundPixels += 1 }
+        }
+        XCTAssertGreaterThan(pinkPixels, 20, "pink keyword ink must reach the texture")
+        XCTAssertEqual(foregroundPixels, 0,
+                       "no plain-foreground ink: the run took its span colour")
+    }
+}

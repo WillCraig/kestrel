@@ -132,6 +132,12 @@ public struct EditorFrameBuilder {
     ///     empty ranges paint nothing.
     ///   - damage: damage rects (viewport points) to stamp on the frame;
     ///     empty (the default) means full redraw.
+    ///   - highlightSpans: syntax colours in document `Character`
+    ///     offsets (issue #39, see `SyntaxHighlighting`). Glyph runs
+    ///     split at span boundaries and paint in the span colour;
+    ///     spans are applied in array order, so a later span wins
+    ///     where spans overlap. Empty (the default) paints every
+    ///     glyph in `theme.foreground`, exactly as before.
     /// - Returns: primitives in paint order: background rect, selection
     ///   rects, visible glyph runs, caret.
     public func build(
@@ -145,7 +151,8 @@ public struct EditorFrameBuilder {
         metrics: EditorFontMetrics? = nil,
         theme: Theme = .kestrelNight,
         caretShape: VimCaretShape = .bar,
-        damage: [DisplayListDamageRect] = []
+        damage: [DisplayListDamageRect] = [],
+        highlightSpans: [SyntaxHighlightSpan] = []
     ) -> DisplayListFrame {
         let metrics = metrics ?? EditorFontMetrics.metrics(for: font)
         let lines = splitLines(text)
@@ -201,18 +208,19 @@ public struct EditorFrameBuilder {
         }
 
         for lineIndex in firstVisible..<lastVisible {
-            let line = lines[lineIndex].text
-            if line.isEmpty { continue }
-            let expanded = expandedLine(line)
+            let line = lines[lineIndex]
+            if line.text.isEmpty { continue }
             let baselineY = contentInsetTop + CGFloat(lineIndex) * metrics.lineHeight
                 + metrics.ascent - scrollOffset.y
-            guard let runs = shapedRuns(expandedText: expanded, font: font) else { continue }
+            let runs = coloredRuns(
+                line: line.text, lineStartCharIndex: line.startCharIndex,
+                spans: highlightSpans, foreground: theme.foreground, font: font)
             for run in runs {
                 primitives.append(.glyphRun(
-                    x: Float(contentInsetLeft - scrollOffset.x),
+                    x: Float(contentInsetLeft - scrollOffset.x + run.xOffset),
                     y: Float(baselineY),
-                    rgba: theme.foreground,
-                    glyphs: run
+                    rgba: run.rgba,
+                    glyphs: run.glyphs
                 ))
             }
         }
@@ -490,5 +498,83 @@ public struct EditorFrameBuilder {
             _ = result
         }
         return result
+    }
+
+    /// Shapes one line as colour runs: the tab-expanded line is
+    /// split at highlight-span boundaries (spans apply in array
+    /// order, later wins on overlap) and each maximal same-colour
+    /// segment is shaped separately, so glyphs paint in their
+    /// span colour through the renderer's per-run `rgba`. With no
+    /// spans covering the line this is the single-foreground-run
+    /// shaping the builder has always done. `xOffset` is the
+    /// segment's x within the line (points from the line origin);
+    /// glyph `dx`s stay relative to their segment.
+    private func coloredRuns(
+        line: String, lineStartCharIndex: Int, spans: [SyntaxHighlightSpan],
+        foreground: UInt32, font: CTFont
+    ) -> [(xOffset: CGFloat, rgba: UInt32, glyphs: [EncodedGlyph])] {
+        let expanded = Array(expandedLine(line))
+        guard !expanded.isEmpty else { return [] }
+
+        // Expanded position where each original character starts:
+        // a tab's span-derived colour covers its whole expansion.
+        var expandedStart: [Int] = []
+        expandedStart.reserveCapacity(line.count + 1)
+        var column = 0
+        for ch in line {
+            expandedStart.append(column)
+            column += ch == "\t" ? tabWidth - (column % tabWidth) : 1
+        }
+        expandedStart.append(column)
+
+        var colorByExpanded: [UInt32?] = Array(
+            repeating: nil, count: expanded.count)
+        let lineEnd = lineStartCharIndex + line.count
+        for span in spans {
+            let lo = max(span.range.lowerBound, lineStartCharIndex)
+            let hi = min(span.range.upperBound, lineEnd)
+            guard lo < hi else { continue }
+            let from = expandedStart[lo - lineStartCharIndex]
+            let to = expandedStart[hi - lineStartCharIndex]
+            for index in from..<to {
+                colorByExpanded[index] = span.rgba
+            }
+        }
+
+        var result: [(xOffset: CGFloat, rgba: UInt32, glyphs: [EncodedGlyph])] = []
+        var segmentStart = 0
+        while segmentStart < expanded.count {
+            let color = colorByExpanded[segmentStart] ?? foreground
+            var segmentEnd = segmentStart + 1
+            while segmentEnd < expanded.count,
+                  (colorByExpanded[segmentEnd] ?? foreground) == color {
+                segmentEnd += 1
+            }
+            let segment = String(expanded[segmentStart..<segmentEnd])
+            if let shaped = shapedRuns(expandedText: segment, font: font) {
+                let offset: CGFloat = segmentStart == 0
+                    ? 0
+                    : textWidth(String(expanded[0..<segmentStart]), font: font)
+                for glyphs in shaped where !glyphs.isEmpty {
+                    result.append((xOffset: offset, rgba: color, glyphs: glyphs))
+                }
+            }
+            segmentStart = segmentEnd
+        }
+        return result
+    }
+
+    /// Advance width of `text` shaped in `font`, for placing a
+    /// colour segment after its predecessors on the line.
+    private func textWidth(_ text: String, font: CTFont) -> CGFloat {
+        guard !text.isEmpty else { return 0 }
+        let attributes: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+        ]
+        let attributed = NSAttributedString(string: text, attributes: attributes)
+        let line = CTLineCreateWithAttributedString(attributed as CFAttributedString)
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        return CTLineGetTypographicBounds(line, &ascent, &descent, nil)
     }
 }
