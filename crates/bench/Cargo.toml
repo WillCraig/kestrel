@@ -23,6 +23,7 @@ kestrel-theme = { path = "../theme" }
 kestrel-settings = { path = "../settings" }
 kestrel-remote = { path = "../remote" }
 proptest = { workspace = true }
+kestrel-syntax = { path = "../syntax" }
 
 [[bench]]
 name = "core"

@@ -2,7 +2,8 @@ use criterion::{
     black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput,
 };
 use kestrel_bench::{
-    generate_file_tree, generated_tree_root, mixed_width_lines, remove_generated_tree, sample_text,
+    generate_file_tree, generated_tree_root, mixed_width_lines, remove_generated_tree, sample_rust,
+    sample_text,
 };
 use kestrel_buffer::{Anchor, Bias, Buffer, Point};
 use kestrel_editor::undo::{Edit, RecordOptions, UndoConfig, UndoTree};
@@ -16,6 +17,7 @@ use kestrel_search::project::{
 };
 use kestrel_search::{fuzzy_match, fuzzy_score, fuzzy_top_k};
 use kestrel_settings::{jsonc, Settings, SettingsStack};
+use kestrel_syntax::{Language, LanguageRegistry, Parser};
 use kestrel_text::layout::{FontKey, LayoutCache, MonospaceShaper, Shaper};
 use kestrel_text::{char_offset_to_column, column_to_char_offset, display_columns};
 use kestrel_theme::{Theme, MIN_CONTRAST_AA};
@@ -747,6 +749,50 @@ fn project_search_benches(c: &mut Criterion) {
     group.finish();
 }
 
+fn syntax_benches(c: &mut Criterion) {
+    let source = sample_rust(10_000);
+    let registry = LanguageRegistry::builtin();
+    let definition = registry.get(Language::Rust).unwrap();
+    let highlighter = definition.highlighter().unwrap();
+
+    c.bench_function("syntax/parse_10k_lines", |b| {
+        b.iter_batched(
+            || Parser::new(*definition).unwrap(),
+            |mut parser| parser.parse(black_box(source.as_bytes()), None).unwrap(),
+            BatchSize::SmallInput,
+        )
+    });
+
+    c.bench_function("syntax/parse_highlight_10k_lines", |b| {
+        b.iter_batched(
+            || Parser::new(*definition).unwrap(),
+            |mut parser| {
+                let tree = parser.parse(black_box(source.as_bytes()), None).unwrap();
+                highlighter.highlight_all(&tree, source.as_bytes())
+            },
+            BatchSize::SmallInput,
+        )
+    });
+
+    // Viewport-limited highlighting: parse once, highlight ~50 lines.
+    let mut parser = Parser::new(*definition).unwrap();
+    let tree = parser.parse(source.as_bytes(), None).unwrap();
+    let viewport_end = source
+        .match_indices('\n')
+        .nth(49)
+        .map(|(index, _)| index + 1)
+        .unwrap_or(source.len());
+    c.bench_function("syntax/highlight_viewport_50_lines", |b| {
+        b.iter(|| {
+            highlighter.highlight(
+                &tree,
+                black_box(source.as_bytes()),
+                black_box(0..viewport_end),
+            )
+        })
+    });
+}
+
 criterion_group!(
     benches,
     buffer_benches,
@@ -762,6 +808,7 @@ criterion_group!(
     project_benches,
     theme_benches,
     settings_benches,
-    project_search_benches
+    project_search_benches,
+    syntax_benches
 );
 criterion_main!(benches);

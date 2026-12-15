@@ -281,3 +281,15 @@ max_ns_per_iter = 3_000_000_000
 [[bench]]
 name = "search/project_50k_files/streaming_parallel/50000"
 max_ns_per_iter = 3_000_000_000
+
+[[bench]]
+name = "syntax/parse_10k_lines"
+max_ns_per_iter = 1000000000
+
+[[bench]]
+name = "syntax/parse_highlight_10k_lines"
+max_ns_per_iter = 2000000000
+
+[[bench]]
+name = "syntax/highlight_viewport_50_lines"
+max_ns_per_iter = 100000000
