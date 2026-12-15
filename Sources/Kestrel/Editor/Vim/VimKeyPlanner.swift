@@ -211,6 +211,12 @@ public enum VimKeyPlanner {
         case .selectAll, .undo, .redo, .cut, .copy, .paste:
             // Bound only with Cmd (handled by the guard above).
             return .fallThrough
+        case .find, .findNext, .findPrevious, .projectSearch:
+            // Find chords (issue #37) are Cmd-modified too, so the
+            // guard above already falls them through to the host;
+            // listed here so the switch stays exhaustive if their
+            // bindings ever lose the Cmd modifier.
+            return .fallThrough
         }
     }
 

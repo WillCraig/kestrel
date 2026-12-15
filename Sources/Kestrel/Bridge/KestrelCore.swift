@@ -1,6 +1,12 @@
 import Foundation
 import KestrelCore
 
+/// Whether a core status is `KestrelStatus.Ok` (raw value 0; the
+/// C enum imports without a named `.Ok` case in Swift).
+func kestrelStatusIsOk(_ status: KestrelStatus) -> Bool {
+    status.rawValue == 0
+}
+
 /// Swift bridge to the kestrel-core C ABI (`kestrel.h` in
 /// `Frameworks/KestrelCore.xcframework`; see
 /// `scripts/build-core-xcframework.sh` for how it is produced).
@@ -66,9 +72,8 @@ final class KestrelCore {
         // truncate at. Ok maps to the Bool API callers use.
         let bytes = [UInt8](text.utf8)
         return bytes.withUnsafeBufferPointer { bufferPointer in
-            kestrel_buffer_insert_bytes(
-                buffer, charIndex, bufferPointer.baseAddress, bytes.count
-            ).rawValue == 0
+            kestrelStatusIsOk(kestrel_buffer_insert_bytes(
+                buffer, charIndex, bufferPointer.baseAddress, bytes.count))
         }
     }
 

@@ -12,12 +12,11 @@ import Foundation
 /// `kestrel-remote` daemon on the configured host; the channel is
 /// obtained per run from `channelProvider`.
 ///
-/// Until the SSH channel implementation is linked (issue #24), the
-/// provider returns `nil` and runs finish immediately with an
-/// honest `unavailable` failure naming the exact command that
-/// would run — the same contract the old placeholder transport
-/// had, now with the whole core-driven path behind it real and
-/// tested against `FakeDaemonChannel`.
+/// The provider vends the TCP daemon channel (issue #24); a host
+/// with no reachable endpoint finishes runs with an honest
+/// `unavailable` failure naming the exact command that would run.
+/// The whole core-driven path is tested against
+/// `FakeDaemonChannel`.
 ///
 /// Threading: one session per run, serialised on its own queue
 /// (core handles are not thread-safe). Callbacks may fire on that
@@ -47,14 +46,14 @@ final class CapiExecTransport: RemoteExecTransport {
             let cwd = resolveExecCwd(root: root, cwd: task.cwd) ?? root
             let preview = task.commandLinePreview
             onOutput(.stderr, """
-            Kestrel can't run tasks on \(host.displayName) yet: the SSH \
-            connection to the remote host isn't linked into the app. \
+            Kestrel can't run tasks on \(host.displayName) yet: no \
+            connection could be opened to its kestrel-remote daemon. \
             The task is ready to go — it would run `\(preview)` in \
-            \(cwd) over SSH once the remote connection lands.
+            \(cwd) once the host's daemon endpoint is reachable.
             """)
             onCompletion(.failed(
                 code: "unavailable",
-                message: "Remote connection is not linked yet (see output)."))
+                message: "Remote connection unavailable (see output)."))
             return NullTaskCancellable()
         }
         let session = CapiExecSession(

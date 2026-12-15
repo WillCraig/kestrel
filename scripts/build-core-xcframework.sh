@@ -13,7 +13,9 @@ set -euo pipefail
 
 CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
 # Pinned kestrel-core revision: main 94c4158 (2026-12-15), containing
-# the length-prefixed insert/paste bytes (#373), the editor-path Vim
+# the remote-workspace C ABI (`kestrel_remote_workspace_*`, core #202;
+# #40's pin 72f81f5 is an ancestor of this revision), the
+# length-prefixed insert/paste bytes (#373), the editor-path Vim
 # viewport setters (#365) and status/which-key exports with the
 # additive `options` object (#368) on top of the #231 standalone Vim
 # handle the app drives. The editor-path clipboard export (#372) is

@@ -165,6 +165,40 @@ banner says which features are paused, and the preview is read-only and
 unsavable so it cannot overwrite the file. See `LargeFileTests` for the
 threshold table.
 
+## Remote workspaces
+
+Open a folder on a configured build host (sidebar → Development →
+Open Remote Folder…): pick a host from Remote Hosts (#11) and a folder
+inside one of its workspace roots, and the sidebar browses the host's
+tree, files open/edit/save on the host, the daemon's file watch
+refreshes listings and clean buffers live, project search runs on the
+host (Search on Host…), and the folder's language server runs on the
+host too — diagnostics in the inspector, completions at the caret
+(Java via `jdtls` for Advent of Code Gradle repos, plus Python,
+TypeScript/JavaScript, Swift, Rust, C/C++ and Go servers by file type).
+
+The wire protocol lives in kestrel-core: `RemoteDaemonClient`
+(`Sources/Kestrel/Remote/`) drives the core remote workspace
+(`kestrel_remote_workspace_*` C ABI, core #202 — the same frame-bridge
+pattern as the task runner, #34) over a `RemoteFrameChannel` (#34's
+seam); the core builds every `remote-proto` v1 frame, routes daemon
+responses by request id, and streams typed events back. Until the
+in-core SSH carrier lands, the channel is TCP to a daemon endpoint —
+expose the daemon on the host and point the host's daemon port at it,
+e.g. on the Mac/Linux host:
+
+```sh
+socat TCP-LISTEN:7899,fork,reuseaddr \
+  EXEC:"kestrel-remote --stdio --root /path/to/advent-of-code-2026"
+```
+
+(An SSH-forwarded stdio endpoint works the same way, and is the
+intended setup: `ssh -L 7899:127.0.0.1:7899 <host>`.) The channel is
+the only piece that changes when the SSH carrier lands behind the
+same seam: workspace, watch, search and LSP layers stay put — task
+runs (#34) already share it. `Remote Hosts → Test` runs a real
+handshake against the endpoint and reports the negotiated
+capabilities.
 ## Source control
 
 `Sources/Kestrel/SourceControl/` (issue #12) is the Git panel: the
@@ -218,9 +252,11 @@ with a run summary; cancel sends the core `Cancel` frame. Frames
 travel over a `RemoteFrameChannel` to the `kestrel-remote` daemon
 on the selected host (4-byte length-prefixed JSON, `Hello`
 handshake advertising `exec`). The SSH channel implementation
-lands with the remote-connection layer (issue #24); until a
-provider vends a channel, runs finish with an honest
-`unavailable` naming the exact command that would run. Task
+lands with the remote-connection layer (issue #24, now in
+`Sources/Kestrel/Remote/` as `RemoteDaemonClient` over a TCP
+daemon endpoint); hosts without a reachable endpoint finish
+with an honest `unavailable` naming the exact command that
+would run. Task
 config, defaults and the matcher mirror remain Swift-side
 (`Sources/Kestrel/Tasks/TaskSpec.swift` etc., the
 `EditorKeyCommands` precedent for discovery/UI), pinned by
@@ -273,6 +309,40 @@ Pinned by `RunConfigTests`, `TaskRunnerTests` and
 
 Syntax highlighting, folds and jdtls diagnostics come with the
 `kestrel_frame`/LSP engine swap on the remote channel (#24).
+
+
+## Find and project search
+
+`Sources/Kestrel/Search/` (issue #37) is the find UI over
+kestrel-core's find engine (core PR #92; the C ABI does not export
+it yet, so `FindReplaceEngine` is a Swift mirror on the same
+swap-under pattern as the keymap and task model). **⌘F** opens the
+in-file find bar: query and replace fields with match-case,
+whole-word (Unicode alphanumeric + `_` boundaries) and regex
+(`^`/`$` line anchors, `$1`/`${name}`/`$$` capture expansion)
+toggles, an `N of M` counter, previous/next (**⌘G** / **⌘⇧G**),
+Replace and Replace All — every match is painted as a highlight
+in the Metal editor, the current one selected, and each replace
+lands as one undoable edit. **⌘⇧F** opens the project search
+panel: results grouped by file with the match highlighted in its
+line, tap to jump (file opens with the match selected), an
+optional include glob (`*.py`, `src/**/*.py`), and Replace All
+with a per-file preview (before/after lines) driven by the same
+planner that applies the edits — open documents are replaced in
+the editor, other files on disk atomically.
+
+Local search walks the open workspace folder (hidden and
+generated directories skipped, binary/oversized files skipped,
+cancellable, capped at 1,000 matches with a truncation note) and
+is line-oriented: project hits never span lines, though in-file
+find accepts multiline needles. Remote workspaces go through
+`PendingWireSearchTransport`, which builds the real `Search`
+frame via kestrel-capi (`kestrel_remote_search`, see
+`Bridge/KestrelRemoteSearch.swift`) and says so in the panel
+until a frame-channel provider is vended (issue #24) — the same
+seam pattern as the run panel's exec transport. Pure logic
+(engine, glob, planner, view models) is covered by
+`FindReplaceTests` and `ProjectSearchTests`.
 ## Accessibility
 
 `Sources/Kestrel/Accessibility/` (issue #5) gives VoiceOver users
