@@ -59,7 +59,14 @@ final class EditorSelectionRect: UITextSelectionRect {
 // MARK: - UITextInput
 
 extension MetalEditorView: UITextInput {
-    public var inputDelegate: UITextInputDelegate? { get { nil } set {} }
+    /// Stored, not discarded (#3 stubbed this to nil): the system
+    /// installs a delegate to coordinate IME/dictation sessions and
+    /// expects `textDidChange`/`selectionDidChange` callbacks, which
+    /// the view forwards from its edit/caret paths (issue #4).
+    public var inputDelegate: UITextInputDelegate? {
+        get { storedInputDelegate }
+        set { storedInputDelegate = newValue }
+    }
 
     public var selectedTextRange: UITextRange? {
         get {
@@ -76,6 +83,10 @@ extension MetalEditorView: UITextInput {
     }
 
     public func setSelectedTextRange(_ range: UITextRange?) {
+        // An externally requested selection ends any composition
+        // (committing its text); selection changes *inside* marked
+        // text arrive via `setMarkedText`'s selected-range parameter.
+        commitMarkedTextIfNeeded()
         guard let range = range as? EditorTextRange else { return }
         let lower = charIndex(forUTF16Offset: range.startOffset16)
         let upper = charIndex(forUTF16Offset: range.endOffset16)
@@ -110,32 +121,54 @@ extension MetalEditorView: UITextInput {
 
     public func replace(_ range: UITextRange, withText textToInsert: String) {
         guard let range = range as? EditorTextRange else { return }
-        markedTextRange16 = nil
+        // Committing first leaves the text unchanged (the composition
+        // is already applied), so the caller's range stays valid and
+        // the composition becomes its own undo step.
+        commitMarkedTextIfNeeded()
         applyEditFromTextInput(
             charRange: charRange(forUTF16Range: range.startOffset16..<range.endOffset16),
             insertion: textToInsert)
     }
 
     public func setMarkedText(_ string: String?, selectedRange selectedRange16: NSRange) {
-        // Marked text (IME composition) replaces the current selection
-        // and is tracked so `unmarkText()` can clear the tracking; the
-        // text itself is applied immediately like a normal edit.
-        guard let string else { return }
-        let range = selectedRange
-        applyEditFromTextInput(charRange: range, insertion: string)
-        let start16 = utf16Offset(forCharIndex: range.lowerBound)
-        markedTextRange16 = start16..<(start16 + string.utf16.count)
+        // Marked text (IME composition, dictation preview): each
+        // update replaces the previously marked span — or the current
+        // selection on the first update — and registers no undo; the
+        // single undo step lands at `unmarkText()` (issue #4). #3
+        // appended each update after the last, scrambling CJK input.
+        guard let string else {
+            cancelMarkedText()
+            return
+        }
+        let plan: (editRange: Range<Int>, caretCharIndex: Int, anchorCharIndex: Int?)
+        if var composition = markedComposition {
+            plan = composition.update(to: string, selectedRange16: selectedRange16)
+            markedComposition = composition
+        } else {
+            let range = selectedRange
+            var composition = MarkedTextState(
+                charRange: range,
+                replacedText: substring(charRange: range),
+                selectedRange16: selectedRange16)
+            plan = composition.update(to: string, selectedRange16: selectedRange16)
+            markedComposition = composition
+        }
+        performEditWithoutUndo(range: plan.editRange, insertion: string)
+        applyCaretSelection(index: plan.caretCharIndex, anchor: plan.anchorCharIndex)
+        syncMarkedTextRange16()
     }
 
     public func unmarkText() {
-        markedTextRange16 = nil
+        commitMarkedTextIfNeeded()
     }
 
     public func position(from position: UITextPosition, offset: Int) -> UITextPosition? {
         guard let pos = position as? EditorTextPosition else { return nil }
-        // `offset` is in UTF-16 units from `position`; negatives clamp.
+        // `offset` is in UTF-16 units from `position`; negatives clamp,
+        // and the result snaps to a character boundary so it can never
+        // land between the surrogates of an emoji (issue #4).
         let target16 = max(0, min(pos.offset16 + offset, utf16Offset(forCharIndex: text.count)))
-        return EditorTextPosition(offset16: target16)
+        return EditorTextPosition(offset16: utf16Map.snappedUTF16Offset(target16))
     }
 
     public func position(from position: UITextPosition, in direction: UITextLayoutDirection,
@@ -147,7 +180,7 @@ extension MetalEditorView: UITextInput {
         if direction == .up || direction == .down {
             let (line, column) = builder.lineAndDisplayColumn(forCharIndex: charIndex, in: text)
             targetChar = builder.charIndex(
-                forLine: line + step, displayColumn: Double(column), in: text)
+                forLine: line + step * offset, displayColumn: Double(column), in: text)
         } else {
             targetChar = max(0, min(charIndex + step * offset, text.count))
         }
@@ -312,5 +345,62 @@ extension MetalEditorView: UITextInput {
 
     func applyEditFromTextInput(charRange range: Range<Int>, insertion: String) {
         performEdit(range: range, insertion: insertion)
+    }
+
+    // MARK: - Marked-text lifecycle (issue #4)
+
+    /// Ends the composition by committing it: registers the single
+    /// undo step for the whole composition and clears the marked
+    /// state. The text does not change, so callers' ranges stay
+    /// valid. No-op when nothing is being composed.
+    func commitMarkedTextIfNeeded() {
+        guard let composition = markedComposition else {
+            markedTextRange16 = nil
+            return
+        }
+        markedComposition = nil
+        markedTextRange16 = nil
+        registerCompositionUndo(composition)
+    }
+
+    /// Cancels the composition (`setMarkedText(nil)`): removes the
+    /// marked span and restores the text it replaced. No undo is
+    /// registered — the net document change is zero.
+    func cancelMarkedText() {
+        guard let composition = markedComposition else { return }
+        markedComposition = nil
+        markedTextRange16 = nil
+        let edit = composition.cancellationEdit
+        performEditWithoutUndo(range: edit.range, insertion: edit.insertion)
+    }
+
+    /// Mirrors the composition's character span into the UTF-16 range
+    /// `markedTextRange` exposes.
+    func syncMarkedTextRange16() {
+        guard let composition = markedComposition else {
+            markedTextRange16 = nil
+            return
+        }
+        let lower16 = utf16Offset(forCharIndex: composition.charRange.lowerBound)
+        let upper16 = utf16Offset(forCharIndex: composition.charRange.upperBound)
+        markedTextRange16 = lower16..<upper16
+    }
+
+    /// Forwards a text change to the stored `UITextInputDelegate`.
+    func notifyTextInputDelegateTextWillChange() {
+        storedInputDelegate?.textWillChange(self)
+    }
+
+    func notifyTextInputDelegateTextDidChange() {
+        storedInputDelegate?.textDidChange(self)
+    }
+
+    /// Forwards a selection change to the stored delegate.
+    func notifyTextInputDelegateSelectionWillChange() {
+        storedInputDelegate?.selectionWillChange(self)
+    }
+
+    func notifyTextInputDelegateSelectionDidChange() {
+        storedInputDelegate?.selectionDidChange(self)
     }
 }
