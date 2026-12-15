@@ -1,5 +1,6 @@
 import CoreTransferable
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// Root view for one editor window scene.
@@ -45,6 +46,20 @@ public struct EditorWindowView: View {
             : Color(red: 0x28 / 255, green: 0x2a / 255, blue: 0x36 / 255)
     }
 
+    /// System contrast trait for the theme resolver (issue #32):
+    /// SwiftUI's `colorSchemeContrast` mapped onto UIKit's enum so
+    /// `EditorThemeKind.resolvedTheme` stays a pure UIKit-level
+    /// function shared with the editor view's trait registration.
+    private var accessibilityContrast: UIAccessibilityContrast {
+        colorSchemeContrast == .increased ? .high : .normal
+    }
+
+    /// The concrete editor theme for the persisted choice
+    /// (issue #32): Dracula by default via `.automatic`.
+    private var resolvedEditorTheme: EditorFrameBuilder.Theme {
+        editorSettings.theme.resolvedTheme(accessibilityContrast: accessibilityContrast)
+    }
+
     /// Foreground for the plain-text fallbacks/preview (issue #5).
     private var editorForeground: Color {
         colorSchemeContrast == .increased
@@ -63,6 +78,16 @@ public struct EditorWindowView: View {
     @State private var showRunPanel = false
     @State private var showTaskPicker = false
     @State private var showCommandPalette = false
+    // Editor polish (issue #32): persisted settings (app-wide, so
+    // the shared store), Quick Open and Settings sheets, the
+    // dirty-tab close confirmation, and the workspace file cache
+    // Quick Open searches (refreshed each time it opens).
+    @StateObject private var editorSettings = EditorSettingsStore.shared
+    @State private var showQuickOpen = false
+    @State private var showSettings = false
+    @State private var showCloseConfirmation = false
+    @State private var pendingClosePath: String?
+    @State private var workspaceFileCache: [URL] = []
     @State private var showRemoteHosts = false
     @State private var availableTasks: [TaskSpec] = []
     @State private var availableTasksError: String?
@@ -85,6 +110,14 @@ public struct EditorWindowView: View {
     @State private var showFolderPicker = false
     @State private var didScheduleDeferredStartup = false
     private let core = KestrelCore()
+
+    // Vim mode (issue #16): UI mirror + settings, the live Metal
+    // view, and the picked-vimrc store.
+    @StateObject private var vimUI = VimUIState()
+    @State private var metalEditorRef = MetalEditorViewRef()
+    @State private var showVimrcPicker = false
+    private let vimrcStore = VimrcStore()
+    @Environment(\.dismiss) private var dismissWindow
 
     public init(initialFile: FileReference? = nil) {
         self.initialFile = initialFile
@@ -113,11 +146,31 @@ public struct EditorWindowView: View {
                     }
                     editorPane
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        // Issue #16: Which-Key popup floats over
+                        // the editor's bottom-leading corner while
+                        // a leader prefix is pending.
+                        .overlay(alignment: .bottomLeading) {
+                            whichKeyPopup
+                        }
                     if inspectorVisible, mode == .regular || mode == .externalLarge {
                         Divider()
                         inspector(mode: mode)
                             .frame(width: mode.inspectorWidth)
                     }
+                }
+                // Issue #16: engine output list, then the ex/search
+                // cmdline, above the status bar (Vim layout).
+                if vimUI.isEnabled, !vimUI.outputLines.isEmpty,
+                   let outputTitle = vimUI.outputTitle {
+                    VimOutputPanelView(
+                        title: outputTitle, lines: vimUI.outputLines) {
+                        vimUI.dismissOutput()
+                    }
+                    Divider()
+                }
+                if vimUI.isEnabled, let cmdline = vimUI.cmdlineDisplayText {
+                    VimExLineView(displayText: cmdline)
+                    Divider()
                 }
                 if showRunPanel {
                     Divider()
@@ -310,12 +363,78 @@ public struct EditorWindowView: View {
                     .keyboardShortcut("p", modifiers: [.command, .shift])
                     .accessibilityLabel("Open command palette")
 
+                    // Quick Open (issue #32): ⌘P jumps to any recent
+                    // file, open tab, or workspace file.
+                    Button {
+                        openQuickOpen()
+                    } label: {
+                        Label("Go to File", systemImage: "doc.magnifyingglass")
+                    }
+                    .keyboardShortcut("p", modifiers: .command)
+                    .accessibilityLabel("Go to file")
+                    .accessibilityHint("Search recent files, open tabs, and workspace files")
+
+                    Button {
+                        showSettings = true
+                    } label: {
+                        Label("Settings", systemImage: "gearshape")
+                    }
+                    .keyboardShortcut(",", modifiers: .command)
+                    .accessibilityLabel("Editor settings")
+
                     Button {
                         showInspector.toggle()
                     } label: {
                         Label("Inspector", systemImage: "sidebar.right")
                     }
                     .accessibilityLabel("Toggle inspector")
+                }
+                // Tab keyboard shortcuts (issue #32): ⌘1–⌘9 select
+                // by position, ⌘]/⌘[ step through tabs (wrapping,
+                // in the model), ⌘W closes (confirming when dirty).
+                // Zero-size and transparent: they exist for the
+                // hardware keyboard and the hold-⌘ discoverability
+                // overlay, not for the toolbar.
+                ToolbarItemGroup(placement: .automatic) {
+                    ForEach(1...9, id: \.self) { tabNumber in
+                        Button {
+                            model.selectDocument(atIndex: tabNumber - 1)
+                        } label: {
+                            Label("Tab \(tabNumber)", systemImage: "\(tabNumber).circle")
+                        }
+                        .keyboardShortcut(
+                            KeyEquivalent(Character("\(tabNumber)")), modifiers: .command)
+                        .opacity(0)
+                        .frame(width: 0, height: 0)
+                        .accessibilityHidden(true)
+                    }
+                    Button {
+                        model.selectNextDocument()
+                    } label: {
+                        Label("Next Tab", systemImage: "chevron.right")
+                    }
+                    .keyboardShortcut("]", modifiers: .command)
+                    .opacity(0)
+                    .frame(width: 0, height: 0)
+                    .accessibilityHidden(true)
+                    Button {
+                        model.selectPreviousDocument()
+                    } label: {
+                        Label("Previous Tab", systemImage: "chevron.left")
+                    }
+                    .keyboardShortcut("[", modifiers: .command)
+                    .opacity(0)
+                    .frame(width: 0, height: 0)
+                    .accessibilityHidden(true)
+                    Button {
+                        requestCloseSelectedTab()
+                    } label: {
+                        Label("Close Tab", systemImage: "xmark")
+                    }
+                    .keyboardShortcut("w", modifiers: .command)
+                    .opacity(0)
+                    .frame(width: 0, height: 0)
+                    .accessibilityHidden(true)
                 }
             }
             .onAppear {
@@ -352,6 +471,11 @@ public struct EditorWindowView: View {
                 if phase == .background || phase == .inactive {
                     persist()
                 }
+                // Issue #16: reload the vimrc when its file changed
+                // while the app was away.
+                if phase == .active, let text = vimrcStore.vimrcTextIfChanged() {
+                    vimUI.requestVimrcLoad(text: text)
+                }
             }
         }
         }
@@ -363,6 +487,13 @@ public struct EditorWindowView: View {
                 },
                 onCancel: { showFolderPicker = false }
             )
+        }
+        .fileImporter(
+            isPresented: $showVimrcPicker,
+            allowedContentTypes: [.plainText],
+            allowsMultipleSelection: false
+        ) { result in
+            handleVimrcPick(result)
         }
         .sheet(isPresented: $showTaskPicker) {
             TaskPickerView(
@@ -381,6 +512,40 @@ public struct EditorWindowView: View {
                 onDismiss: { showCommandPalette = false }
             )
         }
+        .sheet(isPresented: $showQuickOpen) {
+            QuickOpenView(
+                recents: model.recentFiles.recents,
+                openDocuments: model.documents,
+                workspaceFiles: workspaceFileCache,
+                onPick: openQuickOpenItem,
+                onDismiss: { showQuickOpen = false }
+            )
+        }
+        .sheet(isPresented: $showSettings) {
+            NavigationStack {
+                EditorSettingsView(store: editorSettings, vimUI: vimUI)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { showSettings = false }
+                        }
+                    }
+            }
+        }
+        .alert(
+            "Close Without Saving?",
+            isPresented: $showCloseConfirmation
+        ) {
+            Button("Close Without Saving", role: .destructive) {
+                confirmClosePendingTab()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            if let path = pendingClosePath,
+               let document = model.document(forPath: path) {
+                Text("“\(document.displayName)” has unsaved changes. "
+                    + "Closing the tab will discard them.")
+            }
+        }
         .sheet(isPresented: $showRemoteHosts) {
             NavigationStack {
                 RemoteHostsView()
@@ -394,6 +559,18 @@ public struct EditorWindowView: View {
         }
         .onChange(of: workspaceSession.openWorkspace?.url) { _, _ in
             refreshAvailableTasks()
+        }
+        // Keep the settings blob's vimEnabled mirror truthful
+        // (issue #32): VimUIState.isEnabled (issue #16) is the
+        // source of truth, toggled from the inspector, palette,
+        // or settings sheet — all paths converge here.
+        .onChange(of: vimUI.isEnabled) { _, newValue in
+            if editorSettings.vimEnabled != newValue {
+                editorSettings.vimEnabled = newValue
+            }
+        }
+        .onAppear {
+            editorSettings.vimEnabled = vimUI.isEnabled
         }
         .alert(
             "Workspace",
@@ -514,6 +691,11 @@ public struct EditorWindowView: View {
                         } label: {
                             Label("Open in New Window", systemImage: "macwindow.badge.plus")
                         }
+                        Button(role: .destructive) {
+                            requestCloseTab(path: document.path)
+                        } label: {
+                            Label("Close Tab", systemImage: "xmark")
+                        }
                     }
                     .accessibilityLabel("\(document.displayName) tab")
                     .accessibilityAddTraits(isSelected ? [.isSelected] : [])
@@ -581,10 +763,20 @@ public struct EditorWindowView: View {
                         model.cursorLine = line + 1
                         model.cursorColumn = column + 1
                     },
+                    vimUI: vimUI,
+                    vimFilename: document.path.hasPrefix("/") ? document.path : nil,
+                    onVimEffects: { effects, snapshot in
+                        handleVimEffects(effects, snapshot: snapshot)
+                    },
+                    viewRef: metalEditorRef,
                     pendingReveal: revealRequest,
                     findHighlights: showFindBar ? findModel.highlightRanges : [],
                     pendingFindReplace: findReplaceRequest,
-                    onFindKeyCommand: handleFindKeyCommand
+                    onFindKeyCommand: handleFindKeyCommand,
+                    fontSize: editorSettings.fontSize.map { CGFloat($0) },
+                    theme: resolvedEditorTheme,
+                    themeIsExplicit: editorSettings.theme.isExplicit,
+                    smoothScrollingEnabled: editorSettings.smoothScrollingEnabled
                 )
                 .id(document.path)
                 .accessibilityLabel("\(document.displayName) editor")
@@ -593,7 +785,9 @@ public struct EditorWindowView: View {
                     get: { document.text },
                     set: { model.updateText($0, forPath: document.path) }
                 ))
-                .font(.system(.body, design: .monospaced))
+                .font(editorSettings.fontSize.map {
+                    Font.system(size: CGFloat($0), design: .monospaced)
+                } ?? .system(.body, design: .monospaced))
                 .scrollContentBackground(.hidden)
                 .foregroundStyle(editorForeground)
                 .accessibilityLabel("\(document.displayName) editor")
@@ -653,6 +847,47 @@ public struct EditorWindowView: View {
             }
             inspectorRow("Layout", mode.rawValue)
             inspectorRow("Core", core.version)
+            Divider()
+            // Vim settings (issue #16): the toggle persists through
+            // `VimUIState` (default ON); the vimrc actions load a
+            // user file from Files (security-scoped bookmark) or
+            // reset to Will's shipped ideavimrc.
+            Text("Vim").font(.headline)
+            Toggle("Vim Mode", isOn: $vimUI.isEnabled)
+                .accessibilityLabel("Vim mode")
+                .accessibilityHint("Routes keyboard input through the Vim engine")
+            if vimUI.isEnabled {
+                if !vimUI.modeIndicatorText.isEmpty {
+                    inspectorRow("Mode", vimUI.modeIndicatorText)
+                }
+                Button {
+                    showVimrcPicker = true
+                } label: {
+                    Label("Load vimrc from Files…", systemImage: "doc.badge.plus")
+                }
+                .accessibilityHint("Choose your ideavimrc; it reloads on change")
+                Button {
+                    vimrcStore.clearBookmark()
+                    vimUI.requestVimrcReset()
+                } label: {
+                    Label("Reset to Will's defaults", systemImage: "arrow.counterclockwise")
+                }
+                .accessibilityHint("Reloads the shipped ideavimrc and forgets your file")
+                if !vimUI.vimrcWarnings.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Label("vimrc parsed with warnings", systemImage: "exclamationmark.triangle")
+                            .font(.caption.weight(.semibold))
+                        ForEach(Array(vimUI.vimrcWarnings.enumerated()), id: \.offset) { _, warning in
+                            Text(warning.displayText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(
+                        "vimrc warnings: \(vimUI.vimrcWarnings.map(\.displayText).joined(separator: ", "))")
+                }
+            }
             Spacer()
         }
         .padding()
@@ -696,6 +931,11 @@ public struct EditorWindowView: View {
                     }
                 }
                 HStack(spacing: 14) {
+                    if vimUI.isEnabled {
+                        VimModeIndicatorView(
+                            indicatorText: vimUI.modeIndicatorText,
+                            showcmdText: vimUI.showcmdText)
+                    }
                     Text("Ln \(model.cursorLine), Col \(model.cursorColumn)")
                     Text(mode.rawValue).foregroundStyle(.secondary)
                 }
@@ -713,6 +953,11 @@ public struct EditorWindowView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             HStack(spacing: 14) {
+                if vimUI.isEnabled {
+                    VimModeIndicatorView(
+                        indicatorText: vimUI.modeIndicatorText,
+                        showcmdText: vimUI.showcmdText)
+                }
                 if let document = model.selectedDocument {
                     Text(document.path)
                         .lineLimit(1)
@@ -817,10 +1062,9 @@ public struct EditorWindowView: View {
                 message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
             return
         }
-        let transport = PendingWireExecTransport(hostDisplayName: host.displayName, workspaceRoot: resolvedRemoteRoot())
         taskRunner.run(
             spec: spec, context: makeTaskContext(),
-            root: resolvedRemoteRoot(), transport: transport)
+            root: resolvedRemoteRoot(), transport: makeExecTransport(host: host))
     }
 
     /// Runs the first available task in `group` (menu order); with
@@ -843,8 +1087,24 @@ public struct EditorWindowView: View {
                 message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
             return
         }
-        _ = taskRunner.rerunLast(
-            transport: PendingWireExecTransport(hostDisplayName: host.displayName, workspaceRoot: resolvedRemoteRoot()))
+        _ = taskRunner.rerunLast(transport: makeExecTransport(host: host))
+    }
+
+    /// Live task transport for `host` (issue #30): drives the core
+    /// task runner over a `RemoteFrameChannel` to the host's
+    /// `kestrel-remote` daemon. The SSH channel implementation
+    /// lands with the remote-connection layer (issue #24); until
+    /// `remoteFrameChannel(for:)` vends one, runs finish with an
+    /// honest `unavailable` naming the exact command.
+    private func makeExecTransport(host: RemoteHost) -> RemoteExecTransport {
+        CapiExecTransport(host: host, channelProvider: remoteFrameChannel(for:))
+    }
+
+    /// Frame channel factory for task runs. Returns `nil` until the
+    /// SSH connection layer (issue #24) can vend a channel to the
+    /// host's daemon; the transport treats `nil` as unavailable.
+    private func remoteFrameChannel(for host: RemoteHost) -> RemoteFrameChannel? {
+        nil
     }
 
     /// Jumps to a problem's location: opens (or focuses) the file
@@ -874,55 +1134,227 @@ public struct EditorWindowView: View {
         revealRequest = EditorRevealRequest(line: line, column: column)
     }
 
+    /// Builds the ⌘⇧P palette from the window's `CommandRegistry`
+    /// (issue #32): discovered run tasks first (the order the
+    /// palette had before the registry), then the built-in editor
+    /// commands — Quick Open, settings, font size, tabs, Vim and
+    /// smooth-scrolling toggles — each carrying its shortcut hint.
     private func paletteCommands() -> [PaletteCommand] {
-        var commands: [PaletteCommand] = []
+        var registry = CommandRegistry()
         for task in availableTasks {
-            commands.append(PaletteCommand(
+            registry.register(EditorCommand(
                 id: "task:\(task.label)",
                 title: task.label,
                 subtitle: task.commandLinePreview,
                 systemImage: "play.fill",
+                category: "Tasks",
                 action: { runTask(task) }))
         }
         if taskRunner.canRerunLast, let label = taskRunner.currentLabel {
-            commands.append(PaletteCommand(
+            registry.register(EditorCommand(
                 id: "rerun-last",
                 title: "Rerun Last Task",
                 subtitle: label,
                 systemImage: "repeat",
+                shortcutDisplay: "⌘⇧R",
+                category: "Tasks",
                 action: { rerunLastTask() }))
         }
-        commands.append(PaletteCommand(
+        registry.register(EditorCommand(
+            id: "go-to-file",
+            title: "Go to File…",
+            systemImage: "doc.magnifyingglass",
+            shortcutDisplay: "⌘P",
+            category: "Editor",
+            action: { openQuickOpen() }))
+        registry.register(EditorCommand(
+            id: "settings",
+            title: "Settings…",
+            systemImage: "gearshape",
+            shortcutDisplay: "⌘,",
+            category: "Editor",
+            action: { showSettings = true }))
+        registry.register(EditorCommand(
+            id: "font-increase",
+            title: "Increase Font Size",
+            subtitle: (editorSettings.fontSize ?? EditorSettings.defaultFontSize).rounded()
+                .formatted() + " pt",
+            systemImage: "textformat.size.larger",
+            category: "Editor",
+            action: {
+                editorSettings.adjustFontSize(
+                    by: 1, fallback: EditorSettings.defaultFontSize)
+            }))
+        registry.register(EditorCommand(
+            id: "font-decrease",
+            title: "Decrease Font Size",
+            subtitle: (editorSettings.fontSize ?? EditorSettings.defaultFontSize).rounded()
+                .formatted() + " pt",
+            systemImage: "textformat.size.smaller",
+            category: "Editor",
+            action: {
+                editorSettings.adjustFontSize(
+                    by: -1, fallback: EditorSettings.defaultFontSize)
+            }))
+        if editorSettings.fontSize != nil {
+            registry.register(EditorCommand(
+                id: "font-reset",
+                title: "Reset Font Size to Dynamic Type",
+                systemImage: "textformat",
+                category: "Editor",
+                action: { editorSettings.resetFontSizeToDynamicType() }))
+        }
+        // VimUIState is the live source of truth for Vim on/off
+        // (issue #16, own persistence, default ON); the settings
+        // store's vimEnabled only mirrors it for the blob.
+        registry.register(EditorCommand(
+            id: "toggle-vim",
+            title: vimUI.isEnabled ? "Disable Vim Mode" : "Enable Vim Mode",
+            subtitle: vimUI.isEnabled ? "On" : "Off",
+            systemImage: "keyboard",
+            category: "Editor",
+            action: {
+                vimUI.isEnabled.toggle()
+                editorSettings.vimEnabled = vimUI.isEnabled
+            }))
+        registry.register(EditorCommand(
+            id: "toggle-smooth-scroll",
+            title: editorSettings.smoothScrollingEnabled
+                ? "Disable Smooth Scrolling" : "Enable Smooth Scrolling",
+            subtitle: editorSettings.smoothScrollingEnabled ? "On" : "Off",
+            systemImage: "scroll",
+            category: "Editor",
+            action: { editorSettings.smoothScrollingEnabled.toggle() }))
+        registry.register(EditorCommand(
+            id: "next-tab",
+            title: "Next Tab",
+            systemImage: "chevron.right",
+            shortcutDisplay: "⌘]",
+            category: "Tabs",
+            action: { model.selectNextDocument() }))
+        registry.register(EditorCommand(
+            id: "previous-tab",
+            title: "Previous Tab",
+            systemImage: "chevron.left",
+            shortcutDisplay: "⌘[",
+            category: "Tabs",
+            action: { model.selectPreviousDocument() }))
+        registry.register(EditorCommand(
+            id: "close-tab",
+            title: "Close Tab",
+            subtitle: model.selectedDocument?.displayName,
+            systemImage: "xmark",
+            shortcutDisplay: "⌘W",
+            category: "Tabs",
+            action: { requestCloseSelectedTab() }))
+        if let selected = model.selectedDocument,
+           selected.isDirty,
+           selected.path.hasPrefix("/") {
+            registry.register(EditorCommand(
+                id: "save-file",
+                title: "Save \(selected.displayName)",
+                systemImage: "square.and.arrow.down",
+                shortcutDisplay: "⌘S",
+                category: "Editor",
+                action: { saveSelectedDocument() }))
+        }
+        registry.register(EditorCommand(
             id: "toggle-panel",
             title: showRunPanel ? "Hide Run Panel" : "Show Run Panel",
             systemImage: "terminal",
+            shortcutDisplay: "⌘J",
+            category: "Run",
             action: { showRunPanel.toggle() }))
-        commands.append(PaletteCommand(
+        registry.register(EditorCommand(
             id: "all-tasks",
             title: "All Tasks…",
             systemImage: "list.bullet",
+            category: "Run",
             action: {
                 refreshAvailableTasks()
                 showTaskPicker = true
             }))
-        commands.append(PaletteCommand(
+        registry.register(EditorCommand(
             id: "remote-hosts",
             title: "Remote Hosts…",
             systemImage: "server.rack",
+            category: "Run",
             action: { showRemoteHosts = true }))
-        commands.append(PaletteCommand(
+        registry.register(EditorCommand(
             id: "find",
             title: "Find in File…",
             subtitle: "⌘F",
             systemImage: "magnifyingglass",
+            shortcutDisplay: "⌘F",
+            category: "Editor",
             action: { openFindBar() }))
-        commands.append(PaletteCommand(
+        registry.register(EditorCommand(
             id: "search-in-files",
             title: "Search in Files…",
             subtitle: "⌘⇧F",
             systemImage: "folder.badge.magnifyingglass",
+            shortcutDisplay: "⌘⇧F",
+            category: "Editor",
             action: { showProjectSearch = true }))
-        return commands
+        return registry.search("").map { command in
+            PaletteCommand(
+                id: command.id,
+                title: command.title,
+                subtitle: command.subtitle,
+                systemImage: command.systemImage,
+                action: command.action)
+        }
+    }
+
+    // MARK: - Quick Open & tab closing (issue #32)
+
+    /// Opens Quick Open, first refreshing the workspace file list
+    /// so ⌘P searches the folder as it is now.
+    private func openQuickOpen() {
+        if let root = workspaceSession.openWorkspace?.url {
+            workspaceFileCache = WorkspaceFileEnumerator.files(under: root)
+        } else {
+            workspaceFileCache = []
+        }
+        showQuickOpen = true
+    }
+
+    /// Opens (or focuses) the Quick Open pick in this window.
+    /// Successful opens record the file in recents via the model.
+    private func openQuickOpenItem(_ item: QuickOpenItem) {
+        if model.document(forPath: item.path) != nil {
+            model.select(path: item.path)
+            return
+        }
+        if !model.openTextFile(at: URL(fileURLWithPath: item.path)) {
+            workspaceSession.errorMessage =
+                "“\(item.displayName)” isn't readable UTF-8 text, so Kestrel can't edit it here."
+        }
+    }
+
+    /// Closes the selected tab (⌘W), confirming first when it has
+    /// unsaved changes.
+    private func requestCloseSelectedTab() {
+        guard let path = model.selectedDocument?.path else { return }
+        requestCloseTab(path: path)
+    }
+
+    /// Closes a tab by path, confirming first when dirty. The
+    /// confirmation alert acts on `pendingClosePath`.
+    private func requestCloseTab(path: String) {
+        guard let document = model.document(forPath: path) else { return }
+        if document.isDirty {
+            pendingClosePath = path
+            showCloseConfirmation = true
+        } else {
+            model.closeDocument(forPath: path)
+        }
+    }
+
+    private func confirmClosePendingTab() {
+        guard let path = pendingClosePath else { return }
+        pendingClosePath = nil
+        model.closeDocument(forPath: path)
     }
 
     // MARK: - Find and project search (issue #37)
@@ -1163,6 +1595,14 @@ public struct EditorWindowView: View {
         deferred.register(name: "StartMemoryWatchdog", priority: 20) { [model] in
             model.memoryWatchdog.startPolling()
         }
+        // Issue #16: a previously picked vimrc loads after the
+        // first frame (bookmark resolution can stall on a slow
+        // provider; it has no place near launch).
+        deferred.register(name: "LoadVimrc", priority: 30) { [vimUI, vimrcStore] in
+            if let text = vimrcStore.vimrcTextIfChanged() {
+                vimUI.requestVimrcLoad(text: text)
+            }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
             LaunchProfiler.shared.markFirstFrame()
             DeferredStartupTasks.shared.runDeferredTasks()
@@ -1176,16 +1616,18 @@ public struct EditorWindowView: View {
         }
     }
 
-    private func saveSelectedDocument() {
-        guard let selected = model.selectedDocument else { return }
+    @discardableResult
+    private func saveSelectedDocument() -> Bool {
+        guard let selected = model.selectedDocument else { return false }
         if model.saveDocument(forPath: selected.path) {
             // Issue #5: a successful save has no visual trace
             // beyond the dirty marker clearing — announce it so
             // VoiceOver users get the same confirmation.
             EditorAccessibilityAnnouncer.announce("Saved \(selected.displayName).")
-        } else {
-            workspaceSession.errorMessage = "Couldn't save “\(selected.displayName)”."
+            return true
         }
+        workspaceSession.errorMessage = "Couldn't save “\(selected.displayName)”."
+        return false
     }
 
     private func restoreIfNeeded() {
@@ -1202,6 +1644,225 @@ public struct EditorWindowView: View {
 
     private func persist() {
         sceneRestorationJSON = model.restorationState(layoutMode: lastLayoutMode).encodedJSONString
+    }
+
+    // MARK: - Vim (issue #16)
+
+    /// The Which-Key popup content, overlaid on the editor while a
+    /// leader prefix is pending (after the core delay).
+    @ViewBuilder
+    private var whichKeyPopup: some View {
+        if vimUI.isEnabled, vimUI.showWhichKeyPopup, !vimUI.whichKeyHints.isEmpty {
+            VimWhichKeyPopupView(hints: vimUI.whichKeyHints) { hint in
+                vimUI.dismissWhichKeyPopup()
+                if let key = Self.vimKey(forWhichKeyHint: hint) {
+                    vimUI.feed(key)
+                }
+            }
+            .padding(12)
+            .transition(.opacity)
+        }
+    }
+
+    /// Maps a hint's next-key notation to the key to feed. Hints in
+    /// Will's config are single characters after the leader; the
+    /// named specials cover the rest.
+    static func vimKey(forWhichKeyHint hint: VimWhichKeyHint) -> VimKey? {
+        switch hint.nextKey {
+        case "<Esc>": return .esc
+        case "<CR>": return .enter
+        case "<Space>": return .char(" ")
+        case "<Tab>": return .tab
+        case "<BS>": return .backspace
+        default:
+            guard hint.nextKey.count == 1, let character = hint.nextKey.first else { return nil }
+            return .char(character)
+        }
+    }
+
+    /// Executes engine effects: file/window effects act on the
+    /// model, listings/messages fill the output panel.
+    private func handleVimEffects(_ effects: [VimEffect], snapshot: VimSnapshot?) {
+        for effect in effects {
+            switch effect {
+            case .message(let message):
+                vimUI.showMessage(message)
+            case .write(let path):
+                if saveDocumentForVimWrite(path: path) {
+                    metalEditorRef.view?.markVimSaved()
+                } else {
+                    metalEditorRef.view?.markVimModified()
+                    vimUI.showMessage("Couldn't write the file.")
+                }
+            case .writeQuit(let onlyIfModified, let force, let path):
+                _ = force
+                let needsWrite = !onlyIfModified || (model.selectedDocument?.isDirty ?? false)
+                if needsWrite, !saveDocumentForVimWrite(path: path) {
+                    metalEditorRef.view?.markVimModified()
+                    vimUI.showMessage("Couldn't write the file — not quitting.")
+                    continue
+                }
+                metalEditorRef.view?.markVimSaved()
+                dismissWindow()
+            case .quit:
+                if model.selectedDocument?.isDirty == true {
+                    vimUI.showMessage("No write since last change (:q!).")
+                } else {
+                    dismissWindow()
+                }
+            case .edit(let path, _):
+                openDocumentForVimEdit(path: path)
+            case .command(let identifier):
+                handleVimCommand(identifier, snapshot: snapshot)
+            }
+        }
+    }
+
+    /// `:w [path]` — saves the selected document (to `path` when
+    /// one is given and resolves elsewhere). Returns success.
+    private func saveDocumentForVimWrite(path: String?) -> Bool {
+        guard let document = model.selectedDocument else { return false }
+        guard let path, !path.isEmpty else {
+            return saveSelectedDocument()
+        }
+        guard let url = resolveVimPath(path) else { return false }
+        if url.path == document.path {
+            return saveSelectedDocument()
+        }
+        do {
+            try document.text.write(to: url, atomically: true, encoding: .utf8)
+            EditorAccessibilityAnnouncer.announce("Written to \(url.lastPathComponent).")
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// `:e [path]` — opens the resolved file (focusing it if open).
+    private func openDocumentForVimEdit(path: String?) {
+        guard let path, !path.isEmpty else {
+            // Bare `:e` reloads the current file; our document is
+            // already its in-memory twin, so re-selecting is the
+            // faithful no-op — except preview-only/sample docs,
+            // which have nothing to reload from.
+            vimUI.showMessage("Nothing to reload for this buffer.")
+            return
+        }
+        guard let url = resolveVimPath(path), model.openTextFile(at: url) else {
+            vimUI.showMessage("Cannot open “\(path)” — not a readable UTF-8 file here.")
+            return
+        }
+        EditorAccessibilityAnnouncer.announce("Opened \(url.lastPathComponent).")
+    }
+
+    /// Resolves an ex-command path: absolute as-is, relative to the
+    /// selected file's folder, else the workspace root.
+    private func resolveVimPath(_ path: String) -> URL? {
+        if path.hasPrefix("/") {
+            return URL(fileURLWithPath: path)
+        }
+        if let selected = model.selectedDocument, selected.path.hasPrefix("/") {
+            let directory = URL(fileURLWithPath: selected.path).deletingLastPathComponent()
+            return directory.appendingPathComponent(path)
+        }
+        if let root = workspaceSession.openWorkspace?.url {
+            return root.appendingPathComponent(path)
+        }
+        return nil
+    }
+
+    /// Registry/listing command ids from the core (`:registers`,
+    /// `<Action>` translations, …). Ids the shell cannot serve yet
+    /// say so honestly instead of failing silently.
+    private func handleVimCommand(_ identifier: String, snapshot: VimSnapshot?) {
+        switch identifier {
+        case "vim.showRegisters":
+            let registers = metalEditorRef.view?.vimController?.registersListing()
+                ?? snapshot?.registers ?? []
+            let lines = registers.map { register in
+                let excerpt = register.text.replacingOccurrences(of: "\n", with: " ")
+                let trimmed = excerpt.count > 60
+                    ? String(excerpt.prefix(60)) + "…"
+                    : excerpt
+                return "\(register.name)  \(register.kind)  \(trimmed)"
+            }
+            vimUI.showOutput(
+                title: "Registers",
+                lines: lines.isEmpty ? ["No registers have content yet."] : lines)
+        case "vim.showMarks":
+            vimUI.showOutput(
+                title: "Marks",
+                lines: ["Marks are not tracked by the engine yet."])
+        case "vim.showJumps":
+            vimUI.showOutput(
+                title: "Jumps",
+                lines: ["The jump list is not tracked by the engine yet."])
+        case "vim.listMappings", "vim.listLeaderMappings":
+            let hints = snapshot?.whichKeyHints ?? []
+            let lines = hints.map { "\($0.nextKey)  \($0.description)" }
+            vimUI.showOutput(
+                title: "Mappings",
+                lines: lines.isEmpty ? ["No mappings are pending."] : lines)
+        case "vim.commandHistory":
+            vimUI.showOutput(
+                title: "Command History",
+                lines: historyLines(metalEditorRef.view?.vimController?.exHistory.entries ?? []))
+        case "vim.searchHistory":
+            vimUI.showOutput(
+                title: "Search History",
+                lines: historyLines(metalEditorRef.view?.vimController?.searchHistory.entries ?? []))
+        case "vim.clearSearchHighlight":
+            break
+        case "buffer.close":
+            if let selected = model.selectedDocument {
+                if selected.isDirty {
+                    vimUI.showMessage("Buffer has unsaved changes (:bd!).")
+                } else {
+                    model.closeDocument(forPath: selected.path)
+                }
+            }
+        case "buffer.alternate":
+            if let previous = model.previousFileID, model.document(forPath: previous) != nil {
+                model.select(path: previous)
+            } else {
+                vimUI.showMessage("No alternate buffer.")
+            }
+        case "editor.saveAll":
+            _ = saveSelectedDocument()
+        case "explorer.toggle":
+            let shown = sidebarOverride ?? model.sidebarVisible
+            sidebarOverride = !shown
+            model.sidebarVisible = !shown
+        default:
+            vimUI.showMessage("Command \(identifier) is not available in the iPad shell yet.")
+        }
+    }
+
+    private func historyLines(_ entries: [String]) -> [String] {
+        guard !entries.isEmpty else { return ["History is empty this session."] }
+        return Array(entries.reversed().enumerated()).map { index, entry in
+            "  \(index + 1)  \(entry)"
+        }
+    }
+
+    /// Handles the Files pick for a user vimrc: bookmarks it
+    /// (security-scoped) and loads it into the engine now.
+    private func handleVimrcPick(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            do {
+                try vimrcStore.saveBookmark(for: url)
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let text = try String(contentsOf: url, encoding: .utf8)
+                vimUI.requestVimrcLoad(text: text)
+            } catch {
+                workspaceSession.errorMessage = "Couldn't load that vimrc file."
+            }
+        case .failure:
+            break
+        }
     }
 }
 
