@@ -15,12 +15,27 @@ targets:
     platform: iOS
     sources:
       - path: Sources/Kestrel
+        excludes:
+          # Referenced by CODE_SIGN_ENTITLEMENTS; not a compiled source
+          # or a bundled resource.
+          - Kestrel.entitlements
     info:
       path: Sources/Kestrel/Info.plist
       properties:
         CFBundleDisplayName: Kestrel
         NSLocalNetworkUsageDescription: "Kestrel connects to your own development machine on your local network so you can open, edit, and run projects hosted on that machine from this iPad."
         ITSAppUsesNonExemptEncryption: false
+        # Scratchpad (issue #70). The container shows up in Files as
+        # iCloud Drive › Kestrel once the App ID has the iCloud
+        # capability. UIFileSharingEnabled makes the local fallback
+        # visible under On My iPad › Kestrel.
+        LSSupportsOpeningDocumentsInPlace: true
+        UIFileSharingEnabled: true
+        NSUbiquitousContainers:
+          iCloud.com.willcraig.kestrel:
+            NSUbiquitousContainerIsDocumentScopePublic: true
+            NSUbiquitousContainerName: Kestrel
+            NSUbiquitousContainerSupportedFolderLevels: Any
         UILaunchScreen: {}
         UIApplicationSupportsIndirectInputEvents: true
         UIApplicationSupportsMultipleScenes: true
@@ -47,6 +62,11 @@ targets:
         TARGETED_DEVICE_FAMILY: "2"
         ENABLE_PREVIEWS: YES
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # iCloud Documents for the Scratchpad. The profile still needs
+        # the capability and the iCloud.com.willcraig.kestrel container
+        # enabled by hand; simulator builds run without them and use
+        # the local fallback.
+        CODE_SIGN_ENTITLEMENTS: Sources/Kestrel/Kestrel.entitlements
   KestrelTests:
     type: bundle.unit-test
     platform: iOS

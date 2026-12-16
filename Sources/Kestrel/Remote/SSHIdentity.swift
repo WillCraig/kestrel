@@ -66,10 +66,12 @@ final class KeychainSSHKeyStore: SSHKeyStoring {
         var query = baseQuery(id: id)
         query[kSecValueData as String] = data
         query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        // Deliberately no kSecAttrSynchronizable: the default is
-        // non-synchronizable (device-only), and naming the attribute at
-        // all fails with errSecMissingEntitlement (-34018) unless the app
-        // carries the iCloud entitlement.
+        // Stay non-synchronizable (`kSecAttrSynchronizable` defaults to
+        // false). The Scratchpad's CloudDocuments entitlement must not
+        // start syncing private keys. Naming the attribute at all fails
+        // with errSecMissingEntitlement (-34018) unless the signed
+        // profile grants iCloud, so it stays omitted — equivalent to
+        // false — rather than set explicitly.
         let status = SecItemAdd(query as CFDictionary, nil)
         if status == errSecDuplicateItem {
             let update: [String: Any] = [
@@ -105,9 +107,9 @@ final class KeychainSSHKeyStore: SSHKeyStoring {
     }
 
     private func baseQuery(id: UUID) -> [String: Any] {
-        // No kSecAttrSynchronizable (see savePrivateKey): items are
-        // created non-synchronizable by default, so private keys never
-        // enter iCloud Keychain sync.
+        // No kSecAttrSynchronizable (see savePrivateKey): omitted means
+        // false, so private keys never enter iCloud Keychain sync, including
+        // after the Scratchpad CloudDocuments entitlement is present.
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
