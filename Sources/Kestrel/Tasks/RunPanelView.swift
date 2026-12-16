@@ -67,6 +67,10 @@ struct RunPanelView: View {
             footer
         }
         .background(Color(red: 0x1e / 255, green: 0x1e / 255, blue: 0x2a / 255))
+        // Contain: without it, this label/identifier overwrite
+        // every child's in the AX tree (issue #82) — Clear, Hide
+        // panel, and the tab picker all reported as "Run panel".
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("Run panel")
         .accessibilityIdentifier("runPanel")
     }
@@ -485,6 +489,7 @@ struct TaskPickerView: View {
                 }
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("taskPicker")
     }
 
@@ -596,6 +601,7 @@ struct CommandPaletteView: View {
                 }
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("commandPalette")
     }
 }

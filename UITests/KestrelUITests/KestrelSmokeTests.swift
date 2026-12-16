@@ -111,33 +111,13 @@ final class KestrelSmokeTests: XCTestCase {
             .matching(identifier: "runPanel").firstMatch
         XCTAssertTrue(wait(runPanel, timeout: 10), "run panel should open")
         attach("05-run-panel")
-        // The panel container's runPanel label/identifier shadow
-        // its children's in the AX tree (filed as its own bug), so
-        // the close button has no queryable identity of its own.
-        // Every panel element reports the runPanel identifier.
-        // The close button is the rightmost button in the panel
-        // header row (Clear sits just left of it); tap its center.
-        var headerTopY = runPanel.frame.minY
-        let panelMatches = app.descendants(matching: .any)
-            .matching(identifier: "runPanel").allElementsBoundByIndex
-        for match in panelMatches where match.frame.minY < headerTopY {
-            headerTopY = match.frame.minY
-        }
-        var closeFrame = runPanel.frame
-        let headerButtons = app.buttons.matching(identifier: "runPanel")
-            .allElementsBoundByIndex
-        for button in headerButtons
-        where button.frame.minY >= headerTopY - 1
-            && button.frame.minY < headerTopY + 40
-            && button.frame.maxX > closeFrame.maxX {
-            closeFrame = button.frame
-        }
-        let appWidth: CGFloat = app.frame.width
-        let appHeight: CGFloat = app.frame.height
-        let closeX: CGFloat = closeFrame.midX / appWidth
-        let closeY: CGFloat = closeFrame.midY / appHeight
-        let closePoint = CGVector(dx: closeX, dy: closeY)
-        app.coordinate(withNormalizedOffset: closePoint).tap()
+        // Issue #82 fix: the panel container no longer shadows
+        // its children's identifiers, so the close button is
+        // addressable as runPanel.close.
+        let closeButton = app.descendants(matching: .any)
+            .matching(identifier: "runPanel.close").firstMatch
+        XCTAssertTrue(wait(closeButton, timeout: 10), "run panel close button should exist")
+        closeButton.tap()
         XCTAssertTrue(
             waitForNonExistence(runPanel, timeout: 10),
             "run panel should close")
