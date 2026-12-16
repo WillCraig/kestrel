@@ -5,6 +5,13 @@ import SwiftUI
 struct DirectoryEntry: Identifiable, Equatable {
     let url: URL
     let isDirectory: Bool
+    /// Last on-disk modification, when the loader read it (issue #73):
+    /// the Scratchpad root sorts loose files most-recent-first by it.
+    var modificationDate: Date? = nil
+    /// True when this item is an evicted iCloud file — present in the
+    /// container but not downloaded to this device (issue #73). The
+    /// sidebar shows a cloud badge; opening it downloads first.
+    var isEvictedFromCloud: Bool = false
 
     var id: String { url.path }
     var name: String { url.lastPathComponent }
@@ -32,7 +39,11 @@ enum FileBrowserLoader {
 
         guard let urls = try? fileManager.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: [.isDirectoryKey],
+            includingPropertiesForKeys: [
+                .isDirectoryKey,
+                .contentModificationDateKey,
+                .ubiquitousItemDownloadingStatusKey,
+            ],
             options: []
         ) else {
             return []
@@ -41,8 +52,20 @@ enum FileBrowserLoader {
         var entries: [DirectoryEntry] = []
         entries.reserveCapacity(urls.count)
         for url in urls {
-            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
-            entries.append(DirectoryEntry(url: url, isDirectory: isDirectory))
+            let values = try? url.resourceValues(forKeys: [
+                .isDirectoryKey,
+                .contentModificationDateKey,
+                .ubiquitousItemDownloadingStatusKey,
+            ])
+            let isDirectory = values?.isDirectory ?? false
+            let modificationDate = values?.contentModificationDate
+            let cloudState = ScratchpadCloudState.state(
+                downloadingStatus: values?.ubiquitousItemDownloadingStatus)
+            entries.append(DirectoryEntry(
+                url: url,
+                isDirectory: isDirectory,
+                modificationDate: modificationDate,
+                isEvictedFromCloud: cloudState == .notDownloaded))
         }
         return entries.sorted { lhs, rhs in
             if lhs.isDirectory != rhs.isDirectory {
@@ -79,6 +102,11 @@ final class WorkspaceTreeStore: ObservableObject {
     @Published private(set) var loadingDirectories: Set<String> = []
     @Published private(set) var expandedDirectoryPaths: Set<String> = []
     @Published private(set) var visibleCounts: [String: Int] = [:]
+    /// Directories whose listings sort loose files most-recently-
+    /// modified first (issue #73: the Scratchpad root). Survives
+    /// `reset()` — the Scratchpad folder does not move when the
+    /// workspace switches away and back.
+    @Published private(set) var recencySortedDirectoryPaths: Set<String> = []
 
     private let loader: Loader
     private var generations: [String: Int] = [:]
@@ -88,6 +116,14 @@ final class WorkspaceTreeStore: ObservableObject {
         loader: @escaping Loader = { await FileBrowserLoader.contentsAsync(of: $0) }
     ) {
         self.loader = loader
+    }
+
+    /// Marks `directory` (the Scratchpad root) as recency-sorted:
+    /// its loose files list most recently modified first, folders
+    /// above them (issue #73).
+    func markRecencySorted(_ directory: URL?) {
+        guard let directory else { return }
+        recencySortedDirectoryPaths.insert(directory.standardizedFileURL.path)
     }
 
     func entries(for directory: URL) -> [DirectoryEntry] {
@@ -220,7 +256,11 @@ final class WorkspaceTreeStore: ObservableObject {
             guard let self, !Task.isCancelled, self.generations[key] == generation else {
                 return
             }
-            self.childrenByDirectory[key] = loaded
+            let ordered = self.recencySortedDirectoryPaths
+                .contains(directory.standardizedFileURL.path)
+                ? ScratchpadOrdering.sorted(loaded)
+                : loaded
+            self.childrenByDirectory[key] = ordered
             self.loadingDirectories.remove(key)
             self.loadTasks[key] = nil
         }
@@ -342,6 +382,66 @@ struct FileNamePromptView: View {
     }
 }
 
+/// Pinned Scratchpad row at the top of the sidebar (issue #73):
+/// one tap back to the Scratchpad from anywhere, plus a "+" for a
+/// new timestamped scratch file with no name prompt. Shows the
+/// local-only banner copy while iCloud is unavailable (#70).
+struct ScratchpadPinSection: View {
+    var isCurrentWorkspace: Bool
+    var isLocalOnly: Bool
+    var onOpenScratchpad: () -> Void
+    var onNewScratchFile: () -> Void
+
+    var body: some View {
+        Section {
+            HStack(spacing: 10) {
+                Button(action: onOpenScratchpad) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "square.and.pencil")
+                            .foregroundStyle(Color.accentColor)
+                            .accessibilityHidden(true)
+                        Text("Scratchpad")
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                        if isCurrentWorkspace {
+                            Image(systemName: "checkmark")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Open Scratchpad")
+                .accessibilityHint("Opens the Scratchpad folder and restores its tabs")
+                .accessibilityIdentifier("sidebar.scratchpad")
+                .accessibilityAddTraits(isCurrentWorkspace ? [.isSelected] : [])
+
+                Spacer()
+
+                Button(action: onNewScratchFile) {
+                    Image(systemName: "plus")
+                        .font(.body.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("New scratch file")
+                .accessibilityHint("Creates a timestamped file in the Scratchpad and opens it")
+                .accessibilityIdentifier("sidebar.scratchpadNew")
+            }
+            if isLocalOnly {
+                Text(ScratchpadStore.localOnlyBanner)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(ScratchpadStore.localOnlyBanner)
+            }
+        }
+    }
+}
+
 /// "Workspace" section for the window sidebar when no folder is open:
 /// the empty state with an "Open Folder" action. Embeds in the existing
 /// sidebar `List` (see `EditorWindowView`); recents render separately
@@ -436,8 +536,21 @@ struct WorkspaceTreeSection: View {
     var onNewFolder: (URL) -> Void
     var onRename: (URL, String) -> Void
     var onRequestDelete: (URL) -> Void
+    /// Scratchpad root when resolved (issue #73): at the root the
+    /// new-folder action becomes "New Project Folder", a promptless
+    /// "New Scratch File" button appears, and direct subfolders
+    /// offer "Open as Workspace".
+    var scratchpadRoot: URL? = nil
+    var onNewScratchFile: () -> Void = {}
+    var onOpenAsWorkspace: (URL) -> Void = { _ in }
 
     @State private var renamingEntry: DirectoryEntry?
+
+    private func isScratchpadRoot(_ workspaceURL: URL) -> Bool {
+        guard let scratchpadRoot else { return false }
+        return workspaceURL.standardizedFileURL.path
+            == scratchpadRoot.standardizedFileURL.path
+    }
 
     var body: some View {
         if let workspace = session.openWorkspace {
@@ -453,7 +566,9 @@ struct WorkspaceTreeSection: View {
                         onNewFile: onNewFile,
                         onNewFolder: onNewFolder,
                         onRenameRequest: { renamingEntry = $0 },
-                        onDeleteRequest: onRequestDelete
+                        onDeleteRequest: onRequestDelete,
+                        scratchpadRoot: scratchpadRoot,
+                        onOpenAsWorkspace: onOpenAsWorkspace
                     )
                 }
                 if store.isLoading(workspace.url), !store.isLoaded(workspace.url) {
@@ -466,6 +581,13 @@ struct WorkspaceTreeSection: View {
                 }
 
                 HStack(spacing: 16) {
+                    if isScratchpadRoot(workspace.url) {
+                        Button(action: onNewScratchFile) {
+                            Label("New Scratch File", systemImage: "plus.circle")
+                        }
+                        .accessibilityLabel("New scratch file")
+                        .accessibilityHint("Creates a timestamped file and opens it")
+                    }
                     Button {
                         onNewFile(workspace.url)
                     } label: {
@@ -475,9 +597,15 @@ struct WorkspaceTreeSection: View {
                     Button {
                         onNewFolder(workspace.url)
                     } label: {
-                        Label("New Folder", systemImage: "folder.badge.plus")
+                        Label(
+                            isScratchpadRoot(workspace.url)
+                                ? "New Project Folder" : "New Folder",
+                            systemImage: "folder.badge.plus")
                     }
-                    .accessibilityLabel("New folder in \(workspace.displayName)")
+                    .accessibilityLabel(
+                        isScratchpadRoot(workspace.url)
+                            ? "New project folder in Scratchpad"
+                            : "New folder in \(workspace.displayName)")
                 }
                 .font(.body)
 
@@ -572,6 +700,16 @@ private struct DirectoryRow: View {
     var onNewFolder: (URL) -> Void
     var onRenameRequest: (DirectoryEntry) -> Void
     var onDeleteRequest: (URL) -> Void
+    var scratchpadRoot: URL? = nil
+    var onOpenAsWorkspace: (URL) -> Void = { _ in }
+
+    /// A project subfolder directly inside the Scratchpad root
+    /// (issue #73): its context menu opens it as a workspace.
+    private var isScratchpadProjectFolder: Bool {
+        guard entry.isDirectory, let scratchpadRoot else { return false }
+        return entry.url.deletingLastPathComponent().standardizedFileURL.path
+            == scratchpadRoot.standardizedFileURL.path
+    }
 
     /// Trackpad/mouse hover over this row (issue #7). Pointer-only:
     /// touch selection still keys off `selectedFileURL`, and hover
@@ -618,16 +756,29 @@ private struct DirectoryRow: View {
                     Button {
                         onSelectFile(entry.url)
                     } label: {
-                        // No lineLimit (issue #5): at accessibility
-                        // Dynamic Type sizes a one-line cap truncates
-                        // file names; the row wraps and grows instead.
-                        Label(entry.name, systemImage: fileIconName(for: entry.url))
-                            .font(.body)
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 6) {
+                            // No lineLimit (issue #5): at accessibility
+                            // Dynamic Type sizes a one-line cap truncates
+                            // file names; the row wraps and grows instead.
+                            Label(entry.name, systemImage: fileIconName(for: entry.url))
+                                .font(.body)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if entry.isEvictedFromCloud {
+                                // Cloud badge (issue #73): an evicted
+                                // iCloud file, downloaded on open.
+                                Image(systemName: "icloud.and.arrow.down")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityHidden(true)
+                            }
+                        }
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Open file \(entry.name)")
+                    .accessibilityLabel(
+                        entry.isEvictedFromCloud
+                            ? "Open file \(entry.name), not downloaded, in iCloud"
+                            : "Open file \(entry.name)")
                     .accessibilityAddTraits(selectedFileURL == entry.url ? [.isSelected] : [])
                 }
             }
@@ -650,6 +801,14 @@ private struct DirectoryRow: View {
                     Label("New Folder…", systemImage: "folder.badge.plus")
                 }
                 .accessibilityLabel("New folder in \(entry.name)")
+                if isScratchpadProjectFolder {
+                    Button {
+                        onOpenAsWorkspace(entry.url)
+                    } label: {
+                        Label("Open as Workspace", systemImage: "folder.badge.plus")
+                    }
+                    .accessibilityLabel("Open \(entry.name) as workspace")
+                }
             }
             Button {
                 onRenameRequest(entry)
@@ -711,7 +870,9 @@ private struct DirectoryRow: View {
                     onNewFile: onNewFile,
                     onNewFolder: onNewFolder,
                     onRenameRequest: onRenameRequest,
-                    onDeleteRequest: onDeleteRequest
+                    onDeleteRequest: onDeleteRequest,
+                    scratchpadRoot: scratchpadRoot,
+                    onOpenAsWorkspace: onOpenAsWorkspace
                 )
             }
             if window.hasMore {

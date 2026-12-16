@@ -52,6 +52,9 @@ enum ScratchpadCommand {
     static let openID = "open-scratchpad"
     static let openTitle = "Open Scratchpad"
     static let openShortcut = "⌘⇧J"
+    /// Palette id and title for "New Scratch File" (issue #73).
+    static let newFileID = "new-scratch-file"
+    static let newFileTitle = "New Scratch File"
 }
 
 /// Home Screen quick actions. `newFile` is routed through the same
