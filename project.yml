@@ -108,6 +108,22 @@ targets:
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Kestrel.app/Kestrel"
         BUNDLE_LOADER: "$(TEST_HOST)"
         GENERATE_INFOPLIST_FILE: YES
+  # Issue #2: XCUITest smoke coverage. UI tests run against the
+  # installed app (no TEST_HOST/BUNDLE_LOADER injection — the test
+  # bundle drives Kestrel.app as a black box, one test at a time).
+  KestrelUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests/KestrelUITests
+    dependencies:
+      - target: Kestrel
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.kestrel.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        # One UI test at a time (issue #2): never parallelize.
+        TEST_TARGET_NAME: Kestrel
 
 schemes:
   Kestrel:
@@ -115,9 +131,11 @@ schemes:
       targets:
         Kestrel: all
         KestrelTests: [test]
+        KestrelUITests: [test]
     run:
       config: Debug
     test:
       config: Debug
       targets:
         - KestrelTests
+        - KestrelUITests
