@@ -33,13 +33,19 @@ struct RemoteTreeSection: View {
                         onSelectFile: onSelectFile)
                 }
 
-                HStack(spacing: 16) {
+                // Issue #86: match the local tree — stacked actions,
+                // never a side-by-side row wider than the sidebar.
+                VStack(alignment: .leading, spacing: 12) {
                     Button(action: onOpenOther) {
                         Label("Open Other…", systemImage: "folder.badge.plus")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Open another remote folder")
                     Button(action: onSearch) {
                         Label("Search Host…", systemImage: "magnifyingglass")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Search files on the host")
                     .disabled(!session.isConnected)
@@ -47,6 +53,8 @@ struct RemoteTreeSection: View {
                         session.disconnect()
                     } label: {
                         Label("Disconnect", systemImage: "xmark.circle")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Disconnect from \(workspace.host.displayName)")
                 }

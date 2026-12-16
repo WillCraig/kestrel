@@ -580,10 +580,17 @@ struct WorkspaceTreeSection: View {
                     showMoreRow(directory: workspace.url, depth: 0, total: window.total)
                 }
 
-                HStack(spacing: 16) {
+                // Issue #86: these actions used to sit side-by-side in
+                // HStacks whose combined width exceeds the ~220pt
+                // sidebar, so labels wrapped mid-word ("Close Work-
+                // space", "New" / "Folder"). Stacked full-width rows
+                // reflow by word at any sidebar width / Dynamic Type.
+                VStack(alignment: .leading, spacing: 12) {
                     if isScratchpadRoot(workspace.url) {
                         Button(action: onNewScratchFile) {
                             Label("New Scratch File", systemImage: "plus.circle")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
                         }
                         .accessibilityLabel("New scratch file")
                         .accessibilityHint("Creates a timestamped file and opens it")
@@ -592,6 +599,8 @@ struct WorkspaceTreeSection: View {
                         onNewFile(workspace.url)
                     } label: {
                         Label("New File", systemImage: "doc.badge.plus")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("New file in \(workspace.displayName)")
                     Button {
@@ -601,6 +610,8 @@ struct WorkspaceTreeSection: View {
                             isScratchpadRoot(workspace.url)
                                 ? "New Project Folder" : "New Folder",
                             systemImage: "folder.badge.plus")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel(
                         isScratchpadRoot(workspace.url)
@@ -609,13 +620,17 @@ struct WorkspaceTreeSection: View {
                 }
                 .font(.body)
 
-                HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 12) {
                     Button(action: onOpenFolder) {
                         Label("Open Other Folder…", systemImage: "folder.badge.plus")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Open another folder")
                     Button(role: .destructive, action: onRequestCloseWorkspace) {
                         Label("Close Workspace", systemImage: "xmark.circle")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel("Close workspace")
                     .accessibilityHint("Returns to the start screen")
