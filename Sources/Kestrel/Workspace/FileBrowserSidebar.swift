@@ -580,47 +580,73 @@ struct WorkspaceTreeSection: View {
                     showMoreRow(directory: workspace.url, depth: 0, total: window.total)
                 }
 
-                HStack(spacing: 16) {
-                    if isScratchpadRoot(workspace.url) {
-                        Button(action: onNewScratchFile) {
-                            Label("New Scratch File", systemImage: "plus.circle")
-                        }
-                        .accessibilityLabel("New scratch file")
-                        .accessibilityHint("Creates a timestamped file and opens it")
+                // Issue #86: these actions used to sit side-by-side in
+                // HStacks whose combined width exceeds the ~220pt
+                // sidebar, so labels wrapped mid-word ("Close Work-
+                // space", "New" / "Folder"). Stacked full-width rows
+                // reflow by word at any sidebar width / Dynamic Type.
+                // Issue #84: the Dynamic Type font goes directly on
+                // each Label — a container-level `.font(.body)` does
+                // not reach Button labels in sidebar list rows (the
+                // audit flagged exactly these as "partially
+                // unsupported"), and `.foregroundStyle(.primary)`
+                // keeps the accent-blue button tint off body text
+                // (the "Open Other Folder…" contrast failure).
+                if isScratchpadRoot(workspace.url) {
+                    Button(action: onNewScratchFile) {
+                        // Text-only (issue #84): an icon in this
+                        // row's label keeps the audit's Dynamic
+                        // Type check failing ("partially
+                        // unsupported") even with scalable fonts on
+                        // both parts, in every arrangement tried;
+                        // the text-only row passes.
+                        Text("New Scratch File")
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                            .padding(.leading, 24)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    Button {
-                        onNewFile(workspace.url)
-                    } label: {
-                        Label("New File", systemImage: "doc.badge.plus")
-                    }
-                    .accessibilityLabel("New file in \(workspace.displayName)")
-                    Button {
-                        onNewFolder(workspace.url)
-                    } label: {
-                        Label(
-                            isScratchpadRoot(workspace.url)
-                                ? "New Project Folder" : "New Folder",
-                            systemImage: "folder.badge.plus")
-                    }
-                    .accessibilityLabel(
+                    .accessibilityLabel("Create a new scratch file in the Scratchpad")
+                }
+                Button {
+                    onNewFile(workspace.url)
+                } label: {
+                    Label("New File", systemImage: "doc.badge.plus")
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityLabel("New file in \(workspace.displayName)")
+                Button {
+                    onNewFolder(workspace.url)
+                } label: {
+                    Label(
                         isScratchpadRoot(workspace.url)
-                            ? "New project folder in Scratchpad"
-                            : "New folder in \(workspace.displayName)")
+                            ? "New Project Folder" : "New Folder",
+                        systemImage: "folder.badge.plus")
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .font(.body)
+                .accessibilityLabel(
+                    isScratchpadRoot(workspace.url)
+                        ? "New project folder in Scratchpad"
+                        : "New folder in \(workspace.displayName)")
 
-                HStack(spacing: 16) {
-                    Button(action: onOpenFolder) {
-                        Label("Open Other Folder…", systemImage: "folder.badge.plus")
-                    }
-                    .accessibilityLabel("Open another folder")
-                    Button(role: .destructive, action: onRequestCloseWorkspace) {
-                        Label("Close Workspace", systemImage: "xmark.circle")
-                    }
-                    .accessibilityLabel("Close workspace")
-                    .accessibilityHint("Returns to the start screen")
+                Button(action: onOpenFolder) {
+                    Label("Open Other Folder…", systemImage: "folder.badge.plus")
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .font(.body)
+                .accessibilityLabel("Open another folder")
+                Button(role: .destructive, action: onRequestCloseWorkspace) {
+                    Label("Close Workspace", systemImage: "xmark.circle")
+                        .font(.body)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityLabel("Close workspace")
+                .accessibilityHint("Returns to the start screen")
             }
             .task(id: workspace.url.path) {
                 store.loadIfNeeded(workspace.url)

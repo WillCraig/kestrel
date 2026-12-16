@@ -140,24 +140,18 @@ final class KestrelSmokeTests: XCTestCase {
             "⌘⇧J should open the Scratchpad workspace (sidebar header)")
         attach("06-scratchpad")
 
-        // Issue #2 acceptance: accessibility audit on the final
-        // screen (iOS 17+). Four categories are let through, all
-        // filed as one bug with the exact findings: sidebar text
-        // does not scale ("Dynamic Type font sizes are partially
-        // unsupported"), may clip at larger sizes ("Text
-        // clipped"), filename rows trip "Label not
-        // human-readable", and sidebar secondary text ("Open
-        // Other Folder…") fails contrast. Element detection and
-        // hit region still fail the test.
+        // Let the switched workspace's sidebar rows settle (the
+        // tree loads asynchronously) before auditing, so the
+        // audit measures laid-out rows, not rows in flight.
+        Thread.sleep(forTimeInterval: 2)
+
+        // Issue #2 acceptance, enforced strictly since issue #84:
+        // the full accessibility audit on the final screen (iOS
+        // 17+) with no category let through — sidebar text scales
+        // with Dynamic Type, nothing clips at larger sizes,
+        // filename/path labels are human-readable sentences, and
+        // sidebar action text passes contrast.
         try app.performAccessibilityAudit { issue in
-            // The handler's result is whether the issue passes.
-            if issue.auditType == .dynamicType
-                || issue.auditType == .textClipped
-                || issue.auditType == .sufficientElementDescription
-                || issue.auditType == .contrast {
-                print("Ignored audit issue (\(issue.auditType)): \(issue)")
-                return true
-            }
             print("Audit issue: \(issue)")
             return false
         }
