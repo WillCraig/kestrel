@@ -566,6 +566,12 @@ public struct EditorWindowView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: .kestrelScratchpadQuickAction)) { note in
                 guard let action = ScratchpadQuickActionCenter.action(from: note) else { return }
+                // Claim the pending action so it is consumed exactly
+                // once: when several windows receive this broadcast,
+                // only the first one jumps. A cold launch misses the
+                // notification entirely and takes the pending action
+                // in `onAppear` above instead (issue #72).
+                guard ScratchpadQuickActionCenter.shared.takePending() != nil else { return }
                 handleScratchpadQuickAction(action)
             }
             .onChange(of: mode) { _, newMode in
