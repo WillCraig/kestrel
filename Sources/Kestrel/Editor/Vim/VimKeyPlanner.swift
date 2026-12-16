@@ -229,6 +229,10 @@ public enum VimKeyPlanner {
             // Font chords (issue #45) are Cmd-modified too — same
             // reasoning as find above: the host owns the settings.
             return .fallThrough
+        case .toggleRunPanel:
+            // ⌘J (issue #85) is Cmd-modified too — same reasoning
+            // as find above: the host owns the run panel.
+            return .fallThrough
         }
     }
 

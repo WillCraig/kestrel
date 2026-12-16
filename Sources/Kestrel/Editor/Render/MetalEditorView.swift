@@ -319,6 +319,11 @@ public final class MetalEditorView: UIView {
     /// `onFindKeyCommand`. Set by `MetalEditorRepresentable`.
     public var onFontKeyCommand: ((EditorKeyAction, CGFloat) -> Void)?
 
+    /// Run-panel key command (⌘J, issue #85) forwarded to the
+    /// SwiftUI host, which owns the panel. Set by
+    /// `MetalEditorRepresentable`.
+    public var onRunPanelKeyCommand: (() -> Void)?
+
     /// Whether reveal/page scrolls animate (issue #32). The
     /// planner still forces instant jumps under Reduce Motion.
     public var smoothScrollingEnabled: Bool = true

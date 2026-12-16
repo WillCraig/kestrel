@@ -22,6 +22,11 @@ public enum EditorKeyAction: String, CaseIterable {
     /// Code next/previous-match convention (⌃G above already owns
     /// diagnostics), ⌘⇧F opens project search.
     case find, findNext, findPrevious, projectSearch
+    /// Run panel toggle (issue #85): ⌘J lives here, not only on
+    /// the toolbar Run menu item — a menu-item shortcut does not
+    /// fire while the Metal editor (custom first responder) owns
+    /// the key chain, which is exactly where ⌘J gets pressed.
+    case toggleRunPanel
     /// Editor font size (issue #45): the view forwards these to
     /// its SwiftUI host (`onFontKeyCommand`), which owns the
     /// persisted settings. ⌘+/⌘− step by a point from the size on
@@ -222,6 +227,8 @@ public enum EditorKeyCommands {
         RawBinding(keystroke: "cmd-+", action: .increaseFontSize, title: "Increase Font Size"),
         RawBinding(keystroke: "cmd-minus", action: .decreaseFontSize, title: "Decrease Font Size"),
         RawBinding(keystroke: "cmd-0", action: .resetFontSize, title: "Reset Font Size"),
+        // Run panel (issue #85).
+        RawBinding(keystroke: "cmd-j", action: .toggleRunPanel, title: "Toggle Run Panel"),
     ]
 
     /// Every binding in the keymap, parsed from core grammar. A raw

@@ -79,6 +79,8 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
     /// Font-size key commands from the view (issue #45), with the
     /// size on screen as the stepping base.
     public var onFontKeyCommand: ((EditorKeyAction, CGFloat) -> Void)?
+    /// Run-panel key command from the view (issue #85).
+    public var onRunPanelKeyCommand: (() -> Void)?
     /// Settings-resolved editor theme (issue #32). Applied through
     /// `applySettingsTheme` so `.automatic` keeps following the
     /// system contrast trait while explicit choices lock in.
@@ -107,6 +109,7 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         fontFamily: EditorFontFamily = .systemMono,
         onPinchFontSize: ((Double) -> Void)? = nil,
         onFontKeyCommand: ((EditorKeyAction, CGFloat) -> Void)? = nil,
+        onRunPanelKeyCommand: (() -> Void)? = nil,
         theme: EditorFrameBuilder.Theme = .kestrelNight,
         themeIsExplicit: Bool = false,
         smoothScrollingEnabled: Bool = true
@@ -129,6 +132,7 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         self.fontFamily = fontFamily
         self.onPinchFontSize = onPinchFontSize
         self.onFontKeyCommand = onFontKeyCommand
+        self.onRunPanelKeyCommand = onRunPanelKeyCommand
         self.theme = theme
         self.themeIsExplicit = themeIsExplicit
         self.smoothScrollingEnabled = smoothScrollingEnabled
@@ -149,6 +153,9 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         }
         view.onFontKeyCommand = { action, currentSize in
             context.coordinator.parent?.onFontKeyCommand?(action, currentSize)
+        }
+        view.onRunPanelKeyCommand = {
+            context.coordinator.parent?.onRunPanelKeyCommand?()
         }
         wireVimCallbacks(to: view, context: context)
         context.coordinator.parent = self
