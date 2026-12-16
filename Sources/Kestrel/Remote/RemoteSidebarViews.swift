@@ -21,7 +21,7 @@ struct RemoteTreeSection: View {
                       systemImage: "server.rack")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 ForEach(session.entries(for: workspace.rootPath)) { entry in
                     RemoteDirectoryRow(
@@ -33,32 +33,32 @@ struct RemoteTreeSection: View {
                         onSelectFile: onSelectFile)
                 }
 
-                // Issue #86: match the local tree — stacked actions,
-                // never a side-by-side row wider than the sidebar.
-                VStack(alignment: .leading, spacing: 12) {
-                    Button(action: onOpenOther) {
-                        Label("Open Other…", systemImage: "folder.badge.plus")
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Open another remote folder")
-                    Button(action: onSearch) {
-                        Label("Search Host…", systemImage: "magnifyingglass")
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Search files on the host")
-                    .disabled(!session.isConnected)
-                    Button(role: .destructive) {
-                        session.disconnect()
-                    } label: {
-                        Label("Disconnect", systemImage: "xmark.circle")
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("Disconnect from \(workspace.host.displayName)")
+                // Issues #86/#84: match the local tree — each
+                // action its own row, Dynamic Type font on the
+                // Label, never a row wider than the sidebar.
+                Button(action: onOpenOther) {
+                    Label("Open Other…", systemImage: "folder.badge.plus")
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .font(.body)
+                .accessibilityLabel("Open another remote folder")
+                Button(action: onSearch) {
+                    Label("Search Host…", systemImage: "magnifyingglass")
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityLabel("Search files on the host")
+                .disabled(!session.isConnected)
+                Button(role: .destructive) {
+                    session.disconnect()
+                } label: {
+                    Label("Disconnect", systemImage: "xmark.circle")
+                        .font(.body)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityLabel("Disconnect from \(workspace.host.displayName)")
             } header: {
                 Text(workspace.displayName)
             }
@@ -113,7 +113,7 @@ private struct RemoteDirectoryRow: View {
                         Label(entry.name, systemImage: isExpanded ? "folder.fill" : "folder")
                             .font(.body)
                             .foregroundStyle(.primary)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("\(isExpanded ? "Collapse" : "Expand") folder \(entry.name)")
@@ -124,7 +124,7 @@ private struct RemoteDirectoryRow: View {
                         Label(entry.name, systemImage: Self.fileIconName(for: entry.path))
                             .font(.body)
                             .foregroundStyle(.primary)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Open file \(entry.name) on the host")

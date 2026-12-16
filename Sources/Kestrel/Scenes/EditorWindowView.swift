@@ -1077,6 +1077,7 @@ public struct EditorWindowView: View {
             Section("Open Documents") {
                 ForEach(model.documents) { document in
                     Label(document.displayName, systemImage: document.reference.symbolName)
+                        .font(.body)
                         .tag(document.id)
                         .draggable(document.reference)
                         .contextMenu {
@@ -1091,7 +1092,14 @@ public struct EditorWindowView: View {
                                 Label("Open Here", systemImage: "doc")
                             }
                         }
-                        .accessibilityLabel(document.displayName)
+                        // Issue #84: a bare filename is not a
+                        // human-readable label ("solution.py" fails
+                        // the audit); spell the action out like the
+                        // file-tree rows do.
+                        .accessibilityLabel(
+                            document.isDirty
+                                ? "Open file \(document.displayName), unsaved changes"
+                                : "Open file \(document.displayName)")
                 }
             }
             Section("Development") {
@@ -1107,41 +1115,56 @@ public struct EditorWindowView: View {
                     }
                 } label: {
                     Label("Source Control", systemImage: "arrow.triangle.branch")
+                        .font(.body)
                 }
                 .badge(sourceControl.changeCount)
                 .accessibilityIdentifier("sidebar.sourceControl")
                 .accessibilityLabel("Source Control, \(sourceControl.changeCount) changes")
+            }
+            // Issue #84: Remote Hosts gets its own section — as the
+            // second NavigationLink in one section its text stayed
+            // on a non-scaling font in the accessibility audit
+            // (whichever link sits second fails), so each link is
+            // now first in its section.
+            Section {
                 NavigationLink {
                     RemoteHostsView()
                         .environmentObject(remoteStore)
                 } label: {
                     Label("Remote Hosts", systemImage: "server.rack")
+                        .font(.body)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .accessibilityIdentifier("sidebar.remoteHosts")
                 Button {
                     showRemotePicker = true
                 } label: {
                     Label("Open Remote Folder…", systemImage: "folder.badge.plus")
+                        .font(.body)
+                        .foregroundStyle(.primary)
                 }
                 .accessibilityLabel("Open a folder on a remote host")
                 .accessibilityIdentifier("sidebar.openRemoteFolder")
+                Button {
+                    openWindow(id: SceneID.editor.rawValue)
+                } label: {
+                    Label("New Editor Window", systemImage: "macwindow.badge.plus")
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                }
+                .accessibilityLabel("Open a new editor window")
+                .accessibilityIdentifier("sidebar.newEditorWindow")
                 if remoteSession.isConnected {
                     Button {
                         showRemoteSearch = true
                     } label: {
                         Label("Search on Host…", systemImage: "magnifyingglass")
+                            .font(.body)
+                            .foregroundStyle(.primary)
                     }
                     .accessibilityLabel("Search files on the remote host")
                     .accessibilityIdentifier("sidebar.remoteSearch")
                 }
-            }
-            Section("Window") {
-                Button {
-                    openWindow(id: SceneID.editor.rawValue)
-                } label: {
-                    Label("New Editor Window", systemImage: "macwindow.badge.plus")
-                }
-                .accessibilityLabel("Open a new editor window")
             }
         }
         .listStyle(.sidebar)
@@ -1464,50 +1487,14 @@ public struct EditorWindowView: View {
 
     @ViewBuilder
     private func statusBar(mode: AdaptiveLayoutMode) -> some View {
-        Group {
-        if dynamicTypeSize.isAccessibilitySize {
-            // Issue #5: at accessibility sizes the single-row
-            // status bar (path + cursor + layout) cannot fit, and
-            // capping the type size would defeat the user's
-            // setting — so it stacks, and the path wraps instead
-            // of truncating to one line.
-            VStack(alignment: .leading, spacing: 2) {
-                if let document = model.selectedDocument {
-                    Text(document.path)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if case .remote(_, let hostName) = document.origin {
-                        Label(hostName, systemImage: "server.rack")
-                            .foregroundStyle(.secondary)
-                    }
-                    if document.isDirty {
-                        Text("Edited").foregroundStyle(.secondary)
-                    }
-                }
-                HStack(spacing: 14) {
-                    if vimUI.isEnabled {
-                        VimModeIndicatorView(
-                            indicatorText: vimUI.modeIndicatorText,
-                            showcmdText: vimUI.showcmdText,
-                            searchCountText: vimUI.searchCountText,
-                            modeColor: vimModeColor)
-                    }
-                    Text("Ln \(model.cursorLine), Col \(model.cursorColumn)")
-                    Text(mode.rawValue).foregroundStyle(.secondary)
-                }
-                if !taskRunner.problems.isEmpty {
-                    Button {
-                        showRunPanel = true
-                    } label: {
-                        Label("\(taskRunner.problems.count) problems",
-                              systemImage: "exclamationmark.circle")
-                    }
-                    .accessibilityLabel("\(taskRunner.problems.count) problems from the last task run. Show run panel.")
-                    .accessibilityIdentifier("statusBar.problems")
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-            HStack(spacing: 14) {
+        // Two rows (issue #84): the old single-row bar truncated
+        // the path and squeezed the Vim/cursor/mode items at
+        // larger Dynamic Type sizes (the audit's clipped
+        // element). The path gets its own wrapping row; cursor
+        // and layout mode share the second row, which always
+        // fits because its items are short.
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 14) {
                 if vimUI.isEnabled {
                     VimModeIndicatorView(
                         indicatorText: vimUI.modeIndicatorText,
@@ -1517,7 +1504,8 @@ public struct EditorWindowView: View {
                 }
                 if let document = model.selectedDocument {
                     Text(document.path)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel("Current file path: \(document.path)")
                     if case .remote(_, let hostName) = document.origin {
                         Label(hostName, systemImage: "server.rack")
                             .foregroundStyle(.secondary)
@@ -1526,6 +1514,8 @@ public struct EditorWindowView: View {
                         Text("Edited").foregroundStyle(.secondary)
                     }
                 }
+            }
+            HStack(spacing: 14) {
                 if !taskRunner.problems.isEmpty {
                     Button {
                         showRunPanel = true
@@ -1542,7 +1532,7 @@ public struct EditorWindowView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .font(.caption)
         .padding(.horizontal, 12)
         .padding(.vertical, 5)

@@ -203,9 +203,9 @@ public struct VimModeIndicatorView: View {
         HStack(spacing: 10) {
             if !indicatorText.isEmpty {
                 Text(indicatorText)
-                    .font(.caption.weight(.bold))
+                    .fontWeight(.bold)
                     .foregroundStyle(modeColor ?? .primary)
-                    .accessibilityLabel("Vim mode: \(indicatorText)")
+                    .accessibilityLabel(indicatorText)
             }
             if !showcmdText.isEmpty {
                 Text(showcmdText)
@@ -220,5 +220,9 @@ public struct VimModeIndicatorView: View {
                     .accessibilityLabel("Search match \(searchCountText)")
             }
         }
+        // Issue #84: keep the indicator at its intrinsic size in
+        // the status bar — at larger Dynamic Type sizes the
+        // neighbouring path used to squeeze (clip) this text.
+        .fixedSize(horizontal: true, vertical: true)
     }
 }
