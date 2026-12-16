@@ -189,6 +189,19 @@ public final class EditorWindowModel: ObservableObject {
     public let recoveryDebounce: TimeInterval
     private var recoveryTasks: [String: Task<Void, Never>] = [:]
 
+    /// Root of the Scratchpad folder when this window has resolved
+    /// it (issue #73), installed by the window view. Documents at or
+    /// under this path autosave; nil disables autosave entirely, so
+    /// other workspaces keep explicit save.
+    public var scratchpadRoot: URL?
+    /// Quiet period before a Scratchpad edit lands on disk.
+    public let autosaveDebounce: TimeInterval
+    private var autosaveTasks: [String: Task<Void, Never>] = [:]
+    /// Called when an autosave is refused because the file changed
+    /// on disk (issue #73): the window surfaces the conflict prompt
+    /// instead of silently overwriting either version.
+    public var onAutosaveConflict: ((String) -> Void)?
+
     private var cancellables = Set<AnyCancellable>()
     private let signposter = OSSignposter(
         subsystem: "com.willcraig.kestrel", category: "LargeFile")
@@ -203,13 +216,15 @@ public final class EditorWindowModel: ObservableObject {
         largeFileLimits: LargeFileLimits = .default,
         recentFiles: RecentFilesStore = .shared,
         recoveryStore: CoreRecoveryStore? = nil,
-        recoveryDebounce: TimeInterval = 1.5
+        recoveryDebounce: TimeInterval = 1.5,
+        autosaveDebounce: TimeInterval = ScratchpadAutosave.debounceInterval
     ) {
         self.memoryWatchdog = memoryWatchdog
         self.largeFileLimits = largeFileLimits
         self.recentFiles = recentFiles
         self.recoveryStore = recoveryStore
         self.recoveryDebounce = recoveryDebounce
+        self.autosaveDebounce = autosaveDebounce
         let texts = restoration?.documentTexts ?? [:]
         documents = SampleProject.documents(documentTexts: texts)
         sidebarVisible = restoration?.sidebarVisible ?? true
@@ -285,6 +300,9 @@ public final class EditorWindowModel: ObservableObject {
         guard document(forPath: path) != nil else { return }
         if let current = selectedFileID, current != path {
             previousFileID = current
+            // Tab switch flushes a pending Scratchpad autosave
+            // (issue #73): the edit lands now, not at the deadline.
+            _ = flushAutosave(forPath: current)
         }
         selectedFileID = path
     }
@@ -344,6 +362,7 @@ public final class EditorWindowModel: ObservableObject {
         }
         let wasSelected = selectedFileID == path
         documents.remove(at: index)
+        cancelAutosave(forPath: path)
         // The buffer is gone (closing dirty confirms first, in the
         // view): its swap entry must not resurrect it (issue #50).
         discardRecovery(forPath: path)
@@ -375,6 +394,7 @@ public final class EditorWindowModel: ObservableObject {
             // #50): editing back to it reads clean without any
             // flag bookkeeping here.
             scheduleRecoveryWrite(forPath: path)
+            scheduleAutosave(forPath: path)
         }
     }
 
@@ -604,8 +624,16 @@ public final class EditorWindowModel: ObservableObject {
             return false
         }
         do {
-            try AtomicFileWriter.write(text: documents[index].text, to: url)
+            // Scratchpad writes coordinate with iCloud (issue #73);
+            // everything else keeps the plain atomic write.
+            if isInScratchpad(path) {
+                try ScratchpadCoordinatedWriter.write(
+                    text: documents[index].text, to: url)
+            } else {
+                try AtomicFileWriter.write(text: documents[index].text, to: url)
+            }
             documents[index].savedText = documents[index].text
+            cancelAutosave(forPath: path)
             discardRecovery(forPath: path)
             if let fingerprint = DiskFingerprint.current(for: url) {
                 documents[index].diskFingerprint = fingerprint
@@ -805,6 +833,86 @@ public final class EditorWindowModel: ObservableObject {
         _ = recoveryStore?.discard(key: path)
     }
 
+    // MARK: - Scratchpad autosave (issue #73)
+
+    /// Whether `path` lives under the resolved Scratchpad root.
+    public func isInScratchpad(_ path: String) -> Bool {
+        guard let root = scratchpadRoot else { return false }
+        let rootPath = root.standardizedFileURL.path
+        return path == rootPath || path.hasPrefix(rootPath + "/")
+    }
+
+    private func isAutosaveEligible(_ document: EditorDocument) -> Bool {
+        document.isDirty
+            && !document.isRemote
+            && document.holdsFullText
+            && !document.isPreviewOnly
+            && isInScratchpad(document.path)
+    }
+
+    private func cancelAutosave(forPath path: String) {
+        autosaveTasks.removeValue(forKey: path)?.cancel()
+    }
+
+    /// Debounces an autosave for a just-edited Scratchpad buffer
+    /// (issue #73). Rescheduling on every edit coalesces a typing
+    /// burst into one write after the quiet period; editing back
+    /// to the saved content cancels the pending write.
+    private func scheduleAutosave(forPath path: String) {
+        cancelAutosave(forPath: path)
+        guard let document = document(forPath: path),
+              isAutosaveEligible(document) else { return }
+        let textAtSchedule = document.text
+        let debounce = autosaveDebounce
+        autosaveTasks[path] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(debounce * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.autosaveTasks.removeValue(forKey: path)
+            // A newer edit rescheduled us (or changed the text):
+            // its own timer owns the write.
+            guard self.document(forPath: path)?.text == textAtSchedule else { return }
+            if !self.saveDocument(forPath: path),
+               self.hasExternalChange(forPath: path) {
+                self.onAutosaveConflict?(path)
+            }
+        }
+    }
+
+    /// Writes one Scratchpad buffer now, cancelling its debounce
+    /// timer. Returns false only when an eligible dirty buffer
+    /// could not be saved (an external change included — the
+    /// conflict prompt arbitrates, nothing is overwritten).
+    @discardableResult
+    public func flushAutosave(forPath path: String) -> Bool {
+        guard let document = document(forPath: path) else { return false }
+        cancelAutosave(forPath: path)
+        guard document.isDirty else { return true }
+        guard isAutosaveEligible(document) else { return false }
+        let saved = saveDocument(forPath: path)
+        if !saved, hasExternalChange(forPath: path) {
+            onAutosaveConflict?(path)
+        }
+        return saved
+    }
+
+    /// Writes every pending Scratchpad buffer now (issues #73:
+    /// scene backgrounding and workspace switches call this).
+    /// Returns the paths that still could not be saved.
+    @discardableResult
+    public func flushAutosave() -> [String] {
+        var failed: [String] = []
+        for document in documents where isAutosaveEligible(document) {
+            cancelAutosave(forPath: document.path)
+            if !saveDocument(forPath: document.path) {
+                failed.append(document.path)
+                if hasExternalChange(forPath: document.path) {
+                    onAutosaveConflict?(document.path)
+                }
+            }
+        }
+        return failed
+    }
+
     /// Recovery entries waiting for a restore/discard decision
     /// (issue #50), oldest first; empty without a store.
     public func recoveryEntries() -> [RecoveryEntry] {
@@ -922,8 +1030,10 @@ public final class EditorWindowModel: ObservableObject {
         // Recovery entries are keyed by path (issue #50): the old
         // key is obsolete, a dirty buffer re-keys on next write.
         discardRecovery(forPath: oldPath)
+        cancelAutosave(forPath: oldPath)
         if documents[index].isDirty {
             scheduleRecoveryWrite(forPath: newPath)
+            scheduleAutosave(forPath: newPath)
         }
         return true
     }
@@ -946,8 +1056,10 @@ public final class EditorWindowModel: ObservableObject {
             guard document(forPath: newPath) == nil else { continue }
             documents[index].path = newPath
             discardRecovery(forPath: path)
+            cancelAutosave(forPath: path)
             if documents[index].isDirty {
                 scheduleRecoveryWrite(forPath: newPath)
+                scheduleAutosave(forPath: newPath)
             }
             moved += 1
         }
@@ -979,6 +1091,7 @@ public final class EditorWindowModel: ObservableObject {
         documents.removeAll(where: isAffected)
         for removedPath in removedPaths {
             discardRecovery(forPath: removedPath)
+            cancelAutosave(forPath: removedPath)
         }
         if let previous = previousFileID, removedPaths.contains(previous) {
             self.previousFileID = nil
