@@ -334,6 +334,7 @@ public struct EditorWindowView: View {
                     .keyboardShortcut("j", modifiers: [.command, .shift])
                     .accessibilityLabel("Open Scratchpad")
                     .accessibilityHint("Opens the Scratchpad folder and restores its tabs")
+                    .accessibilityIdentifier("toolbar.openScratchpad")
                     Button {
                         showFolderPicker = true
                     } label: {
@@ -341,6 +342,7 @@ public struct EditorWindowView: View {
                     }
                     .accessibilityLabel("Open folder")
                     .accessibilityHint("Choose a folder from Files to open as a workspace")
+                    .accessibilityIdentifier("toolbar.openFolder")
 
                     if let selected = model.selectedDocument,
                        selected.isDirty,
@@ -353,6 +355,7 @@ public struct EditorWindowView: View {
                         .keyboardShortcut("s", modifiers: .command)
                         .accessibilityLabel("Save file")
                         .accessibilityHint("Writes changes back to \(selected.displayName)")
+                        .accessibilityIdentifier("toolbar.save")
                     }
 
                     Button {
@@ -467,6 +470,7 @@ public struct EditorWindowView: View {
                     }
                     .keyboardShortcut("p", modifiers: [.command, .shift])
                     .accessibilityLabel("Open command palette")
+                    .accessibilityIdentifier("toolbar.commandPalette")
 
                     // Quick Open (issue #32): ⌘P jumps to any recent
                     // file, open tab, or workspace file.
@@ -1187,6 +1191,7 @@ public struct EditorWindowView: View {
                 )
                 .id(document.path)
                 .accessibilityLabel("\(document.displayName) editor")
+                .accessibilityIdentifier("editor")
             } else {
                 TextEditor(text: Binding(
                     get: { document.text },
@@ -1197,6 +1202,7 @@ public struct EditorWindowView: View {
                 .scrollContentBackground(.hidden)
                 .foregroundStyle(editorForeground)
                 .accessibilityLabel("\(document.displayName) editor")
+                .accessibilityIdentifier("editor")
             }
         } else {
             ContentUnavailableView(
@@ -2510,6 +2516,14 @@ public struct EditorWindowView: View {
         guard !didScheduleDeferredStartup else { return }
         didScheduleDeferredStartup = true
         let deferred = DeferredStartupTasks.shared
+        // Issue #2: UI tests pass --kestrel-uitest-workspace to get a
+        // deterministic folder (Documents/UITestWorkspace/hello.txt)
+        // without driving the Files document picker, which XCUITest
+        // cannot do portably in CI. Production launches never pass
+        // the argument, so this is inert outside UI tests.
+        deferred.register(name: "UITestWorkspace", priority: 5) { [workspaceSession, model] in
+            Self.seedUITestWorkspaceIfRequested(session: workspaceSession, model: model)
+        }
         deferred.register(name: "RestoreWorkspace", priority: 10) { [workspaceSession] in
             workspaceSession.restoreMostRecent()
         }
@@ -2535,6 +2549,37 @@ public struct EditorWindowView: View {
         if !model.openTextFile(at: url) {
             workspaceSession.errorMessage = "“\(url.lastPathComponent)” isn't readable UTF-8 text, so Kestrel can't edit it here."
         }
+    }
+
+    /// Issue #2 UI-test seam: with `--kestrel-uitest-workspace`,
+    /// create (once) Documents/UITestWorkspace/hello.txt in the app
+    /// container, open it as the workspace, and open the file — the
+    /// state a user reaches through the Files picker, without the
+    /// picker. Inert without the launch argument.
+    private static func seedUITestWorkspaceIfRequested(
+        session: WorkspaceSession,
+        model: EditorWindowModel
+    ) {
+        guard ProcessInfo.processInfo.arguments.contains("--kestrel-uitest-workspace") else {
+            return
+        }
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let workspace = documents.appendingPathComponent("UITestWorkspace", isDirectory: true)
+        let file = workspace.appendingPathComponent("hello.txt")
+        do {
+            try FileManager.default.createDirectory(
+                at: workspace, withIntermediateDirectories: true)
+            if !FileManager.default.fileExists(atPath: file.path) {
+                try "hello from the smoke test\n".write(
+                    to: file, atomically: true, encoding: .utf8)
+            }
+        } catch {
+            session.errorMessage = "Couldn't seed the UI test workspace. \(error.localizedDescription)"
+            return
+        }
+        session.openFolder(at: workspace)
+        session.select(fileURL: file)
+        _ = model.openTextFile(at: file)
     }
 
     // MARK: - Unsaved changes + crash recovery (issue #50)
