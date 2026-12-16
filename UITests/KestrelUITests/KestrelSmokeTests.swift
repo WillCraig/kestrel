@@ -104,30 +104,15 @@ final class KestrelSmokeTests: XCTestCase {
             waitForNonExistence(palette, timeout: 10),
             "command palette should dismiss with Cancel")
 
-        // Run panel: the Run menu sits in the toolbar overflow
-        // ("More") at this width; open it, then the menu, then
-        // Show Run Panel. (⌘J is documented for this, but the
-        // menu-item shortcut did not fire from the editor in
-        // simulator runs the way ⌘⇧P does — see the filed bug.)
-        let overflow = app.descendants(matching: .any)
-            .matching(identifier: "OverflowBarButtonItem").firstMatch
-        XCTAssertTrue(wait(overflow, timeout: 10), "toolbar overflow should exist")
-        overflow.tap()
-        // In the overflow context menu the item surfaces by its
-        // label ("Run"); the toolbar.runMenu identifier does not
-        // survive into the overflow copy.
-        let runMenu = app.descendants(matching: .any)
-            .matching(NSPredicate(format: "label == %@", "Run")).firstMatch
-        XCTAssertTrue(wait(runMenu, timeout: 10), "Run menu should appear in the overflow")
-        runMenu.tap()
-        let showRunPanel = app.descendants(matching: .any)
-            .matching(NSPredicate(format: "label CONTAINS %@",
-                                  "Show Run Panel")).firstMatch
-        XCTAssertTrue(wait(showRunPanel, timeout: 10), "Run menu should offer the panel")
-        showRunPanel.tap()
+        // Run panel via ⌘J (issue #85): the shortcut lives in
+        // the editor keymap (plus a hidden toolbar button for
+        // non-editor focus), so it must fire here with the
+        // editor having been edited in moments ago. No fallback:
+        // if ⌘J does not open the panel, the test should fail.
+        app.typeKey("j", modifierFlags: .command)
         let runPanel = app.descendants(matching: .any)
             .matching(identifier: "runPanel").firstMatch
-        XCTAssertTrue(wait(runPanel, timeout: 10), "run panel should open")
+        XCTAssertTrue(wait(runPanel, timeout: 10), "⌘J should open the run panel")
         attach("05-run-panel")
         // Issue #82 fix: the panel container no longer shadows
         // its children's identifiers, so the close button is

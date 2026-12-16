@@ -426,13 +426,17 @@ public struct EditorWindowView: View {
                         } label: {
                             Label("All Tasks…", systemImage: "list.bullet")
                         }
+                        // No ⌘J here (issue #85): a menu-item
+                        // shortcut does not fire while the Metal
+                        // editor owns the key chain. ⌘J lives in
+                        // the editor keymap (MetalEditorView) plus
+                        // the hidden toolbar button below.
                         Button {
                             showRunPanel.toggle()
                         } label: {
                             Label(showRunPanel ? "Hide Run Panel" : "Show Run Panel",
                                   systemImage: "terminal")
                         }
-                        .keyboardShortcut("j", modifiers: .command)
                     } label: {
                         Label("Run", systemImage: "play.fill")
                     }
@@ -555,6 +559,18 @@ public struct EditorWindowView: View {
                         Label("Close Tab", systemImage: "xmark")
                     }
                     .keyboardShortcut("w", modifiers: .command)
+                    .hidden()
+                    .accessibilityHidden(true)
+                    // ⌘J when the editor is not first responder
+                    // (issue #85); the editor keymap handles it
+                    // while editing — whichever sees the chord
+                    // first handles it exactly once.
+                    Button {
+                        showRunPanel.toggle()
+                    } label: {
+                        Label("Toggle Run Panel", systemImage: "terminal")
+                    }
+                    .keyboardShortcut("j", modifiers: .command)
                     .hidden()
                     .accessibilityHidden(true)
                 }
@@ -1312,6 +1328,7 @@ public struct EditorWindowView: View {
                     onFontKeyCommand: { action, currentSize in
                         handleFontSizeKeyCommand(action, currentSize: currentSize)
                     },
+                    onRunPanelKeyCommand: { showRunPanel.toggle() },
                     theme: resolvedEditorTheme,
                     themeIsExplicit: editorSettings.theme.isExplicit,
                     smoothScrollingEnabled: editorSettings.smoothScrollingEnabled

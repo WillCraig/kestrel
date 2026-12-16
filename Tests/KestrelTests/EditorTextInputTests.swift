@@ -140,6 +140,23 @@ final class EditorTextInputTests: XCTestCase {
         })
     }
 
+    /// Issue #85: ⌘J toggles the run panel from the editor keymap
+    /// (a toolbar-menu shortcut does not fire while the Metal
+    /// view is first responder), and Vim falls through on it.
+    func testCmdJToggleRunPanelBindingAndVimFallthrough() {
+        let command = UIKeyCommand(
+            title: "", image: nil, action: #selector(UIView.resignFirstResponder),
+            input: "j", modifierFlags: .command, propertyList: nil,
+            alternates: [], discoverabilityTitle: nil, attributes: [], state: .off)
+        XCTAssertEqual(EditorKeyCommands.binding(for: command)?.action, .toggleRunPanel)
+        XCTAssertEqual(
+            VimKeyPlanner.routeKeyBinding(
+                action: .toggleRunPanel, modifiers: [.command],
+                context: VimRouteContext(
+                    vimEnabled: true, mode: .normal, hasMarkedText: false, cmdline: nil)),
+            .fallThrough)
+    }
+
     // MARK: - View: traits, marked text, positions, dispatch
 
     func testViewTraitsDisableProseFeaturesForCode() {
