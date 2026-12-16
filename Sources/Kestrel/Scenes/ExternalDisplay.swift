@@ -16,6 +16,10 @@ final class KestrelAppDelegate: NSObject, UIApplicationDelegate {
         configurationForConnecting connectingSceneSession: UISceneSession,
         options: UIScene.ConnectionOptions
     ) -> UISceneConfiguration {
+        if let shortcut = options.shortcutItem,
+           let action = ScratchpadQuickAction(shortcutType: shortcut.type) {
+            ScratchpadQuickActionCenter.shared.rememberForLaunch(action)
+        }
         if connectingSceneSession.role == .windowExternalDisplayNonInteractive {
             let configuration = UISceneConfiguration(
                 name: SceneManifestInfo.externalDisplayConfigurationName,
@@ -26,6 +30,19 @@ final class KestrelAppDelegate: NSObject, UIApplicationDelegate {
         }
         // Main windows: let SwiftUI own the scene configuration.
         return UISceneConfiguration(name: nil, sessionRole: connectingSceneSession.role)
+    }
+
+    func application(
+        _ application: UIApplication,
+        performActionFor shortcutItem: UIApplicationShortcutItem,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        guard let action = ScratchpadQuickAction(shortcutType: shortcutItem.type) else {
+            completionHandler(false)
+            return
+        }
+        ScratchpadQuickActionCenter.shared.deliver(action)
+        completionHandler(true)
     }
 }
 
