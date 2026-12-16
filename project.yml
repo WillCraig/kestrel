@@ -66,6 +66,11 @@ targets:
       # after cloning). Static library — linked into the app, not embedded.
       - framework: Frameworks/KestrelCore.xcframework
         embed: false
+      # App Intents (issue #72): linking the framework is what makes
+      # the build's App Intents metadata extraction discover
+      # `KestrelShortcuts` for Shortcuts / Siri / Spotlight.
+      - framework: AppIntents.framework
+        embed: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.kestrel
