@@ -67,6 +67,24 @@ final class KestrelSmokeTests: XCTestCase {
             "after saving, the dirty-only Save button should disappear")
         attach("03-saved")
 
+        // Tab shortcuts (issue #81): the ⌘1–⌘9 buttons are hidden
+        // from the toolbar, but the shortcuts themselves must
+        // still fire. ⌘1 selects the first tab (the starter
+        // sample), which the editor's accessibility label proves.
+        let tabOneButton = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label == %@", "Tab 1")).firstMatch
+        XCTAssertTrue(
+            waitForNonExistence(tabOneButton, timeout: 3),
+            "hidden tab-shortcut buttons should not appear as toolbar controls")
+        app.typeKey("1", modifierFlags: .command)
+        let firstTabEditor = app.descendants(matching: .any)
+            .matching(identifier: "editor")
+            .matching(NSPredicate(format: "label CONTAINS %@",
+                                  "solution.py editor")).firstMatch
+        XCTAssertTrue(
+            wait(firstTabEditor, timeout: 10),
+            "⌘1 should select the first tab even though its button is hidden")
+
         // Command palette (⌘⇧P): opens over the editor, dismisses
         // with Cancel without changing the document. The toolbar
         // button lives in the overflow menu at this width, so the

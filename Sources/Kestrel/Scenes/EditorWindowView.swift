@@ -501,9 +501,11 @@ public struct EditorWindowView: View {
                 // Tab keyboard shortcuts (issue #32): ⌘1–⌘9 select
                 // by position, ⌘]/⌘[ step through tabs (wrapping,
                 // in the model), ⌘W closes (confirming when dirty).
-                // Zero-size and transparent: they exist for the
-                // hardware keyboard and the hold-⌘ discoverability
-                // overlay, not for the toolbar.
+                // Hidden with .hidden(): opacity(0)+frame(0) was
+                // ignored by the toolbar and painted all twelve
+                // icons (issue #81). They exist for the hardware
+                // keyboard and the hold-⌘ discoverability overlay,
+                // not for the toolbar.
                 ToolbarItemGroup(placement: .automatic) {
                     ForEach(1...9, id: \.self) { tabNumber in
                         Button {
@@ -513,8 +515,7 @@ public struct EditorWindowView: View {
                         }
                         .keyboardShortcut(
                             KeyEquivalent(Character("\(tabNumber)")), modifiers: .command)
-                        .opacity(0)
-                        .frame(width: 0, height: 0)
+                        .hidden()
                         .accessibilityHidden(true)
                     }
                     Button {
@@ -523,8 +524,7 @@ public struct EditorWindowView: View {
                         Label("Next Tab", systemImage: "chevron.right")
                     }
                     .keyboardShortcut("]", modifiers: .command)
-                    .opacity(0)
-                    .frame(width: 0, height: 0)
+                    .hidden()
                     .accessibilityHidden(true)
                     Button {
                         model.selectPreviousDocument()
@@ -532,8 +532,7 @@ public struct EditorWindowView: View {
                         Label("Previous Tab", systemImage: "chevron.left")
                     }
                     .keyboardShortcut("[", modifiers: .command)
-                    .opacity(0)
-                    .frame(width: 0, height: 0)
+                    .hidden()
                     .accessibilityHidden(true)
                     Button {
                         requestCloseSelectedTab()
@@ -541,8 +540,7 @@ public struct EditorWindowView: View {
                         Label("Close Tab", systemImage: "xmark")
                     }
                     .keyboardShortcut("w", modifiers: .command)
-                    .opacity(0)
-                    .frame(width: 0, height: 0)
+                    .hidden()
                     .accessibilityHidden(true)
                 }
             }
