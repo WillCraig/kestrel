@@ -77,15 +77,14 @@ final class ScratchpadSidebarTests: XCTestCase {
         let first = root.appendingPathComponent("Scratch 2026-12-15 18.42.txt")
         try "mine\n".write(to: first, atomically: true, encoding: .utf8)
 
-        let created = try ScratchpadNewFileCreator().create(
-            in: root, at: utcDate(), timeZone: utc)
+        let creator = ScratchpadNewFileCreator(now: { self.utcDate() }, timeZone: utc)
+        let created = try creator.create(in: root)
 
         XCTAssertEqual(created.lastPathComponent, "Scratch 2026-12-15 18.42 2.txt")
         XCTAssertEqual(try String(contentsOf: first, encoding: .utf8), "mine\n")
         XCTAssertEqual(try String(contentsOf: created, encoding: .utf8), "")
 
-        let third = try ScratchpadNewFileCreator().create(
-            in: root, at: utcDate(), timeZone: utc)
+        let third = try creator.create(in: root)
         XCTAssertEqual(third.lastPathComponent, "Scratch 2026-12-15 18.42 3.txt")
         XCTAssertEqual(try String(contentsOf: first, encoding: .utf8), "mine\n")
     }

@@ -53,40 +53,6 @@ enum ScratchpadFileNamer {
     }
 }
 
-/// Creates timestamped scratch files at the Scratchpad top level.
-/// Creation goes through `FileOperations.createFile`, which refuses
-/// an existing destination — so the loop below can retry with the
-/// next suffix instead of ever overwriting.
-struct ScratchpadNewFileCreator {
-    let fileOperations: FileOperations
-
-    init(fileOperations: FileOperations = FileOperations()) {
-        self.fileOperations = fileOperations
-    }
-
-    @discardableResult
-    func create(
-        in directory: URL,
-        at date: Date = Date(),
-        extension ext: String = ScratchpadFileNamer.defaultExtension,
-        timeZone: TimeZone = .current
-    ) throws -> URL {
-        var taken = Set(
-            (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
-        while true {
-            let name = ScratchpadFileNamer.candidateName(
-                at: date, taken: taken, extension: ext, timeZone: timeZone)
-            do {
-                return try fileOperations.createFile(named: name, in: directory)
-            } catch FileOperationError.alreadyExists {
-                // Lost a race between listing and creating: retry with
-                // the next suffix, never overwrite.
-                taken.insert(name)
-            }
-        }
-    }
-}
-
 /// Ordering for the Scratchpad root listing (issue #73): project
 /// folders first (by name, like everywhere else), then loose files
 /// most recently modified first. A missing modification date sorts
