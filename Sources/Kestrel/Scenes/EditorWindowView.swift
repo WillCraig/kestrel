@@ -1071,7 +1071,10 @@ public struct EditorWindowView: View {
                 }
                 RecentWorkspacesSection(session: workspaceSession, onOpenRecent: requestOpenRecent)
             }
-            Section("Advent of Code") {
+            // Every open document, starter samples included —
+            // the title must not claim they're all Advent of Code
+            // (issue #83).
+            Section("Open Documents") {
                 ForEach(model.documents) { document in
                     Label(document.displayName, systemImage: document.reference.symbolName)
                         .tag(document.id)
