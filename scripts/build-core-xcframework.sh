@@ -3,12 +3,19 @@
 # iOS Simulator and packages Frameworks/KestrelCore.xcframework.
 #
 # Slices: ios-arm64 (device) and ios-arm64_x86_64-simulator (fat, so Xcode
-# simulator builds pass on both Apple Silicon and Intel Macs).
+# simulator builds pass on both Apple Silicon and Intel Macs). With
+# KESTREL_CORE_SIM_ONLY=1 the output has only ios-arm64-simulator.
 #
 # Reproducible: the core revision is pinned in CORE_REF below. For local
 # development, point KESTREL_CORE_REF at another tag/SHA, or set
 # KESTREL_CORE_DIR to an existing kestrel-core checkout to build that tree
 # as-is (the pin is then not enforced).
+#
+# KESTREL_CORE_SIM_ONLY=1 builds only the arm64 iOS Simulator slice
+# (aarch64-apple-ios-sim) and packages an XCFramework containing just that
+# slice. CI uses this because its runners are Apple Silicon and it only
+# builds/tests for the arm64 simulator. Default (0/unset) keeps the full
+# device + fat simulator XCFramework used for local and device builds.
 set -euo pipefail
 
 CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
@@ -71,9 +78,21 @@ CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
 # bridge changes it requires.
 CORE_REF="${KESTREL_CORE_REF:-c258500f44cb45cbabc0a052bf165c55207d625c}"
 DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
+SIM_ONLY="${KESTREL_CORE_SIM_ONLY:-0}"
+case "$SIM_ONLY" in
+  0|1) ;;
+  *)
+    echo "error: KESTREL_CORE_SIM_ONLY must be 0 or 1 (got '$SIM_ONLY')" >&2
+    exit 1
+    ;;
+esac
 # x86_64-apple-ios is Rust's x86_64 *simulator* triple (there is no x86_64
 # iOS device); the -sim suffix exists only for aarch64.
-TARGETS=(aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios)
+if [ "$SIM_ONLY" = "1" ]; then
+  TARGETS=(aarch64-apple-ios-sim)
+else
+  TARGETS=(aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios)
+fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CORE_DIR="${KESTREL_CORE_DIR:-$ROOT/.build/kestrel-core}"
@@ -136,12 +155,14 @@ for target in "${TARGETS[@]}"; do
     -p kestrel-capi --release --target "$target"
 done
 
-# Fat simulator library (arm64 + x86_64) mirroring what Xcode builds for the
-# generic iOS Simulator destination.
-lipo -create \
-  "$CORE_DIR/target/aarch64-apple-ios-sim/release/libkestrel_capi.a" \
-  "$CORE_DIR/target/x86_64-apple-ios/release/libkestrel_capi.a" \
-  -output "$WORK/libKestrelCore-sim.a"
+if [ "$SIM_ONLY" = "0" ]; then
+  # Fat simulator library (arm64 + x86_64) mirroring what Xcode builds for the
+  # generic iOS Simulator destination.
+  lipo -create \
+    "$CORE_DIR/target/aarch64-apple-ios-sim/release/libkestrel_capi.a" \
+    "$CORE_DIR/target/x86_64-apple-ios/release/libkestrel_capi.a" \
+    -output "$WORK/libKestrelCore-sim.a"
+fi
 
 # --- Package the XCFramework ---------------------------------------------------
 # Hand-assemble one KestrelCore.framework per slice (binary + Headers +
@@ -196,15 +217,25 @@ make_framework() { # $1 = slice name, $2 = static library to embed as the binary
 EOF
 }
 
-make_framework device "$CORE_DIR/target/aarch64-apple-ios/release/libkestrel_capi.a"
-make_framework simulator "$WORK/libKestrelCore-sim.a"
+if [ "$SIM_ONLY" = "1" ]; then
+  make_framework simulator "$CORE_DIR/target/aarch64-apple-ios-sim/release/libkestrel_capi.a"
 
-rm -rf "$OUT"
-mkdir -p "$(dirname "$OUT")"
-xcodebuild -create-xcframework \
-  -framework "$WORK/device/KestrelCore.framework" \
-  -framework "$WORK/simulator/KestrelCore.framework" \
-  -output "$OUT"
+  rm -rf "$OUT"
+  mkdir -p "$(dirname "$OUT")"
+  xcodebuild -create-xcframework \
+    -framework "$WORK/simulator/KestrelCore.framework" \
+    -output "$OUT"
+else
+  make_framework device "$CORE_DIR/target/aarch64-apple-ios/release/libkestrel_capi.a"
+  make_framework simulator "$WORK/libKestrelCore-sim.a"
+
+  rm -rf "$OUT"
+  mkdir -p "$(dirname "$OUT")"
+  xcodebuild -create-xcframework \
+    -framework "$WORK/device/KestrelCore.framework" \
+    -framework "$WORK/simulator/KestrelCore.framework" \
+    -output "$OUT"
+fi
 
 echo "==> Wrote $OUT"
 find "$OUT" -maxdepth 2 | sort

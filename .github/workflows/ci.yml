@@ -3,11 +3,26 @@ name: iOS build
 on:
   push:
     branches: [main]
+    # Docs-only changes skip CI on main. No required status checks are
+    # configured on main, so skipping is safe.
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   pull_request:
+    # Docs-only PRs skip CI (same rationale as push). Keep workflow_dispatch
+    # for manual runs on any ref.
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+# Cancel superseded PR runs only. Main runs are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -15,14 +30,79 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+
+      # Resolve the toolchain version before touching the cache key. rustc is
+      # preinstalled on the runner image; the cache key includes its release
+      # version so a Rust upgrade invalidates cached core binaries.
+      - name: Resolve Rust version
+        id: rust
+        run: |
+          RUSTC_VERSION="$(rustc -vV | awk '/^release: /{print $2}')"
+          test -n "$RUSTC_VERSION"
+          echo "version=$RUSTC_VERSION" >> "$GITHUB_OUTPUT"
+          echo "rustc $RUSTC_VERSION"
+
+      # Cache key: core build script contents (includes CORE_REF pin and
+      # build logic), sim-only flag, OS/arch, runner image
+      # (ImageOS/ImageVersion) and rustc version. No restore-keys: a cache
+      # entry is only ever reused for an exact match, so a pin bump can
+      # never reuse a stale XCFramework.
+      #
+      # Note GitHub cache scoping: PR runs save caches scoped to the PR's
+      # merge ref; main runs save caches readable by all PRs. A PR's first
+      # run is cold, later runs/reruns on that PR hit; after merge, main
+      # warms the cache shared by every PR.
+      - name: Restore KestrelCore XCFramework cache
+        id: core-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: Frameworks/KestrelCore.xcframework
+          key: kestrel-core-xcframework-${{ runner.os }}-${{ runner.arch }}-simonly-1-${{ hashFiles('scripts/build-core-xcframework.sh') }}-${{ env.ImageOS }}-${{ env.ImageVersion }}-rustc-${{ steps.rust.outputs.version }}
+
+      - name: Verify restored XCFramework
+        id: core-verify
+        if: steps.core-cache.outputs.cache-hit == 'true'
+        run: |
+          XCF="Frameworks/KestrelCore.xcframework"
+          SLICE="$XCF/ios-arm64-simulator/KestrelCore.framework"
+          if [ ! -f "$XCF/Info.plist" ] \
+            || [ ! -f "$SLICE/KestrelCore" ] \
+            || [ ! -f "$SLICE/Headers/kestrel.h" ] \
+            || [ ! -f "$SLICE/Modules/module.modulemap" ]; then
+            echo "::warning::Restored KestrelCore.xcframework is incomplete; rebuilding from source"
+            rm -rf "$XCF"
+            echo "valid=false" >> "$GITHUB_OUTPUT"
+          else
+            ls -la "$SLICE"
+            echo "valid=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install Rust iOS targets
-        run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+        if: steps.core-verify.outputs.valid != 'true'
+        run: rustup target add aarch64-apple-ios-sim
+
       - name: Build kestrel-core XCFramework
+        if: steps.core-verify.outputs.valid != 'true'
+        env:
+          KESTREL_CORE_SIM_ONLY: "1"
         run: scripts/build-core-xcframework.sh
+
+      # Saved immediately after the core build, before project generation or
+      # tests, so a cold build is cached even when the job later fails.
+      - name: Save KestrelCore XCFramework cache
+        if: steps.core-verify.outputs.valid != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: Frameworks/KestrelCore.xcframework
+          key: ${{ steps.core-cache.outputs.cache-primary-key }}
+
       - name: Install XcodeGen
         run: brew install xcodegen
       - name: Generate project
         run: xcodegen generate
+      # CI builds a simulator-only KestrelCore.xcframework (arm64 slice), so
+      # every Xcode build/test step is pinned to arm64 to avoid compiling
+      # x86_64 Swift that would fail to link against the missing x86_64 slice.
       - name: Build for iOS Simulator
         run: |
           xcodebuild -version
@@ -31,6 +111,8 @@ jobs:
             -scheme Kestrel \
             -destination 'generic/platform=iOS Simulator' \
             -configuration Debug \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=NO
       - name: Run unit tests (iPad simulator)
         run: |
@@ -49,6 +131,8 @@ jobs:
             -scheme Kestrel \
             -destination "platform=iOS Simulator,id=$SIM_UDID" \
             -configuration Debug \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=NO \
             -only-testing:KestrelTests
       # Issue #2: UI smoke test, one test at a time (never in
@@ -79,6 +163,8 @@ jobs:
             -scheme Kestrel \
             -destination "platform=iOS Simulator,id=$SIM_UDID" \
             -configuration Debug \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=NO \
             -only-testing:KestrelUITests \
             -parallel-testing-enabled NO
