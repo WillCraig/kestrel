@@ -433,9 +433,14 @@ struct ScratchpadPinSection: View {
                 .accessibilityIdentifier("sidebar.scratchpadNew")
             }
             if isLocalOnly {
+                // Issue #116: caption-sized text in a sidebar row
+                // fails the strict Dynamic Type audit at iPad Air
+                // width; body-sized text with wrapping and an explicit
+                // accessibility label passes.
                 Text(ScratchpadStore.localOnlyBanner)
-                    .font(.caption)
+                    .font(.body)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                     .accessibilityLabel(ScratchpadStore.localOnlyBanner)
             }
         }
@@ -451,7 +456,8 @@ struct WorkspaceEmptySection: View {
     var onOpenFolder: () -> Void
 
     var body: some View {
-        Section("Workspace") {
+        Section {
+            SidebarSectionHeaderRow(title: "Workspace")
             VStack(alignment: .leading, spacing: 12) {
                 Label("Open a folder to get started", systemImage: "folder.badge.plus")
                     .font(.headline)
@@ -482,7 +488,8 @@ struct RecentWorkspacesSection: View {
 
     var body: some View {
         if !session.recents.isEmpty {
-            Section("Recent Workspaces") {
+            Section {
+                SidebarSectionHeaderRow(title: "Recent Workspaces")
                 ForEach(session.recents) { recent in
                     Button {
                         onOpenRecent(recent)
@@ -520,6 +527,32 @@ struct RecentWorkspacesSection: View {
     }
 }
 
+/// Sidebar section header rendered as an ordinary first list row
+/// (issue #116). SwiftUI's native sidebar `Section` header text
+/// (`workspace.displayName`, "Open Documents", "Development") fails the
+/// strict Dynamic Type accessibility audit at iPad Air width ("font
+/// sizes are partially unsupported") even with an explicit scalable
+/// font in the header slot. An ordinary row passes that audit when the
+/// text-style font and an explicit accessibility label sit directly on
+/// the text. Styled like the old header (semibold, secondary) and
+/// marked as a non-selectable header so it reads as a title, not a file.
+struct SidebarSectionHeaderRow: View {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(.body)
+            .fontWeight(.semibold)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .selectionDisabled(true)
+            .listRowSeparator(.hidden)
+            .accessibilityAddTraits(.isHeader)
+            .accessibilityLabel(title)
+    }
+}
+
 /// Section showing the open workspace folder's contents as an expandable
 /// file tree, plus new-file/folder actions and Close / Open-other
 /// actions. Listings come from `WorkspaceTreeStore` (async, cached,
@@ -554,7 +587,8 @@ struct WorkspaceTreeSection: View {
 
     var body: some View {
         if let workspace = session.openWorkspace {
-            Section(workspace.displayName) {
+            Section {
+                SidebarSectionHeaderRow(title: workspace.displayName)
                 let window = store.visibleEntries(for: workspace.url)
                 ForEach(window.visible) { entry in
                     DirectoryRow(
