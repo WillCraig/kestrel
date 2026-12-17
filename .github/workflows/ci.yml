@@ -53,12 +53,25 @@ jobs:
             -only-testing:KestrelTests
       # Issue #2: UI smoke test, one test at a time (never in
       # parallel), after the unit tests above.
-      - name: Run UI smoke test (iPad simulator)
+      # Issue #96: pin this step to an iPad Air (4th generation)
+      # simulator (820x1180pt) instead of the first iPad listed —
+      # at 13-inch width the toolbar overflow bug was invisible.
+      # Prefer an existing Air (4th gen); create a dedicated one
+      # when the runner image does not ship it.
+      - name: Run UI smoke test (iPad Air (4th generation) simulator)
         run: |
+          SIM_NAME="iPad Air (4th generation)"
           SIM_UDID=$(xcrun simctl list devices available \
-            | grep -E 'iPad' \
+            | grep -F "$SIM_NAME" \
             | grep -oE '[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}' \
-            | head -n 1)
+            | head -n 1 || true)
+          if [ -z "$SIM_UDID" ]; then
+            RUNTIME_ID=$(xcrun simctl list runtimes \
+              | grep -oE 'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9A-Za-z-]+' \
+              | tail -n 1)
+            test -n "$RUNTIME_ID"
+            SIM_UDID=$(xcrun simctl create kestrel-ui-air "$SIM_NAME" "$RUNTIME_ID")
+          fi
           test -n "$SIM_UDID"
           xcrun simctl list devices available | grep -F "$SIM_UDID"
           xcodebuild test \

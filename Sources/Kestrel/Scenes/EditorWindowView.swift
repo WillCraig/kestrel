@@ -244,6 +244,20 @@ public struct EditorWindowView: View {
             ))
             let sidebarVisible = sidebarOverride ?? mode.showsSidebarByDefault
             let inspectorVisible = showInspector || mode.showsInspectorByDefault
+            // Issue #96: tier the toolbar by window width so Save
+            // and the key actions never collapse into the overflow
+            // at iPad Air widths (820pt portrait / 1180pt landscape)
+            // or in narrower Stage Manager windows.
+            let toolbarHasDirtySave = model.selectedDocument?.isDirty == true
+                && model.selectedDocument?.path.hasPrefix("/") == true
+            let toolbarVisibleActions = EditorToolbarPolicy.alwaysVisibleActions(
+                containerWidth: Double(geometry.size.width),
+                hasDirtySave: toolbarHasDirtySave,
+                hasSelectedDocument: model.selectedDocument != nil)
+            let toolbarOverflowActions = EditorToolbarPolicy.overflowActions(
+                containerWidth: Double(geometry.size.width),
+                hasDirtySave: toolbarHasDirtySave,
+                hasSelectedDocument: model.selectedDocument != nil)
 
             VStack(spacing: 0) {
                 tabBar
@@ -340,241 +354,100 @@ public struct EditorWindowView: View {
                     }
                     .accessibilityLabel("Toggle file browser")
                 }
-                ToolbarItemGroup(placement: .primaryAction) {
-                    Button {
-                        openScratchpad()
-                    } label: {
-                        Label("Open Scratchpad", systemImage: "square.and.pencil")
+                // Primary actions (issue #96): tiered by window
+                // width (EditorToolbarPolicy) so Save and the key
+                // actions stay visible at iPad Air widths. Each
+                // direct action is its OWN ToolbarItem, not one
+                // ToolbarItemGroup: a group collapses as a unit
+                // into the system overflow once it outgrows the
+                // bar beside the title — at 820pt that swallowed
+                // even the bounded direct set, Save included
+                // (verified on the iPad Air (4th generation) sim:
+                // only the leading toggle and "…" showed; the
+                // smoke run timed out waiting for toolbar.save).
+                // As separate items the system overflows only
+                // trailing excess, so Save (first) stays direct
+                // longest. Actions not direct live in the
+                // explicit More menu; each helper renders in
+                // exactly one of the two places per pass.
+                if toolbarVisibleActions.contains(.save),
+                   let selected = model.selectedDocument {
+                    ToolbarItem(placement: .primaryAction) {
+                        saveToolbarButton(for: selected)
                     }
-                    .keyboardShortcut("j", modifiers: [.command, .shift])
-                    .accessibilityLabel("Open Scratchpad")
-                    .accessibilityHint("Opens the Scratchpad folder and restores its tabs")
-                    .accessibilityIdentifier("toolbar.openScratchpad")
-                    Button {
-                        showFolderPicker = true
-                    } label: {
-                        Label("Open Folder", systemImage: "folder.badge.plus")
-                    }
-                    .accessibilityLabel("Open folder")
-                    .accessibilityHint("Choose a folder from Files to open as a workspace")
-                    .accessibilityIdentifier("toolbar.openFolder")
-
-                    if let selected = model.selectedDocument,
-                       selected.isDirty,
-                       selected.path.hasPrefix("/") {
-                        Button {
-                            saveSelectedDocument()
-                        } label: {
-                            Label("Save", systemImage: "square.and.arrow.down")
-                        }
-                        .keyboardShortcut("s", modifiers: .command)
-                        .accessibilityLabel("Save file")
-                        .accessibilityHint("Writes changes back to \(selected.displayName)")
-                        .accessibilityIdentifier("toolbar.save")
-                    }
-
-                    Button {
-                        openWindow(id: SceneID.editor.rawValue)
-                    } label: {
-                        Label("New Window", systemImage: "macwindow.badge.plus")
-                    }
-                    .keyboardShortcut("n", modifiers: [.command, .shift])
-                    .accessibilityLabel("Open a new editor window")
-
-                    if let selected = model.selectedDocument {
-                        Button {
-                            openFileInNewWindow(FileReference(path: selected.path))
-                        } label: {
-                            Label("Open in New Window", systemImage: "arrow.up.forward.square")
-                        }
-                        .accessibilityLabel("Open \(selected.displayName) in a new window")
-                    }
-
-                    // Run / build / test (issue #25). Shortcuts follow
-                    // the Xcode convention: ⌘R run, ⌘B build, ⌘U test,
-                    // ⌘⇧R rerun last, ⌘J toggle panel, ⌘⇧P palette.
-                    Menu {
-                        Button {
-                            runDefaultTask(group: .run)
-                        } label: {
-                            Label("Run", systemImage: "play.fill")
-                        }
-                        .keyboardShortcut("r", modifiers: .command)
-                        Button {
-                            runDefaultTask(group: .build)
-                        } label: {
-                            Label("Build", systemImage: "hammer.fill")
-                        }
-                        .keyboardShortcut("b", modifiers: .command)
-                        Button {
-                            runDefaultTask(group: .test)
-                        } label: {
-                            Label("Test", systemImage: "testtube.2")
-                        }
-                        .keyboardShortcut("u", modifiers: .command)
-                        Button {
-                            rerunLastTask()
-                        } label: {
-                            Label("Rerun Last Task", systemImage: "repeat")
-                        }
-                        .keyboardShortcut("r", modifiers: [.command, .shift])
-                        .disabled(!taskRunner.canRerunLast)
-                        Divider()
-                        Button {
-                            refreshAvailableTasks()
-                            showTaskPicker = true
-                        } label: {
-                            Label("All Tasks…", systemImage: "list.bullet")
-                        }
-                        // No ⌘J here (issue #85): a menu-item
-                        // shortcut does not fire while the Metal
-                        // editor owns the key chain. ⌘J lives in
-                        // the editor keymap (MetalEditorView) plus
-                        // the hidden toolbar button below.
-                        Button {
-                            showRunPanel.toggle()
-                        } label: {
-                            Label(showRunPanel ? "Hide Run Panel" : "Show Run Panel",
-                                  systemImage: "terminal")
-                        }
-                    } label: {
-                        Label("Run", systemImage: "play.fill")
-                    }
-                    .accessibilityLabel("Run, build, or test a task")
-                    .accessibilityIdentifier("toolbar.runMenu")
-
-                    // Find / project search (issue #37). The menu
-                    // shortcuts mirror the Metal view's keymap
-                    // (⌘F, ⌘G, ⌘⇧G, ⌘⇧F): whichever responder
-                    // sees the chord first handles it exactly
-                    // once, so the editor, the find fields and
-                    // this menu all drive the same actions.
-                    Menu {
-                        Button {
-                            openFindBar()
-                        } label: {
-                            Label("Find", systemImage: "magnifyingglass")
-                        }
-                        .keyboardShortcut("f", modifiers: .command)
-                        Button {
-                            findNextOccurrence()
-                        } label: {
-                            Label("Find Next", systemImage: "chevron.down")
-                        }
-                        .keyboardShortcut("g", modifiers: .command)
-                        Button {
-                            findPreviousOccurrence()
-                        } label: {
-                            Label("Find Previous", systemImage: "chevron.up")
-                        }
-                        .keyboardShortcut("g", modifiers: [.command, .shift])
-                        Divider()
-                        Button {
-                            showProjectSearch = true
-                        } label: {
-                            Label("Search in Files…", systemImage: "folder.badge.magnifyingglass")
-                        }
-                        .keyboardShortcut("f", modifiers: [.command, .shift])
-                    } label: {
-                        Label("Find", systemImage: "magnifyingglass")
-                    }
-                    .accessibilityLabel("Find and search")
-                    .accessibilityIdentifier("toolbar.findMenu")
-
-                    Button {
-                        refreshAvailableTasks()
-                        showCommandPalette = true
-                    } label: {
-                        Label("Command Palette", systemImage: "command")
-                    }
-                    .keyboardShortcut("p", modifiers: [.command, .shift])
-                    .accessibilityLabel("Open command palette")
-                    .accessibilityIdentifier("toolbar.commandPalette")
-
-                    // Quick Open (issue #32): ⌘P jumps to any recent
-                    // file, open tab, or workspace file.
-                    Button {
-                        openQuickOpen()
-                    } label: {
-                        Label("Go to File", systemImage: "doc.magnifyingglass")
-                    }
-                    .keyboardShortcut("p", modifiers: .command)
-                    .accessibilityLabel("Go to file")
-                    .accessibilityHint("Search recent files, open tabs, and workspace files")
-
-                    Button {
-                        showSettings = true
-                    } label: {
-                        Label("Settings", systemImage: "gearshape")
-                    }
-                    .keyboardShortcut(",", modifiers: .command)
-                    .accessibilityLabel("Editor settings")
-
-                    Button {
-                        showInspector.toggle()
-                    } label: {
-                        Label("Inspector", systemImage: "sidebar.right")
-                    }
-                    .accessibilityLabel("Toggle inspector")
                 }
-                // Tab keyboard shortcuts (issue #32): ⌘1–⌘9 select
-                // by position, ⌘]/⌘[ step through tabs (wrapping,
-                // in the model), ⌘W closes (confirming when dirty).
-                // Hidden with .hidden(): opacity(0)+frame(0) was
-                // ignored by the toolbar and painted all twelve
-                // icons (issue #81). They exist for the hardware
-                // keyboard and the hold-⌘ discoverability overlay,
-                // not for the toolbar.
-                ToolbarItemGroup(placement: .automatic) {
-                    ForEach(1...9, id: \.self) { tabNumber in
-                        Button {
-                            model.selectDocument(atIndex: tabNumber - 1)
-                        } label: {
-                            Label("Tab \(tabNumber)", systemImage: "\(tabNumber).circle")
-                        }
-                        .keyboardShortcut(
-                            KeyEquivalent(Character("\(tabNumber)")), modifiers: .command)
-                        .hidden()
-                        .accessibilityHidden(true)
+                if toolbarVisibleActions.contains(.openScratchpad) {
+                    ToolbarItem(placement: .primaryAction) {
+                        openScratchpadToolbarButton
                     }
-                    Button {
-                        model.selectNextDocument()
-                    } label: {
-                        Label("Next Tab", systemImage: "chevron.right")
-                    }
-                    .keyboardShortcut("]", modifiers: .command)
-                    .hidden()
-                    .accessibilityHidden(true)
-                    Button {
-                        model.selectPreviousDocument()
-                    } label: {
-                        Label("Previous Tab", systemImage: "chevron.left")
-                    }
-                    .keyboardShortcut("[", modifiers: .command)
-                    .hidden()
-                    .accessibilityHidden(true)
-                    Button {
-                        requestCloseSelectedTab()
-                    } label: {
-                        Label("Close Tab", systemImage: "xmark")
-                    }
-                    .keyboardShortcut("w", modifiers: .command)
-                    .hidden()
-                    .accessibilityHidden(true)
-                    // ⌘J when the editor is not first responder
-                    // (issue #85); the editor keymap handles it
-                    // while editing — whichever sees the chord
-                    // first handles it exactly once.
-                    Button {
-                        showRunPanel.toggle()
-                    } label: {
-                        Label("Toggle Run Panel", systemImage: "terminal")
-                    }
-                    .keyboardShortcut("j", modifiers: .command)
-                    .hidden()
-                    .accessibilityHidden(true)
                 }
+                if toolbarVisibleActions.contains(.runMenu) {
+                    ToolbarItem(placement: .primaryAction) {
+                        runMenuToolbarButton
+                    }
+                }
+                if toolbarVisibleActions.contains(.findMenu) {
+                    ToolbarItem(placement: .primaryAction) {
+                        findMenuToolbarButton
+                    }
+                }
+                if toolbarVisibleActions.contains(.commandPalette) {
+                    ToolbarItem(placement: .primaryAction) {
+                        commandPaletteToolbarButton
+                    }
+                }
+                if toolbarVisibleActions.contains(.goToFile) {
+                    ToolbarItem(placement: .primaryAction) {
+                        goToFileToolbarButton
+                    }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        if toolbarOverflowActions.contains(.openScratchpad) {
+                            openScratchpadToolbarButton
+                        }
+                        if toolbarOverflowActions.contains(.openFolder) {
+                            openFolderToolbarButton
+                        }
+                        if toolbarOverflowActions.contains(.newWindow) {
+                            newWindowToolbarButton
+                        }
+                        if toolbarOverflowActions.contains(.openInNewWindow),
+                           let selected = model.selectedDocument {
+                            openInNewWindowToolbarButton(for: selected)
+                        }
+                        if toolbarOverflowActions.contains(.runMenu) {
+                            runMenuToolbarButton
+                        }
+                        if toolbarOverflowActions.contains(.findMenu) {
+                            findMenuToolbarButton
+                        }
+                        if toolbarOverflowActions.contains(.goToFile) {
+                            goToFileToolbarButton
+                        }
+                        if toolbarOverflowActions.contains(.settings) {
+                            settingsToolbarButton
+                        }
+                        if toolbarOverflowActions.contains(.inspector) {
+                            inspectorToolbarButton
+                        }
+                    } label: {
+                        Label("More", systemImage: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("More actions")
+                    .accessibilityIdentifier("toolbar.moreMenu")
+                }
+                // Tab keyboard shortcuts (issue #32) live in
+                // `tabShortcutButtons` (background, below), NOT in
+                // the toolbar: as toolbar items each hidden button
+                // still reserved a ~40pt slot, and thirteen of
+                // them filled the navigation bar at iPad Air
+                // width, forcing every primary action — Save
+                // included — into the system overflow (issue
+                // #96; verified in the smoke-test accessibility
+                // hierarchy: twelve empty slots + "…").
             }
+            .background { tabShortcutButtons }
             .onAppear {
                 // Session restore is on the first-frame path (it
                 // picks the document the user sees), so it is
@@ -1039,6 +912,271 @@ public struct EditorWindowView: View {
         .preferredColorScheme(isLightEditorTheme ? .light : .dark)
     }
 
+    /// Tab keyboard shortcuts (issue #32): ⌘1–⌘9 select by
+    /// position, ⌘]/⌘[ step through tabs (wrapping, in the
+    /// model), ⌘W closes (confirming when dirty), plus ⌘J for
+    /// the Run panel when the editor is not first responder
+    /// (issue #85; the editor keymap handles it while editing —
+    /// whichever sees the chord first handles it exactly once).
+    ///
+    /// These buttons exist only for the hardware keyboard and
+    /// the hold-⌘ discoverability overlay. They used to be
+    /// hidden toolbar items, but each still reserved a ~40pt
+    /// navigation-bar slot, and thirteen of them filled the
+    /// bar at iPad Air width and pushed Save into the system
+    /// overflow (issue #96). In the background they take no
+    /// bar space; SwiftUI still collects their shortcuts
+    /// scene-wide.
+    private var tabShortcutButtons: some View {
+        HStack(spacing: 0) {
+            ForEach(1...9, id: \.self) { tabNumber in
+                Button {
+                    model.selectDocument(atIndex: tabNumber - 1)
+                } label: {
+                    Label("Tab \(tabNumber)", systemImage: "\(tabNumber).circle")
+                }
+                .keyboardShortcut(
+                    KeyEquivalent(Character("\(tabNumber)")), modifiers: .command)
+                .hidden()
+                .accessibilityHidden(true)
+            }
+            Button {
+                model.selectNextDocument()
+            } label: {
+                Label("Next Tab", systemImage: "chevron.right")
+            }
+            .keyboardShortcut("]", modifiers: .command)
+            .hidden()
+            .accessibilityHidden(true)
+            Button {
+                model.selectPreviousDocument()
+            } label: {
+                Label("Previous Tab", systemImage: "chevron.left")
+            }
+            .keyboardShortcut("[", modifiers: .command)
+            .hidden()
+            .accessibilityHidden(true)
+            Button {
+                requestCloseSelectedTab()
+            } label: {
+                Label("Close Tab", systemImage: "xmark")
+            }
+            .keyboardShortcut("w", modifiers: .command)
+            .hidden()
+            .accessibilityHidden(true)
+            Button {
+                showRunPanel.toggle()
+            } label: {
+                Label("Toggle Run Panel", systemImage: "terminal")
+            }
+            .keyboardShortcut("j", modifiers: .command)
+            .hidden()
+            .accessibilityHidden(true)
+        }
+        .frame(width: 0, height: 0)
+        .clipped()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    // MARK: - Toolbar actions (issue #96)
+    //
+    // Each action is one helper so the tiered toolbar
+    // (EditorToolbarPolicy) renders it either directly in the
+    // primary group or inside the More menu — never both.
+    // Shortcuts and accessibility identifiers are unchanged from
+    // the pre-tiering inline buttons.
+
+    private func saveToolbarButton(for selected: EditorDocument) -> some View {
+        Button {
+            saveSelectedDocument()
+        } label: {
+            Label("Save", systemImage: "square.and.arrow.down")
+        }
+        .keyboardShortcut("s", modifiers: .command)
+        .accessibilityLabel("Save file")
+        .accessibilityHint("Writes changes back to \(selected.displayName)")
+        .accessibilityIdentifier("toolbar.save")
+    }
+
+    private var openScratchpadToolbarButton: some View {
+        Button {
+            openScratchpad()
+        } label: {
+            Label("Open Scratchpad", systemImage: "square.and.pencil")
+        }
+        .keyboardShortcut("j", modifiers: [.command, .shift])
+        .accessibilityLabel("Open Scratchpad")
+        .accessibilityHint("Opens the Scratchpad folder and restores its tabs")
+        .accessibilityIdentifier("toolbar.openScratchpad")
+    }
+
+    private var openFolderToolbarButton: some View {
+        Button {
+            showFolderPicker = true
+        } label: {
+            Label("Open Folder", systemImage: "folder.badge.plus")
+        }
+        .accessibilityLabel("Open folder")
+        .accessibilityHint("Choose a folder from Files to open as a workspace")
+        .accessibilityIdentifier("toolbar.openFolder")
+    }
+
+    private var newWindowToolbarButton: some View {
+        Button {
+            openWindow(id: SceneID.editor.rawValue)
+        } label: {
+            Label("New Window", systemImage: "macwindow.badge.plus")
+        }
+        .keyboardShortcut("n", modifiers: [.command, .shift])
+        .accessibilityLabel("Open a new editor window")
+    }
+
+    private func openInNewWindowToolbarButton(for selected: EditorDocument) -> some View {
+        Button {
+            openFileInNewWindow(FileReference(path: selected.path))
+        } label: {
+            Label("Open in New Window", systemImage: "arrow.up.forward.square")
+        }
+        .accessibilityLabel("Open \(selected.displayName) in a new window")
+    }
+
+    // Run / build / test (issue #25). Shortcuts follow the Xcode
+    // convention: ⌘R run, ⌘B build, ⌘U test, ⌘⇧R rerun last,
+    // ⌘J toggle panel (lives in the editor keymap, issue #85 —
+    // a menu-item shortcut does not fire while the Metal editor
+    // owns the key chain), ⌘⇧P palette.
+    private var runMenuToolbarButton: some View {
+        Menu {
+            Button {
+                runDefaultTask(group: .run)
+            } label: {
+                Label("Run", systemImage: "play.fill")
+            }
+            .keyboardShortcut("r", modifiers: .command)
+            Button {
+                runDefaultTask(group: .build)
+            } label: {
+                Label("Build", systemImage: "hammer.fill")
+            }
+            .keyboardShortcut("b", modifiers: .command)
+            Button {
+                runDefaultTask(group: .test)
+            } label: {
+                Label("Test", systemImage: "testtube.2")
+            }
+            .keyboardShortcut("u", modifiers: .command)
+            Button {
+                rerunLastTask()
+            } label: {
+                Label("Rerun Last Task", systemImage: "repeat")
+            }
+            .keyboardShortcut("r", modifiers: [.command, .shift])
+            .disabled(!taskRunner.canRerunLast)
+            Divider()
+            Button {
+                refreshAvailableTasks()
+                showTaskPicker = true
+            } label: {
+                Label("All Tasks…", systemImage: "list.bullet")
+            }
+            Button {
+                showRunPanel.toggle()
+            } label: {
+                Label(showRunPanel ? "Hide Run Panel" : "Show Run Panel",
+                      systemImage: "terminal")
+            }
+        } label: {
+            Label("Run", systemImage: "play.fill")
+        }
+        .accessibilityLabel("Run, build, or test a task")
+        .accessibilityIdentifier("toolbar.runMenu")
+    }
+
+    // Find / project search (issue #37). The menu shortcuts
+    // mirror the Metal view's keymap (⌘F, ⌘G, ⌘⇧G, ⌘⇧F):
+    // whichever responder sees the chord first handles it
+    // exactly once, so the editor, the find fields and this
+    // menu all drive the same actions.
+    private var findMenuToolbarButton: some View {
+        Menu {
+            Button {
+                openFindBar()
+            } label: {
+                Label("Find", systemImage: "magnifyingglass")
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            Button {
+                findNextOccurrence()
+            } label: {
+                Label("Find Next", systemImage: "chevron.down")
+            }
+            .keyboardShortcut("g", modifiers: .command)
+            Button {
+                findPreviousOccurrence()
+            } label: {
+                Label("Find Previous", systemImage: "chevron.up")
+            }
+            .keyboardShortcut("g", modifiers: [.command, .shift])
+            Divider()
+            Button {
+                showProjectSearch = true
+            } label: {
+                Label("Search in Files…", systemImage: "folder.badge.magnifyingglass")
+            }
+            .keyboardShortcut("f", modifiers: [.command, .shift])
+        } label: {
+            Label("Find", systemImage: "magnifyingglass")
+        }
+        .accessibilityLabel("Find and search")
+        .accessibilityIdentifier("toolbar.findMenu")
+    }
+
+    private var commandPaletteToolbarButton: some View {
+        Button {
+            refreshAvailableTasks()
+            showCommandPalette = true
+        } label: {
+            Label("Command Palette", systemImage: "command")
+        }
+        .keyboardShortcut("p", modifiers: [.command, .shift])
+        .accessibilityLabel("Open command palette")
+        .accessibilityIdentifier("toolbar.commandPalette")
+    }
+
+    // Quick Open (issue #32): ⌘P jumps to any recent file, open
+    // tab, or workspace file.
+    private var goToFileToolbarButton: some View {
+        Button {
+            openQuickOpen()
+        } label: {
+            Label("Go to File", systemImage: "doc.magnifyingglass")
+        }
+        .keyboardShortcut("p", modifiers: .command)
+        .accessibilityLabel("Go to file")
+        .accessibilityHint("Search recent files, open tabs, and workspace files")
+        .accessibilityIdentifier("toolbar.goToFile")
+    }
+
+    private var settingsToolbarButton: some View {
+        Button {
+            showSettings = true
+        } label: {
+            Label("Settings", systemImage: "gearshape")
+        }
+        .keyboardShortcut(",", modifiers: .command)
+        .accessibilityLabel("Editor settings")
+    }
+
+    private var inspectorToolbarButton: some View {
+        Button {
+            showInspector.toggle()
+        } label: {
+            Label("Inspector", systemImage: "sidebar.right")
+        }
+        .accessibilityLabel("Toggle inspector")
+    }
+
     // MARK: - Panes
 
     private var sidebar: some View {
@@ -1090,7 +1228,11 @@ public struct EditorWindowView: View {
             // Every open document, starter samples included —
             // the title must not claim they're all Advent of Code
             // (issue #83).
-            Section("Open Documents") {
+            // Issue #116: sidebar section headers are ordinary header
+            // rows (native List section headers fail the strict
+            // Dynamic Type audit at iPad Air width).
+            Section {
+                SidebarSectionHeaderRow(title: "Open Documents")
                 ForEach(model.documents) { document in
                     Label(document.displayName, systemImage: document.reference.symbolName)
                         .font(.body)
@@ -1118,7 +1260,8 @@ public struct EditorWindowView: View {
                                 : "Open file \(document.displayName)")
                 }
             }
-            Section("Development") {
+            Section {
+                SidebarSectionHeaderRow(title: "Development")
                 // Additive change for issue #12: source-control panel
                 // (Sources/Kestrel/SourceControl/) driven by the open
                 // workspace folder.
@@ -2902,6 +3045,18 @@ public struct EditorWindowView: View {
         presentICloudConflictsIfNeeded()
     }
 
+    /// `--kestrel-uitest-reset-state` (issue #96): UI tests pass
+    /// this so a run starts from a deterministic state — every
+    /// crash-recovery entry discarded (see
+    /// `presentRecoveriesIfNeeded`, which runs before the deferred
+    /// seeding below and therefore owns the discard) and the
+    /// seeded workspace file rewritten to its canonical contents
+    /// (a saved smoke edit otherwise keeps appending across
+    /// reruns). Inert without the launch argument.
+    private static var uiTestResetRequested: Bool {
+        ProcessInfo.processInfo.arguments.contains("--kestrel-uitest-reset-state")
+    }
+
     /// Issue #2 UI-test seam: with `--kestrel-uitest-workspace`,
     /// create (once) Documents/UITestWorkspace/hello.txt in the app
     /// container, open it as the workspace, and open the file — the
@@ -2920,7 +3075,11 @@ public struct EditorWindowView: View {
         do {
             try FileManager.default.createDirectory(
                 at: workspace, withIntermediateDirectories: true)
-            if !FileManager.default.fileExists(atPath: file.path) {
+            if uiTestResetRequested
+                || !FileManager.default.fileExists(atPath: file.path) {
+                // Issue #96: with the reset argument, rewrite the
+                // canonical contents every run; without it, keep
+                // the original create-once behaviour.
                 try "hello from the smoke test\n".write(
                     to: file, atomically: true, encoding: .utf8)
             }
@@ -2990,6 +3149,20 @@ public struct EditorWindowView: View {
     private func presentRecoveriesIfNeeded() {
         guard !didPresentRecovery else { return }
         didPresentRecovery = true
+        // Issue #96: UI tests pass --kestrel-uitest-reset-state so
+        // a recovery entry left by a failed run (dirty buffer,
+        // app terminated) cannot block the next run behind the
+        // non-dismissable recovery sheet. Discard every entry
+        // instead of presenting; production launches never pass
+        // the argument.
+        if Self.uiTestResetRequested {
+            if let recoveryStore = model.recoveryStore {
+                for entry in recoveryStore.entries() {
+                    recoveryStore.discard(id: entry.id)
+                }
+            }
+            return
+        }
         _ = model.pruneObsoleteRecoveryEntries()
         let entries = model.recoveryEntries()
         guard !entries.isEmpty else { return }
