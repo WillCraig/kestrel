@@ -437,64 +437,17 @@ public struct EditorWindowView: View {
                     .accessibilityLabel("More actions")
                     .accessibilityIdentifier("toolbar.moreMenu")
                 }
-                // Tab keyboard shortcuts (issue #32): ⌘1–⌘9 select
-                // by position, ⌘]/⌘[ step through tabs (wrapping,
-                // in the model), ⌘W closes (confirming when dirty).
-                // Hidden with .hidden(): opacity(0)+frame(0) was
-                // ignored by the toolbar and painted all twelve
-                // icons (issue #81). They exist for the hardware
-                // keyboard and the hold-⌘ discoverability overlay,
-                // not for the toolbar.
-                ToolbarItemGroup(placement: .automatic) {
-                    ForEach(1...9, id: \.self) { tabNumber in
-                        Button {
-                            model.selectDocument(atIndex: tabNumber - 1)
-                        } label: {
-                            Label("Tab \(tabNumber)", systemImage: "\(tabNumber).circle")
-                        }
-                        .keyboardShortcut(
-                            KeyEquivalent(Character("\(tabNumber)")), modifiers: .command)
-                        .hidden()
-                        .accessibilityHidden(true)
-                    }
-                    Button {
-                        model.selectNextDocument()
-                    } label: {
-                        Label("Next Tab", systemImage: "chevron.right")
-                    }
-                    .keyboardShortcut("]", modifiers: .command)
-                    .hidden()
-                    .accessibilityHidden(true)
-                    Button {
-                        model.selectPreviousDocument()
-                    } label: {
-                        Label("Previous Tab", systemImage: "chevron.left")
-                    }
-                    .keyboardShortcut("[", modifiers: .command)
-                    .hidden()
-                    .accessibilityHidden(true)
-                    Button {
-                        requestCloseSelectedTab()
-                    } label: {
-                        Label("Close Tab", systemImage: "xmark")
-                    }
-                    .keyboardShortcut("w", modifiers: .command)
-                    .hidden()
-                    .accessibilityHidden(true)
-                    // ⌘J when the editor is not first responder
-                    // (issue #85); the editor keymap handles it
-                    // while editing — whichever sees the chord
-                    // first handles it exactly once.
-                    Button {
-                        showRunPanel.toggle()
-                    } label: {
-                        Label("Toggle Run Panel", systemImage: "terminal")
-                    }
-                    .keyboardShortcut("j", modifiers: .command)
-                    .hidden()
-                    .accessibilityHidden(true)
-                }
+                // Tab keyboard shortcuts (issue #32) live in
+                // `tabShortcutButtons` (background, below), NOT in
+                // the toolbar: as toolbar items each hidden button
+                // still reserved a ~40pt slot, and thirteen of
+                // them filled the navigation bar at iPad Air
+                // width, forcing every primary action — Save
+                // included — into the system overflow (issue
+                // #96; verified in the smoke-test accessibility
+                // hierarchy: twelve empty slots + "…").
             }
+            .background { tabShortcutButtons }
             .onAppear {
                 // Session restore is on the first-frame path (it
                 // picks the document the user sees), so it is
@@ -957,6 +910,73 @@ public struct EditorWindowView: View {
         // every dark choice (including `.automatic`, whose
         // resolved themes are the dark set) stays dark as before.
         .preferredColorScheme(isLightEditorTheme ? .light : .dark)
+    }
+
+    /// Tab keyboard shortcuts (issue #32): ⌘1–⌘9 select by
+    /// position, ⌘]/⌘[ step through tabs (wrapping, in the
+    /// model), ⌘W closes (confirming when dirty), plus ⌘J for
+    /// the Run panel when the editor is not first responder
+    /// (issue #85; the editor keymap handles it while editing —
+    /// whichever sees the chord first handles it exactly once).
+    ///
+    /// These buttons exist only for the hardware keyboard and
+    /// the hold-⌘ discoverability overlay. They used to be
+    /// hidden toolbar items, but each still reserved a ~40pt
+    /// navigation-bar slot, and thirteen of them filled the
+    /// bar at iPad Air width and pushed Save into the system
+    /// overflow (issue #96). In the background they take no
+    /// bar space; SwiftUI still collects their shortcuts
+    /// scene-wide.
+    private var tabShortcutButtons: some View {
+        HStack(spacing: 0) {
+            ForEach(1...9, id: \.self) { tabNumber in
+                Button {
+                    model.selectDocument(atIndex: tabNumber - 1)
+                } label: {
+                    Label("Tab \(tabNumber)", systemImage: "\(tabNumber).circle")
+                }
+                .keyboardShortcut(
+                    KeyEquivalent(Character("\(tabNumber)")), modifiers: .command)
+                .hidden()
+                .accessibilityHidden(true)
+            }
+            Button {
+                model.selectNextDocument()
+            } label: {
+                Label("Next Tab", systemImage: "chevron.right")
+            }
+            .keyboardShortcut("]", modifiers: .command)
+            .hidden()
+            .accessibilityHidden(true)
+            Button {
+                model.selectPreviousDocument()
+            } label: {
+                Label("Previous Tab", systemImage: "chevron.left")
+            }
+            .keyboardShortcut("[", modifiers: .command)
+            .hidden()
+            .accessibilityHidden(true)
+            Button {
+                requestCloseSelectedTab()
+            } label: {
+                Label("Close Tab", systemImage: "xmark")
+            }
+            .keyboardShortcut("w", modifiers: .command)
+            .hidden()
+            .accessibilityHidden(true)
+            Button {
+                showRunPanel.toggle()
+            } label: {
+                Label("Toggle Run Panel", systemImage: "terminal")
+            }
+            .keyboardShortcut("j", modifiers: .command)
+            .hidden()
+            .accessibilityHidden(true)
+        }
+        .frame(width: 0, height: 0)
+        .clipped()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     // MARK: - Toolbar actions (issue #96)
