@@ -31,16 +31,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Resolve the toolchain version before touching the cache key. rustc is
-      # preinstalled on the runner image; the cache key includes its release
-      # version so a Rust upgrade invalidates cached core binaries.
+      # Resolve the toolchain and runner-image versions before touching the
+      # cache key. rustc, ImageOS and ImageVersion are runner-provided
+      # environment variables (not part of the workflow `env` context), so
+      # export them as step outputs for use in the key below.
       - name: Resolve Rust version
         id: rust
         run: |
           RUSTC_VERSION="$(rustc -vV | awk '/^release: /{print $2}')"
           test -n "$RUSTC_VERSION"
+          test -n "${ImageOS:-}"
+          test -n "${ImageVersion:-}"
           echo "version=$RUSTC_VERSION" >> "$GITHUB_OUTPUT"
-          echo "rustc $RUSTC_VERSION"
+          echo "image_os=$ImageOS" >> "$GITHUB_OUTPUT"
+          echo "image_version=$ImageVersion" >> "$GITHUB_OUTPUT"
+          echo "rustc=$RUSTC_VERSION ImageOS=$ImageOS ImageVersion=$ImageVersion"
 
       # Cache key: core build script contents (includes CORE_REF pin and
       # build logic), sim-only flag, OS/arch, runner image
@@ -57,7 +62,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: Frameworks/KestrelCore.xcframework
-          key: kestrel-core-xcframework-${{ runner.os }}-${{ runner.arch }}-simonly-1-${{ hashFiles('scripts/build-core-xcframework.sh') }}-${{ env.ImageOS }}-${{ env.ImageVersion }}-rustc-${{ steps.rust.outputs.version }}
+          key: kestrel-core-xcframework-${{ runner.os }}-${{ runner.arch }}-simonly-1-${{ hashFiles('scripts/build-core-xcframework.sh') }}-${{ steps.rust.outputs.image_os }}-${{ steps.rust.outputs.image_version }}-rustc-${{ steps.rust.outputs.version }}
 
       - name: Verify restored XCFramework
         id: core-verify
