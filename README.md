@@ -124,8 +124,10 @@ Colorful**; Automatic (Dracula, switching to high-contrast under Increase
 Contrast), classic Dracula, **Light** (core's Kestrel Day values) and
 **High Contrast** are one tap away. Per-mode Vim colours (NORMAL pink,
 INSERT green, VISUAL purple, REPLACE red) paint from the same palette.
-Settings → Editor Font picks the (monospace) family and size; both persist
-and apply live, the size also follows a two-finger pinch and ⌘+/⌘−/⌘0.
+Settings → Editor Font picks the (monospace) family and size — including the
+bundled OpenMono option (SIL OFL 1.1; license shipped in the app bundle) beside
+SF Mono, Menlo, Courier New, Courier and PT Mono; both persist and apply live,
+the size also follows a two-finger pinch and ⌘+/⌘−/⌘0.
 Gutter-width changes repaint fully, and hit-testing offsets by the same
 gutter width the builder paints.
 
