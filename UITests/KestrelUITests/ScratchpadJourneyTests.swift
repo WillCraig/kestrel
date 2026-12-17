@@ -10,9 +10,10 @@ import XCTest
 /// dirty-only Save button's absence after the debounce (with no
 /// Save tap) proves autosave wrote it to disk. After relaunch,
 /// ⌘⇧J returns to the Scratchpad, the same scratch file is the
-/// editor's document again, and Find (⌘F) reports the marker
-/// exactly once — proving the autosaved bytes were reloaded from
-/// disk, not just that the file path survived (issue #106 fix).
+/// editor's document again, and Find in File (opened from the
+/// command palette) reports the marker exactly once — proving the
+/// autosaved bytes were reloaded from disk, not just that the file
+/// path survived (issue #106 fix).
 /// In the simulator the Scratchpad resolves to the local fallback
 /// (no iCloud account), which the local-only banner also proves.
 final class ScratchpadJourneyTests: XCTestCase {
@@ -86,7 +87,7 @@ final class ScratchpadJourneyTests: XCTestCase {
 
         // Relaunch, jump back to the Scratchpad with ⌘⇧J, and prove
         // the same scratch file is the editor's document again AND
-        // its autosaved marker was reloaded from disk: Find (⌘F)
+        // its autosaved marker was reloaded from disk: Find in File
         // must report exactly one match (issue #106 fix landed).
         app.terminate()
         app.launch()
@@ -103,11 +104,26 @@ final class ScratchpadJourneyTests: XCTestCase {
             "after relaunch the autosaved scratch file should be the editor's document again")
         attach("04-relaunched-scratch-reopened")
 
+        // Open "Find in File…" through the command palette (⌘⇧P):
+        // the palette is the reachable entry point at this width and
+        // drives the same find bar as the editor keymap.
         reopenedEditor.tap()
-        app.typeKey("f", modifierFlags: .command)
+        app.typeKey("p", modifierFlags: [.command, .shift])
+        let palette = app.descendants(matching: .any)
+            .matching(identifier: "commandPalette").firstMatch
+        XCTAssertTrue(wait(palette, timeout: 10), "⌘⇧P should open the command palette")
+        let paletteSearch = app.descendants(matching: .any)
+            .matching(identifier: "commandPalette.search").firstMatch
+        XCTAssertTrue(wait(paletteSearch, timeout: 5), "palette should have a search field")
+        paletteSearch.tap()
+        paletteSearch.typeText("Find in File")
+        let findCommand = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label == %@", "Find in File…")).firstMatch
+        XCTAssertTrue(wait(findCommand, timeout: 10), "palette should offer Find in File…")
+        findCommand.tap()
         let findField = app.descendants(matching: .any)
             .matching(identifier: "findBar.query").firstMatch
-        XCTAssertTrue(wait(findField, timeout: 10), "⌘F should open the find bar")
+        XCTAssertTrue(wait(findField, timeout: 10), "Find in File… should open the find bar")
         findField.tap()
         findField.typeText(marker)
         let findStatus = app.descendants(matching: .any)

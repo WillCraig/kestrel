@@ -160,6 +160,11 @@ struct FindBarView: View {
             onClose()
             return .handled
         }
+        // Contain: without it, this label/identifier overwrite
+        // every child's in the AX tree (issue #82) — the query
+        // field, status, and buttons all reported as "findBar"
+        // (exposed by the issue #74 Scratchpad journey Find leg).
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("Find and replace bar")
         .accessibilityIdentifier("findBar")
     }
