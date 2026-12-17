@@ -356,32 +356,52 @@ public struct EditorWindowView: View {
                 }
                 // Primary actions (issue #96): tiered by window
                 // width (EditorToolbarPolicy) so Save and the key
-                // actions stay visible at iPad Air widths — with
-                // every action in one group the navigation bar
-                // collapsed the whole group into the overflow at
-                // 820pt. Actions not direct live in the explicit
-                // More menu; each helper renders in exactly one
-                // of the two places per pass.
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if toolbarVisibleActions.contains(.save),
-                       let selected = model.selectedDocument {
+                // actions stay visible at iPad Air widths. Each
+                // direct action is its OWN ToolbarItem, not one
+                // ToolbarItemGroup: a group collapses as a unit
+                // into the system overflow once it outgrows the
+                // bar beside the title — at 820pt that swallowed
+                // even the bounded direct set, Save included
+                // (verified on the iPad Air (4th generation) sim:
+                // only the leading toggle and "…" showed; the
+                // smoke run timed out waiting for toolbar.save).
+                // As separate items the system overflows only
+                // trailing excess, so Save (first) stays direct
+                // longest. Actions not direct live in the
+                // explicit More menu; each helper renders in
+                // exactly one of the two places per pass.
+                if toolbarVisibleActions.contains(.save),
+                   let selected = model.selectedDocument {
+                    ToolbarItem(placement: .primaryAction) {
                         saveToolbarButton(for: selected)
                     }
-                    if toolbarVisibleActions.contains(.openScratchpad) {
+                }
+                if toolbarVisibleActions.contains(.openScratchpad) {
+                    ToolbarItem(placement: .primaryAction) {
                         openScratchpadToolbarButton
                     }
-                    if toolbarVisibleActions.contains(.runMenu) {
+                }
+                if toolbarVisibleActions.contains(.runMenu) {
+                    ToolbarItem(placement: .primaryAction) {
                         runMenuToolbarButton
                     }
-                    if toolbarVisibleActions.contains(.findMenu) {
+                }
+                if toolbarVisibleActions.contains(.findMenu) {
+                    ToolbarItem(placement: .primaryAction) {
                         findMenuToolbarButton
                     }
-                    if toolbarVisibleActions.contains(.commandPalette) {
+                }
+                if toolbarVisibleActions.contains(.commandPalette) {
+                    ToolbarItem(placement: .primaryAction) {
                         commandPaletteToolbarButton
                     }
-                    if toolbarVisibleActions.contains(.goToFile) {
+                }
+                if toolbarVisibleActions.contains(.goToFile) {
+                    ToolbarItem(placement: .primaryAction) {
                         goToFileToolbarButton
                     }
+                }
+                ToolbarItem(placement: .primaryAction) {
                     Menu {
                         if toolbarOverflowActions.contains(.openScratchpad) {
                             openScratchpadToolbarButton
