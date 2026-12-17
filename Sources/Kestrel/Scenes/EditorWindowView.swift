@@ -483,7 +483,7 @@ public struct EditorWindowView: View {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .kestrelScratchpadQuickAction)) { note in
-                guard let action = ScratchpadQuickActionCenter.action(from: note) else { return }
+                guard ScratchpadQuickActionCenter.action(from: note) != nil else { return }
                 // Claim the pending action so it is consumed exactly
                 // once: when several windows receive this broadcast,
                 // only the first one jumps. A cold launch misses the
@@ -492,8 +492,11 @@ public struct EditorWindowView: View {
                 guard let pending = ScratchpadQuickActionCenter.shared.takePendingRequest() else {
                     return
                 }
-                let createdFileURL = ScratchpadQuickActionCenter.createdFileURL(from: note)
-                    ?? pending.createdFileURL
+                // Prefer the claimed request's own handoff URL so two
+                // queued actions can never pair one request's URL with
+                // the other's action.
+                let createdFileURL = pending.createdFileURL
+                    ?? ScratchpadQuickActionCenter.createdFileURL(from: note)
                 handleScratchpadQuickAction(pending.action, createdFileURL: createdFileURL)
             }
             .onChange(of: mode) { _, newMode in
