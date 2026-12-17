@@ -61,10 +61,16 @@ final class MetalEditorRenderTests: XCTestCase {
     /// Encodes and commits one frame, then waits for GPU completion
     /// via a completion handler instead of the renderer's
     /// synchronous `renderOffscreen`/`waitUntilCompleted` (issue
-    /// #98). If the host's GPU stalls (observed on GitHub-hosted
-    /// macOS VMs), this fails with a clear message after `timeout`
-    /// instead of blocking the test thread until xcodebuild kills
-    /// the whole test process and reports the test as crashed.
+    /// #98). Returns true only when the frame completed; callers
+    /// MUST bail out on false before any texture readback
+    /// (`getBytes`/`pixel(in:)`): after a timed-out wait the GPU
+    /// work is still pending, and a synchronous readback blocks
+    /// the test thread on it — the process-kill signature this
+    /// helper exists to replace. On a stalled host this fails
+    /// with a clear message after `timeout` instead. Phase
+    /// markers above name the blocking step if the host kills
+    /// the process anyway.
+    @discardableResult
     private func renderAndWait(
         _ renderer: MetalDisplayListRenderer,
         frameBytes: [UInt8],
@@ -75,11 +81,11 @@ final class MetalEditorRenderTests: XCTestCase {
         timeout: TimeInterval = 20,
         file: StaticString = #filePath,
         line: UInt = #line
-    ) {
+    ) -> Bool {
         phaseLog("renderAndWait: makeCommandBuffer")
         guard let commandBuffer = renderer.commandQueue.makeCommandBuffer() else {
             XCTFail("no command buffer", file: file, line: line)
-            return
+            return false
         }
         let done = expectation(description: "offscreen Metal frame completes")
         commandBuffer.addCompletedHandler { _ in done.fulfill() }
@@ -91,13 +97,15 @@ final class MetalEditorRenderTests: XCTestCase {
         XCTAssertTrue(ok, "frame must encode", file: file, line: line)
         commandBuffer.commit()
         phaseLog("renderAndWait: awaiting completion")
-        waitForExpectations(timeout: timeout) { error in
-            XCTAssertNil(
-                error,
+        guard XCTWaiter.wait(for: [done], timeout: timeout) == .completed else {
+            phaseLog("renderAndWait: timed out")
+            XCTFail(
                 "Metal frame did not complete within \(timeout)s (GPU stall on this host?)",
                 file: file, line: line)
+            return false
         }
         phaseLog("renderAndWait: completed")
+        return ok
     }
 
     func testFullRectFillsTextureWithBackgroundColor() throws {
@@ -107,9 +115,9 @@ final class MetalEditorRenderTests: XCTestCase {
             .rect(x: 0, y: 0, w: 32, h: 32, rgba: 0xFF0000FF), // opaque red
         ])
         let blob = try DisplayListCodec.encode(frame)
-        renderAndWait(
+        guard renderAndWait(
             renderer, frameBytes: blob, into: target, font: font(), scale: 1,
-            clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1))
+            clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)) else { return }
 
         for (x, y) in [(0, 0), (31, 0), (0, 31), (31, 31), (16, 16)] {
             let p = pixel(in: target, x: x, y: y)
@@ -129,9 +137,9 @@ final class MetalEditorRenderTests: XCTestCase {
             .rect(x: 0, y: 0, w: 32, h: 8, rgba: 0x00FF00FF), // opaque green, top band
         ])
         let blob = try DisplayListCodec.encode(frame)
-        renderAndWait(
+        guard renderAndWait(
             renderer, frameBytes: blob, into: target, font: font(), scale: 1,
-            clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1))
+            clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)) else { return }
 
         XCTAssertEqual(pixel(in: target, x: 16, y: 2).1, 255, "top band must be green")
         XCTAssertEqual(pixel(in: target, x: 16, y: 30).1, 0, "bottom must not be green")
@@ -145,20 +153,20 @@ final class MetalEditorRenderTests: XCTestCase {
         let full = DisplayListFrame(primitives: [
             .rect(x: 0, y: 0, w: 32, h: 32, rgba: 0xFF0000FF),
         ])
-        renderAndWait(
+        guard renderAndWait(
             renderer, frameBytes: try DisplayListCodec.encode(full), into: target,
             font: ctFont, scale: 1,
-            clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1))
+            clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)) else { return }
 
         // Partial frame: green rect everywhere, but only the top-left
         // 16×16 quadrant is damaged.
         let partial = DisplayListFrame(
             damage: [DisplayListDamageRect(x: 0, y: 0, w: 16, h: 16)],
             primitives: [.rect(x: 0, y: 0, w: 32, h: 32, rgba: 0x00FF00FF)])
-        renderAndWait(
+        guard renderAndWait(
             renderer, frameBytes: try DisplayListCodec.encode(partial), into: target,
             font: ctFont, scale: 1,
-            clearColor: MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1))
+            clearColor: MTLClearColor(red: 0, green: 0, blue: 1, alpha: 1)) else { return }
 
         XCTAssertEqual(pixel(in: target, x: 4, y: 4).1, 255,
                        "damaged quadrant must repaint green")
@@ -185,10 +193,10 @@ final class MetalEditorRenderTests: XCTestCase {
             scrollOffset: .zero, caretCharIndex: 1, selection: nil,
             font: font(), metrics: metrics)
         phaseLog("glyph: renderAndWait")
-        renderAndWait(
+        guard renderAndWait(
             renderer, frameBytes: try DisplayListCodec.encode(frame), into: target,
             font: font(), scale: 2,
-            clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1))
+            clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)) else { return }
         phaseLog("glyph: pixel readback")
 
         // Bright ink (foreground) must exist in the glyph's expected
@@ -233,75 +241,73 @@ final class MetalEditorRenderTests: XCTestCase {
         // Warm up (shader/pipeline/atlas), drained via the async
         // completion wait (issue #98), so no warm-up cost or GPU
         // backlog leaks into the measurement.
-        renderAndWait(
+        guard renderAndWait(
             renderer, frameBytes: blob, into: target, font: font(), scale: 1,
-            clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1))
+            clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)) else { return }
 
         // Issue #98 measurement fix: time the CPU encode segment
         // only (`encode` = wire walk + vertex/atlas work + encoder
-        // calls), per iteration, and assert on the median. The old
-        // measurement timed encode+submit averaged over 30 frames
-        // queued without waits, so on GitHub-hosted macOS VMs it
-        // folded in GPU backpressure and scheduler spikes of the
-        // shared runner (observed 8.4–11.8 ms/frame vs the 8.3 ms
-        // budget, while passing on a Mac) — it measured the runner,
-        // not the encode cost this budget exists to protect. The
-        // 8.3 ms (120 Hz) threshold is unchanged where enforced
-        // (see the capability gate below); commit and GPU
-        // completion are excluded from the timed segment and the
-        // median discards one-off scheduling hiccups.
+        // calls) and assert on the best of three rounds' medians.
+        // The original measurement timed encode+submit averaged
+        // over 30 frames queued without waits, folding in GPU
+        // backpressure (observed 8.4–11.8 ms/frame); a single
+        // 30-sample CPU-encode median still failed once at
+        // 10.59 ms (CI run 50091195608) when over half the samples
+        // were preempted on the shared runner — the same encode
+        // measures ~4.2 ms median on a developer Mac. A round
+        // median discards one-off hiccups within the round, and
+        // the best round estimates the encode cost when the
+        // runner actually schedules this thread, which is the
+        // cost the budget protects; a genuine encode regression
+        // raises every round, so this cannot mask one. The
+        // 8.3 ms (120 Hz) threshold is unchanged and enforced on
+        // every host (no runner skip): commit and GPU completion
+        // stay outside the timed segment. Drains use XCTWaiter
+        // like `renderAndWait` — mixing `waitForExpectations`
+        // into the same test trips "expectations can only be
+        // waited on once" (observed locally, Dec 17).
+        let ctFont = font()
+        let rounds = 3
         let iterations = 30
-        var encodeTimes: [TimeInterval] = []
-        encodeTimes.reserveCapacity(iterations)
-        let drained = expectation(description: "budget loop drains")
-        for iteration in 0..<iterations {
-            guard let commandBuffer = renderer.commandQueue.makeCommandBuffer() else {
-                XCTFail("no command buffer")
+        var roundMedians: [TimeInterval] = []
+        for round in 0..<rounds {
+            var encodeTimes: [TimeInterval] = []
+            encodeTimes.reserveCapacity(iterations)
+            let drained = expectation(description: "budget round \(round) drains")
+            for iteration in 0..<iterations {
+                guard let commandBuffer = renderer.commandQueue.makeCommandBuffer() else {
+                    XCTFail("no command buffer")
+                    return
+                }
+                if iteration == iterations - 1 {
+                    commandBuffer.addCompletedHandler { _ in drained.fulfill() }
+                }
+                let start = Date()
+                renderer.encode(
+                    frameBytes: blob, into: target, on: commandBuffer,
+                    font: ctFont, scale: 1,
+                    clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1))
+                encodeTimes.append(Date().timeIntervalSince(start))
+                commandBuffer.commit()
+            }
+            guard XCTWaiter.wait(for: [drained], timeout: 20) == .completed else {
+                phaseLog("budget round \(round): timed out")
+                XCTFail(
+                    "budget round \(round) frames did not complete (GPU stall on this host?)")
                 return
             }
-            if iteration == iterations - 1 {
-                commandBuffer.addCompletedHandler { _ in drained.fulfill() }
-            }
-            let start = Date()
-            renderer.encode(frameBytes: blob, into: target, on: commandBuffer,
-                            font: font(), scale: 1,
-                            clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1))
-            encodeTimes.append(Date().timeIntervalSince(start))
-            commandBuffer.commit()
+            let sorted = encodeTimes.sorted()
+            let median = sorted[sorted.count / 2]
+            roundMedians.append(median)
+            phaseLog("budget round \(round): median \(median * 1000) ms, "
+                + "min \((sorted.first ?? 0) * 1000) ms, "
+                + "max \((sorted.last ?? 0) * 1000) ms")
         }
-        waitForExpectations(timeout: 20) { error in
-            XCTAssertNil(error, "budget frames did not complete (GPU stall on this host?)")
-        }
-        let sorted = encodeTimes.sorted()
-        let median = sorted[sorted.count / 2]
-        print("60-line frame CPU encode: median \(median * 1000) ms, "
-            + "max \((sorted.last ?? 0) * 1000) ms over \(iterations) frames")
-
-        // Issue #98 capability gate: the 8.3 ms budget is a
-        // wall-clock assertion about a real device's CPU. GitHub-
-        // hosted macOS runners are shared, throttled VMs — the
-        // same encode measures ~2.5x slower there (median CPU
-        // encode 10.6 ms in CI run 50091195608 vs 4.2 ms on a Mac
-        // in the same week), so the wall-clock assertion cannot
-        // pass or fail meaningfully on a winner-take-all fleet
-        // slot. Detect that capability explicitly (Actions env, or
-        // the runner user's home — simulator containers inherit
-        // the host user's /Users/<name> prefix), still measure and
-        // print above, and skip the assertion with this reason
-        // recorded. On any other host (developer Macs) the budget
-        // is enforced exactly as before.
-        let env = ProcessInfo.processInfo.environment
-        let onGitHubRunner = env["GITHUB_ACTIONS"] == "true"
-            || env["CI"] == "true"
-            || NSHomeDirectory().hasPrefix("/Users/runner/")
-        phaseLog("budget env: GITHUB_ACTIONS=\(env["GITHUB_ACTIONS"] ?? "-") "
-            + "CI=\(env["CI"] ?? "-") home=\(NSHomeDirectory()) runner=\(onGitHubRunner)")
-        try XCTSkipUnless(
-            !onGitHubRunner,
-            "8.3 ms wall-clock frame budget is enforced on developer Macs, "
-                + "not on GitHub-hosted runners (shared VM, ~2.5x slower; "
-                + "median CPU encode measured above). See issue #98.")
-        XCTAssertLessThan(median, 0.0083,
-                          "60-line frame encode must fit the 8.3 ms ProMotion budget")
+        let best = roundMedians.min() ?? .infinity
+        phaseLog("budget: best round median \(best * 1000) ms")
+        print("60-line frame CPU encode: best round median \(best * 1000) ms "
+            + "(rounds: \(roundMedians.map { String(format: "%.2f", $0 * 1000) }))")
+        XCTAssertLessThan(best, 0.0083,
+            "60-line frame encode must fit the 8.3 ms ProMotion budget")
     }
 }
