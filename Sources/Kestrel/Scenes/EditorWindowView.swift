@@ -43,6 +43,10 @@ public struct EditorWindowView: View {
     /// Set by New Scratch File until the workspace switch lands on
     /// the Scratchpad root, then the timestamped file is created.
     @State private var pendingNewScratchFile = false
+    /// The file an App Intent already created for a pending New
+    /// Scratch File request, opened once the switch lands instead of
+    /// creating a second file.
+    @State private var pendingNewScratchFileURL: URL?
     /// Evicted iCloud files whose download was kicked off on open
     /// (issue #73); their rows show the downloading state until the
     /// metadata monitor reports them downloaded and they open.
@@ -467,24 +471,33 @@ public struct EditorWindowView: View {
                 resolveScratchpadRoot()
                 model.onAutosaveConflict = { _ in
                     presentExternalConflictsIfNeeded()
+                    presentICloudConflictsIfNeeded()
                 }
                 // Issue #50: offer crash-recovered buffers left by
                 // a previous run (after session restore, so a
                 // restored dirty buffer wins the refusal guard).
                 presentRecoveriesIfNeeded()
-                if let pending = ScratchpadQuickActionCenter.shared.takePending() {
-                    handleScratchpadQuickAction(pending)
+                if let pending = ScratchpadQuickActionCenter.shared.takePendingRequest() {
+                    handleScratchpadQuickAction(
+                        pending.action, createdFileURL: pending.createdFileURL)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: .kestrelScratchpadQuickAction)) { note in
-                guard let action = ScratchpadQuickActionCenter.action(from: note) else { return }
+                guard ScratchpadQuickActionCenter.action(from: note) != nil else { return }
                 // Claim the pending action so it is consumed exactly
                 // once: when several windows receive this broadcast,
                 // only the first one jumps. A cold launch misses the
                 // notification entirely and takes the pending action
                 // in `onAppear` above instead (issue #72).
-                guard ScratchpadQuickActionCenter.shared.takePending() != nil else { return }
-                handleScratchpadQuickAction(action)
+                guard let pending = ScratchpadQuickActionCenter.shared.takePendingRequest() else {
+                    return
+                }
+                // Prefer the claimed request's own handoff URL so two
+                // queued actions can never pair one request's URL with
+                // the other's action.
+                let createdFileURL = pending.createdFileURL
+                    ?? ScratchpadQuickActionCenter.createdFileURL(from: note)
+                handleScratchpadQuickAction(pending.action, createdFileURL: createdFileURL)
             }
             .onChange(of: mode) { _, newMode in
                 lastLayoutMode = newMode
@@ -644,6 +657,7 @@ public struct EditorWindowView: View {
                         pendingWorkspaceOpen = nil
                         pendingScratchpadRestore = false
                         pendingNewScratchFile = false
+                        pendingNewScratchFileURL = nil
                         workspaceSession.errorMessage =
                             "Couldn't save all unsaved changes. "
                             + "Resolve the flagged tabs (a file may have changed on disk), then try again."
@@ -660,6 +674,7 @@ public struct EditorWindowView: View {
                 pendingWorkspaceOpen = nil
                 pendingScratchpadRestore = false
                 pendingNewScratchFile = false
+                pendingNewScratchFileURL = nil
             }
         } message: {
             Text(workspaceSwitchMessage)
@@ -740,6 +755,17 @@ public struct EditorWindowView: View {
                 pendingExternalConflictPath = nil
             }
             if pendingExternalVerdict == .deleted {
+                if let path = pendingExternalConflictPath,
+                   model.isInScratchpad(path) {
+                    // Issue #69 §7: a vanished scratch file keeps its
+                    // buffer and offers to write it back to the pad.
+                    Button("Save Again to Scratchpad") {
+                        if let path = pendingExternalConflictPath {
+                            _ = model.saveDocument(forPath: path)
+                        }
+                        pendingExternalConflictPath = nil
+                    }
+                }
                 Button("Discard & Close Tab", role: .destructive) {
                     if let path = pendingExternalConflictPath,
                        !model.closeDocument(forPath: path) {
@@ -776,25 +802,48 @@ public struct EditorWindowView: View {
         ) {
             Button("Keep Mine") {
                 if let path = pendingICloudConflictPath {
-                    _ = model.saveDocument(forPath: path, forceOverwrite: true)
-                    ScratchpadConflictResolver.removeOtherVersions(
-                        at: URL(fileURLWithPath: path))
+                    // Only mark resolved after the winning text is
+                    // actually on disk; a failed write keeps every
+                    // version so nothing is lost.
+                    if model.saveDocument(forPath: path, forceOverwrite: true) {
+                        ScratchpadConflictResolver.removeOtherVersions(
+                            at: URL(fileURLWithPath: path))
+                    } else {
+                        workspaceSession.errorMessage =
+                            "Couldn't save “\((path as NSString).lastPathComponent)”. "
+                            + "The conflicting version was kept."
+                    }
                 }
                 pendingICloudConflictPath = nil
             }
             Button("Use Other") {
                 if let path = pendingICloudConflictPath {
-                    _ = model.reloadDocumentFromDisk(forPath: path)
-                    ScratchpadConflictResolver.removeOtherVersions(
-                        at: URL(fileURLWithPath: path))
+                    let url = URL(fileURLWithPath: path)
+                    if let otherText = ScratchpadConflictResolver.otherVersionText(at: url),
+                       model.useOtherConflictVersion(forPath: path, text: otherText) {
+                        ScratchpadConflictResolver.removeOtherVersions(at: url)
+                    } else {
+                        workspaceSession.errorMessage =
+                            "Couldn't read the other version of "
+                            + "“\((path as NSString).lastPathComponent)”. "
+                            + "Both versions were kept."
+                    }
                 }
                 pendingICloudConflictPath = nil
             }
             Button("Keep Both") {
                 if let path = pendingICloudConflictPath {
-                    performKeepBoth(forPath: path)
-                    ScratchpadConflictResolver.removeOtherVersions(
-                        at: URL(fileURLWithPath: path))
+                    let url = URL(fileURLWithPath: path)
+                    if let otherText = ScratchpadConflictResolver.otherVersionText(at: url) {
+                        if performKeepBoth(forPath: path, otherText: otherText) {
+                            ScratchpadConflictResolver.removeOtherVersions(at: url)
+                        }
+                    } else {
+                        workspaceSession.errorMessage =
+                            "Couldn't read the other version of "
+                            + "“\((path as NSString).lastPathComponent)”. "
+                            + "Both versions were kept."
+                    }
                 }
                 pendingICloudConflictPath = nil
             }
@@ -875,7 +924,7 @@ public struct EditorWindowView: View {
                ScratchpadHotAction.relationship(
                    currentWorkspace: newURL, scratchpadRoot: root) == .root {
                 pendingNewScratchFile = false
-                createAndOpenScratchFile(at: root)
+                openPendingOrNewScratchFile(at: root)
             }
         }
         .onChange(of: treeStore.expandedDirectoryPaths) { _, _ in
@@ -1190,7 +1239,7 @@ public struct EditorWindowView: View {
                 isCurrentWorkspace: isScratchpadWorkspaceCurrent,
                 isLocalOnly: scratchpadIsLocalOnly,
                 onOpenScratchpad: openScratchpad,
-                onNewScratchFile: newScratchFile
+                onNewScratchFile: { newScratchFile() }
             )
             if remoteSession.openWorkspace != nil {
                 RemoteTreeSection(
@@ -1216,7 +1265,7 @@ public struct EditorWindowView: View {
                     onRename: performRenameEntry,
                     onRequestDelete: requestDeleteEntry,
                     scratchpadRoot: scratchpadRoot,
-                    onNewScratchFile: newScratchFile,
+                    onNewScratchFile: { newScratchFile() },
                     onOpenAsWorkspace: { url in requestOpenFolder(url) }
                 )
             } else {
@@ -2456,16 +2505,25 @@ public struct EditorWindowView: View {
     /// Scratchpad top level, no name prompt, opened focused, never
     /// overwriting. From another workspace it first lands on the
     /// Scratchpad root (the workspace-switch onChange creates the
-    /// file once the switch lands).
-    private func newScratchFile() {
+    /// file once the switch lands). When an App Intent already created
+    /// the file, `createdFileURL` carries it and the window opens that
+    /// file instead of creating a second one.
+    private func newScratchFile(createdFileURL: URL? = nil) {
         Task { @MainActor in
             guard let root = await resolvedScratchpadURL() else { return }
             if ScratchpadHotAction.relationship(
                 currentWorkspace: workspaceSession.openWorkspace?.url,
                 scratchpadRoot: root) == .root {
-                createAndOpenScratchFile(at: root)
+                pendingNewScratchFileURL = nil
+                if let createdFileURL,
+                   ScratchpadNewFileCreator.isUsableCreatedFile(createdFileURL, in: root) {
+                    openCreatedScratchFile(createdFileURL, at: root)
+                } else {
+                    createAndOpenScratchFile(at: root)
+                }
             } else {
                 pendingNewScratchFile = true
+                pendingNewScratchFileURL = createdFileURL
                 openScratchpadAfterResolving(root)
             }
         }
@@ -2485,7 +2543,7 @@ public struct EditorWindowView: View {
                    currentWorkspace: workspaceSession.openWorkspace?.url,
                    scratchpadRoot: root) == .root {
                 pendingNewScratchFile = false
-                createAndOpenScratchFile(at: root)
+                openPendingOrNewScratchFile(at: root)
             }
         case .openAndRestore:
             pendingScratchpadRestore = true
@@ -2496,7 +2554,22 @@ public struct EditorWindowView: View {
             if pendingWorkspaceOpen == nil, !landed {
                 pendingScratchpadRestore = false
                 pendingNewScratchFile = false
+                pendingNewScratchFileURL = nil
             }
+        }
+    }
+
+    /// Opens the intent-created file when it is still a real file
+    /// directly inside `root`; otherwise creates a fresh timestamped
+    /// file. The handoff URL is consumed exactly once either way.
+    private func openPendingOrNewScratchFile(at root: URL) {
+        let created = pendingNewScratchFileURL
+        pendingNewScratchFileURL = nil
+        if let created,
+           ScratchpadNewFileCreator.isUsableCreatedFile(created, in: root) {
+            openCreatedScratchFile(created, at: root)
+        } else {
+            createAndOpenScratchFile(at: root)
         }
     }
 
@@ -2505,26 +2578,35 @@ public struct EditorWindowView: View {
     private func createAndOpenScratchFile(at root: URL) {
         do {
             let url = try ScratchpadNewFileCreator().create(in: root)
-            model.scratchpadRoot = root
-            treeStore.reload(root)
-            refreshWorkspaceFileCache()
-            if model.openTextFile(at: url) {
-                workspaceSession.select(fileURL: url)
-                EditorAccessibilityAnnouncer.announce(
-                    "Created \(url.lastPathComponent) and opened it.")
-            }
+            openCreatedScratchFile(url, at: root)
         } catch {
             workspaceSession.errorMessage = error.localizedDescription
         }
     }
 
-    /// Home Screen quick actions (issue #71/#73).
-    private func handleScratchpadQuickAction(_ action: ScratchpadQuickAction) {
+    /// Opens an existing scratch file (fresh from the creator or
+    /// handed off by an App Intent) selected in the editor.
+    private func openCreatedScratchFile(_ url: URL, at root: URL) {
+        model.scratchpadRoot = root
+        treeStore.reload(root)
+        refreshWorkspaceFileCache()
+        if model.openTextFile(at: url) {
+            workspaceSession.select(fileURL: url)
+            EditorAccessibilityAnnouncer.announce(
+                "Created \(url.lastPathComponent) and opened it.")
+        }
+    }
+
+    /// Home Screen quick actions (issue #71/#73) and App Intents.
+    private func handleScratchpadQuickAction(
+        _ action: ScratchpadQuickAction,
+        createdFileURL: URL? = nil
+    ) {
         switch action {
         case .open:
             openScratchpad()
         case .newFile:
-            newScratchFile()
+            newScratchFile(createdFileURL: createdFileURL)
         }
     }
 
@@ -2544,28 +2626,36 @@ public struct EditorWindowView: View {
     /// beside the file first, then the buffer becomes the file, so
     /// neither version is lost. The buffer reloads clean from the
     /// text just saved and the tree refreshes to show both files.
-    private func performKeepBoth(forPath path: String) {
+    /// Returns false on any failure so callers never mark conflict
+    /// versions resolved over an incomplete Keep Both. An iCloud
+    /// conflict passes the conflicting version's text explicitly;
+    /// external-change conflicts default to the disk copy.
+    @discardableResult
+    private func performKeepBoth(forPath path: String, otherText: String? = nil) -> Bool {
         let url = URL(fileURLWithPath: path)
         guard let document = model.document(forPath: path),
-              let diskText = try? String(contentsOf: url, encoding: .utf8) else {
+              let siblingText = otherText
+                  ?? (try? String(contentsOf: url, encoding: .utf8)) else {
             workspaceSession.errorMessage =
                 "Couldn't keep both versions of “\(url.lastPathComponent)”."
-            return
+            return false
         }
         do {
             let sibling = try ScratchpadConflictResolver.keepBoth(
                 bufferText: document.text,
-                otherText: diskText,
+                otherText: siblingText,
                 originalURL: url)
             _ = model.reloadDocumentFromDisk(forPath: path)
             treeStore.reload(url.deletingLastPathComponent())
             refreshWorkspaceFileCache()
             EditorAccessibilityAnnouncer.announce(
                 "Kept both versions. The other version is \(sibling.lastPathComponent).")
+            return true
         } catch {
             workspaceSession.errorMessage =
                 "Couldn't keep both versions of “\(url.lastPathComponent)”: "
                 + error.localizedDescription
+            return false
         }
     }
 
@@ -2601,6 +2691,7 @@ public struct EditorWindowView: View {
     /// just finished while the user was waiting on it.
     private func handleScratchpadMetadataUpdate() {
         treeStore.reloadLoadedDirectories()
+        presentICloudConflictsIfNeeded()
         guard !downloadingScratchpadPaths.isEmpty else { return }
         for path in Array(downloadingScratchpadPaths) {
             let url = URL(fileURLWithPath: path)
@@ -2635,6 +2726,11 @@ public struct EditorWindowView: View {
         pendingScratchpadRestore = false
         if let session = scratchpadSessions.load() {
             model.apply(session)
+            // Place the real editor caret at the restored position
+            // (the model cursor alone only moves the status bar).
+            caretCharIndex = 0
+            revealRequest = EditorRevealRequest(
+                line: model.cursorLine, column: model.cursorColumn)
         }
     }
 
@@ -3203,6 +3299,13 @@ public struct EditorWindowView: View {
             EditorAccessibilityAnnouncer.announce("Saved \(selected.displayName).")
             return true
         }
+        // Issue #73: a refused save over an unresolved iCloud
+        // conflict surfaces Keep Mine / Use Other / Keep Both.
+        if model.hasUnresolvedScratchpadConflict(forPath: selected.path) {
+            pendingICloudConflictPath = selected.path
+            showICloudConflictConfirmation = true
+            return false
+        }
         // Issue #43: a refusal because the file changed on disk
         // gets the overwrite/reload choice, not a bare error.
         if model.hasExternalChange(forPath: selected.path) {
@@ -3225,6 +3328,9 @@ public struct EditorWindowView: View {
                let freshText = model.document(forPath: selected.path)?.text {
                 try? await lsp.didChange(path: selected.path, text: freshText)
             }
+        } else if model.hasUnresolvedScratchpadConflict(forPath: selected.path) {
+            pendingICloudConflictPath = selected.path
+            showICloudConflictConfirmation = true
         } else if model.hasExternalChange(forPath: selected.path) {
             // Local save refused over an external edit (issue #43):
             // offer overwrite/reload instead of a bare error.
@@ -3361,8 +3467,17 @@ public struct EditorWindowView: View {
         if !sceneRestorationJSON.isEmpty,
            let restored = EditorSceneRestorationState.decoded(fromJSONString: sceneRestorationJSON) {
             model.apply(restored)
-        }
-        if let initialFile, !initialFile.path.isEmpty, model.document(forPath: initialFile.path) != nil {
+            if let initialFile, !initialFile.path.isEmpty,
+               model.document(forPath: initialFile.path) != nil {
+                model.select(path: initialFile.path)
+            } else {
+                // Restore the actual editor caret, not just the
+                // status-bar cursor.
+                revealRequest = EditorRevealRequest(
+                    line: model.cursorLine, column: model.cursorColumn)
+            }
+        } else if let initialFile, !initialFile.path.isEmpty,
+                  model.document(forPath: initialFile.path) != nil {
             model.select(path: initialFile.path)
         }
     }

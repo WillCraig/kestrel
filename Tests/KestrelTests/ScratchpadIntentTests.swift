@@ -50,6 +50,73 @@ final class ScratchpadIntentTests: XCTestCase {
         XCTAssertNil(center.takePending())
     }
 
+    func testNewScratchFileIntentHandoffCarriesTheCreatedFileURLOnce() {
+        let notifications = NotificationCenter()
+        let center = ScratchpadQuickActionCenter(notificationCenter: notifications)
+        let created = URL(
+            fileURLWithPath: "/icloud/Documents/Scratchpad/Scratch 2026-12-15 18.42.txt")
+        var delivered: ScratchpadQuickAction?
+        var deliveredURL: URL?
+        let token = notifications.addObserver(
+            forName: .kestrelScratchpadQuickAction,
+            object: nil,
+            queue: nil
+        ) { note in
+            delivered = ScratchpadQuickActionCenter.action(from: note)
+            deliveredURL = ScratchpadQuickActionCenter.createdFileURL(from: note)
+        }
+        defer { notifications.removeObserver(token) }
+
+        ScratchpadIntentRouting.newScratchFile(center: center, createdFileURL: created)
+        XCTAssertEqual(delivered, .newFile)
+        XCTAssertEqual(deliveredURL, created)
+        let pending = center.takePendingRequest()
+        XCTAssertEqual(pending?.action, .newFile)
+        XCTAssertEqual(pending?.createdFileURL, created)
+        XCTAssertNil(center.takePendingRequest())
+        XCTAssertNil(center.takePending())
+    }
+
+    func testRoutingActionWithoutCreatedFileHasNoHandoffURL() {
+        let notifications = NotificationCenter()
+        let center = ScratchpadQuickActionCenter(notificationCenter: notifications)
+        center.deliver(.newFile)
+        let pending = center.takePendingRequest()
+        XCTAssertEqual(pending?.action, .newFile)
+        XCTAssertNil(pending?.createdFileURL)
+    }
+
+    func testCreatedFileValidationAcceptsOnlyExistingFilesInsideScratchpad() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ScratchpadHandoff-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let inside = root.appendingPathComponent("Scratch 2026-12-15 18.42.txt")
+        try Data().write(to: inside)
+        XCTAssertTrue(ScratchpadNewFileCreator.isUsableCreatedFile(inside, in: root))
+
+        // Missing, a folder, outside the root, and a prefix-sibling
+        // are all rejected so the window creates a fresh scratch file
+        // instead of opening something unrelated.
+        let missing = root.appendingPathComponent("missing.txt")
+        XCTAssertFalse(ScratchpadNewFileCreator.isUsableCreatedFile(missing, in: root))
+        let folder = root.appendingPathComponent("project", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        XCTAssertFalse(ScratchpadNewFileCreator.isUsableCreatedFile(folder, in: root))
+        let outside = root.deletingLastPathComponent()
+            .appendingPathComponent("outside-\(UUID().uuidString).txt")
+        try Data("x".utf8).write(to: outside)
+        defer { try? FileManager.default.removeItem(at: outside) }
+        XCTAssertFalse(ScratchpadNewFileCreator.isUsableCreatedFile(outside, in: root))
+        let siblingRoot = URL(fileURLWithPath: root.path + "-notes", isDirectory: true)
+        try FileManager.default.createDirectory(at: siblingRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: siblingRoot) }
+        let siblingFile = siblingRoot.appendingPathComponent("Scratch.txt")
+        try Data().write(to: siblingFile)
+        XCTAssertFalse(ScratchpadNewFileCreator.isUsableCreatedFile(siblingFile, in: root))
+    }
+
     func testAppShortcutsExposeBothScratchpadIntents() {
         // `AppShortcut` exposes no readable intent/phrases; the phrases
         // are verified by the build's App Intents metadata extraction.

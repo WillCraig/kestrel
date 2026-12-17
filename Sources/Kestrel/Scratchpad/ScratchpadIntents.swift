@@ -12,8 +12,11 @@ enum ScratchpadIntentRouting {
         center.deliver(.open)
     }
 
-    static func newScratchFile(center: ScratchpadQuickActionCenter = .shared) {
-        center.deliver(.newFile)
+    static func newScratchFile(
+        center: ScratchpadQuickActionCenter = .shared,
+        createdFileURL: URL? = nil
+    ) {
+        center.deliver(.newFile, createdFileURL: createdFileURL)
     }
 }
 
@@ -34,9 +37,10 @@ struct OpenScratchpadIntent: AppIntent {
 }
 
 /// "New Scratch File in Kestrel" — creates a timestamped file via
-/// `ScratchpadNewFileCreator` (issue #73 adopts it for the palette and
-/// sidebar), then opens Kestrel in the Scratchpad. If creation fails,
-/// the Scratchpad still opens so the run lands somewhere useful.
+/// `ScratchpadNewFileCreator`, then opens Kestrel in the Scratchpad on
+/// that exact file. The created URL rides along with the routed action
+/// so the window does not create a second scratch file. If creation
+/// fails, the Scratchpad still opens so the run lands somewhere useful.
 struct NewScratchFileIntent: AppIntent {
     static let title: LocalizedStringResource = "New Scratch File"
     static let description = IntentDescription(
@@ -44,11 +48,12 @@ struct NewScratchFileIntent: AppIntent {
     static let openAppWhenRun = true
 
     func perform() async throws -> some IntentResult {
+        var created: URL?
         if let resolution = try? await ScratchpadStore().resolve() {
-            _ = try? ScratchpadNewFileCreator().create(in: resolution.location.url)
+            created = try? ScratchpadNewFileCreator().create(in: resolution.location.url)
         }
         await MainActor.run {
-            ScratchpadIntentRouting.newScratchFile()
+            ScratchpadIntentRouting.newScratchFile(createdFileURL: created)
         }
         return .result()
     }

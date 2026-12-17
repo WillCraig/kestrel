@@ -458,6 +458,127 @@ final class ScratchpadSidebarTests: XCTestCase {
         XCTAssertEqual(model.document(forPath: file.path)?.isDirty, false)
     }
 
+    // MARK: - Unresolved iCloud conflicts fail closed
+
+    func testUnresolvedICloudConflictRefusesAutosaveAndReportsIt() async throws {
+        let root = try makeScratchpad()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = try seedScratchFile(in: root)
+        let model = scratchModel(root: root, debounce: 0.05)
+        model.hasUnresolvedICloudConflict = {
+            $0.standardizedFileURL.path == file.standardizedFileURL.path
+        }
+        var conflicts: [String] = []
+        model.onAutosaveConflict = { conflicts.append($0) }
+        XCTAssertTrue(model.openTextFile(at: file))
+
+        model.updateText("my buffered edit\n", forPath: file.path)
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        // Fail closed: disk keeps the other version, buffer keeps the
+        // edit (still dirty), and the window is told to prompt.
+        XCTAssertEqual(conflicts, [file.path])
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "v1\n")
+        XCTAssertEqual(model.document(forPath: file.path)?.isDirty, true)
+        XCTAssertEqual(model.document(forPath: file.path)?.text, "my buffered edit\n")
+
+        // Explicit flush also refuses and reports rather than writing.
+        XCTAssertEqual(model.flushAutosave(), [file.path])
+        XCTAssertEqual(conflicts, [file.path, file.path])
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "v1\n")
+    }
+
+    func testUnresolvedICloudConflictRefusesExplicitSaveUnlessKeepMineForcesIt() throws {
+        let root = try makeScratchpad()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = try seedScratchFile(in: root)
+        let model = scratchModel(root: root, debounce: 60)
+        model.hasUnresolvedICloudConflict = { _ in true }
+        XCTAssertTrue(model.openTextFile(at: file))
+        model.updateText("mine\n", forPath: file.path)
+
+        XCTAssertTrue(model.hasUnresolvedScratchpadConflict(forPath: file.path))
+        XCTAssertFalse(model.saveDocument(forPath: file.path))
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "v1\n")
+        XCTAssertEqual(model.document(forPath: file.path)?.isDirty, true)
+
+        // Keep Mine is the explicit user choice and writes with force.
+        XCTAssertTrue(model.saveDocument(forPath: file.path, forceOverwrite: true))
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "mine\n")
+        XCTAssertEqual(model.document(forPath: file.path)?.isDirty, false)
+    }
+
+    func testUnresolvedConflictDetectorIsScopedToScratchpadFiles() throws {
+        let root = try makeScratchpad()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scratchFile = try seedScratchFile(in: root)
+        let elsewhere = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ElsewhereConflict-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: elsewhere, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: elsewhere) }
+        let otherFile = try seedScratchFile(in: elsewhere)
+
+        let model = scratchModel(root: root, debounce: 60)
+        model.hasUnresolvedICloudConflict = { _ in true }
+        XCTAssertTrue(model.openTextFile(at: scratchFile))
+        XCTAssertTrue(model.openTextFile(at: otherFile))
+
+        // Ordinary workspaces keep explicit-save behavior even if the
+        // detector would report a conflict for their path.
+        model.updateText("outside edit\n", forPath: otherFile.path)
+        XCTAssertFalse(model.hasUnresolvedScratchpadConflict(forPath: otherFile.path))
+        XCTAssertTrue(model.saveDocument(forPath: otherFile.path))
+        XCTAssertEqual(try String(contentsOf: otherFile, encoding: .utf8), "outside edit\n")
+
+        model.updateText("scratch edit\n", forPath: scratchFile.path)
+        XCTAssertTrue(model.hasUnresolvedScratchpadConflict(forPath: scratchFile.path))
+        XCTAssertFalse(model.saveDocument(forPath: scratchFile.path))
+        XCTAssertEqual(try String(contentsOf: scratchFile, encoding: .utf8), "v1\n")
+    }
+
+    func testUseOtherConflictVersionWritesOtherTextAndReloadsClean() throws {
+        let root = try makeScratchpad()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = try seedScratchFile(in: root, text: "local current\n")
+        let model = scratchModel(root: root, debounce: 60)
+        XCTAssertTrue(model.openTextFile(at: file))
+        model.updateText("my buffered edit\n", forPath: file.path)
+        XCTAssertTrue(model.document(forPath: file.path)?.isDirty == true)
+
+        let used = model.useOtherConflictVersion(
+            forPath: file.path, text: "other device version\n")
+
+        XCTAssertTrue(used)
+        XCTAssertEqual(
+            try String(contentsOf: file, encoding: .utf8), "other device version\n")
+        XCTAssertEqual(
+            model.document(forPath: file.path)?.text, "other device version\n")
+        XCTAssertEqual(model.document(forPath: file.path)?.isDirty, false)
+    }
+
+    func testUseOtherRefusesPathsOutsideScratchpadAndKeepsDisk() throws {
+        let root = try makeScratchpad()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let elsewhere = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ElsewhereUseOther-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: elsewhere, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: elsewhere) }
+        let otherFile = try seedScratchFile(in: elsewhere, text: "original\n")
+
+        let model = scratchModel(root: root, debounce: 60)
+        XCTAssertTrue(model.openTextFile(at: otherFile))
+        model.updateText("edited\n", forPath: otherFile.path)
+
+        XCTAssertFalse(model.useOtherConflictVersion(
+            forPath: otherFile.path, text: "other\n"))
+        XCTAssertEqual(
+            try String(contentsOf: otherFile, encoding: .utf8), "original\n")
+        XCTAssertEqual(
+            model.document(forPath: otherFile.path)?.text, "edited\n")
+    }
+
     // MARK: - Restoration of clean documents (issue #106)
 
     func testRestoredCleanScratchDocReloadsFromDiskOnOpen() throws {
