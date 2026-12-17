@@ -392,4 +392,43 @@ final class ScratchpadSidebarTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "v1\n")
         XCTAssertEqual(model.document(forPath: file.path)?.isDirty, false)
     }
+
+    // MARK: - Restoration of clean documents (issue #106)
+
+    func testRestoredCleanScratchDocReloadsFromDiskOnOpen() throws {
+        let root = try makeScratchpad()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = try seedScratchFile(in: root, text: "on disk\n")
+        let model = scratchModel(root: root, debounce: 60)
+        XCTAssertTrue(model.openTextFile(at: file))
+        XCTAssertEqual(model.document(forPath: file.path)?.text, "on disk\n")
+        XCTAssertEqual(model.document(forPath: file.path)?.isDirty, false)
+        // Clean documents carry no text in restoration state.
+        XCTAssertNil(model.restorationState().documentTexts[file.path])
+
+        let restored = EditorWindowModel()
+        restored.apply(model.restorationState())
+        // Reloaded from disk at restore time, still clean: typing
+        // here and autosaving must not clobber the on-disk content.
+        XCTAssertEqual(restored.document(forPath: file.path)?.text, "on disk\n")
+        XCTAssertEqual(restored.document(forPath: file.path)?.isDirty, false)
+
+        XCTAssertTrue(restored.openTextFile(at: file))
+        XCTAssertEqual(restored.document(forPath: file.path)?.text, "on disk\n")
+    }
+
+    func testRestoredMissingScratchDocStaysEmptyPlaceholder() throws {
+        let root = try makeScratchpad()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = try seedScratchFile(in: root, text: "on disk\n")
+        let model = scratchModel(root: root, debounce: 60)
+        XCTAssertTrue(model.openTextFile(at: file))
+
+        try FileManager.default.removeItem(at: file)
+
+        let restored = EditorWindowModel()
+        restored.apply(model.restorationState())
+        XCTAssertEqual(restored.document(forPath: file.path)?.text, "")
+        XCTAssertEqual(restored.document(forPath: file.path)?.isDirty, false)
+    }
 }

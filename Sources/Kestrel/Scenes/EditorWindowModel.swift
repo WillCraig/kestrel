@@ -1157,16 +1157,39 @@ public final class EditorWindowModel: ObservableObject {
         )
     }
 
+    /// Loads a restored clean document through the bounded
+    /// large-file path (issue #106), mirroring `open(_:)`'s scoped
+    /// handling. Returns nil for relative sample paths, missing
+    /// files, and unreadable/non-UTF-8 contents.
+    private func restoredCleanDocument(atPath path: String) -> EditorDocument? {
+        guard path.hasPrefix("/") else { return nil }
+        let url = URL(fileURLWithPath: path)
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        return loadDocument(at: url)
+    }
+
     public func apply(_ restoration: EditorSceneRestorationState) {
         for path in restoration.openFilePaths where document(forPath: path) == nil {
-            var restored = EditorDocument(path: path, text: restoration.documentTexts[path] ?? "")
-            if restoration.documentTexts[path] != nil {
+            if let carriedText = restoration.documentTexts[path] {
                 // Carried text is an unsaved edit (issue #50): no
                 // saved baseline, so it comes back dirty even
                 // though the initial text equals it.
+                var restored = EditorDocument(path: path, text: carriedText)
                 restored.savedText = nil
+                documents.append(restored)
+            } else if let loaded = restoredCleanDocument(atPath: path) {
+                // Clean documents carry no text in restoration
+                // state, so reload from disk (issue #106): an
+                // empty placeholder would read clean with no disk
+                // fingerprint, and typing + autosave would then
+                // overwrite the real file.
+                documents.append(loaded)
+            } else {
+                // Missing or unreadable since the state was saved:
+                // keep the empty placeholder tab.
+                documents.append(EditorDocument(path: path, text: ""))
             }
-            documents.append(restored)
         }
         for (path, text) in restoration.documentTexts {
             if let imported = document(forPath: path) {
