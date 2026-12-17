@@ -8,12 +8,19 @@ import UIKit
 /// Dynamic Type scaled when no size is set. Named families fall
 /// back to the system mono when the device lacks them, so a
 /// persisted choice never leaves the editor without a font.
+///
+/// `.openMono` (issue #68) ships in the app bundle: the regular,
+/// bold, italic and bold-italic faces live in
+/// `Resources/Fonts/OpenMono` with their SIL OFL 1.1 license text
+/// (`OFL.txt`), registered through `UIAppFonts` in the generated
+/// Info.plist. It is selectable only — the default stays `.systemMono`.
 public enum EditorFontFamily: String, CaseIterable {
     case systemMono = "systemMono"
     case menlo = "Menlo"
     case courierNew = "Courier New"
     case courier = "Courier"
     case ptMono = "PT Mono"
+    case openMono = "OpenMono"
 
     public var displayName: String {
         switch self {
@@ -22,6 +29,7 @@ public enum EditorFontFamily: String, CaseIterable {
         case .courierNew: return "Courier New"
         case .courier: return "Courier"
         case .ptMono: return "PT Mono"
+        case .openMono: return "OpenMono"
         }
     }
 
@@ -31,7 +39,7 @@ public enum EditorFontFamily: String, CaseIterable {
     public var familyName: String? {
         switch self {
         case .systemMono: return nil
-        case .menlo, .courierNew, .courier, .ptMono: return rawValue
+        case .menlo, .courierNew, .courier, .ptMono, .openMono: return rawValue
         }
     }
 
@@ -39,6 +47,13 @@ public enum EditorFontFamily: String, CaseIterable {
     /// families resolve by family name; anything unresolvable
     /// falls back to the system monospaced font at that size.
     public func uiFont(size: CGFloat) -> UIFont {
+        Self.font(familyName: familyName, size: size)
+    }
+
+    /// Shared named-family resolution with the mono fallback. Kept
+    /// as a static seam so tests can pin the fallback for a
+    /// missing family without removing a system font.
+    static func font(familyName: String?, size: CGFloat) -> UIFont {
         if let familyName, let font = UIFont(name: familyName, size: size) {
             return font
         }

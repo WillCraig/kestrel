@@ -25,3 +25,11 @@ crates, `gix` (gitoxide), `lsp-types`, `russh`, `wgpu` / Metal, `criterion`.
 
 Tree-sitter query files (`highlights.scm` etc.) must come from MIT/Apache grammar repos or be
 written here — never from Zed's `languages/` directory.
+
+## Bundled fonts
+
+OpenMono (https://openmono.com, anomalyco/openmono v1.002) is bundled as an
+optional editor font under `Sources/Kestrel/Resources/Fonts/OpenMono/`. It is
+licensed under the SIL Open Font License 1.1; the unmodified `OFL.txt` ships
+alongside the font files and in the app bundle. The default editor font remains
+SF Mono.

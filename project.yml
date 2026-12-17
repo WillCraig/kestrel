@@ -51,6 +51,15 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        # OpenMono (issue #68): bundled editor font option. Faces and
+        # their SIL OFL 1.1 license text (OFL.txt) are copied from
+        # Sources/Kestrel/Resources/Fonts/OpenMono; UIAppFonts makes
+        # them available to UIFont by family name at launch.
+        UIAppFonts:
+          - OpenMono-Regular.ttf
+          - OpenMono-Bold.ttf
+          - OpenMono-Italic.ttf
+          - OpenMono-BoldItalic.ttf
         # Home Screen quick actions (issue #71). Types match
         # ScratchpadQuickAction. New Scratch File is routed; the
         # timestamped file itself is issue #73.

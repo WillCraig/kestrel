@@ -450,6 +450,83 @@ final class ThemeFontSettingsTests: XCTestCase {
             EditorFontFamily.courierNew.uiFont(size: 20).fontName.contains("Courier"))
     }
 
+    // MARK: - OpenMono bundled editor font (issue #68)
+
+    func testOpenMonoIsSelectableButDoesNotChangeTheDefault() throws {
+        XCTAssertEqual(EditorSettings().fontFamily, .systemMono,
+                       "fresh settings keep SF Mono as the default")
+        XCTAssertTrue(EditorFontFamily.allCases.contains(.openMono))
+        XCTAssertEqual(EditorFontFamily.openMono.displayName, "OpenMono")
+        XCTAssertEqual(EditorFontFamily.openMono.familyName, "OpenMono")
+
+        let store = EditorSettingsStore(defaults: defaults)
+        store.fontFamily = .openMono
+        let reloaded = EditorSettingsStore(defaults: defaults)
+        XCTAssertEqual(reloaded.fontFamily, .openMono)
+        XCTAssertEqual(reloaded.settings.fontFamily, .openMono)
+
+        let encoded = try JSONEncoder().encode(EditorSettings(fontFamily: .openMono))
+        XCTAssertTrue(String(decoding: encoded, as: UTF8.self).contains("OpenMono"))
+        let decoded = try JSONDecoder().decode(EditorSettings.self, from: encoded)
+        XCTAssertEqual(decoded.fontFamily, .openMono)
+    }
+
+    func testOpenMonoIsBundledWithItsLicenseAndResolves() throws {
+        // Every shipped face plus the OFL license text is in the app
+        // bundle, and the generated Info.plist registers the faces.
+        let faces = [
+            "OpenMono-Regular.ttf", "OpenMono-Bold.ttf",
+            "OpenMono-Italic.ttf", "OpenMono-BoldItalic.ttf",
+        ]
+        for face in faces {
+            let url = try XCTUnwrap(
+                Bundle.main.url(forResource: face, withExtension: nil),
+                "\(face) missing from app bundle")
+            XCTAssertNotNil(CTFontManagerCreateFontDescriptorsFromURL(url as CFURL),
+                            "\(face) is not a readable font")
+        }
+        let registered = try XCTUnwrap(
+            Bundle.main.object(forInfoDictionaryKey: "UIAppFonts") as? [String])
+        for face in faces {
+            XCTAssertTrue(registered.contains(face), "\(face) not in UIAppFonts")
+        }
+        let license = try XCTUnwrap(Bundle.main.url(forResource: "OFL", withExtension: "txt"))
+        let licenseText = try String(contentsOf: license, encoding: .utf8)
+        XCTAssertTrue(licenseText.contains("SIL Open Font License"))
+        XCTAssertTrue(licenseText.contains("Version 1.1"))
+        XCTAssertTrue(licenseText.contains("Anomaly"))
+
+        // Selecting OpenMono resolves the bundled face, not the mono
+        // fallback, and it is actually monospaced.
+        let font = EditorFontFamily.openMono.uiFont(size: 20)
+        XCTAssertEqual(font.pointSize, 20)
+        XCTAssertEqual(font.fontName, "OpenMono-Regular")
+        XCTAssertEqual(font.familyName, "OpenMono")
+        let ctFont = MetalEditorView.ctFont(from: font)
+        let narrow = ("iiii" as NSString).size(withAttributes: [.font: font]).width
+        let wide = ("WWWW" as NSString).size(withAttributes: [.font: font]).width
+        XCTAssertEqual(narrow, wide, accuracy: 0.01)
+        let glyphs = Array("abc019".utf16)
+        var cgGlyphs = [CGGlyph](repeating: 0, count: glyphs.count)
+        XCTAssertTrue(CTFontGetGlyphsForCharacters(ctFont, glyphs, &cgGlyphs, glyphs.count))
+        XCTAssertFalse(cgGlyphs.contains(0), "OpenMono covers ASCII letters and digits")
+    }
+
+    func testUnknownNamedFamilyFallsBackToSystemMonospacedFont() {
+        let fallback = EditorFontFamily.font(
+            familyName: "No Such Kestrel Test Family", size: 20)
+        let systemMono = UIFont.monospacedSystemFont(ofSize: 20, weight: .regular)
+        XCTAssertEqual(fallback.pointSize, 20)
+        XCTAssertEqual(fallback.fontName, systemMono.fontName)
+        XCTAssertEqual(fallback.familyName, systemMono.familyName)
+        XCTAssertNotEqual(fallback.fontName, "OpenMono-Regular")
+
+        // nil (the systemMono case) takes the same monospaced path.
+        let system = EditorFontFamily.font(familyName: nil, size: 20)
+        XCTAssertEqual(system.fontName, systemMono.fontName)
+        XCTAssertEqual(system.pointSize, 20)
+    }
+
     func testScaledFontTracksDynamicTypeBase() {
         XCTAssertGreaterThan(EditorFontFamily.systemMono.scaledUIFont().pointSize, 0)
         XCTAssertGreaterThan(EditorFontFamily.menlo.scaledUIFont().pointSize, 0)
