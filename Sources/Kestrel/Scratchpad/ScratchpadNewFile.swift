@@ -60,4 +60,24 @@ struct ScratchpadNewFileCreator {
         }
         return "\(baseName) \(suffix).\(fileExtension)"
     }
+
+    /// True only when `url` is an existing regular file directly inside
+    /// `scratchpad`. The App Intent creates a file before routing the
+    /// action; the window checks this before opening that URL so a
+    /// stale, moved, or unrelated path is never opened in place of a
+    /// fresh scratch file — it creates one instead.
+    static func isUsableCreatedFile(
+        _ url: URL,
+        in scratchpad: URL,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        let file = url.standardizedFileURL
+        let root = scratchpad.standardizedFileURL
+        guard file.deletingLastPathComponent().path == root.path else { return false }
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: file.path, isDirectory: &isDirectory),
+              !isDirectory.boolValue
+        else { return false }
+        return true
+    }
 }

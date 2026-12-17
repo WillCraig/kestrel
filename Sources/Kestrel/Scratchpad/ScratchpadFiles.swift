@@ -299,6 +299,27 @@ enum ScratchpadConflictResolver {
         !unresolvedConflictVersions(at: url).isEmpty
     }
 
+    /// The UTF-8 text of the other device's unresolved conflicting
+    /// version, or nil when iCloud reports none, reports more than one
+    /// (ambiguous which is "the other"), or its contents are not
+    /// available/readable as UTF-8. Callers fail closed on nil and keep
+    /// every version in place.
+    static func otherVersionText(at url: URL) -> String? {
+        let versions = unresolvedConflictVersions(at: url)
+        guard versions.count == 1 else { return nil }
+        let contentURL = versions[0].url
+        let coordinator = NSFileCoordinator()
+        var coordinationError: NSError?
+        var data: Data?
+        coordinator.coordinate(
+            readingItemAt: contentURL, options: [], error: &coordinationError
+        ) { readURL in
+            data = try? Data(contentsOf: readURL)
+        }
+        guard coordinationError == nil, let data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
     /// Marks iCloud conflicts resolved after an explicit user choice
     /// (used by Keep Mine / Keep Both once the winning text is on
     /// disk). Best-effort: the file contents are already safe.

@@ -73,15 +73,24 @@ extension Notification.Name {
     static let kestrelScratchpadQuickAction = Notification.Name("kestrel.scratchpad.quickAction")
 }
 
+/// One quick action request. An App Intent that creates a scratch file
+/// before routing carries that file's URL so the window opens the file
+/// that already exists instead of creating a second one.
+struct ScratchpadQuickActionRequest: Equatable {
+    var action: ScratchpadQuickAction
+    var createdFileURL: URL?
+}
+
 /// Holds a quick action that arrived before the editor window existed,
 /// and posts it when the app is already running.
 final class ScratchpadQuickActionCenter {
     static let shared = ScratchpadQuickActionCenter()
 
     static let userInfoKey = "action"
+    static let createdFileURLKey = "createdFileURL"
 
     private let lock = NSLock()
-    private var pendingAction: ScratchpadQuickAction?
+    private var pendingRequest: ScratchpadQuickActionRequest?
     private let notificationCenter: NotificationCenter
 
     init(notificationCenter: NotificationCenter = .default) {
@@ -92,32 +101,52 @@ final class ScratchpadQuickActionCenter {
     /// The window takes it when it appears.
     func rememberForLaunch(_ action: ScratchpadQuickAction) {
         lock.lock()
-        pendingAction = action
+        pendingRequest = ScratchpadQuickActionRequest(action: action, createdFileURL: nil)
         lock.unlock()
     }
 
-    /// App already running: `application(_:performActionFor:completionHandler:)`.
-    func deliver(_ action: ScratchpadQuickAction) {
+    /// App already running: `application(_:performActionFor:completionHandler:)`,
+    /// or an App Intent. `createdFileURL` is the file an intent already
+    /// created (nil for shortcuts and quick actions that only route).
+    func deliver(_ action: ScratchpadQuickAction, createdFileURL: URL? = nil) {
         lock.lock()
-        pendingAction = action
+        pendingRequest = ScratchpadQuickActionRequest(
+            action: action, createdFileURL: createdFileURL)
         lock.unlock()
+        var userInfo: [String: String] = [Self.userInfoKey: action.rawValue]
+        if let createdFileURL {
+            userInfo[Self.createdFileURLKey] = createdFileURL.path
+        }
         notificationCenter.post(
             name: .kestrelScratchpadQuickAction,
             object: nil,
-            userInfo: [Self.userInfoKey: action.rawValue])
+            userInfo: userInfo)
+    }
+
+    /// Claims the pending request exactly once, including any file an
+    /// intent already created for it.
+    func takePendingRequest() -> ScratchpadQuickActionRequest? {
+        lock.lock()
+        defer { lock.unlock() }
+        let request = pendingRequest
+        pendingRequest = nil
+        return request
     }
 
     func takePending() -> ScratchpadQuickAction? {
-        lock.lock()
-        defer { lock.unlock() }
-        let action = pendingAction
-        pendingAction = nil
-        return action
+        takePendingRequest()?.action
     }
 
     static func action(from notification: Notification) -> ScratchpadQuickAction? {
         guard let raw = notification.userInfo?[userInfoKey] as? String else { return nil }
         return ScratchpadQuickAction(shortcutType: raw)
+    }
+
+    static func createdFileURL(from notification: Notification) -> URL? {
+        guard let path = notification.userInfo?[createdFileURLKey] as? String,
+              path.hasPrefix("/")
+        else { return nil }
+        return URL(fileURLWithPath: path)
     }
 }
 
