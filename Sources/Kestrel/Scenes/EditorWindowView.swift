@@ -3292,6 +3292,9 @@ public struct EditorWindowView: View {
         guard let path, !path.isEmpty else {
             return saveSelectedDocument()
         }
+        if document.isRemote {
+            return saveRemoteDocumentForVimWrite(path: path, document: document)
+        }
         guard let url = resolveVimPath(path) else { return false }
         if url.path == document.path {
             return saveSelectedDocument()
@@ -3304,6 +3307,46 @@ public struct EditorWindowView: View {
         } catch {
             return false
         }
+    }
+
+    /// `:w <path>` with a remote document selected (issue
+    /// #102): the explicit path names a file on the host,
+    /// resolved against the remote document's directory
+    /// (`RemoteVimOpenFilePlanner.writeTarget`), and the
+    /// buffer text round-trips through the daemon via
+    /// `EditorWindowModel.saveDocumentAsync(forPath:toRemotePath:)`
+    /// — never the device file system, where the host path
+    /// would name an unrelated local file. A target naming
+    /// the document's own file is an ordinary remote save.
+    /// Like the bare remote `:w`, the write itself is async:
+    /// this returns true once it is launched, and the Task
+    /// announces success or restores the modified marker and
+    /// surfaces the failure when the write lands.
+    private func saveRemoteDocumentForVimWrite(
+        path: String, document: EditorDocument
+    ) -> Bool {
+        guard !document.isPreviewOnly,
+              let target = RemoteVimOpenFilePlanner.writeTarget(
+                  path: path,
+                  remoteWorkspaceRoot: remoteSession.openWorkspace?.rootPath,
+                  currentFilePath: document.path)
+        else { return false }
+        if target == document.path {
+            return saveSelectedDocument()
+        }
+        let sourcePath = document.path
+        Task { @MainActor in
+            if await model.saveDocumentAsync(
+                forPath: sourcePath, toRemotePath: target) {
+                EditorAccessibilityAnnouncer.announce(
+                    "Written to \((target as NSString).lastPathComponent).")
+            } else {
+                workspaceSession.errorMessage =
+                    "Couldn't write “\((target as NSString).lastPathComponent)”."
+                metalEditorRef.view?.markVimModified()
+            }
+        }
+        return true
     }
 
     /// `:e [path]` — opens the resolved file (focusing it if open).
