@@ -378,6 +378,71 @@ final class ScratchpadSidebarTests: XCTestCase {
         XCTAssertEqual(model.document(forPath: file.path)?.isDirty, true)
     }
 
+    func testAutosaveCoalescesATypingBurstIntoTheLatestText() async throws {
+        let root = try makeScratchpad()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = try seedScratchFile(in: root)
+        let model = scratchModel(root: root, debounce: 0.2)
+        XCTAssertTrue(model.openTextFile(at: file))
+
+        model.updateText("v2\n", forPath: file.path)
+        model.updateText("v3 final\n", forPath: file.path)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "v1\n")
+
+        try await Task.sleep(nanoseconds: 700_000_000)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "v3 final\n")
+        XCTAssertEqual(model.document(forPath: file.path)?.isDirty, false)
+    }
+
+    func testFlushWithNoPendingEditIsAHarmlessNoOp() throws {
+        let root = try makeScratchpad()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = try seedScratchFile(in: root)
+        let model = scratchModel(root: root, debounce: 60)
+        XCTAssertTrue(model.openTextFile(at: file))
+
+        XCTAssertEqual(model.flushAutosave(), [])
+        XCTAssertTrue(model.flushAutosave(forPath: file.path))
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "v1\n")
+        XCTAssertEqual(model.document(forPath: file.path)?.isDirty, false)
+    }
+
+    func testAutosaveAppliesInsideScratchpadProjectFolders() async throws {
+        let root = try makeScratchpad()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = root.appendingPathComponent("proj", isDirectory: true)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let file = try seedScratchFile(in: project, name: "main.txt")
+        let model = scratchModel(root: root, debounce: 0.05)
+        XCTAssertTrue(model.openTextFile(at: file))
+
+        model.updateText("fn main() {}\n", forPath: file.path)
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "fn main() {}\n")
+        XCTAssertEqual(model.document(forPath: file.path)?.isDirty, false)
+    }
+
+    func testCandidateNameWithEmptyExtensionHasNoDot() {
+        XCTAssertEqual(
+            ScratchpadFileNamer.candidateName(
+                at: utcDate(), taken: [], extension: "", timeZone: utc),
+            "Scratch 2026-12-15 18.42")
+    }
+
+    func testConflictDecisionWithoutBaselineOrWithDeletedDisk() {
+        typealias D = ScratchpadConflictDecision
+        // No baseline, but buffer and disk already agree: safe.
+        XCTAssertEqual(
+            D.decide(savedText: nil, bufferText: "same", diskText: "same"), .noConflict)
+        // The file vanished: the buffer is the only copy, even when
+        // it matches the last saved text.
+        XCTAssertEqual(
+            D.decide(savedText: "a", bufferText: "a", diskText: nil), .deletedOnDisk)
+        XCTAssertEqual(
+            D.decide(savedText: nil, bufferText: "b", diskText: nil), .deletedOnDisk)
+    }
+
     func testEditingBackToSavedContentCancelsPendingAutosave() async throws {
         let root = try makeScratchpad()
         defer { try? FileManager.default.removeItem(at: root) }

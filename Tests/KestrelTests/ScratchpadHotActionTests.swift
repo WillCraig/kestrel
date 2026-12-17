@@ -116,6 +116,47 @@ final class ScratchpadHotActionTests: XCTestCase {
         XCTAssertNil(center.takePending())
     }
 
+    func testParentOfTheScratchpadIsOutside() {
+        let parent = URL(fileURLWithPath: "/icloud/Documents", isDirectory: true)
+        XCTAssertEqual(
+            ScratchpadHotAction.relationship(currentWorkspace: parent, scratchpadRoot: scratchpad),
+            .outside)
+        XCTAssertEqual(
+            ScratchpadHotAction.effect(currentWorkspace: parent, scratchpadRoot: scratchpad),
+            .openAndRestore)
+    }
+
+    func testSessionSaveOverwritesAndCorruptDataLoadsAsNil() throws {
+        let suite = "ScratchpadSessionTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ScratchpadSessionStore(defaults: defaults)
+
+        let first = EditorSceneRestorationState(
+            selectedFilePath: "/icloud/Documents/Scratchpad/a.txt",
+            openFilePaths: ["/icloud/Documents/Scratchpad/a.txt"],
+            cursorLine: 1, cursorColumn: 1, sidebarVisible: true)
+        let second = EditorSceneRestorationState(
+            selectedFilePath: "/icloud/Documents/Scratchpad/b.txt",
+            openFilePaths: ["/icloud/Documents/Scratchpad/b.txt"],
+            cursorLine: 9, cursorColumn: 2, sidebarVisible: false)
+        store.save(first)
+        store.save(second)
+        XCTAssertEqual(store.load(), second)
+
+        defaults.set(Data("not a session".utf8), forKey: ScratchpadSessionStore.defaultsKey)
+        XCTAssertNil(store.load())
+    }
+
+    func testEmptyQuickActionCenterAndActionlessNotificationDecodeToNil() {
+        let center = ScratchpadQuickActionCenter(notificationCenter: NotificationCenter())
+        XCTAssertNil(center.takePending())
+
+        let note = Notification(
+            name: .kestrelScratchpadQuickAction, object: nil, userInfo: nil)
+        XCTAssertNil(ScratchpadQuickActionCenter.action(from: note))
+    }
+
     func testCommandShiftJIsNotAnEditorKeyBindingAndVimLetsItThrough() {
         let commandShiftJ = EditorKeyCommands.all.contains { binding in
             binding.keystroke.uiInput == "j"
