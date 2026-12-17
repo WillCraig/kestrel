@@ -198,9 +198,18 @@ public final class EditorWindowModel: ObservableObject {
     public let autosaveDebounce: TimeInterval
     private var autosaveTasks: [String: Task<Void, Never>] = [:]
     /// Called when an autosave is refused because the file changed
-    /// on disk (issue #73): the window surfaces the conflict prompt
-    /// instead of silently overwriting either version.
+    /// on disk or has an unresolved iCloud conflict version
+    /// (issue #73): the window surfaces the conflict prompt instead of
+    /// silently overwriting either version.
     public var onAutosaveConflict: ((String) -> Void)?
+    /// Detects an unresolved iCloud conflict version for a Scratchpad
+    /// file. Saving refuses (fails closed) while one exists unless the
+    /// caller passes `forceOverwrite` after the user's explicit Keep
+    /// Mine choice. Injectable so tests can exercise the refusal
+    /// without a real ubiquity container.
+    public var hasUnresolvedICloudConflict: (URL) -> Bool = { url in
+        ScratchpadConflictResolver.hasUnresolvedConflict(at: url)
+    }
 
     private var cancellables = Set<AnyCancellable>()
     private let signposter = OSSignposter(
@@ -617,6 +626,13 @@ public final class EditorWindowModel: ObservableObject {
             return false
         }
         let url = URL(fileURLWithPath: path)
+        // Fail closed on iCloud conflict ambiguity (issue #69 §7): a
+        // Scratchpad file with an unresolved conflict version is never
+        // overwritten by a normal save or autosave. Only Keep Mine's
+        // explicit `forceOverwrite` after the user's choice may write.
+        if !forceOverwrite, hasUnresolvedScratchpadConflict(forPath: path) {
+            return false
+        }
         if !forceOverwrite,
            let captured = documents[index].diskFingerprint,
            let current = DiskFingerprint.current(for: url),
@@ -842,6 +858,41 @@ public final class EditorWindowModel: ObservableObject {
         return path == rootPath || path.hasPrefix(rootPath + "/")
     }
 
+    /// Whether an open Scratchpad document at `path` has an unresolved
+    /// iCloud conflict version. Local-only files, remote documents, and
+    /// paths outside the Scratchpad always report false.
+    public func hasUnresolvedScratchpadConflict(forPath path: String) -> Bool {
+        guard path.hasPrefix("/"),
+              isInScratchpad(path),
+              let document = document(forPath: path),
+              !document.isRemote
+        else { return false }
+        return hasUnresolvedICloudConflict(URL(fileURLWithPath: path))
+    }
+
+    /// Use Other for an iCloud conflict: writes the other device's
+    /// version through the coordinated writer, then reloads the buffer
+    /// clean from disk. Returns false without touching disk when the
+    /// document is not an editable Scratchpad file or the write fails,
+    /// so the caller keeps the conflict version in place.
+    @discardableResult
+    public func useOtherConflictVersion(forPath path: String, text: String) -> Bool {
+        guard path.hasPrefix("/"),
+              isInScratchpad(path),
+              let document = document(forPath: path),
+              !document.isRemote,
+              document.holdsFullText,
+              !document.isPreviewOnly
+        else { return false }
+        let url = URL(fileURLWithPath: path)
+        do {
+            try ScratchpadCoordinatedWriter.write(text: text, to: url)
+        } catch {
+            return false
+        }
+        return reloadDocumentFromDisk(forPath: path)
+    }
+
     private func isAutosaveEligible(_ document: EditorDocument) -> Bool {
         document.isDirty
             && !document.isRemote
@@ -872,7 +923,8 @@ public final class EditorWindowModel: ObservableObject {
             // its own timer owns the write.
             guard self.document(forPath: path)?.text == textAtSchedule else { return }
             if !self.saveDocument(forPath: path),
-               self.hasExternalChange(forPath: path) {
+               self.hasExternalChange(forPath: path)
+                   || self.hasUnresolvedScratchpadConflict(forPath: path) {
                 self.onAutosaveConflict?(path)
             }
         }
@@ -889,7 +941,8 @@ public final class EditorWindowModel: ObservableObject {
         guard document.isDirty else { return true }
         guard isAutosaveEligible(document) else { return false }
         let saved = saveDocument(forPath: path)
-        if !saved, hasExternalChange(forPath: path) {
+        if !saved,
+           hasExternalChange(forPath: path) || hasUnresolvedScratchpadConflict(forPath: path) {
             onAutosaveConflict?(path)
         }
         return saved
@@ -905,7 +958,8 @@ public final class EditorWindowModel: ObservableObject {
             cancelAutosave(forPath: document.path)
             if !saveDocument(forPath: document.path) {
                 failed.append(document.path)
-                if hasExternalChange(forPath: document.path) {
+                if hasExternalChange(forPath: document.path)
+                    || hasUnresolvedScratchpadConflict(forPath: document.path) {
                     onAutosaveConflict?(document.path)
                 }
             }

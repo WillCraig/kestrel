@@ -151,10 +151,26 @@ final class ScratchpadHotActionTests: XCTestCase {
     func testEmptyQuickActionCenterAndActionlessNotificationDecodeToNil() {
         let center = ScratchpadQuickActionCenter(notificationCenter: NotificationCenter())
         XCTAssertNil(center.takePending())
+        XCTAssertNil(center.takePendingRequest())
 
         let note = Notification(
             name: .kestrelScratchpadQuickAction, object: nil, userInfo: nil)
         XCTAssertNil(ScratchpadQuickActionCenter.action(from: note))
+        XCTAssertNil(ScratchpadQuickActionCenter.createdFileURL(from: note))
+    }
+
+    func testNewDeliveredActionDiscardsAStaleCreatedFileHandoff() {
+        let center = ScratchpadQuickActionCenter(notificationCenter: NotificationCenter())
+        let created = URL(fileURLWithPath: "/icloud/Documents/Scratchpad/Scratch.txt")
+        center.deliver(.newFile, createdFileURL: created)
+        XCTAssertEqual(center.takePending(), .newFile)
+
+        // A later open action never carries the previous handoff URL.
+        center.deliver(.open)
+        let pending = center.takePendingRequest()
+        XCTAssertEqual(pending?.action, .open)
+        XCTAssertNil(pending?.createdFileURL)
+        XCTAssertNil(center.takePendingRequest())
     }
 
     func testCommandShiftJIsNotAnEditorKeyBindingAndVimLetsItThrough() {
