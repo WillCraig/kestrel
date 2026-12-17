@@ -5,12 +5,12 @@ import XCTest
 /// writes it without an explicit save, and after a relaunch the
 /// same content is still there.
 ///
-/// Assertions use only observable UI state, the same way the smoke
-/// test does: the dirty-only Save button proves the edit then the
-/// autosave (it appears on edit, disappears when the debounced
-/// write lands — no Save tap), and the find bar's `N of M` status
-/// on a unique marker proves the typed content is present in the
-/// reopened document after relaunch. In the simulator the
+/// Assertions use only observable UI state: the editor caret
+/// moving past the typed marker proves the edit landed, the
+/// dirty-only Save button's absence after the debounce (with no
+/// Save tap) proves autosave wrote it, and the find bar's `N of M`
+/// status on a unique marker proves the typed content is present
+/// in the reopened document after relaunch. In the simulator the
 /// Scratchpad resolves to the local fallback (no iCloud account),
 /// which the local-only banner also proves.
 final class ScratchpadJourneyTests: XCTestCase {
@@ -59,20 +59,24 @@ final class ScratchpadJourneyTests: XCTestCase {
             "new scratch file should open in the editor")
 
         // Type the marker (`i` first: Vim starts in normal mode).
-        // The dirty-only Save button appearing proves the edit
-        // landed in the buffer.
+        // The edit landing is proven by the caret moving: the
+        // editor's accessibility value is "Line 1, column N" with N
+        // past the typed marker. (The dirty-only Save button is a
+        // ~1 s transient under autosave and too easy to poll past.)
         scratchEditor.tap()
         app.typeText("i")
         app.typeText(marker)
-        let saveButton = app.descendants(matching: .any)
-            .matching(identifier: "toolbar.save").firstMatch
         XCTAssertTrue(
-            wait(saveButton, timeout: 10),
-            "typing in the scratch file should dirty the buffer (Save appears)")
-        attach("02-typed-dirty")
+            waitUntil(timeout: 10) { caretColumn(of: scratchEditor) > 10 },
+            "typing should move the editor caret past the marker (value: \(scratchEditor.value ?? "nil"))")
+        attach("02-typed")
 
         // Autosave: with no Save tap, the debounced write lands and
-        // the buffer goes clean, so the Save button disappears.
+        // the buffer goes clean, so the dirty-only Save button is
+        // (back) absent. Combined with the caret proof above, this
+        // can only pass if the edit was written to disk.
+        let saveButton = app.descendants(matching: .any)
+            .matching(identifier: "toolbar.save").firstMatch
         XCTAssertTrue(
             waitForNonExistence(saveButton, timeout: 15),
             "Scratchpad autosave should write and clear dirty without tapping Save")
@@ -120,6 +124,16 @@ final class ScratchpadJourneyTests: XCTestCase {
 
     private func waitForNonExistence(_ element: XCUIElement, timeout: TimeInterval) -> Bool {
         waitUntil(timeout: timeout) { !element.exists }
+    }
+
+    /// Caret column from the editor's accessibility value
+    /// ("Line 1, column 20…"), or 0 when unreadable.
+    private func caretColumn(of element: XCUIElement) -> Int {
+        guard let value = element.value as? String,
+              let marker = value.range(of: "column "),
+              let column = Int(value[marker.upperBound...].prefix(while: { $0.isNumber }))
+        else { return 0 }
+        return column
     }
 
     private func attach(_ name: String) {
