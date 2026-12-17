@@ -1228,7 +1228,11 @@ public struct EditorWindowView: View {
             // Every open document, starter samples included —
             // the title must not claim they're all Advent of Code
             // (issue #83).
-            Section("Open Documents") {
+            // Issue #116: sidebar section headers are ordinary header
+            // rows (native List section headers fail the strict
+            // Dynamic Type audit at iPad Air width).
+            Section {
+                SidebarSectionHeaderRow(title: "Open Documents")
                 ForEach(model.documents) { document in
                     Label(document.displayName, systemImage: document.reference.symbolName)
                         .font(.body)
@@ -1256,7 +1260,8 @@ public struct EditorWindowView: View {
                                 : "Open file \(document.displayName)")
                 }
             }
-            Section("Development") {
+            Section {
+                SidebarSectionHeaderRow(title: "Development")
                 // Additive change for issue #12: source-control panel
                 // (Sources/Kestrel/SourceControl/) driven by the open
                 // workspace folder.
