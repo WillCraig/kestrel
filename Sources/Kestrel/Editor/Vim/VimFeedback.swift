@@ -26,15 +26,26 @@ public struct VimSearchMatchCount: Equatable {
 /// (`search_input`), the incsearch preview range, the caret, and
 /// the buffer text.
 ///
-/// The core exports no match-count field (checked at the pinned
-/// revision and on core main), so counting is shell-side and
-/// deliberately literal: it only runs for *plain* patterns (no
-/// Vim regex metacharacters or escapes), where a literal scan
-/// agrees with the engine. Regex patterns, and any live preview
-/// that does not align with a literal occurrence (e.g. an
-/// `ignorecase` match the scan cannot see), hide the count
-/// rather than showing a wrong one. An exact count for every
-/// pattern arrives with a future core export.
+/// The core exports no Vim match-count field (checked at the
+/// pinned revision `c258500` and on core main `5edf9ab`:
+/// `kestrel_vim_status` carries only `search_input` +
+/// `incsearch_preview`, and the header diff adds no search-count
+/// export; the pinned `kestrel_editor_find_count` counts Cmd-F
+/// Rust-regex patterns, not Vim patterns), so counting is
+/// shell-side (issue #100): *plain* patterns (no Vim regex
+/// metacharacters or escapes) use a literal scan; regex patterns
+/// go through `translatedRegexPattern`, a conservative
+/// Vim-magic → ICU translation mirroring the pinned engine's
+/// `translate_vim_regex` (`crates/vim/src/search.rs`).
+/// Constructs the subset cannot spell exactly — mode switches
+/// (`\v`/`\V`/`\m`/`\M`), `\@` atoms, backreferences, malformed
+/// quantifiers/classes — hide the count, as does any live
+/// preview that does not align with a computed match (e.g. an
+/// `ignorecase` match the scan cannot see): hide rather than
+/// show a wrong one. Snapshot options carry no
+/// `ignorecase`/`smartcase`, so matching stays case-sensitive
+/// apart from `\c`/`\C` in the pattern (parity with the plain
+/// path since #51).
 public enum VimSearchCountPlanner {
     /// Text longer than this (characters) skips counting so an
     /// incsearch keystroke never stalls on a huge buffer.
@@ -75,17 +86,36 @@ public enum VimSearchCountPlanner {
     /// cmdline is open the incsearch preview identifies the
     /// current match; after submit (`n`/`N` landings included)
     /// the caret sits at the current match's start. `nil` hides
-    /// the count (non-plain pattern, no aligned match, oversized
-    /// text).
+    /// the count (unsupported regex pattern, no aligned match,
+    /// oversized text).
     public static func matchCount(
         pattern: String,
         text: String,
         incsearchRange: Range<Int>?,
         cursorScalarOffset: Int
     ) -> VimSearchMatchCount? {
-        guard isPlainPattern(pattern),
+        guard !pattern.isEmpty,
               text.count <= maximumTextCharacters
         else { return nil }
+        if isPlainPattern(pattern) {
+            return plainMatchCount(
+                pattern: pattern, text: text,
+                incsearchRange: incsearchRange,
+                cursorScalarOffset: cursorScalarOffset)
+        }
+        return regexMatchCount(
+            pattern: pattern, text: text,
+            incsearchRange: incsearchRange,
+            cursorScalarOffset: cursorScalarOffset)
+    }
+
+    /// Literal-scan count for plain patterns (issue #51).
+    private static func plainMatchCount(
+        pattern: String,
+        text: String,
+        incsearchRange: Range<Int>?,
+        cursorScalarOffset: Int
+    ) -> VimSearchMatchCount? {
         let matches = occurrences(of: pattern, in: text)
         guard !matches.isEmpty else { return nil }
         let currentIndex: Int?
@@ -100,6 +130,326 @@ public enum VimSearchCountPlanner {
         }
         guard let currentIndex else { return nil }
         return VimSearchMatchCount(current: currentIndex + 1, total: matches.count)
+    }
+
+    /// Regex count (issue #100): translate the Vim-magic pattern
+    /// to ICU, then stream matches over the text without
+    /// materializing every range. The current match is the first
+    /// computed match equal to the incsearch preview (or, after
+    /// submit, starting at the caret); no such match hides the
+    /// count, exactly like the plain path.
+    private static func regexMatchCount(
+        pattern: String,
+        text: String,
+        incsearchRange: Range<Int>?,
+        cursorScalarOffset: Int
+    ) -> VimSearchMatchCount? {
+        guard !text.isEmpty,
+              let translated = translatedRegexPattern(pattern),
+              let regex = try? NSRegularExpression(
+                  pattern: translated.pattern, options: [.anchorsMatchLines])
+        else { return nil }
+        let preview = incsearchRange.map {
+            VimOffsetConverter.characterRange(forScalarRange: $0, in: text)
+        }
+        let caret = preview == nil
+            ? VimOffsetConverter.characterOffset(
+                forScalarOffset: cursorScalarOffset, in: text)
+            : nil
+        let map = UTF16OffsetMap(text)
+        var total = 0
+        var currentIndex: Int?
+        regex.enumerateMatches(
+            in: text, options: [],
+            range: NSRange(location: 0, length: (text as NSString).length)
+        ) { result, _, _ in
+            guard let result else { return }
+            var utf16Range = result.range(at: 0)
+            if translated.hasTrimGroup {
+                // `\zs` opens the only capturing group (user
+                // groups translate to `(?:`), so group 1 is the
+                // trimmed match range when it participated.
+                let group = result.range(at: 1)
+                if group.location != NSNotFound { utf16Range = group }
+            }
+            let charRange = map.charRange(
+                forUTF16Range: utf16Range.lowerBound..<utf16Range.upperBound)
+            if currentIndex == nil {
+                if let preview, charRange == preview {
+                    currentIndex = total
+                } else if let caret, charRange.lowerBound == caret {
+                    currentIndex = total
+                }
+            }
+            total += 1
+        }
+        guard total > 0, let currentIndex else { return nil }
+        return VimSearchMatchCount(current: currentIndex + 1, total: total)
+    }
+
+    /// Translates a Vim *magic* regex to an ICU pattern sound
+    /// enough to count with, or nil when the pattern uses a
+    /// construct outside the supported subset (the caller then
+    /// hides the count). Mirrors the pinned engine's
+    /// `translate_vim_regex` (`crates/vim/src/search.rs` @
+    /// `c258500`) arm for arm, with these deliberate divergences:
+    /// mode switches (`\v`/`\V`/`\m`/`\M`) return nil instead of
+    /// switching dialects; user groups `\(...\)` become
+    /// non-capturing so group 1 is always the `\zs` trim group
+    /// (`hasTrimGroup`); `\<`/`\>` become lookarounds (ICU has
+    /// no `\b{start}`/`\b{end}`); `\{,m}` normalizes to `{0,m}`
+    /// (ICU rejects the bare form — probed). `hasTrimGroup` is
+    /// true when a `\zs` was seen: callers then read group 1's
+    /// range as the match range, like the engine's
+    /// `match_range`. Internal for unit tests.
+    static func translatedRegexPattern(
+        _ pattern: String
+    ) -> (pattern: String, hasTrimGroup: Bool)? {
+        func isASCIIHexDigit(_ character: Character) -> Bool {
+            guard let value = character.asciiValue else { return false }
+            return (48...57).contains(value)
+                || (65...70).contains(value)
+                || (97...102).contains(value)
+        }
+        let chars = Array(pattern)
+        var out = ""
+        var index = 0
+        var atStart = true
+        var zsOpen = false
+        var hasTrimGroup = false
+        while index < chars.count {
+            let character = chars[index]
+            index += 1
+            if character == "\\" {
+                guard index < chars.count else { return nil }
+                let escaped = chars[index]
+                index += 1
+                switch escaped {
+                case "v", "V", "m", "M":
+                    return nil
+                case "c":
+                    out += "(?i)"; atStart = false
+                case "C":
+                    out += "(?-i)"; atStart = false
+                case "d", "D", "s", "S", "w", "W":
+                    out.append("\\"); out.append(escaped); atStart = false
+                case "<":
+                    out += "(?<!\\w)(?=\\w)"; atStart = false
+                case ">":
+                    out += "(?<=\\w)(?!\\w)"; atStart = false
+                case "n":
+                    out.append("\n"); atStart = false
+                case "t":
+                    out.append("\t"); atStart = false
+                case "r":
+                    out.append("\r"); atStart = false
+                case "e":
+                    out.append("\u{1B}"); atStart = false
+                case "a":
+                    out.append("\u{07}"); atStart = false
+                case "f":
+                    out.append("\u{0C}"); atStart = false
+                case "x":
+                    if index < chars.count, chars[index] == "{" {
+                        index += 1
+                        var hex = ""
+                        while index < chars.count, chars[index] != "}" {
+                            hex.append(chars[index])
+                            index += 1
+                        }
+                        if index < chars.count { index += 1 }
+                        guard let value = UInt32(hex, radix: 16),
+                              let scalar = UnicodeScalar(value)
+                        else { return nil }
+                        appendEscapedLiteral(Character(scalar), to: &out)
+                    } else {
+                        var hex = ""
+                        for _ in 0..<2 {
+                            guard index < chars.count,
+                                  isASCIIHexDigit(chars[index]) else { break }
+                            hex.append(chars[index])
+                            index += 1
+                        }
+                        if hex.isEmpty {
+                            appendEscapedLiteral("x", to: &out)
+                        } else if let value = UInt32(hex, radix: 16),
+                                  let scalar = UnicodeScalar(value) {
+                            appendEscapedLiteral(Character(scalar), to: &out)
+                        } else {
+                            return nil
+                        }
+                    }
+                    atStart = false
+                case "z":
+                    if index < chars.count, chars[index] == "s" {
+                        index += 1
+                        if zsOpen { out.append(")") }
+                        out.append("(")
+                        zsOpen = true
+                        hasTrimGroup = true
+                        atStart = true
+                    } else if index < chars.count, chars[index] == "e" {
+                        index += 1
+                        if zsOpen {
+                            out.append(")")
+                            zsOpen = false
+                        }
+                        atStart = false
+                    } else {
+                        appendEscapedLiteral("z", to: &out)
+                        atStart = false
+                    }
+                case "(":
+                    out += "(?:"; atStart = true
+                case ")":
+                    out.append(")"); atStart = false
+                case "|":
+                    out.append("|"); atStart = true
+                case "+":
+                    out.append("+"); atStart = false
+                case "?", "=":
+                    out.append("?"); atStart = false
+                case "{":
+                    var body = "{"
+                    var seenComma = false
+                    var hasDigit = false
+                    var closed = false
+                    while index < chars.count {
+                        let quantifier = chars[index]
+                        index += 1
+                        if quantifier.isASCII, quantifier.isNumber {
+                            body.append(quantifier); hasDigit = true
+                        } else if quantifier == ",", !seenComma {
+                            body.append(quantifier); seenComma = true
+                        } else if quantifier == "}" {
+                            body.append(quantifier); closed = true; break
+                        } else {
+                            return nil
+                        }
+                    }
+                    guard closed, hasDigit else { return nil }
+                    out += body.hasPrefix("{,")
+                        ? "{0" + String(body.dropFirst()) : body
+                    atStart = false
+                case "@":
+                    return nil
+                case "1", "2", "3", "4", "5", "6", "7", "8", "9":
+                    return nil
+                case "%" where index < chars.count && chars[index] == "(":
+                    index += 1
+                    out += "(?:"
+                    atStart = true
+                case "%" where index < chars.count && chars[index] == "[":
+                    index += 1
+                    var prefixes: [String] = []
+                    var current = ""
+                    var closedClass = false
+                    while index < chars.count {
+                        let member = chars[index]
+                        index += 1
+                        if member == "]" {
+                            prefixes.append(current)
+                            closedClass = true
+                            break
+                        }
+                        current.append(member)
+                        prefixes.append(current)
+                    }
+                    guard closedClass else { return nil }
+                    out += "(?:" + prefixes.joined(separator: "|") + ")?"
+                    atStart = false
+                case "%":
+                    appendEscapedLiteral("%", to: &out); atStart = false
+                default:
+                    appendEscapedLiteral(escaped, to: &out); atStart = false
+                }
+            } else if character == "[" {
+                guard appendCharacterClass(
+                    chars: chars, index: &index, to: &out) else { return nil }
+                atStart = false
+            } else {
+                switch character {
+                case ".":
+                    out.append(".")
+                case "*":
+                    out.append("*")
+                case "^":
+                    out.append(atStart ? "^" : "\\^")
+                case "$":
+                    out.append("$")
+                default:
+                    appendEscapedLiteral(character, to: &out)
+                }
+                atStart = false
+            }
+        }
+        if zsOpen { out.append(")") }
+        return (pattern: out, hasTrimGroup: hasTrimGroup)
+    }
+
+    /// Appends `character` as a literal: non-alphanumeric ASCII
+    /// is backslash-escaped (mirrors core `push_escaped_literal`,
+    /// with non-ASCII left raw so ICU never sees `\` before an
+    /// emoji or symbol).
+    private static func appendEscapedLiteral(
+        _ character: Character, to out: inout String
+    ) {
+        if character.isASCII, !character.isLetter, !character.isNumber,
+           character != " ", character != "\n",
+           character != "\t", character != "\r" {
+            out.append("\\")
+        }
+        out.append(character)
+    }
+
+    /// Appends one `[...]` class (the `[` is already consumed),
+    /// translating Vim escapes inside exactly like the pinned
+    /// engine: `\d\D\s\S\w\W` pass through, `\n`/`\t`/`\r`
+    /// become the literal characters, other punctuation escapes
+    /// stay, anything else drops the backslash. False when the
+    /// class never closes.
+    private static func appendCharacterClass(
+        chars: [Character], index: inout Int, to out: inout String
+    ) -> Bool {
+        out.append("[")
+        if index < chars.count, chars[index] == "^" {
+            out.append("^")
+            index += 1
+        }
+        var first = true
+        while index < chars.count {
+            let character = chars[index]
+            index += 1
+            if character == "]", !first {
+                out.append("]")
+                return true
+            }
+            if character == "\\" {
+                guard index < chars.count else { return false }
+                let escaped = chars[index]
+                index += 1
+                switch escaped {
+                case "d", "D", "s", "S", "w", "W":
+                    out.append("\\"); out.append(escaped)
+                case "n":
+                    out.append("\n")
+                case "t":
+                    out.append("\t")
+                case "r":
+                    out.append("\r")
+                default:
+                    if escaped.isASCII, !escaped.isLetter,
+                       !escaped.isNumber, escaped != " " {
+                        out.append("\\")
+                    }
+                    out.append(escaped)
+                }
+            } else {
+                out.append(character)
+            }
+            first = false
+        }
+        return false
     }
 }
 
