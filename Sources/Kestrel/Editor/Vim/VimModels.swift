@@ -160,6 +160,72 @@ public struct VimRegisterInfo: Equatable {
     }
 }
 
+/// One named mark from the core status (`marks` field, kestrel
+/// #101): the mark name (`a`–`z`, `A`–`Z`, `0`–`9`, `<`, `>`, or
+/// the context marks `'`/`` ` ``) and its 0-based (line, col) char
+/// position. Display converts to 1-based (`VimListingLines`).
+public struct VimMarkInfo: Equatable {
+    public var name: String
+    public var line: Int
+    public var col: Int
+
+    public init(name: String, line: Int, col: Int) {
+        self.name = name
+        self.line = line
+        self.col = col
+    }
+}
+
+/// Pure `:marks` / `:jumps` panel line formatting (issue #101),
+/// modeled on the registers panel: one line per entry, 1-based
+/// line/column, with the entry's buffer line as an excerpt
+/// (truncated like the registers excerpt). Jump offsets are core
+/// char (scalar) offsets into `text`, oldest first; the current
+/// entry (`jumpIndex`, the engine's `<C-o>` position) carries the
+/// `>` marker Vim shows.
+public enum VimListingLines {
+    public static func jumpLines(
+        offsets: [Int], jumpIndex: Int?, in text: String
+    ) -> [String] {
+        offsets.enumerated().map { index, offset in
+            let (line, col, excerpt) = locate(scalarOffset: offset, in: text)
+            let marker = index == jumpIndex ? ">" : " "
+            return "\(marker) \(index + 1)  \(line + 1)  \(col + 1)  \(excerpt)"
+        }
+    }
+
+    public static func markLines(marks: [VimMarkInfo], in text: String) -> [String] {
+        marks.map { mark in
+            let excerpt = lineText(atLine: mark.line, in: text)
+            return "\(mark.name)  \(mark.line + 1)  \(mark.col + 1)  \(excerpt)"
+        }
+    }
+
+    /// 0-based (line, col, excerpt) for a core scalar offset,
+    /// clamped into the buffer at the ends.
+    static func locate(scalarOffset: Int, in text: String) -> (line: Int, col: Int, excerpt: String) {
+        let scalars = Array(text.unicodeScalars)
+        let clamped = max(0, min(scalarOffset, scalars.count))
+        var line = 0
+        var lineStart = 0
+        for index in 0..<clamped where scalars[index].value == 10 {
+            line += 1
+            lineStart = index + 1
+        }
+        return (line, clamped - lineStart, lineText(atLine: line, in: text))
+    }
+
+    /// The full text of 0-based `line` (no newline), truncated to
+    /// 60 characters with an ellipsis like the registers excerpt;
+    /// empty when the line is past the buffer end.
+    static func lineText(atLine line: Int, in text: String) -> String {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        guard line >= 0, line < lines.count else { return "" }
+        let excerpt = String(lines[line])
+        return excerpt.count > 60 ? String(excerpt.prefix(60)) + "…" : excerpt
+    }
+}
+
 /// A side effect the core produced while handling keys. File and
 /// window effects are executed by the shell (`EditorWindowView`);
 /// messages and listing commands are shown in the output panel.
@@ -343,6 +409,20 @@ public struct VimSnapshot: Equatable {
     /// label at its buffer offset and the next keypress fed to
     /// the engine resolves it. Empty on pre-#550 cores.
     public var easymotionLabels: [VimEasymotionLabel]
+    /// Jump list char (scalar) offsets, oldest first (`jumps`
+    /// field of the status JSON, core #520; issue #101): the
+    /// origins `<C-o>`/`<C-i>` navigate between. Empty when no
+    /// jump has been recorded (or on pre-#520 cores).
+    public var jumps: [Int]
+    /// Index into `jumps` of the current entry after `<C-o>`
+    /// navigation (`jump_index` field, kestrel #101 core PR);
+    /// nil at the present. Always nil on cores predating it.
+    public var jumpIndex: Int?
+    /// Named marks (`marks` field, kestrel #101 core PR):
+    /// nil when the linked core predates the field (the `:marks`
+    /// panel then keeps its honest not-tracked message), else
+    /// the marks sorted by name (possibly empty).
+    public var marks: [VimMarkInfo]?
 
     public init(
         mode: VimMode, text: String, cursor: Int, modified: Bool,
@@ -353,7 +433,8 @@ public struct VimSnapshot: Equatable {
         sneakEnabled: Bool, whichKeyDelayMs: Int,
         whichKeyHints: [VimWhichKeyHint], registers: [VimRegisterInfo],
         effects: [VimEffect], options: VimOptions = VimOptions(),
-        easymotionLabels: [VimEasymotionLabel] = []
+        easymotionLabels: [VimEasymotionLabel] = [],
+        jumps: [Int] = [], jumpIndex: Int? = nil, marks: [VimMarkInfo]? = nil
     ) {
         self.mode = mode
         self.text = text
@@ -376,6 +457,9 @@ public struct VimSnapshot: Equatable {
         self.effects = effects
         self.options = options
         self.easymotionLabels = easymotionLabels
+        self.jumps = jumps
+        self.jumpIndex = jumpIndex
+        self.marks = marks
     }
 
     /// The cmdline currently open, if any (ex wins: the engine never

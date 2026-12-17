@@ -152,6 +152,13 @@ public final class VimBridge {
             options: status.options?.vimOptions ?? VimOptions(),
             easymotionLabels: (status.easymotionLabels ?? []).map {
                 VimEasymotionLabel(label: $0.label, scalarOffset: $0.offset)
+            },
+            jumps: status.jumps ?? [],
+            jumpIndex: status.jumpIndex,
+            marks: status.marks.map { marks in
+                marks.map {
+                    VimMarkInfo(name: $0.mark, line: $0.line, col: $0.col)
+                }
             })
     }
 
@@ -516,6 +523,15 @@ private struct StatusDTO: Decodable {
     /// Additive easymotion labels (core #550:
     /// `[{"label", "offset"}, …]`); nil on older cores.
     var easymotionLabels: [EasymotionLabelDTO]?
+    /// Additive jump list (core #520: char offsets, oldest
+    /// first) plus its current-entry index (kestrel #101 core
+    /// PR); nil on older cores.
+    var jumps: [Int]?
+    var jumpIndex: Int?
+    /// Additive named marks (kestrel #101 core PR:
+    /// `[{"mark", "line", "col"}, …]` 0-based); nil on older
+    /// cores (the panel then reports marks as not tracked).
+    var marks: [MarkDTO]?
 
     enum CodingKeys: String, CodingKey {
         case mode, cursor, modified, exInput = "ex_input"
@@ -531,7 +547,18 @@ private struct StatusDTO: Decodable {
         case whichKeyDelayMs = "which_key_delay_ms"
         case options
         case easymotionLabels = "easymotion_labels"
+        case jumps
+        case jumpIndex = "jump_index"
+        case marks
     }
+}
+
+/// Wire mirror of one status mark (kestrel #101 core PR): the
+/// mark name and its 0-based (line, col) char position.
+private struct MarkDTO: Decodable {
+    var mark: String
+    var line: Int
+    var col: Int
 }
 
 /// Wire mirror of one easymotion label (core #550): the keypress
