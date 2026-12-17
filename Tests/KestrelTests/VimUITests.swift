@@ -505,31 +505,48 @@ final class VimUITests: XCTestCase {
         XCTAssertEqual(landed.cursor, 17, "search lands on delta")
         XCTAssertEqual(landed.jumps, [6],
                        "the search origin is the first jump entry")
+        XCTAssertNil(landed.jumpIndex, "no `>` row at the present")
         // <C-o> (fed as Ctrl-O) returns to the origin and records
         // the present as the newest entry; Tab (<C-i>) goes forth.
         let back = try XCTUnwrap(bridge.feedAndSnapshot(
             .ctrl("o"), atMilliseconds: VimBridge.nowMilliseconds()))
         XCTAssertEqual(back.cursor, 6)
         XCTAssertEqual(back.jumps, [6, 17])
+        XCTAssertEqual(back.jumpIndex, 0, "pinned core #841 carries jump_index")
+        XCTAssertEqual(
+            VimListingLines.jumpLines(
+                offsets: back.jumps, jumpIndex: back.jumpIndex, in: back.text),
+            ["> 1  2  1  beta", "  2  4  1  delta"],
+            ":jumps panel marks the current entry from live status")
         let forth = try XCTUnwrap(bridge.feedAndSnapshot(
             .tab, atMilliseconds: VimBridge.nowMilliseconds()))
         XCTAssertEqual(forth.cursor, 17)
+        XCTAssertEqual(forth.jumpIndex, 1)
     }
 
     func testBridgeMarksDecodeWhenCoreProvidesField() throws {
-        // The pinned core predates the `marks` status field
-        // (kestrel-core PR #841), so nil is correct today; after
-        // the pin bump the same feed must decode mark `a`. Either
-        // way the decode must not wedge or drop the mark silently
-        // once the field exists.
-        let bridge = VimBridge(text: "alpha\nbeta")
+        // The pin (#99) includes kestrel-core #841, so status now
+        // carries `marks`: the feed must decode the live marks and
+        // the :marks panel must render a real listing, not the old
+        // not-tracked fallback.
+        let bridge = VimBridge(text: "alpha\nbeta\ngamma")
         _ = feedChars(bridge, "jma")
+        _ = feedChars(bridge, "jmB")
         let snapshot = try XCTUnwrap(bridge.snapshot())
-        if let marks = snapshot.marks {
-            XCTAssertTrue(
-                marks.contains { $0.name == "a" && $0.line == 1 && $0.col == 0 },
-                "decoded marks carry mark a at 0-based (1, 0): \(marks)")
-        }
+        let marks = try XCTUnwrap(
+            snapshot.marks, "pinned core #841 must provide status.marks")
+        XCTAssertEqual(marks, [
+            VimMarkInfo(name: "B", line: 2, col: 0),
+            VimMarkInfo(name: "a", line: 1, col: 0),
+        ])
+        XCTAssertEqual(
+            VimListingLines.markLines(marks: marks, in: snapshot.text),
+            ["B  3  1  gamma", "a  2  1  beta"],
+            ":marks panel lists live engine marks 1-based")
+        let fresh = VimBridge(text: "alpha")
+        XCTAssertEqual(
+            try XCTUnwrap(fresh.snapshot()?.marks), [],
+            "empty buffer lists no marks (empty state, not fallback)")
     }
 
     func testJumpLinesFormatCurrentEntry() {
@@ -1074,11 +1091,15 @@ final class VimUITests: XCTestCase {
         let submitted = try XCTUnwrap(bridge.feedAndSnapshot(
             .enter, atMilliseconds: VimBridge.nowMilliseconds()))
         state.apply(snapshot: submitted)
-        XCTAssertEqual(state.searchCountText, "1 of 2")
+        // Core #779 (in ec8444c): accepting incsearch lands like a
+        // plain search with a strict step from the origin, excluding
+        // the match under the caret. The caret started on match 1, so
+        // submit lands on match 2 and `n` wraps back to match 1.
+        XCTAssertEqual(state.searchCountText, "2 of 2")
         let next = try XCTUnwrap(bridge.feedAndSnapshot(
             .char("n"), atMilliseconds: VimBridge.nowMilliseconds()))
         state.apply(snapshot: next)
-        XCTAssertEqual(state.searchCountText, "2 of 2")
+        XCTAssertEqual(state.searchCountText, "1 of 2")
     }
 
     func testDecodeEffectsYankHighlightFixture() {

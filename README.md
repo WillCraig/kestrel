@@ -63,7 +63,7 @@ open Kestrel.xcodeproj
 ```
 
 `scripts/build-core-xcframework.sh` pins the kestrel-core revision it builds
-(`CORE_REF` in the script; currently the wave-2B SSH-carrier pin). Override
+(`CORE_REF` in the script; currently core main `ec8444c`). Override
 with `KESTREL_CORE_REF=<tag-or-sha>` to try another revision, or
 `KESTREL_CORE_DIR=<checkout>` to build an existing kestrel-core clone as-is.
 The XCFramework is gitignored — regenerate it after cloning. Never commit

@@ -27,14 +27,14 @@ public struct VimSearchMatchCount: Equatable {
 /// the buffer text.
 ///
 /// The core exports no Vim match-count field (checked at the
-/// pinned revision `c258500` and on core main `5edf9ab`:
-/// `kestrel_vim_status` carries only `search_input` +
-/// `incsearch_preview`, and the header diff adds no search-count
-/// export; the pinned `kestrel_editor_find_count` counts Cmd-F
-/// Rust-regex patterns, not Vim patterns), so counting is
-/// shell-side (issue #100): *plain* patterns (no Vim regex
-/// metacharacters or escapes) use a literal scan; regex patterns
-/// go through `translatedRegexPattern`, a conservative
+/// pinned revision `ec8444c`: `kestrel_vim_status` carries
+/// `search_input` + `incsearch_preview` plus the additive
+/// `jumps`/`jump_index`/`marks` fields, and the header diff adds
+/// no search-count export; the pinned `kestrel_editor_find_count`
+/// counts Cmd-F Rust-regex patterns, not Vim patterns), so
+/// counting is shell-side (issue #100): *plain* patterns (no Vim
+/// regex metacharacters or escapes) use a literal scan; regex
+/// patterns go through `translatedRegexPattern`, a conservative
 /// Vim-magic → ICU translation mirroring the pinned engine's
 /// `translate_vim_regex` (`crates/vim/src/search.rs`).
 /// Constructs the subset cannot spell exactly — mode switches
@@ -192,7 +192,7 @@ public enum VimSearchCountPlanner {
     /// construct outside the supported subset (the caller then
     /// hides the count). Mirrors the pinned engine's
     /// `translate_vim_regex` (`crates/vim/src/search.rs` @
-    /// `c258500`) arm for arm, with these deliberate divergences:
+    /// `ec8444c`) arm for arm, with these deliberate divergences:
     /// mode switches (`\v`/`\V`/`\m`/`\M`) return nil instead of
     /// switching dialects; user groups `\(...\)` become
     /// non-capturing so group 1 is always the `\zs` trim group

@@ -528,9 +528,10 @@ private struct StatusDTO: Decodable {
     /// PR); nil on older cores.
     var jumps: [Int]?
     var jumpIndex: Int?
-    /// Additive named marks (kestrel #101 core PR:
-    /// `[{"mark", "line", "col"}, …]` 0-based); nil on older
-    /// cores (the panel then reports marks as not tracked).
+    /// Additive named marks (core #841, kestrel #101:
+    /// `[{"mark", "line", "col"}, …]` 0-based); nil on cores
+    /// older than #841 (the panel then reports marks as not
+    /// tracked).
     var marks: [MarkDTO]?
 
     enum CodingKeys: String, CodingKey {
