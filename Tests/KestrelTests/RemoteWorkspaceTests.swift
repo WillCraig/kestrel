@@ -1048,6 +1048,44 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
         session.disconnect()
     }
 
+    func testRemoteWriteToExplicitPathWritesThroughSession() async throws {
+        let (session, fake) = makeSession(files: [
+            "/remote/ws/lib/Day01.java": "class Day01 {}\n",
+        ])
+        await connectSession(session, fake: fake)
+        await session.openFolder(at: root)
+
+        let model = EditorWindowModel(memoryWatchdog: MemoryWatchdog())
+        wireSaver(model, session)
+        model.openRemoteTextFile(
+            atRemotePath: "/remote/ws/lib/Day01.java",
+            text: "class Day01 {}\n",
+            hostID: host.id, hostName: host.displayName)
+        model.updateText("class Day01 { /* edited */ }\n",
+                         forPath: "/remote/ws/lib/Day01.java")
+
+        // `:w copy.java` on the remote document: the target
+        // resolves against the document's host directory and
+        // the write round-trips through the daemon (issue
+        // #102) — the host copy lands, the source file is
+        // untouched, and no local file appears at the host path.
+        let target = try XCTUnwrap(RemoteVimOpenFilePlanner.writeTarget(
+            path: "copy.java",
+            remoteWorkspaceRoot: session.openWorkspace?.rootPath,
+            currentFilePath: model.selectedDocument?.path))
+        XCTAssertEqual(target, "/remote/ws/lib/copy.java")
+        let saved = await model.saveDocumentAsync(
+            forPath: "/remote/ws/lib/Day01.java", toRemotePath: target)
+        XCTAssertTrue(saved)
+        XCTAssertEqual(fake.fileContents("/remote/ws/lib/copy.java"),
+                       "class Day01 { /* edited */ }\n")
+        XCTAssertEqual(fake.fileContents("/remote/ws/lib/Day01.java"),
+                       "class Day01 {}\n")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: "/remote/ws/lib/copy.java"))
+        XCTAssertEqual(model.selectedDocument?.path, "/remote/ws/lib/Day01.java")
+        session.disconnect()
+    }
+
     func testLiveTesterReportsConnectedAndUnreachable() async {
         let deadHost = RemoteHost(name: "Dead", host: "macbook.local", username: "will",
                                   roots: [root])
@@ -1198,5 +1236,63 @@ final class RemoteDocumentModelTests: XCTestCase {
         let state = model.restorationState()
         XCTAssertFalse(state.openFilePaths.contains(path))
         XCTAssertNil(state.documentTexts[path])
+    }
+
+    func testRemoteWriteToOtherPathRoutesTextToSaverOnly() async {
+        let model = makeModel()
+        nonisolated(unsafe) var saved: [(String, String)] = []
+        model.remoteTextSaver = { path, text in
+            saved.append((path, text))
+            return true
+        }
+        model.openRemoteTextFile(atRemotePath: path, text: "v1",
+                                 hostID: hostID, hostName: "AoC Mac")
+        model.updateText("v2", forPath: path)
+        // `:w <other>` (issue #102): the saver receives the
+        // target host path and the buffer text; the document
+        // itself keeps its own path and dirty baseline,
+        // mirroring the local explicit-path write.
+        let ok = await model.saveDocumentAsync(
+            forPath: path, toRemotePath: "/remote/ws/Day02.java")
+        XCTAssertTrue(ok)
+        XCTAssertEqual(saved.count, 1)
+        XCTAssertEqual(saved.first?.0, "/remote/ws/Day02.java")
+        XCTAssertEqual(saved.first?.1, "v2")
+        XCTAssertEqual(model.document(forPath: path)?.path, path)
+        XCTAssertEqual(model.document(forPath: path)?.isDirty, true)
+        XCTAssertNil(model.document(forPath: "/remote/ws/Day02.java"))
+    }
+
+    func testRemoteWriteToOwnPathSavesAndClearsDirty() async {
+        let model = makeModel()
+        model.remoteTextSaver = { _, _ in true }
+        model.openRemoteTextFile(atRemotePath: path, text: "v1",
+                                 hostID: hostID, hostName: "AoC Mac")
+        model.updateText("v2", forPath: path)
+        let ok = await model.saveDocumentAsync(
+            forPath: path, toRemotePath: path)
+        XCTAssertTrue(ok)
+        XCTAssertEqual(model.document(forPath: path)?.isDirty, false)
+    }
+
+    func testRemoteWriteToOtherPathRefusesPreviewAndMissingSaver() async {
+        let model = makeModel()
+        model.openRemoteTextFile(
+            atRemotePath: path, text: "preview",
+            hostID: hostID, hostName: "AoC Mac",
+            degradation: .previewOnly, holdsFullText: false)
+        model.remoteTextSaver = { _, _ in true }
+        // A preview excerpt must never land on the host under
+        // a copied name either.
+        let previewWrite = await model.saveDocumentAsync(
+            forPath: path, toRemotePath: "/remote/ws/copy.java")
+        XCTAssertFalse(previewWrite)
+
+        let bare = makeModel()
+        bare.openRemoteTextFile(atRemotePath: path, text: "v1",
+                                hostID: hostID, hostName: "AoC Mac")
+        let noSaver = await bare.saveDocumentAsync(
+            forPath: path, toRemotePath: "/remote/ws/copy.java")
+        XCTAssertFalse(noSaver)
     }
 }

@@ -626,6 +626,26 @@ public enum RemoteVimOpenFilePlanner {
         return ordered
     }
 
+    /// The single host target for `:w <path>` with a remote
+    /// document selected (issue #102): unlike `:e`, a write
+    /// names exactly one destination — the first edit
+    /// candidate, i.e. the path as written for a standalone
+    /// host path, else resolved against the remote document's
+    /// directory (then the remote workspace root), lexically
+    /// normalized like the open candidates. Nil for an
+    /// empty name.
+    public static func writeTarget(
+        path: String,
+        remoteWorkspaceRoot: String?,
+        currentFilePath: String?
+    ) -> String? {
+        guard !path.isEmpty else { return nil }
+        return editCandidates(
+            path: path,
+            remoteWorkspaceRoot: remoteWorkspaceRoot,
+            currentFilePath: currentFilePath).first
+    }
+
     private static func appendJoins(
         of name: String,
         into ordered: inout [String],

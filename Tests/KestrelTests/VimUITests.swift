@@ -1415,6 +1415,56 @@ final class VimUITests: XCTestCase {
             RemoteVimOpenFilePlanner.normalized("~/code/../x.java"), "~/x.java")
     }
 
+    func testRemoteWritePlannerTarget() {
+        // `:w <path>` on a remote document (issue #102): a
+        // relative name resolves against the remote document's
+        // directory — the one destination, not a candidate list.
+        XCTAssertEqual(
+            RemoteVimOpenFilePlanner.writeTarget(
+                path: "copy.txt",
+                remoteWorkspaceRoot: "/remote/ws",
+                currentFilePath: "/remote/ws/lib/Day01.java"),
+            "/remote/ws/lib/copy.txt")
+        // `../` normalizes lexically against that directory.
+        XCTAssertEqual(
+            RemoteVimOpenFilePlanner.writeTarget(
+                path: "../Day02.java",
+                remoteWorkspaceRoot: "/remote/ws",
+                currentFilePath: "/remote/ws/lib/Day01.java"),
+            "/remote/ws/Day02.java")
+        // Absolute and `~` host paths stand alone as written.
+        XCTAssertEqual(
+            RemoteVimOpenFilePlanner.writeTarget(
+                path: "/remote/other/x.txt",
+                remoteWorkspaceRoot: "/remote/ws",
+                currentFilePath: "/remote/ws/Day01.java"),
+            "/remote/other/x.txt")
+        XCTAssertEqual(
+            RemoteVimOpenFilePlanner.writeTarget(
+                path: "~/code/x.txt",
+                remoteWorkspaceRoot: "/remote/ws",
+                currentFilePath: "/remote/ws/Day01.java"),
+            "~/code/x.txt")
+        // Without a directory anchor the workspace root wins,
+        // then the bare (normalized) name; empty writes nowhere.
+        XCTAssertEqual(
+            RemoteVimOpenFilePlanner.writeTarget(
+                path: "copy.txt",
+                remoteWorkspaceRoot: "/remote/ws",
+                currentFilePath: "Day01.java"),
+            "/remote/ws/copy.txt")
+        XCTAssertEqual(
+            RemoteVimOpenFilePlanner.writeTarget(
+                path: "./copy.txt",
+                remoteWorkspaceRoot: nil,
+                currentFilePath: nil),
+            "copy.txt")
+        XCTAssertNil(
+            RemoteVimOpenFilePlanner.writeTarget(
+                path: "", remoteWorkspaceRoot: "/remote/ws",
+                currentFilePath: "/remote/ws/Day01.java"))
+    }
+
     func testBufferClosePlannerResolution() {
         typealias Doc = VimBufferClosePlanner.Descriptor
         let docs = [

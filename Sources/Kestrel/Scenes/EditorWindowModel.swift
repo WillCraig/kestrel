@@ -1136,6 +1136,33 @@ public final class EditorWindowModel: ObservableObject {
         return true
     }
 
+    /// Writes a remote document's current text to a different
+    /// host path (`:w <path>` with a remote document selected,
+    /// issue #102). The text round-trips through
+    /// `remoteTextSaver` to the named host file; the document
+    /// itself is untouched — its path, selection and saved
+    /// baseline stay with its own file, mirroring the local
+    /// explicit-path write. A target naming the document's own
+    /// file delegates to `saveDocumentAsync(forPath:)` so
+    /// dirty state re-baselines as usual. Returns false for an
+    /// empty target, a missing/local/preview-only source, a
+    /// missing saver, or a failed write.
+    @discardableResult
+    public func saveDocumentAsync(
+        forPath path: String, toRemotePath targetPath: String
+    ) async -> Bool {
+        guard !targetPath.isEmpty else { return false }
+        if targetPath == path {
+            return await saveDocumentAsync(forPath: path)
+        }
+        guard let index = documents.firstIndex(where: { $0.path == path }),
+              documents[index].isRemote,
+              !documents[index].isPreviewOnly,
+              let saver = remoteTextSaver
+        else { return false }
+        return await saver(targetPath, documents[index].text)
+    }
+
     public func restorationState(layoutMode: AdaptiveLayoutMode? = nil) -> EditorSceneRestorationState {
         var dirtyTexts: [String: String] = [:]
         // Preview excerpts are never edits worth restoring (and would
