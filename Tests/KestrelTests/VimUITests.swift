@@ -837,11 +837,14 @@ final class VimUITests: XCTestCase {
         XCTAssertFalse(VimSearchCountPlanner.isPlainPattern("a+b"))
         XCTAssertFalse(VimSearchCountPlanner.isPlainPattern("foo\\d"))
         XCTAssertFalse(VimSearchCountPlanner.isPlainPattern("Day01.java"))
-        // A regex pattern hides the count even when the engine's
-        // preview range aligns with literal text.
-        XCTAssertNil(VimSearchCountPlanner.matchCount(
-            pattern: "h.llo", text: "hello world hello",
-            incsearchRange: 0..<5, cursorScalarOffset: 0))
+        // A supported regex pattern counts too (issue #100);
+        // the full regex matrix lives in
+        // testSearchCountPlannerRegexPatterns.
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "h.llo", text: "hello world hello",
+                incsearchRange: 0..<5, cursorScalarOffset: 0),
+            VimSearchMatchCount(current: 1, total: 2))
         // A preview that is not a literal occurrence (e.g. a
         // case-insensitive engine match) hides rather than lies.
         XCTAssertNil(VimSearchCountPlanner.matchCount(
@@ -866,6 +869,145 @@ final class VimUITests: XCTestCase {
             VimSearchMatchCount(current: 2, total: 2))
     }
 
+    // MARK: - Issue #100: regex search match count
+
+    func testSearchCountPlannerRegexPatterns() {
+        // `.` + incsearch preview on the second match.
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "h.llo", text: "hello world hello",
+                incsearchRange: 12..<17, cursorScalarOffset: 0),
+            VimSearchMatchCount(current: 2, total: 2))
+        // Caret landing after submit: `abc axc aac`, caret at
+        // the second `a.c` start.
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "a.c", text: "abc axc aac",
+                incsearchRange: nil, cursorScalarOffset: 4),
+            VimSearchMatchCount(current: 2, total: 3))
+        // `\d\+` runs.
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "\\d\\+", text: "a1 b22 c333",
+                incsearchRange: 4..<6, cursorScalarOffset: 0),
+            VimSearchMatchCount(current: 2, total: 3))
+        // `^` anchors at line starts only.
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "^foo", text: "foo bar\nfoo baz\nxfoo",
+                incsearchRange: 0..<3, cursorScalarOffset: 0),
+            VimSearchMatchCount(current: 1, total: 2))
+        // `$` anchors at line ends.
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "o$", text: "foo\nbaro",
+                incsearchRange: 2..<3, cursorScalarOffset: 0),
+            VimSearchMatchCount(current: 1, total: 2))
+        // Mid-pattern `^` is a literal caret.
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "a^b", text: "a^b aab",
+                incsearchRange: 0..<3, cursorScalarOffset: 0),
+            VimSearchMatchCount(current: 1, total: 1))
+        // Character class with quantifier.
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "[0-9]\\+", text: "a1 b22",
+                incsearchRange: 1..<2, cursorScalarOffset: 0),
+            VimSearchMatchCount(current: 1, total: 2))
+        // Group + alternation.
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "\\(cat\\|dog\\)", text: "cat dog bird cat",
+                incsearchRange: 13..<16, cursorScalarOffset: 0),
+            VimSearchMatchCount(current: 3, total: 3))
+        // Word boundaries: the `cat` inside `scatter` is no match.
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "\\<cat\\>", text: "cat scatter cat",
+                incsearchRange: 12..<15, cursorScalarOffset: 0),
+            VimSearchMatchCount(current: 2, total: 2))
+        // `\c` makes the counted match case-insensitive.
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "\\chello", text: "HELLO hello",
+                incsearchRange: 0..<5, cursorScalarOffset: 0),
+            VimSearchMatchCount(current: 1, total: 2))
+        // `\zs` trims the counted range to the group.
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "foo\\zsbar", text: "foobar foobar",
+                incsearchRange: 3..<6, cursorScalarOffset: 0),
+            VimSearchMatchCount(current: 1, total: 2))
+        // Zero-width pattern counts every empty match.
+        XCTAssertEqual(
+            VimSearchCountPlanner.matchCount(
+                pattern: "x*", text: "ab",
+                incsearchRange: 0..<0, cursorScalarOffset: 0),
+            VimSearchMatchCount(current: 1, total: 3))
+        // A preview that is not a regex match hides the count.
+        XCTAssertNil(VimSearchCountPlanner.matchCount(
+            pattern: "h.llo", text: "hello world hello",
+            incsearchRange: 6..<11, cursorScalarOffset: 0))
+    }
+
+    func testSearchCountPlannerRegexUnsupportedHides() {
+        // Mode switches are outside the counted subset.
+        XCTAssertNil(VimSearchCountPlanner.matchCount(
+            pattern: "\\vh.llo", text: "hello hello",
+            incsearchRange: 0..<5, cursorScalarOffset: 0))
+        XCTAssertNil(VimSearchCountPlanner.matchCount(
+            pattern: "\\Mh.llo", text: "hello hello",
+            incsearchRange: 0..<5, cursorScalarOffset: 0))
+        // `\@` lookahead atoms: the engine rejects them too.
+        XCTAssertNil(VimSearchCountPlanner.matchCount(
+            pattern: "foo\\@=bar", text: "foobar",
+            incsearchRange: 0..<6, cursorScalarOffset: 0))
+        // Backreferences.
+        XCTAssertNil(VimSearchCountPlanner.matchCount(
+            pattern: "\\(a\\)\\1", text: "aa",
+            incsearchRange: 0..<2, cursorScalarOffset: 0))
+        // Trailing backslash.
+        XCTAssertNil(VimSearchCountPlanner.matchCount(
+            pattern: "foo\\", text: "foo\\",
+            incsearchRange: 0..<4, cursorScalarOffset: 0))
+        // Unclosed character class.
+        XCTAssertNil(VimSearchCountPlanner.matchCount(
+            pattern: "[abc", text: "abc",
+            incsearchRange: 0..<3, cursorScalarOffset: 0))
+        // Reversed quantifier bounds fail ICU compilation.
+        XCTAssertNil(VimSearchCountPlanner.matchCount(
+            pattern: "a\\{2,1}", text: "aa",
+            incsearchRange: 0..<2, cursorScalarOffset: 0))
+    }
+
+    func testSearchCountPlannerRegexTranslation() {
+        XCTAssertEqual(
+            VimSearchCountPlanner.translatedRegexPattern("\\d\\+")?.pattern,
+            "\\d+")
+        XCTAssertEqual(
+            VimSearchCountPlanner.translatedRegexPattern("^a^b")?.pattern,
+            "^a\\^b")
+        XCTAssertEqual(
+            VimSearchCountPlanner.translatedRegexPattern("\\(a\\|b\\)")?.pattern,
+            "(?:a|b)")
+        XCTAssertEqual(
+            VimSearchCountPlanner.translatedRegexPattern("\\<cat\\>")?.pattern,
+            "(?<!\\w)(?=\\w)cat(?<=\\w)(?!\\w)")
+        XCTAssertEqual(
+            VimSearchCountPlanner.translatedRegexPattern("a\\{,2}")?.pattern,
+            "a{0,2}")
+        XCTAssertEqual(
+            VimSearchCountPlanner.translatedRegexPattern("foo\\zsbar")?.pattern,
+            "foo(bar)")
+        XCTAssertEqual(
+            VimSearchCountPlanner.translatedRegexPattern("foo\\zsbar")?.hasTrimGroup,
+            true)
+        XCTAssertNil(VimSearchCountPlanner.translatedRegexPattern("\\vfoo"))
+        XCTAssertNil(VimSearchCountPlanner.translatedRegexPattern("foo\\"))
+        XCTAssertNil(VimSearchCountPlanner.translatedRegexPattern("[abc"))
+    }
+
     private func feedbackSnapshot(
         text: String, cursor: Int, searchInput: VimSearchInput?,
         incsearchRange: Range<Int>?
@@ -879,6 +1021,21 @@ final class VimUITests: XCTestCase {
             visualSelections: [], sneakEnabled: false,
             whichKeyDelayMs: 200, whichKeyHints: [], registers: [],
             effects: [])
+    }
+
+    func testUIStateSearchCountRegexPattern() {
+        let suite = UserDefaults(suiteName: "VimUITests-\(UUID().uuidString)")!
+        let state = VimUIState(defaults: suite)
+        state.apply(snapshot: feedbackSnapshot(
+            text: "a1 b22", cursor: 0,
+            searchInput: VimSearchInput(isForward: true, text: "\\d\\+"),
+            incsearchRange: 1..<2))
+        XCTAssertEqual(state.searchCountText, "1 of 2")
+        // Cmdline closed: `n` landed at the second run's start;
+        // the remembered regex pattern still reports the ordinal.
+        state.apply(snapshot: feedbackSnapshot(
+            text: "a1 b22", cursor: 4, searchInput: nil, incsearchRange: nil))
+        XCTAssertEqual(state.searchCountText, "2 of 2")
     }
 
     func testUIStateSearchCountRemembersPattern() {

@@ -83,8 +83,9 @@ public final class VimUIState: ObservableObject {
         !pendingKeys.isEmpty && !hints.isEmpty
     }
 
-    /// Status-bar search count text for one snapshot (issue #51):
-    /// the live cmdline pattern when present, otherwise the last
+    /// Status-bar search count text for one snapshot (issue #51;
+    /// regex patterns also count since issue #100): the live
+    /// cmdline pattern when present, otherwise the last
     /// submitted pattern (remembered in `lastSearchPattern`, which
     /// this updates from any non-empty live pattern). Pure apart
     /// from that documented remember step.
