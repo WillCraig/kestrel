@@ -222,6 +222,53 @@ final class ScratchpadStoreTests: XCTestCase {
         }
     }
 
+    func testResolveCreatesLocalScratchpadWhenNothingExistsYet() async throws {
+        let files = FakeScratchpadFiles(ubiquityRoot: nil, localDocuments: localDocuments)
+
+        let resolution = try await ScratchpadStore(files: files).resolve()
+
+        XCTAssertTrue(resolution.location.isLocalOnly)
+        XCTAssertEqual(path(resolution.location.url), path(localScratch))
+        XCTAssertTrue(files.itemExists(at: localScratch))
+        XCTAssertTrue(resolution.moved.isEmpty)
+    }
+
+    func testResolveWhenICloudAppearsLaterMigratesTheLocalFallback() async throws {
+        let files = FakeScratchpadFiles(ubiquityRoot: nil, localDocuments: localDocuments)
+        let store = ScratchpadStore(files: files)
+
+        let localFirst = try await store.resolve()
+        XCTAssertTrue(localFirst.location.isLocalOnly)
+        try files.seedFile(localScratch.appendingPathComponent("offline.txt"), data: Data("made offline".utf8))
+
+        files.ubiquityRoot = container
+        let cloudSecond = try await store.resolve()
+
+        XCTAssertFalse(cloudSecond.location.isLocalOnly)
+        XCTAssertEqual(path(cloudSecond.location.url), path(icloudScratch))
+        XCTAssertEqual(cloudSecond.moved, [
+            ScratchpadMovedItem(fromName: "offline.txt", toName: "offline.txt"),
+        ])
+        XCTAssertEqual(
+            files.fileData(at: icloudScratch.appendingPathComponent("offline.txt")),
+            Data("made offline".utf8))
+        XCTAssertFalse(files.itemExists(at: localScratch.appendingPathComponent("offline.txt")))
+    }
+
+    func testHiddenFileWithExtensionKeepsFinalExtension() {
+        XCTAssertEqual(
+            ScratchpadMigrationNames.destinationName(
+                for: ".config.json",
+                taken: [".config.json"]),
+            ".config (local).json")
+    }
+
+    func testTrailingDotNameAppendsLocalSuffixAtTheEnd() {
+        XCTAssertEqual(
+            ScratchpadMigrationNames.destinationName(for: "notes.", taken: ["notes."]),
+            "notes. (local)")
+    }
+
     func testSystemFileManagerCreatesTheResolvedScratchpad() async throws {
         let files = FileManagerScratchpadFiles()
         let resolution = try await ScratchpadStore(files: files).resolve()
