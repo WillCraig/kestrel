@@ -19,10 +19,29 @@
 set -euo pipefail
 
 CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
-# Pinned kestrel-core revision: wave-2B SSH carrier (core PR #830,
+# Pinned kestrel-core revision: core main @ ec8444c (issue #99),
+# bumping the pin from wave-2B SSH carrier c258500. The header diff
+# against c258500 is purely additive except doc-comment updates
+# (task_runner_start_task stdin semantics, core #720/#750):
+# - `kestrel_remote_fs_write_bytes`: length-prefixed FsWrite payload
+#   (core #738; unblocks the shell #104 interior-NUL paste fix).
+# - Vim status gains additive `marks` + `jump_index` (core #841;
+#   activates the shell #101 :marks/:jumps panels).
+# - `KestrelHighlighter` / `KestrelSyntaxSpan` and the
+#   `kestrel_highlighter_*` / `kestrel_syntax_spans_free` /
+#   `kestrel_syntax_kind_name` direct highlight-span C ABI
+#   (core #834/#842; not wired in the shell yet).
+# - Git C ABI additions: `kestrel_git_stage_hunk`,
+#   `kestrel_git_unstage_hunk`, `kestrel_git_discard_hunk`,
+#   `kestrel_git_discard_file`, `kestrel_git_amend` (core
+#   #853/#854; core side of the held #117 follow-ups).
+# Engine-side: Vim fixes and mapping bypass for bracket/mark/ZZ
+# literal chars (#835 and the wave since c258500), editor fold model
+# slices 1-2 (#855/#857), remote fs hardening; wire protocol stays v2.
+# Previous pin: wave-2B SSH carrier (core PR #830,
 # squash-merged to main @ c258500; pin re-pointed from the PR branch
 # tip 9404431 at the merged main SHA during the merge pass, as with
-# wave 2A below). Bumps the pin from 808f552;
+# wave 2A below). Bumped the pin from 808f552;
 # the header diff is purely additive: the `kestrel_remote_ssh_*`
 # carrier ABI (open/send/host-key-decide/close/last-error/
 # failure-kind) plus `KestrelStatus.WouldBlock = 14`
@@ -76,7 +95,7 @@ CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
 # highlightedyank effect #471) is unchanged.
 # Bump deliberately, in its own commit, together with any Swift
 # bridge changes it requires.
-CORE_REF="${KESTREL_CORE_REF:-c258500f44cb45cbabc0a052bf165c55207d625c}"
+CORE_REF="${KESTREL_CORE_REF:-ec8444cf65f8d89fd5e1323fa01615597d85ef18}"
 DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 SIM_ONLY="${KESTREL_CORE_SIM_ONLY:-0}"
 case "$SIM_ONLY" in

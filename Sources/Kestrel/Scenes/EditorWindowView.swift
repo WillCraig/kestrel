@@ -3808,9 +3808,9 @@ public struct EditorWindowView: View {
                 title: "Registers",
                 lines: lines.isEmpty ? ["No registers have content yet."] : lines)
         case "vim.showMarks":
-            // Marks ride the status JSON (kestrel #101); nil means
-            // the linked core predates the field, so keep the
-            // honest not-tracked message until the pin catches up.
+            // Marks ride the status JSON (core #841, pinned since
+            // #99); nil only if the linked core predates the field,
+            // keeping the honest not-tracked message there.
             let marksSnapshot = snapshot
                 ?? metalEditorRef.view?.vimController?.lastSnapshot
             if let marks = marksSnapshot?.marks {
