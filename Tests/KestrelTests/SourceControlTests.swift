@@ -2,13 +2,15 @@ import XCTest
 
 @testable import Kestrel
 
-/// Unit tests for issue #12 (source-control panel engine):
-/// `LineDiffer` hunk semantics mirroring kestrel-core's diff/stage
-/// text transforms, `.gitignore` matching, index parse/serialize,
-/// and end-to-end repository flows against real-git fixture repos
-/// (created with the `git` CLI and committed under `Fixtures/`,
-/// loose-object and `git gc`-packed variants — the `.git` dirs are
-/// stored as `dotgit` so this repo can track them).
+/// Unit tests for the source-control panel (issue #12 engine,
+/// moved onto the core git C ABI in issue #105):
+/// `LineDiffer` display semantics for the unsaved-changes prompt,
+/// and end-to-end `CoreGitRepository` flows against real-git
+/// fixture repos (created with the `git` CLI and committed under
+/// `Fixtures/`, loose-object and `git gc`-packed variants — the
+/// `.git` dirs are stored as `dotgit` so this repo can track them).
+/// The former Swift engine's `.gitignore`/index/hunk-apply suites
+/// were deleted with the engine; those semantics now live in-core.
 ///
 /// UI tests for the panel are deferred per tonight's "unit tests
 /// only" constraint and tracked as follow-up in the PR.
@@ -72,10 +74,16 @@ final class SourceControlTests: XCTestCase {
                 try FileManager.default.copyItem(at: url, to: target)
             }
         }
+        // Git does not track empty directories, so the fixture's empty
+        // `.git/refs/heads` was lost when it was committed; gix (and
+        // git itself) rejects a repository without a `refs` directory.
+        try FileManager.default.createDirectory(
+            at: destination.appendingPathComponent(".git/refs/heads"),
+            withIntermediateDirectories: true)
         return destination
     }
 
-    // MARK: - LineDiffer
+    // MARK: - LineDiffer (retained for the unsaved-changes prompt)
 
     func testSplitLinesMirrorsCoreSemantics() {
         XCTAssertEqual(LineDiffer.splitLines(""), [])
@@ -118,59 +126,6 @@ final class SourceControlTests: XCTestCase {
             [GitHunk(oldRange: 1..<2, newRange: 1..<2), GitHunk(oldRange: 6..<7, newRange: 6..<7)])
     }
 
-    func testApplyHunksRoundTrips() throws {
-        let cases: [(String, String)] = [
-            ("", ""),
-            ("", "new\n"),
-            ("old\n", ""),
-            ("a\nb", "a\nB"), // no trailing newline
-            ("one\ntwo\nthree\n", "one\nTWO\nthree\nfour\n"),
-            ("x\nx\nx\n", "x\ny\nx\nx\n"),
-        ]
-        for (old, new) in cases {
-            let hunks = LineDiffer.diffLines(old: old, new: new)
-            XCTAssertEqual(try LineDiffer.applyHunksTo(oldText: old, newText: new, hunks: hunks), new)
-        }
-    }
-
-    func testStageOneOfTwoHunks() throws {
-        let index = "a\nB\nc\nd\ne\nf\ng\n"
-        let worktree = "a\nb\nc\nd\ne\nf\nG\n"
-        let hunks = LineDiffer.diffLines(old: index, new: worktree)
-        XCTAssertEqual(hunks.count, 2)
-        XCTAssertEqual(
-            try LineDiffer.stageHunkText(indexText: index, worktreeText: worktree, hunks: [hunks[0]]),
-            "a\nb\nc\nd\ne\nf\ng\n")
-    }
-
-    func testUnstageAndDiscardInvert() throws {
-        let head = "a\nB\nc\nd\ne\nf\ng\n"
-        let index = "a\nb\nc\nd\ne\nf\ng\n"
-        let worktree = "a\nb\nc\nd\ne\nf\nG\n"
-        let stagedHunks = LineDiffer.diffLines(old: head, new: index)
-        XCTAssertEqual(
-            try LineDiffer.unstageHunkText(headText: head, indexText: index, hunks: stagedHunks),
-            head)
-        let unstagedHunks = LineDiffer.diffLines(old: index, new: worktree)
-        XCTAssertEqual(
-            try LineDiffer.discardHunkText(indexText: index, worktreeText: worktree, hunks: unstagedHunks),
-            index)
-    }
-
-    func testApplyHunksRejectsInvalidHunks() {
-        let text = "a\nb\n"
-        // Degenerate empty hunk.
-        XCTAssertThrowsError(try LineDiffer.applyHunksTo(
-            oldText: text, newText: text, hunks: [GitHunk(oldRange: 0..<0, newRange: 0..<0)]))
-        // Out of bounds.
-        XCTAssertThrowsError(try LineDiffer.applyHunksTo(
-            oldText: text, newText: text, hunks: [GitHunk(oldRange: 0..<3, newRange: 0..<1)]))
-        // Overlapping.
-        XCTAssertThrowsError(try LineDiffer.applyHunksTo(
-            oldText: text, newText: "a\nB\n",
-            hunks: [GitHunk(oldRange: 0..<1, newRange: 0..<1), GitHunk(oldRange: 0..<1, newRange: 1..<2)]))
-    }
-
     func testDisplayHunksExpandContextAndFormatHeader() {
         let display = LineDiffer.displayHunks(
             old: "1\n2\n3\n4\n5\n6\n7\n8\n", new: "1\n2\n3\nFOUR\n5\n6\n7\n8\n")
@@ -188,103 +143,7 @@ final class SourceControlTests: XCTestCase {
         XCTAssertEqual(display.first?.header, "@@ -0,0 +1,1 @@")
     }
 
-    func testCleanCommitMessageMatchesCoreExamples() {
-        // Expectations copied from kestrel-core's commit.rs tests.
-        XCTAssertEqual(cleanCommitMessage("# note\nfix bug\n\n\nbody  \n# end\n"), "fix bug\n\nbody\n")
-        XCTAssertEqual(cleanCommitMessage("# only a comment\n"), "")
-        XCTAssertEqual(cleanCommitMessage(""), "")
-        XCTAssertEqual(cleanCommitMessage("  \n\t\n"), "")
-        XCTAssertEqual(cleanCommitMessage("a  \nb\t\n"), "a\nb\n")
-        XCTAssertEqual(cleanCommitMessage("# c\nsubject\n"), "subject\n")
-        XCTAssertEqual(cleanCommitMessage("\n\nsubject\n\n\n\nbody\n\n"), "subject\n\nbody\n")
-        XCTAssertEqual(cleanCommitMessage("  # not comment\n"), "  # not comment\n")
-    }
-
-    // MARK: - GitIgnore
-
-    func testIgnoreBasenamePatternMatchesAtAnyDepth() {
-        let stack = GitIgnoreStack(layers: [GitIgnoreStack.Layer(
-            base: "", patterns: GitIgnoreStack.patterns(from: "*.log\n"))])
-        XCTAssertTrue(stack.isIgnored(path: "x.log", isDirectory: false))
-        XCTAssertTrue(stack.isIgnored(path: "deep/nested/x.log", isDirectory: false))
-        XCTAssertFalse(stack.isIgnored(path: "x.txt", isDirectory: false))
-    }
-
-    func testIgnoreDirOnlyAndAnchoredPatterns() {
-        let stack = GitIgnoreStack(layers: [GitIgnoreStack.Layer(
-            base: "", patterns: GitIgnoreStack.patterns(from: "build/\n/root-only.txt\n"))])
-        XCTAssertTrue(stack.isIgnored(path: "build", isDirectory: true))
-        XCTAssertTrue(stack.isIgnored(path: "build/out.txt", isDirectory: false))
-        XCTAssertFalse(stack.isIgnored(path: "build", isDirectory: false))
-        XCTAssertTrue(stack.isIgnored(path: "root-only.txt", isDirectory: false))
-        XCTAssertFalse(stack.isIgnored(path: "sub/root-only.txt", isDirectory: false))
-    }
-
-    func testIgnoreNegationReincludes() {
-        let stack = GitIgnoreStack(layers: [GitIgnoreStack.Layer(
-            base: "", patterns: GitIgnoreStack.patterns(from: "*.log\n!important.log\n"))])
-        XCTAssertTrue(stack.isIgnored(path: "a.log", isDirectory: false))
-        XCTAssertFalse(stack.isIgnored(path: "important.log", isDirectory: false))
-        XCTAssertFalse(stack.isIgnored(path: "sub/important.log", isDirectory: false))
-    }
-
-    func testIgnoreNestedLayerBaseScopesPatterns() {
-        var stack = GitIgnoreStack(layers: [GitIgnoreStack.Layer(
-            base: "", patterns: GitIgnoreStack.patterns(from: "*.tmp\n"))])
-        stack = stack.extended(base: "sub", gitignoreText: "local.txt\n")
-        XCTAssertTrue(stack.isIgnored(path: "sub/local.txt", isDirectory: false))
-        XCTAssertFalse(stack.isIgnored(path: "local.txt", isDirectory: false))
-        XCTAssertTrue(stack.isIgnored(path: "sub/deep/x.tmp", isDirectory: false))
-    }
-
-    func testIgnoreDoubleStarSegments() {
-        let stack = GitIgnoreStack(layers: [GitIgnoreStack.Layer(
-            base: "", patterns: GitIgnoreStack.patterns(from: "docs/**/draft.md\n"))])
-        XCTAssertTrue(stack.isIgnored(path: "docs/draft.md", isDirectory: false))
-        XCTAssertTrue(stack.isIgnored(path: "docs/a/b/draft.md", isDirectory: false))
-        XCTAssertFalse(stack.isIgnored(path: "docs/a/final.md", isDirectory: false))
-    }
-
-    // MARK: - GitIndex
-
-    func testIndexRoundTripPreservesEntriesAndStages() throws {
-        var a = GitIndexEntry(oidHex: String(repeating: "a", count: 40), path: "b.txt")
-        a.mode = 0o100755
-        a.size = 42
-        a.mtimeSec = 123
-        let conflict1 = GitIndexEntry(oidHex: String(repeating: "1", count: 40), path: "conf.txt", stage: 1)
-        let conflict2 = GitIndexEntry(oidHex: String(repeating: "2", count: 40), path: "conf.txt", stage: 2)
-        let index = GitIndex(entries: [conflict2, a, conflict1])
-        let parsed = try GitIndex.parse(index.serialized())
-        XCTAssertEqual(parsed.entries.map(\.path), ["b.txt", "conf.txt", "conf.txt"])
-        XCTAssertEqual(parsed.entries[0].mode, 0o100755)
-        XCTAssertEqual(parsed.entries[0].size, 42)
-        XCTAssertEqual(parsed.entries[0].mtimeSec, 123)
-        XCTAssertEqual(parsed.entries[1].stage, 1)
-        XCTAssertEqual(parsed.entries[2].stage, 2)
-        XCTAssertEqual(parsed.entries[1].oidHex, String(repeating: "1", count: 40))
-    }
-
-    func testIndexChecksumTamperIsRejected() throws {
-        var index = GitIndex(entries: [GitIndexEntry(oidHex: String(repeating: "a", count: 40), path: "x.txt")])
-        var bytes = Array(index.serialized())
-        bytes[20] ^= 0xFF
-        XCTAssertThrowsError(try GitIndex.parse(Data(bytes)))
-        _ = index
-        index = GitIndex()
-        XCTAssertEqual(index.entries.count, 0)
-    }
-
-    func testIndexParsesRealFixtureIndex() throws {
-        let root = try copyFixture("LooseRepo")
-        let data = try Data(contentsOf: root.appendingPathComponent(".git/index"))
-        let parsed = try GitIndex.parse(data)
-        XCTAssertEqual(parsed.entries.map(\.path), ["a.txt", "code.py", "staged.txt"])
-        XCTAssertEqual(parsed.entries[0].oidHex, "3cc64f73e4bca8c91b8ffe83960ffae3e6a61569")
-        XCTAssertEqual(parsed.entries[2].oidHex, "d5a09df94c94924d13f8b5cd72a193b3eddb08cb")
-    }
-
-    // MARK: - Repository flows (loose + packed fixtures)
+    // MARK: - Repository flows (loose + packed fixtures, via core)
 
     func testRepositoryFlowLooseFixture() throws {
         try runRepositoryFlow(fixture: "LooseRepo")
@@ -296,7 +155,7 @@ final class SourceControlTests: XCTestCase {
 
     private func runRepositoryFlow(fixture: String) throws {
         let root = try copyFixture(fixture)
-        let repo = try GitRepository.discover(from: root)
+        let repo = try CoreGitRepository.discover(from: root)
 
         // Status: staged added, unstaged modified, untracked ×2, ignores hidden.
         let report = try repo.status()
@@ -317,7 +176,7 @@ final class SourceControlTests: XCTestCase {
 
         // Discovery from a subdirectory finds the same root.
         let subdir = root.appendingPathComponent("build", isDirectory: true)
-        let fromSubdir = try GitRepository.discover(from: subdir)
+        let fromSubdir = try CoreGitRepository.discover(from: subdir)
         XCTAssertEqual(fromSubdir.worktreeRoot.path, repo.worktreeRoot.path)
 
         // Diff for a.txt: one added line at the end.
@@ -326,14 +185,16 @@ final class SourceControlTests: XCTestCase {
         XCTAssertEqual(aDiffs.unstaged.map(\.header), ["@@ -4,0 +5,1 @@"])
 
         // Stage a.txt and commit (with staged.txt).
+        let headBefore = repo.headOID()
         try repo.stageFile(path: "a.txt")
-        let commitHex = try repo.commit(message: "Stage via Kestrel", amend: false)
-        XCTAssertEqual(commitHex.count, 40)
-        XCTAssertTrue(try repo.commitInfo(commitHex).message.contains("Stage via Kestrel"))
+        let commitOID = try repo.commit(message: "Stage via Kestrel")
+        XCTAssertEqual(commitOID.count, 40)
+        XCTAssertEqual(repo.headOID(), commitOID)
+        XCTAssertNotEqual(repo.headOID(), headBefore)
         let afterCommit = try repo.status()
         XCTAssertEqual(Set(afterCommit.entries.map(\.path)), ["untracked.txt", ".gitignore"])
 
-        // Hunk-level staging on code.py.
+        // File-level staging on code.py (core has no hunk staging).
         let codeURL = root.appendingPathComponent("code.py")
         var code = try String(contentsOf: codeURL, encoding: .utf8)
         code = code.replacingOccurrences(of: "two\n", with: "TWO\n")
@@ -343,35 +204,24 @@ final class SourceControlTests: XCTestCase {
         var statusNow = try repo.status()
         let codeEntry = try XCTUnwrap(statusNow.entries.first(where: { $0.path == "code.py" }))
         let codeDiffs = try repo.diffs(for: codeEntry)
-        XCTAssertEqual(codeDiffs.unstaged.count, 2)
-        try repo.stageHunks(path: "code.py", hunks: [codeDiffs.unstaged[0].core])
+        let addedTexts = codeDiffs.unstaged.flatMap { $0.lines }.filter { $0.kind == .added }.map(\.text)
+        XCTAssertTrue(addedTexts.contains("TWO"), "core unstaged diff shows first change: \(addedTexts)")
+        XCTAssertTrue(addedTexts.contains("SEVEN"), "core unstaged diff shows second change: \(addedTexts)")
 
+        try repo.stageFile(path: "code.py")
         statusNow = try repo.status()
-        let partial = try XCTUnwrap(statusNow.entries.first(where: { $0.path == "code.py" }))
-        XCTAssertEqual(partial.indexStatus, .modified)
-        XCTAssertEqual(partial.worktreeStatus, .modified)
-        let stagedView = try repo.diffs(for: partial)
-        XCTAssertEqual(stagedView.staged.count, 1)
-        XCTAssertEqual(stagedView.unstaged.count, 1)
+        let stagedEntry = try XCTUnwrap(statusNow.entries.first(where: { $0.path == "code.py" }))
+        XCTAssertEqual(stagedEntry.indexStatus, .modified)
+        XCTAssertEqual(stagedEntry.worktreeStatus, .unmodified)
+        let stagedView = try repo.diffs(for: stagedEntry)
+        XCTAssertFalse(stagedView.staged.isEmpty)
+        XCTAssertTrue(stagedView.unstaged.isEmpty)
 
-        // Unstage that hunk, then discard the second hunk.
-        try repo.unstageHunks(path: "code.py", hunks: stagedView.staged.map(\.core))
+        try repo.unstageFile(path: "code.py")
         statusNow = try repo.status()
         let afterUnstage = try XCTUnwrap(statusNow.entries.first(where: { $0.path == "code.py" }))
         XCTAssertEqual(afterUnstage.indexStatus, .unmodified)
         XCTAssertEqual(afterUnstage.worktreeStatus, .modified)
-
-        let fresh = try repo.diffs(for: afterUnstage)
-        try repo.discardHunks(path: "code.py", hunks: [fresh.unstaged[1].core])
-        let finalCode = try String(contentsOf: codeURL, encoding: .utf8)
-        XCTAssertTrue(finalCode.contains("TWO\n"))
-        XCTAssertTrue(finalCode.contains("seven\n"))
-        XCTAssertFalse(finalCode.contains("SEVEN"))
-
-        // Amend rewords HEAD (stage code.py first so the tree changes too).
-        try repo.stageFile(path: "code.py")
-        let amended = try repo.commit(message: "Reworded subject", amend: true)
-        XCTAssertTrue(try repo.commitInfo(amended).message.contains("Reworded subject"))
 
         // Checkout refuses when an affected path is dirty…
         try repo.checkoutBranch(name: "feature/day-1")
@@ -381,47 +231,34 @@ final class SourceControlTests: XCTestCase {
         try (aContent + "dirty\n").write(
             to: root.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
         XCTAssertThrowsError(try repo.checkoutBranch(name: "main")) { error in
-            guard case GitError.checkoutConflict(let paths) = error else {
-                return XCTFail("expected checkoutConflict, got \(error)")
+            guard case GitError.io(let detail) = error else {
+                return XCTFail("expected GitError.io, got \(error)")
             }
-            XCTAssertEqual(paths, ["a.txt"])
+            XCTAssertTrue(detail.contains("uncommitted changes"), "conflict message explains refusal: \(detail)")
         }
         // …and succeeds once the dirty file is restored.
-        try repo.restoreFile(path: "a.txt")
+        try aContent.write(
+            to: root.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
         try repo.checkoutBranch(name: "main")
         XCTAssertEqual(repo.headBranchName, "main")
 
-        // Branch create/delete and name validation.
-        _ = try repo.createBranch(name: "tmp/branch")
-        try repo.deleteBranch(name: "tmp/branch", force: false)
+        // Branch create/delete; the engine validates names and reports
+        // unknown branches.
+        try repo.createBranch(name: "tmp/branch")
+        try repo.deleteBranch(name: "tmp/branch", force: true)
+        XCTAssertThrowsError(try repo.deleteBranch(name: "no-such-branch", force: false))
         XCTAssertThrowsError(try repo.createBranch(name: "bad..name"))
         XCTAssertThrowsError(try repo.createBranch(name: "has space"))
-        XCTAssertTrue(GitRepository.isValidBranchName("feature/day-1"))
     }
 
     func testDiscoverThrowsForNonRepository() throws {
         let plain = tempRoot.appendingPathComponent("plain", isDirectory: true)
         try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: true)
-        XCTAssertThrowsError(try GitRepository.discover(from: plain)) { error in
+        XCTAssertThrowsError(try CoreGitRepository.discover(from: plain)) { error in
             guard case GitError.notARepository = error else {
                 return XCTFail("expected notARepository, got \(error)")
             }
         }
-    }
-
-    func testBranchNameValidation() {
-        XCTAssertTrue(GitRepository.isValidBranchName("main"))
-        XCTAssertTrue(GitRepository.isValidBranchName("feature/day-1"))
-        XCTAssertTrue(GitRepository.isValidBranchName("release-1.2.3"))
-        XCTAssertFalse(GitRepository.isValidBranchName(""))
-        XCTAssertFalse(GitRepository.isValidBranchName("a..b"))
-        XCTAssertFalse(GitRepository.isValidBranchName("a b"))
-        XCTAssertFalse(GitRepository.isValidBranchName("a~b"))
-        XCTAssertFalse(GitRepository.isValidBranchName("/a"))
-        XCTAssertFalse(GitRepository.isValidBranchName("a/"))
-        XCTAssertFalse(GitRepository.isValidBranchName("a.lock"))
-        XCTAssertFalse(GitRepository.isValidBranchName(".hidden"))
-        XCTAssertFalse(GitRepository.isValidBranchName("a//b"))
     }
 
     // MARK: - Model (async, MainActor)
@@ -449,7 +286,7 @@ final class SourceControlTests: XCTestCase {
     }
 
     @MainActor
-    func testModelReportsMissingRepositoryAndUnavailableRemote() async throws {
+    func testModelReportsMissingRepositoryAndRemoteFailure() async throws {
         let plain = tempRoot.appendingPathComponent("plain2", isDirectory: true)
         try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: true)
         let model = SourceControlModel()
@@ -459,8 +296,17 @@ final class SourceControlTests: XCTestCase {
         let root = try copyFixture("PackedRepo")
         await model.load(root: root)
         XCTAssertEqual(model.loadState, .ready)
-        XCTAssertFalse(model.remoteTransport.isAvailable)
+        // The core transport is available (issue #105); with no
+        // `origin` remote configured each action surfaces the engine's
+        // error instead of faking progress.
+        XCTAssertTrue(model.remoteTransport.isAvailable)
+        await model.fetch()
+        XCTAssertNotNil(model.errorMessage)
+        model.clearError()
         await model.pull()
-        XCTAssertTrue(model.errorMessage?.contains("core git transport") == true)
+        XCTAssertNotNil(model.errorMessage)
+        model.clearError()
+        await model.push()
+        XCTAssertNotNil(model.errorMessage)
     }
 }

@@ -44,11 +44,10 @@ used as libraries** underneath them:
 - **Crash recovery** — recovery entries come from core
   (`Bridge/CoreRecoveryStore.swift`, `kestrel_recovery_list`).
 
-Git is the exception today: the Source Control panel mirrors kestrel-core's
-`kestrel-git` contracts in Swift (object store, index, diff) behind the same
-types the future C ABI will fill, because the git engine is not exported
-yet. Push/pull/fetch hang off a transport seam and stay disabled meanwhile
-(see Known limits).
+- **Source control** — the Git panel is a thin bridge to core's git C ABI
+  (`Bridge/CoreGitRepository.swift`, `kestrel_git_*`): status, branches,
+  diffs, staging, commits and fetch/pull/push all run in kestrel-core
+  (core PR #228). Swift keeps only the panel types, model and views.
 
 ## Build
 
@@ -329,15 +328,16 @@ Diagnostics rotor (VoiceOver). The next successful run clears them.
 
 `SourceControl/` is the Git panel: the sidebar's **Source Control** item
 (badged with the change count) shows Staged / Changes / Untracked groups
-with status badges, tap-through unified diffs with per-hunk stage /
-unstage / discard, stage/unstage by file or swipe, commit with message and
-amend (reword included), and a branch picker (checkout, create, delete,
-ahead/behind against the configured upstream). As noted under
-Architecture, the engine is a Swift mirror of kestrel-core's git contracts
-(loose + packed objects, delta chains, index v2/v3/v4) until the C ABI
-exports it; push/pull/fetch stay disabled with an in-app explanation until
-the core transport lands, and no hooks, filters or EOL conversion are
-applied — blobs are hashed raw.
+with status badges, tap-through unified diffs, stage/unstage by file or
+swipe, commit with message, a branch picker (checkout, create, delete,
+ahead/behind against the configured upstream), and Pull / Push / Fetch
+buttons wired to kestrel-core's git transport. `Bridge/CoreGitRepository`
+decodes core's JSON payloads into the panel's Swift types; the earlier
+duplicate Swift git engine was deleted in issue #105. Per-hunk staging /
+discard and amend are not exposed by the current core C ABI and are
+follow-ups; authenticated HTTPS/SSH remotes still need the credential and
+host-key callbacks wired (anonymous and local remotes work). No hooks,
+filters or EOL conversion are applied — blobs are hashed raw.
 
 ## Keyboard-first daily use
 
@@ -382,10 +382,12 @@ banner says which features are paused. See `LargeFileTests` for the table.
   editor handles act as oracles for syntax colours and find. Vim uses the
   standalone-handle loop (feed notation, read text/status back) until the
   view moves onto `kestrel_editor_open`.
-- **Git sync is not wired.** Push/pull/fetch are disabled (in-app message
-  included) pending kestrel-core #192; sync the folder from your Mac or
-  another Git app meanwhile. No hooks, filters or EOL conversion — blobs
-  are hashed raw.
+- **Git panel gaps.** Push/pull/fetch run through core's transport, but
+  authenticated HTTPS/SSH remotes fail with an engine error until the
+  credential and host-key callbacks are wired (Keychain / known-hosts).
+  Per-hunk stage/unstage/discard and amend are not exposed by the core C
+  ABI yet and were removed with the duplicate Swift engine (follow-ups).
+  No hooks, filters or EOL conversion — blobs are hashed raw.
 - **Two regex dialects.** Core find uses Rust `regex` (no lookaround or
   backreferences); the Swift mirror fallback uses ICU and accepts them —
   a pattern can be valid in one path and invalid in the other.
@@ -421,7 +423,7 @@ Sources/Kestrel/
   Remote/        hosts, SSH/TCP carriers, daemon client, LSP sessions
   Tasks/         run panel, task specs/defaults, run plans, problems
   Search/        find bar + project search (core + Swift mirror)
-  SourceControl/ Swift git mirror: object store, index, diff, panel
+  SourceControl/ panel model + views over the core git C ABI bridge
   Commands/      Quick Open, command palette, recents
   Settings/      theme/font/settings store + UI
   Accessibility/ VoiceOver reading, rotors, planners, announcer

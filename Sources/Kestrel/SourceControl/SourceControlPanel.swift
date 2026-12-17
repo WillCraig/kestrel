@@ -2,9 +2,8 @@ import SwiftUI
 
 /// Source-control panel (issue #12): changes grouped into Staged /
 /// Changes / Untracked with status badges, tap-through to the diff
-/// view, commit + amend, a branch picker with checkout, and
-/// pull/push/fetch wired to the remote-transport seam (enabled when
-/// kestrel-core's transport export lands).
+/// view, commit, a branch picker with checkout, and pull/push/fetch
+/// backed by kestrel-core's git transport (issue #105).
 struct SourceControlPanel: View {
     @ObservedObject var model: SourceControlModel
     var workspaceRoot: URL?
@@ -143,15 +142,6 @@ struct SourceControlPanel: View {
                     .accessibilityIdentifier("sourceControl.clean")
                 }
             }
-            if report.untrackedTruncated {
-                Section {
-                    Text("Showing the first 5,000 untracked files; the rest are hidden. Stage some files or refresh to continue.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } header: {
-                    Text("Truncated")
-                }
-            }
         }
     }
 
@@ -208,7 +198,7 @@ struct SourceControlPanel: View {
                 } label: {
                     Label("Pull", systemImage: "arrow.down.circle")
                 }
-                .disabled(model.isWorking || !model.remoteTransport.isAvailable)
+                .disabled(model.isWorking)
                 .accessibilityLabel("Pull")
                 .accessibilityIdentifier("sourceControl.pull")
 
@@ -217,7 +207,7 @@ struct SourceControlPanel: View {
                 } label: {
                     Label("Push", systemImage: "arrow.up.circle")
                 }
-                .disabled(model.isWorking || !model.remoteTransport.isAvailable)
+                .disabled(model.isWorking)
                 .accessibilityLabel("Push")
                 .accessibilityIdentifier("sourceControl.push")
 
@@ -226,18 +216,12 @@ struct SourceControlPanel: View {
                 } label: {
                     Label("Fetch", systemImage: "arrow.triangle.2.circlepath.circle")
                 }
-                .disabled(model.isWorking || !model.remoteTransport.isAvailable)
+                .disabled(model.isWorking)
                 .accessibilityLabel("Fetch")
                 .accessibilityIdentifier("sourceControl.fetch")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            if !model.remoteTransport.isAvailable {
-                Text("Push, pull, and fetch arrive with the core git transport (kestrel-core #192). Sync this folder from your Mac or Working Copy meanwhile.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("sourceControl.remoteUnavailable")
-            }
         } header: {
             Text("Remote")
         }
@@ -249,27 +233,21 @@ struct SourceControlPanel: View {
                 .lineLimit(2...5)
                 .accessibilityLabel("Commit message")
                 .accessibilityIdentifier("sourceControl.commitMessage")
-            Toggle("Amend previous commit", isOn: $model.amend)
-                .accessibilityLabel("Amend previous commit")
-                .accessibilityHint("Rewrites the last commit with the staged changes and the message above")
-                .accessibilityIdentifier("sourceControl.amendToggle")
             Button {
                 Task { await model.commit() }
             } label: {
-                Text(model.amend ? "Amend Commit" : "Commit")
+                Text("Commit")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
             .disabled(model.isWorking || !model.canCommit)
-            .accessibilityLabel(model.amend ? "Amend commit" : "Commit staged changes")
-            .accessibilityHint(model.amend ? "Rewrites the previous commit" : "Creates a commit from the staged changes")
+            .accessibilityLabel("Commit staged changes")
+            .accessibilityHint("Creates a commit from the staged changes")
             .accessibilityIdentifier("sourceControl.commitButton")
         } header: {
             Text("Commit")
         } footer: {
-            Text(model.amend
-                ? "Leave the message empty to keep the previous one."
-                : "\(model.stagedCount) staged file\(model.stagedCount == 1 ? "" : "s") will be committed.")
+            Text("\(model.stagedCount) staged file\(model.stagedCount == 1 ? "" : "s") will be committed.")
         }
     }
 

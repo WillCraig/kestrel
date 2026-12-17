@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// Unified diff for one changed file (issue #12): staged hunks can be
-/// unstaged, unstaged hunks staged or discarded, one at a time.
+/// Unified diff for one changed file (issue #12): hunks render
+/// read-only from core; staging is file-level (the core C ABI has
+/// no per-hunk staging/discard exports yet — issue #105 follow-up).
 /// Binary files get an explanation instead of garbage lines.
 struct SourceControlDiffView: View {
     @ObservedObject var model: SourceControlModel
@@ -32,13 +33,12 @@ struct SourceControlDiffView: View {
             } else if let diffs {
                 fileActions(diffs: diffs)
                 if !diffs.staged.isEmpty {
-                    hunkSection(title: "Staged Changes", hunks: diffs.staged, mode: .staged)
+                    hunkSection(title: "Staged Changes", hunks: diffs.staged)
                 }
                 if !diffs.unstaged.isEmpty {
                     hunkSection(
                         title: entry.isUntracked ? "Contents" : "Changes",
-                        hunks: diffs.unstaged,
-                        mode: entry.isUntracked ? .untracked : .unstaged)
+                        hunks: diffs.unstaged)
                 }
                 if diffs.staged.isEmpty && diffs.unstaged.isEmpty {
                     Section {
@@ -79,17 +79,6 @@ struct SourceControlDiffView: View {
                     }
                     .accessibilityLabel("Unstage \(entry.fileName)")
                 }
-                if !entry.isUntracked && !diffs.unstaged.isEmpty {
-                    Button {
-                        Task {
-                            await model.discardFile(path: entry.path)
-                            await reload()
-                        }
-                    } label: {
-                        Label("Discard Changes", systemImage: "trash")
-                    }
-                    .accessibilityLabel("Discard all unstaged changes to \(entry.fileName)")
-                }
                 if !entry.isStaged || !diffs.unstaged.isEmpty {
                     Button {
                         Task {
@@ -112,27 +101,16 @@ struct SourceControlDiffView: View {
         }
     }
 
-    private enum HunkSectionMode {
-        case staged
-        case unstaged
-        case untracked
-    }
-
     private func hunkSection(
         title: String,
-        hunks: [DiffHunk],
-        mode: HunkSectionMode
+        hunks: [DiffHunk]
     ) -> some View {
         Section {
             ForEach(hunks) { hunk in
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text(hunk.header)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        hunkButtons(hunk: hunk, mode: mode)
-                    }
+                    Text(hunk.header)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
                     diffLines(hunk)
                 }
                 .listRowSeparator(.hidden)
@@ -141,49 +119,6 @@ struct SourceControlDiffView: View {
             }
         } header: {
             Text(title)
-        }
-    }
-
-    @ViewBuilder
-    private func hunkButtons(hunk: DiffHunk, mode: HunkSectionMode) -> some View {
-        switch mode {
-        case .staged:
-            Button {
-                Task {
-                    await model.unstageHunk(path: entry.path, hunk: hunk.core)
-                    await reload()
-                }
-            } label: {
-                Label("Unstage Hunk", systemImage: "arrow.uturn.backward")
-            }
-            .accessibilityLabel("Unstage hunk \(hunk.header)")
-            .accessibilityHint("Removes only these lines from the index")
-        case .unstaged:
-            HStack(spacing: 14) {
-                Button(role: .destructive) {
-                    Task {
-                        await model.discardHunk(path: entry.path, hunk: hunk.core)
-                        await reload()
-                    }
-                } label: {
-                    Label("Discard Hunk", systemImage: "trash")
-                }
-                .accessibilityLabel("Discard hunk \(hunk.header)")
-                .accessibilityHint("Reverts only these lines in the working copy")
-
-                Button {
-                    Task {
-                        await model.stageHunk(path: entry.path, hunk: hunk.core)
-                        await reload()
-                    }
-                } label: {
-                    Label("Stage Hunk", systemImage: "arrow.down.doc")
-                }
-                .accessibilityLabel("Stage hunk \(hunk.header)")
-                .accessibilityHint("Stages only these lines")
-            }
-        case .untracked:
-            EmptyView()
         }
     }
 
