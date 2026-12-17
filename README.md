@@ -397,8 +397,13 @@ banner says which features are paused. See `LargeFileTests` for the table.
 - **Plaintext TCP is not encrypted.** File contents, output and the daemon
   token cross the wire readable/replayable by anyone on the path. Prefer
   SSH; see Remote workspaces above.
-- **Paste sync truncates at an interior NUL** (C-string export; vanishingly
-  rare in source text).
+- **Paste sync refuses an interior NUL.** Cmd-V syncs via `set_text`, a
+  C-string export with no length-prefixed sibling yet, so the bridge refuses
+  to sync text containing an interior NUL instead of truncating it (the view
+  keeps the full text on the plain Swift path until kestrel-core grows
+  `kestrel_vim_set_text_bytes`; issue #104). The other core text paths are
+  length-prefixed and keep NULs whole: editor open/insert/paste (`open_bytes`
+  family), clipboard puts via the pasteboard callback, and remote `fs_write`.
 - **Blood** is a reserved task kind with no compiler/tasks yet.
 - **Simulator Scratchpad is local-only** (no iCloud entitlement in
   simulator builds); device builds use the iCloud container when enabled.
