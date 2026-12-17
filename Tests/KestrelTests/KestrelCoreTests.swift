@@ -32,6 +32,27 @@ final class KestrelCoreTests: XCTestCase {
         XCTAssertEqual(core.characterCount, 3)
     }
 
+    func testEditorOpenInteriorNulNotTruncated() {
+        // Issue #104: `kestrel_editor_open` is a C-string export, so
+        // `KestrelEditorHandle(text:)` routes NUL-containing seed
+        // text through the length-prefixed insert instead. The
+        // long alternating case pins the route choice: open_bytes'
+        // file loader would misread >2KiB of "a\0" as UTF-16 from
+        // its NUL-position heuristic, the strict insert must not.
+        let short = KestrelEditorHandle(text: "a\u{0}b")
+        XCTAssertTrue(short.isOpen)
+        XCTAssertEqual(short.text, "a\u{0}b")
+
+        let long = String(repeating: "a\u{0}", count: 1500) + "z"
+        let handle = KestrelEditorHandle(text: long)
+        XCTAssertTrue(handle.isOpen)
+        XCTAssertEqual(handle.text, long)
+
+        let edges = KestrelEditorHandle(text: "\u{0}mid\u{0}")
+        XCTAssertTrue(edges.isOpen)
+        XCTAssertEqual(edges.text, "\u{0}mid\u{0}")
+    }
+
     func testInsertInteriorNulNotTruncated() {
         // Issue #41 / core #373: length-prefixed insert bytes keep
         // text past an interior NUL (a C string would truncate).
