@@ -159,8 +159,12 @@ final class MetalDisplayListRenderer {
         }
 
         let samplerDescriptor = MTLSamplerDescriptor()
-        samplerDescriptor.minFilter = .linear
-        samplerDescriptor.magFilter = .linear
+        // Issue #97: glyph quads are sized 1 texel = 1 device pixel and
+        // snapped to the pixel grid (see buildVertices), so nearest
+        // sampling reproduces each rasterized texel exactly instead of
+        // blending neighbours across a sub-pixel offset.
+        samplerDescriptor.minFilter = .nearest
+        samplerDescriptor.magFilter = .nearest
         samplerDescriptor.sAddressMode = .clampToZero
         samplerDescriptor.tAddressMode = .clampToZero
         guard let sampler = device.makeSamplerState(descriptor: samplerDescriptor) else { return nil }
@@ -378,15 +382,26 @@ final class MetalDisplayListRenderer {
                           let entry = atlas.entry(glyph: CGGlyph(glyph.glyphID), font: font, scale: scale),
                           !entry.isEmpty
                     else { continue }
-                    // Subpixel positioning: glyph origins stay at full
-                    // float precision (no integer snapping); the atlas
-                    // is supersampled at the display scale.
+                    // Issue #97: one atlas texel must equal exactly one
+                    // device pixel. The bitmap is ceil(bounds*scale)
+                    // pixels, so sizing the quad from the outline's
+                    // point size minifies it (and smears it under linear
+                    // sampling). Instead the quad is bitmapPixels/scale
+                    // points wide, and its origin — the glyph origin
+                    // translated by the glyph's bearing — is snapped to
+                    // the device pixel grid, round(point*scale)/scale.
+                    // With nearest sampling (above), fragment centres
+                    // then land exactly on texel centres: the rasterized
+                    // coverage is shown 1:1, unfiltered.
                     let glyphX = x + glyph.dx
                     let glyphY = y + glyph.dy
-                    let destX = glyphX + Float(entry.offsetX)
-                    let destTop = glyphY - Float(entry.topAboveBaseline)
-                    let destX1 = destX + Float(entry.widthPoints)
-                    let destY1 = destTop + Float(entry.heightPoints)
+                    let pixelScale = Float(scale)
+                    let destX = ((glyphX + Float(entry.offsetX)) * pixelScale)
+                        .rounded() / pixelScale
+                    let destTop = ((glyphY - Float(entry.topAboveBaseline)) * pixelScale)
+                        .rounded() / pixelScale
+                    let destX1 = destX + Float(entry.width) / pixelScale
+                    let destY1 = destTop + Float(entry.height) / pixelScale
                     let u0 = Float(entry.x) / atlasSize
                     let v0 = Float(entry.y) / atlasSize
                     let u1 = Float(entry.x + entry.width) / atlasSize

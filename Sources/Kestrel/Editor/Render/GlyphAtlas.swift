@@ -39,7 +39,7 @@ public struct GlyphAtlasEntry: Equatable {
 /// Shelf packer for the glyph atlas. Pure and allocation-free after
 /// init, so its placement policy is unit-testable without a Metal
 /// device. Each insertion reserves `width + 1` × `height + 1` pixels
-/// (a 1px gutter prevents linear-filter bleeding between glyphs) and
+/// (a 1px gutter keeps neighbouring glyphs' texels apart) and
 /// returns the top-left corner of the usable rect.
 public struct GlyphShelfPacker: Equatable {
     public var width: Int
@@ -96,8 +96,9 @@ public struct GlyphRaster: Equatable {
 /// CoreText glyph rasterizer: draws a glyph's `CGPath` into a
 /// `width`×`height` coverage bitmap supersampled by `scale` (the
 /// display scale, so atlas texels match device pixels at 2×–3×).
-/// Glyph positions stay fractional in the vertex data, giving
-/// subpixel positioning on top of the supersampled raster.
+/// The renderer (issue #97) draws each bitmap 1:1 — quad size
+/// bitmapPixels/scale points, origin snapped to the pixel grid —
+/// so no resampling stands between these texels and the screen.
 ///
 /// The returned buffer is top-row-first: row 0 is the top of the
 /// glyph. The bitmap context is flipped (y down) and rows are then
