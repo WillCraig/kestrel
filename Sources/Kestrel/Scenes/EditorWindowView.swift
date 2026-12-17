@@ -3477,13 +3477,32 @@ public struct EditorWindowView: View {
                 title: "Registers",
                 lines: lines.isEmpty ? ["No registers have content yet."] : lines)
         case "vim.showMarks":
-            vimUI.showOutput(
-                title: "Marks",
-                lines: ["Marks are not tracked by the engine yet."])
+            // Marks ride the status JSON (kestrel #101); nil means
+            // the linked core predates the field, so keep the
+            // honest not-tracked message until the pin catches up.
+            let marksSnapshot = snapshot
+                ?? metalEditorRef.view?.vimController?.lastSnapshot
+            if let marks = marksSnapshot?.marks {
+                let lines = VimListingLines.markLines(
+                    marks: marks, in: marksSnapshot?.text ?? "")
+                vimUI.showOutput(
+                    title: "Marks",
+                    lines: lines.isEmpty ? ["No marks are set yet."] : lines)
+            } else {
+                vimUI.showOutput(
+                    title: "Marks",
+                    lines: ["Marks are not tracked by the engine yet."])
+            }
         case "vim.showJumps":
+            let jumpsSnapshot = snapshot
+                ?? metalEditorRef.view?.vimController?.lastSnapshot
+            let lines = VimListingLines.jumpLines(
+                offsets: jumpsSnapshot?.jumps ?? [],
+                jumpIndex: jumpsSnapshot?.jumpIndex,
+                in: jumpsSnapshot?.text ?? "")
             vimUI.showOutput(
                 title: "Jumps",
-                lines: ["The jump list is not tracked by the engine yet."])
+                lines: lines.isEmpty ? ["The jump list is empty."] : lines)
         case "vim.listMappings", "vim.listLeaderMappings":
             let hints = snapshot?.whichKeyHints ?? []
             let lines = hints.map { "\($0.nextKey)  \($0.description)" }

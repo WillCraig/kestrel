@@ -493,6 +493,84 @@ final class VimUITests: XCTestCase {
         XCTAssertEqual(afterEsc.mode, .normal)
     }
 
+    // MARK: - :jumps / :marks listings (issue #101)
+
+    func testBridgeJumpListTracksSearchOriginAndCtrlO() throws {
+        let bridge = VimBridge(text: "alpha\nbeta\ngamma\ndelta")
+        XCTAssertEqual(bridge.snapshot()?.jumps, [])
+        _ = feedChars(bridge, "j")  // line 2, scalar offset 6
+        _ = feedChars(bridge, "/delta")
+        let landed = try XCTUnwrap(bridge.feedAndSnapshot(
+            .enter, atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertEqual(landed.cursor, 17, "search lands on delta")
+        XCTAssertEqual(landed.jumps, [6],
+                       "the search origin is the first jump entry")
+        // <C-o> (fed as Ctrl-O) returns to the origin and records
+        // the present as the newest entry; Tab (<C-i>) goes forth.
+        let back = try XCTUnwrap(bridge.feedAndSnapshot(
+            .ctrl("o"), atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertEqual(back.cursor, 6)
+        XCTAssertEqual(back.jumps, [6, 17])
+        let forth = try XCTUnwrap(bridge.feedAndSnapshot(
+            .tab, atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertEqual(forth.cursor, 17)
+    }
+
+    func testBridgeMarksDecodeWhenCoreProvidesField() throws {
+        // The pinned core predates the `marks` status field
+        // (kestrel-core PR #841), so nil is correct today; after
+        // the pin bump the same feed must decode mark `a`. Either
+        // way the decode must not wedge or drop the mark silently
+        // once the field exists.
+        let bridge = VimBridge(text: "alpha\nbeta")
+        _ = feedChars(bridge, "jma")
+        let snapshot = try XCTUnwrap(bridge.snapshot())
+        if let marks = snapshot.marks {
+            XCTAssertTrue(
+                marks.contains { $0.name == "a" && $0.line == 1 && $0.col == 0 },
+                "decoded marks carry mark a at 0-based (1, 0): \(marks)")
+        }
+    }
+
+    func testJumpLinesFormatCurrentEntry() {
+        let lines = VimListingLines.jumpLines(
+            offsets: [6, 17], jumpIndex: 0,
+            in: "alpha\nbeta\ngamma\ndelta")
+        XCTAssertEqual(lines, [
+            "> 1  2  1  beta",
+            "  2  4  1  delta",
+        ])
+    }
+
+    func testJumpLinesClampPastEndAndEmpty() {
+        XCTAssertEqual(
+            VimListingLines.jumpLines(offsets: [], jumpIndex: nil, in: "ab"), [])
+        XCTAssertEqual(
+            VimListingLines.jumpLines(offsets: [999], jumpIndex: nil, in: "ab\ncd"),
+            ["  1  2  3  cd"])
+    }
+
+    func testMarkLinesFormatOneBased() {
+        let lines = VimListingLines.markLines(
+            marks: [
+                VimMarkInfo(name: "'", line: 0, col: 2),
+                VimMarkInfo(name: "a", line: 1, col: 0),
+                VimMarkInfo(name: "x", line: 9, col: 0),
+            ],
+            in: "alpha\nbeta")
+        XCTAssertEqual(lines[0], "'  1  3  alpha")
+        XCTAssertEqual(lines[1], "a  2  1  beta")
+        XCTAssertTrue(lines[2].hasPrefix("x  10  1"),
+                      "a stale mark past the buffer end still lists: \(lines[2])")
+    }
+
+    func testListingExcerptTruncatesLongLines() {
+        let long = String(repeating: "x", count: 70)
+        let lines = VimListingLines.markLines(
+            marks: [VimMarkInfo(name: "a", line: 0, col: 0)], in: long)
+        XCTAssertEqual(lines, ["a  1  1  " + String(repeating: "x", count: 60) + "…"])
+    }
+
     func testBridgeWriteEffectAndModifiedFlag() throws {
         let bridge = VimBridge(text: "hello")
         _ = feedChars(bridge, "x")  // delete 'h' -> modified
