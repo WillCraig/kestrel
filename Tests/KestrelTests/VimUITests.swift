@@ -852,6 +852,54 @@ final class VimUITests: XCTestCase {
                        "core must skip, never truncate, NUL register text")
     }
 
+    func testViewInteriorNulSyncRefusalFallsBackToPlainSwiftEditing() throws {
+        // Issue #104: when the engine refuses a NUL-containing sync
+        // (Cmd-V paste into a Vim-enabled editor), the view must
+        // drop the stale controller and edit on the plain Swift
+        // path — otherwise the next Vim key would apply the
+        // pre-paste snapshot over the full text, silently losing
+        // the paste.
+        let view = MetalEditorView(text: "one\ntwo")
+        view.vimEnabled = true
+        XCTAssertNotNil(view.vimController, "normal text gets an engine")
+
+        view.text = "one\na\u{0}b\ntwo"
+        XCTAssertEqual(view.text, "one\na\u{0}b\ntwo")
+        XCTAssertNil(view.vimController,
+                     "refused sync drops the stale engine")
+
+        view.insertText("X")
+        XCTAssertTrue(view.text.contains("a\u{0}b"),
+                      "NUL paste survives the next key: \(view.text.debugDescription)")
+        XCTAssertTrue(view.text.contains("X"),
+                      "plain Swift editing accepts the key: \(view.text.debugDescription)")
+    }
+
+    func testViewInteriorNulOnReEnableStaysOnPlainSwiftPath() throws {
+        // Issue #104: re-enabling Vim over text that gained an
+        // interior NUL (or enabling it on a NUL document) must not
+        // keep a live engine over an empty/truncated seed.
+        let view = MetalEditorView(text: "one\ntwo")
+        view.vimEnabled = true
+        XCTAssertNotNil(view.vimController)
+        view.vimEnabled = false
+        view.text = "a\u{0}b"
+        view.vimEnabled = true
+        XCTAssertNil(view.vimController,
+                     "NUL text on re-enable stays on the plain Swift path")
+        view.insertText("X")
+        XCTAssertTrue(view.text.contains("a\u{0}b"))
+        XCTAssertTrue(view.text.contains("X"))
+
+        let seeded = MetalEditorView(text: "a\u{0}b")
+        seeded.vimEnabled = true
+        XCTAssertNil(seeded.vimController,
+                     "NUL seed gets no engine, like VimBridge.init(text:)")
+        seeded.insertText("X")
+        XCTAssertTrue(seeded.text.contains("a\u{0}b"))
+        XCTAssertTrue(seeded.text.contains("X"))
+    }
+
     func testApplySnapshotPublishesOptions() {
         let suite = UserDefaults(suiteName: "VimUITests-\(UUID().uuidString)")!
         let state = VimUIState(defaults: suite)

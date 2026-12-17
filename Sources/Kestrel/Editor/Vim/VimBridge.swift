@@ -212,10 +212,13 @@ public final class VimBridge {
     /// would sync truncated — and the refreshed snapshot would
     /// then overwrite the view's full text with the prefix.
     /// Refuse the sync instead (engine untouched, false returned;
-    /// `syncExternalText` surfaces nil and the view keeps the
-    /// full text). The engine does fall out of sync for such
-    /// text until a core `*_bytes` export lands; silent
-    /// truncation is the worse failure.
+    /// `syncExternalText` surfaces nil and the view drops this
+    /// stale controller to stay on the plain Swift path with the
+    /// full text — a later key must never apply the pre-edit
+    /// snapshot over a NUL paste). The buffer stays plain Swift
+    /// until a core `*_bytes` export lands (or Vim is toggled /
+    /// the document reopened without the NUL); silent truncation
+    /// and stale-snapshot overwrite are both worse failures.
     @discardableResult
     public func setText(_ text: String, cursorScalarOffset: Int) -> Bool {
         guard !text.contains("\0") else { return false }
