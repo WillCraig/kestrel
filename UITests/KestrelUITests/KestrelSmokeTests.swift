@@ -12,6 +12,15 @@ import XCTest
 /// picker would produce; driving the system picker from XCUITest is
 /// not portable to CI.
 ///
+/// Issue #96: this journey is run on an iPad Air (4th generation)
+/// simulator (820×1180pt) — the narrower width where the toolbar
+/// used to collapse Save into the overflow. CI selects/creates
+/// that device explicitly (see .github/workflows/ci.yml). The
+/// `--kestrel-uitest-reset-state` argument makes each run start
+/// deterministic: the app discards any leftover crash-recovery
+/// entries instead of presenting the recovery sheet, and rewrites
+/// the seeded file to its canonical contents.
+///
 /// Screenshots are attached at every stage so a failure (or a
 /// reviewer) can judge the real experience, not just green asserts.
 final class KestrelSmokeTests: XCTestCase {
@@ -20,7 +29,12 @@ final class KestrelSmokeTests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = XCUIApplication()
-        app.launchArguments = ["--kestrel-uitest-workspace"]
+        app.launchArguments = [
+            "--kestrel-uitest-workspace",
+            // Issue #96: deterministic reset — no leftover
+            // crash-recovery sheet from a previous failed run.
+            "--kestrel-uitest-reset-state",
+        ]
     }
 
     override func tearDownWithError() throws {
@@ -43,6 +57,14 @@ final class KestrelSmokeTests: XCTestCase {
         XCTAssertTrue(
             wait(helloRow, timeout: 10),
             "file browser should list hello.txt from the opened workspace")
+        // Issue #96: the reset launch argument must have cleared
+        // any crash-recovery state from a previous run — the
+        // recovery sheet (non-dismissable) would block the
+        // interactions below.
+        let recoveryTitle = app.staticTexts["Recover Unsaved Changes"].firstMatch
+        XCTAssertTrue(
+            waitForNonExistence(recoveryTitle, timeout: 3),
+            "reset launch argument should discard leftover recovery entries, not present the recovery sheet")
         attach("01-launch-workspace")
 
         // Edit: focus the editor and type. Vim is on by default, so
@@ -57,6 +79,23 @@ final class KestrelSmokeTests: XCTestCase {
         XCTAssertTrue(
             wait(saveButton, timeout: 10),
             "editing should dirty the buffer and reveal Save")
+        // Issue #96: at iPad Air width (820pt portrait) Save and
+        // the key actions must be directly visible in the
+        // toolbar — hittable, not folded into the overflow menu.
+        XCTAssertTrue(
+            saveButton.isHittable,
+            "Save should be directly visible in the toolbar at iPad Air width, not in the overflow")
+        for identifier in ["toolbar.runMenu", "toolbar.findMenu",
+                           "toolbar.commandPalette", "toolbar.goToFile"] {
+            let keyButton = app.descendants(matching: .any)
+                .matching(identifier: identifier).firstMatch
+            XCTAssertTrue(
+                wait(keyButton, timeout: 5),
+                "\(identifier) should exist at iPad Air width")
+            XCTAssertTrue(
+                keyButton.isHittable,
+                "\(identifier) should be directly visible at iPad Air width, not in the overflow")
+        }
         attach("02-edited-dirty")
 
         // Save: tapping Save writes the file and the button goes
@@ -86,9 +125,9 @@ final class KestrelSmokeTests: XCTestCase {
             "⌘1 should select the first tab even though its button is hidden")
 
         // Command palette (⌘⇧P): opens over the editor, dismisses
-        // with Cancel without changing the document. The toolbar
-        // button lives in the overflow menu at this width, so the
-        // shortcut is the driver; the button is the fallback.
+        // with Cancel without changing the document. The shortcut
+        // is the driver; the (directly visible, issue #96)
+        // toolbar button is the fallback.
         app.typeKey("p", modifierFlags: [.command, .shift])
         let palette = app.descendants(matching: .any)
             .matching(identifier: "commandPalette").firstMatch
@@ -125,6 +164,28 @@ final class KestrelSmokeTests: XCTestCase {
             waitForNonExistence(runPanel, timeout: 10),
             "run panel should close")
 
+        // Issue #96: iPad Air landscape (1180pt) must keep the key
+        // toolbar actions directly visible too — check the same
+        // buttons are hittable in the toolbar (buffer is clean
+        // here, so Save is correctly absent).
+        XCUIDevice.shared.orientation = .landscapeLeft
+        for identifier in ["toolbar.runMenu", "toolbar.findMenu",
+                           "toolbar.commandPalette", "toolbar.goToFile"] {
+            let keyButton = app.descendants(matching: .any)
+                .matching(identifier: identifier).firstMatch
+            XCTAssertTrue(
+                wait(keyButton, timeout: 10),
+                "\(identifier) should exist in landscape at iPad Air width")
+            XCTAssertTrue(
+                keyButton.isHittable,
+                "\(identifier) should be directly visible in landscape at iPad Air width, not in the overflow")
+        }
+        attach("06-landscape-toolbar")
+        XCUIDevice.shared.orientation = .portrait
+        XCTAssertTrue(
+            wait(editor, timeout: 10),
+            "editor should be present again after rotating back to portrait")
+
         // Scratchpad hot action: ⌘⇧J (the button carries the same
         // shortcut; if a simulator run has no hardware keyboard
         // focus for the chord, fall back to the button so the
@@ -132,13 +193,26 @@ final class KestrelSmokeTests: XCTestCase {
         app.typeKey("j", modifierFlags: [.command, .shift])
         let scratchpadHeader = app.staticTexts["Scratchpad"].firstMatch
         if !wait(scratchpadHeader, timeout: 5) {
-            app.descendants(matching: .any)
-                .matching(identifier: "toolbar.openScratchpad").firstMatch.tap()
+            // Button fallback: direct in the toolbar at this
+            // width; if a future width tier compacts it into
+            // the More menu (issue #96), open the menu first.
+            let scratchpadButton = app.descendants(matching: .any)
+                .matching(identifier: "toolbar.openScratchpad").firstMatch
+            if scratchpadButton.isHittable {
+                scratchpadButton.tap()
+            } else {
+                app.descendants(matching: .any)
+                    .matching(identifier: "toolbar.moreMenu").firstMatch.tap()
+                XCTAssertTrue(
+                    wait(scratchpadButton, timeout: 5),
+                    "Open Scratchpad should appear in the More menu")
+                scratchpadButton.tap()
+            }
         }
         XCTAssertTrue(
             wait(scratchpadHeader, timeout: 15),
             "⌘⇧J should open the Scratchpad workspace (sidebar header)")
-        attach("06-scratchpad")
+        attach("07-scratchpad")
 
         // Let the switched workspace's sidebar rows settle (the
         // tree loads asynchronously) before auditing, so the
