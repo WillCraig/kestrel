@@ -1686,15 +1686,27 @@ mod tests {
         let _ = server_task.await.unwrap();
         let methods: Vec<&str> = results.iter().filter_map(|r| r["echo"].as_str()).collect();
         assert_eq!(methods.len(), 3);
-        // Give the reader task a moment to deliver the notification.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let notifs = handler.notifications.lock().unwrap();
-        assert!(
-            notifs
-                .iter()
-                .any(|n| n.method == "textDocument/publishDiagnostics"),
-            "handler missed diagnostics: {notifs:?}"
-        );
+        // Wait (bounded) for the reader task to deliver the notification.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let delivered = {
+                let notifs = handler.notifications.lock().unwrap();
+                if notifs
+                    .iter()
+                    .any(|n| n.method == "textDocument/publishDiagnostics")
+                {
+                    true
+                } else if tokio::time::Instant::now() >= deadline {
+                    panic!("handler missed diagnostics: {notifs:?}");
+                } else {
+                    false
+                }
+            };
+            if delivered {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]
