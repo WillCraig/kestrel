@@ -25,10 +25,14 @@ extension MetalEditorView {
             installVimControllerIfNeeded()
             if let controller = vimController {
                 // Resync after a disabled period: the shell text is
-                // authoritative again.
+                // authoritative again. A refused sync (interior NUL,
+                // issue #104) drops the engine instead of letting a
+                // later key apply the stale snapshot over the text.
                 if let snapshot = controller.syncExternalText(
                     text, caretCharacterIndex: caretCharIndex) {
                     applyVimSnapshot(snapshot)
+                } else {
+                    fallBackToPlainSwiftEditing()
                 }
                 // Bounds/font may have changed while disabled.
                 syncVimViewportIfNeeded(force: true)
@@ -429,7 +433,51 @@ extension MetalEditorView {
         if let snapshot = controller.syncExternalText(
             text, caretCharacterIndex: caretCharIndex) {
             applyVimSnapshot(snapshot)
+        } else {
+            // Refused sync (interior NUL: the pinned core's
+            // `kestrel_vim_set_text` is a C-string export with no
+            // `*_bytes` sibling, issue #104): the engine still holds
+            // the pre-edit text, so feeding it another key would
+            // apply its stale snapshot over the view — losing a NUL
+            // paste. Drop the engine and edit on the plain Swift
+            // path with the full text intact.
+            fallBackToPlainSwiftEditing()
         }
+    }
+
+    /// Leaves Vim for plain Swift editing with the document text
+    /// intact after the engine could not accept the shell text
+    /// (refused sync) or failed to install. Drops the controller so
+    /// no key is fed to a stale engine and no later snapshot can be
+    /// applied over the view, resets the transient Vim painting
+    /// state, and publishes a chrome snapshot with the mode
+    /// indicators off so the host status bar stops claiming Vim is
+    /// driving the buffer. Mirrors the core-unavailable install
+    /// fallback (`vimController = nil`); toggling Vim off and on
+    /// (or reopening the document) re-tries the engine.
+    private func fallBackToPlainSwiftEditing() {
+        let last = vimController?.lastSnapshot
+        stopVimPollTimer()
+        vimController = nil
+        vimCurrentMode = .normal
+        vimCaretShape = .bar
+        vimAdditionalSelectionRanges = nil
+        vimEasymotionLabels = nil
+        vimYankFlashWorkItem?.cancel()
+        vimYankFlashWorkItem = nil
+        vimYankFlashRanges = nil
+        // Keep the engine's last options so the host's line-number /
+        // wrap chrome does not jump; only the mode surfaces clear.
+        onVimSnapshot?(VimSnapshot(
+            mode: .normal, text: "", cursor: 0, modified: last?.modified ?? false,
+            showMode: false, showCmd: false, showcmdText: "",
+            pendingKeys: "", pendingOperator: nil, typedCount: nil,
+            exInput: nil, searchInput: nil, incsearchRange: nil,
+            visualSelections: [], sneakEnabled: last?.sneakEnabled ?? false,
+            whichKeyDelayMs: last?.whichKeyDelayMs ?? 200,
+            whichKeyHints: [], registers: [], effects: [],
+            options: last?.options ?? VimOptions()))
+        requestRedraw(.full)
     }
 
     /// Pushes a caret-only move (tap, Swift-routed arrow) into the

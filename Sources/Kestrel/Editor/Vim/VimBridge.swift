@@ -51,7 +51,21 @@ public final class VimBridge {
     /// ideavimrc (the standalone handle starts from `VimState::new`
     /// defaults, so the shell loads the shipped config explicitly).
     /// `filename` seeds `%` / `:e %` via `kestrel_vim_set_filename`.
+    ///
+    /// Interior NULs (issue #104): `kestrel_vim_new` is a C-string
+    /// export with no length-prefixed sibling in the pinned core
+    /// (none at 5edf9ab either), so NUL-containing text would seed
+    /// the engine truncated — and the first snapshot would then
+    /// overwrite the view's full text with the truncated prefix.
+    /// Refuse instead: the handle stays dead (`isAlive == false`),
+    /// and callers fall back to plain Swift editing with the
+    /// document intact. The fix belongs in kestrel-core
+    /// (`kestrel_vim_new_bytes` / `kestrel_vim_set_text_bytes`).
     public init(text: String, filename: String? = nil) {
+        guard !text.contains("\0") else {
+            handle = nil
+            return
+        }
         handle = text.withCString { kestrel_vim_new($0) }
         if handle != nil {
             _ = loadShippedIdeavimrc()
@@ -191,8 +205,23 @@ public final class VimBridge {
     /// Cmd-Z undo, Cmd-V paste) keeping mode/registers — see
     /// `kestrel_vim_set_text`. `cursorScalarOffset` is a core char
     /// (scalar) offset, applied exactly (no Normal clamp).
+    ///
+    /// Interior NULs (issue #104): `kestrel_vim_set_text` is a
+    /// C-string export with no length-prefixed sibling in the
+    /// pinned core, so NUL-containing text (a Cmd-V paste of it)
+    /// would sync truncated — and the refreshed snapshot would
+    /// then overwrite the view's full text with the prefix.
+    /// Refuse the sync instead (engine untouched, false returned;
+    /// `syncExternalText` surfaces nil and the view drops this
+    /// stale controller to stay on the plain Swift path with the
+    /// full text — a later key must never apply the pre-edit
+    /// snapshot over a NUL paste). The buffer stays plain Swift
+    /// until a core `*_bytes` export lands (or Vim is toggled /
+    /// the document reopened without the NUL); silent truncation
+    /// and stale-snapshot overwrite are both worse failures.
     @discardableResult
     public func setText(_ text: String, cursorScalarOffset: Int) -> Bool {
+        guard !text.contains("\0") else { return false }
         guard let handle else { return false }
         return text.withCString {
             kestrel_vim_set_text(handle, $0, cursorScalarOffset).rawValue == 0
@@ -751,7 +780,11 @@ private func vimClipboardGet(
 /// are ignored — the pasteboard carries plain text (blockwise
 /// registers lose their rectangle, as with any system-clipboard
 /// yank). Interior-NUL text never reaches here (the core skips
-/// it rather than truncating).
+/// it rather than truncating; the callback is a C string with no
+/// length-prefixed sibling yet, issue #104). The shell still
+/// delivers such yanks to the pasteboard: the snapshot's
+/// unnamed register arrives length-prefixed (register JSON) and
+/// `MetalEditorView+Vim` mirrors it to `UIPasteboard`.
 private func vimClipboardSet(
     _ userData: UnsafeMutableRawPointer?,
     _ text: UnsafePointer<CChar>?,

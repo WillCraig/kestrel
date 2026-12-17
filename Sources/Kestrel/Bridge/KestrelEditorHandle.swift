@@ -37,8 +37,38 @@ final class KestrelEditorHandle {
     /// Opens an editor seeded with `text`. On failure (core returns
     /// null) the instance is inert: installs report false and
     /// `frame(...)` returns nil.
+    ///
+    /// Interior NULs (issue #104): `kestrel_editor_open` is a
+    /// C-string export and would truncate `text` at the first NUL.
+    /// NUL-free text keeps that path bit-identical. Text containing
+    /// a NUL instead opens empty and inserts the full UTF-8 via
+    /// the length-prefixed `kestrel_editor_insert_text_bytes` —
+    /// deliberately not `kestrel_editor_open_bytes`, whose file
+    /// loader sniffs encodings (its BOM-less UTF-16 heuristic over
+    /// the first sample can misread NUL-heavy UTF-8) and strips a
+    /// leading BOM. That insert is strict UTF-8, so the seed
+    /// survives verbatim.
     init(text: String) {
-        handle = text.withCString { kestrel_editor_open($0) }
+        guard text.contains("\0") else {
+            handle = text.withCString { kestrel_editor_open($0) }
+            return
+        }
+        let opened = "".withCString { kestrel_editor_open($0) }
+        guard let opened else {
+            handle = nil
+            return
+        }
+        let bytes = [UInt8](text.utf8)
+        let inserted = bytes.withUnsafeBufferPointer { buffer in
+            kestrel_editor_insert_text_bytes(
+                opened, buffer.baseAddress, bytes.count).rawValue == 0
+        }
+        if inserted {
+            handle = opened
+        } else {
+            _ = kestrel_editor_close(opened)
+            handle = nil
+        }
     }
 
     /// Opens an editor seeded with raw file `bytes`

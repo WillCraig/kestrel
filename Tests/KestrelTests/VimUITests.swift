@@ -791,6 +791,115 @@ final class VimUITests: XCTestCase {
                      "clearing callbacks restores the in-memory clipboard")
     }
 
+    func testBridgeInteriorNulInitAndSetTextRefused() throws {
+        // Issue #104: `kestrel_vim_new` / `kestrel_vim_set_text` are
+        // C-string exports with no length-prefixed sibling in the
+        // pinned core, so NUL-containing text would seed/sync
+        // truncated and the applied snapshot would overwrite the
+        // view's full text. The bridge refuses instead.
+        let dead = VimBridge(text: "a\u{0}b")
+        XCTAssertFalse(dead.isAlive,
+                       "NUL seed text gets no engine (plain Swift editing)")
+        XCTAssertNil(dead.snapshot())
+
+        let bridge = VimBridge(text: "one\ntwo")
+        XCTAssertTrue(bridge.isAlive)
+        XCTAssertFalse(bridge.setText("a\u{0}b", cursorScalarOffset: 0),
+                       "NUL sync is refused, never truncated")
+        let snapshot = try XCTUnwrap(bridge.feedAndSnapshot(
+            .char("j"), atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertEqual(snapshot.text, "one\ntwo",
+                       "refused sync leaves the engine text untouched")
+    }
+
+    func testBridgeClipboardGetInteriorNulSurvivesPutAndRegister() throws {
+        // Issue #104: the clipboard-get callback is already
+        // length-prefixed (`kestrel_string_clone` with a byte
+        // count), so a put of pasteboard text containing an
+        // interior NUL must land whole, and the unnamed register
+        // must read back whole via the length-prefixed register
+        // JSON (the set callback itself is a C string the core
+        // skips for NUL text — the snapshot/register path is how
+        // the shell still delivers such yanks to UIPasteboard).
+        final class FakeClipboard { var stored: String?; var setCalls: [String] = [] }
+        let fake = FakeClipboard()
+        fake.stored = "a\u{0}b"
+        let bridge = VimBridge(text: "x")
+        XCTAssertTrue(bridge.installClipboard(
+            get: { fake.stored },
+            set: { fake.setCalls.append($0); fake.stored = $0 }))
+        _ = bridge.loadIdeavimrc("set clipboard=unnamedplus")
+
+        let put = try XCTUnwrap(bridge.feedAndSnapshot(
+            .char("p"), atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertTrue(put.text.contains("a\u{0}b"),
+                      "put of NUL-containing pasteboard text survives whole: \(put.text.debugDescription)")
+        XCTAssertEqual(bridge.register(named: "\"")?.text, "a\u{0}b")
+
+        // Yank the line holding the NUL text into a named register
+        // (the unnamed read prefers the clipboard under
+        // unnamedplus, so it cannot observe the yank): the
+        // register reads back whole over the length-prefixed
+        // register JSON.
+        _ = feedChars(bridge, "\"ayy")
+        XCTAssertEqual(bridge.register(named: "a")?.text, "xa\u{0}b")
+        XCTAssertEqual(bridge.register(named: "a")?.kind, "linewise")
+
+        // An unnamed yank of the same text reaches the C-string
+        // set callback only as a skip, never as a truncated "xa".
+        _ = feedChars(bridge, "yy")
+        XCTAssertFalse(fake.setCalls.contains("xa"),
+                       "core must skip, never truncate, NUL register text")
+    }
+
+    func testViewInteriorNulSyncRefusalFallsBackToPlainSwiftEditing() throws {
+        // Issue #104: when the engine refuses a NUL-containing sync
+        // (Cmd-V paste into a Vim-enabled editor), the view must
+        // drop the stale controller and edit on the plain Swift
+        // path — otherwise the next Vim key would apply the
+        // pre-paste snapshot over the full text, silently losing
+        // the paste.
+        let view = MetalEditorView(text: "one\ntwo")
+        view.vimEnabled = true
+        XCTAssertNotNil(view.vimController, "normal text gets an engine")
+
+        view.text = "one\na\u{0}b\ntwo"
+        XCTAssertEqual(view.text, "one\na\u{0}b\ntwo")
+        XCTAssertNil(view.vimController,
+                     "refused sync drops the stale engine")
+
+        view.insertText("X")
+        XCTAssertTrue(view.text.contains("a\u{0}b"),
+                      "NUL paste survives the next key: \(view.text.debugDescription)")
+        XCTAssertTrue(view.text.contains("X"),
+                      "plain Swift editing accepts the key: \(view.text.debugDescription)")
+    }
+
+    func testViewInteriorNulOnReEnableStaysOnPlainSwiftPath() throws {
+        // Issue #104: re-enabling Vim over text that gained an
+        // interior NUL (or enabling it on a NUL document) must not
+        // keep a live engine over an empty/truncated seed.
+        let view = MetalEditorView(text: "one\ntwo")
+        view.vimEnabled = true
+        XCTAssertNotNil(view.vimController)
+        view.vimEnabled = false
+        view.text = "a\u{0}b"
+        view.vimEnabled = true
+        XCTAssertNil(view.vimController,
+                     "NUL text on re-enable stays on the plain Swift path")
+        view.insertText("X")
+        XCTAssertTrue(view.text.contains("a\u{0}b"))
+        XCTAssertTrue(view.text.contains("X"))
+
+        let seeded = MetalEditorView(text: "a\u{0}b")
+        seeded.vimEnabled = true
+        XCTAssertNil(seeded.vimController,
+                     "NUL seed gets no engine, like VimBridge.init(text:)")
+        seeded.insertText("X")
+        XCTAssertTrue(seeded.text.contains("a\u{0}b"))
+        XCTAssertTrue(seeded.text.contains("X"))
+    }
+
     func testApplySnapshotPublishesOptions() {
         let suite = UserDefaults(suiteName: "VimUITests-\(UUID().uuidString)")!
         let state = VimUIState(defaults: suite)

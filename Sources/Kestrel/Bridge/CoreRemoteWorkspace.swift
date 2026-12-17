@@ -123,13 +123,24 @@ final class CoreRemoteWorkspace {
 
     /// Builds an `FsWrite` frame replacing `path`'s contents with
     /// `data`; `atomic` asks the daemon for temp-file + rename.
+    ///
+    /// Length-prefixed (issue #104, core #738 at 5edf9ab):
+    /// `kestrel_remote_fs_write_bytes` carries the full UTF-8, so
+    /// file content containing an interior NUL (e.g. pasted into a
+    /// remote document, then saved) survives instead of truncating
+    /// at the first NUL as the C-string `kestrel_remote_fs_write`
+    /// did. Requires the #99 pin bump (5edf9ab) — this symbol does
+    /// not exist in the c258500 header.
     func fsWrite(path: String, data: String, atomic: Bool) throws -> (frame: Data, id: UInt64) {
         let ws = try requireHandle()
         var frame = KestrelString(ptr: nil, len: 0)
         var requestID: UInt64 = 0
+        let bytes = [UInt8](data.utf8)
         let status: KestrelStatus = path.withCString { pathPtr in
-            data.withCString { dataPtr in
-                kestrel_remote_fs_write(ws, pathPtr, dataPtr, atomic ? 1 : 0, &frame, &requestID)
+            bytes.withUnsafeBufferPointer { buffer in
+                kestrel_remote_fs_write_bytes(
+                    ws, pathPtr, buffer.baseAddress, bytes.count,
+                    atomic ? 1 : 0, &frame, &requestID)
             }
         }
         let frameData = CoreTaskRunner.takeData(&frame)

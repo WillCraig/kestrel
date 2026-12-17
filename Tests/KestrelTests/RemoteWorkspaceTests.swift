@@ -92,6 +92,18 @@ final class CoreRemoteWorkspaceBridgeTests: XCTestCase {
         XCTAssertEqual((json["atomic"] as? NSNumber)?.boolValue, true)
     }
 
+    func testFsWriteInteriorNulNotTruncated() throws {
+        // Issue #104 (core #738, pin bump #99): fsWrite goes
+        // through length-prefixed kestrel_remote_fs_write_bytes,
+        // so content past an interior NUL reaches the frame whole
+        // instead of truncating at the NUL (C-string builder).
+        let workspace = CoreRemoteWorkspace()
+        let built = try workspace.fsWrite(path: "/w/a.txt", data: "a\u{0}b", atomic: true)
+        let json = try self.json(of: built.frame)
+        XCTAssertEqual(json["data"] as? String, "a\u{0}b")
+        XCTAssertEqual((json["atomic"] as? NSNumber)?.boolValue, true)
+    }
+
     func testFeedDecodesFsListResultAndStatusTracksPending() throws {
         let workspace = CoreRemoteWorkspace()
         let built = try workspace.fsList(path: "/remote/ws", includeHidden: true)
