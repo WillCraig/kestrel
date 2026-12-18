@@ -333,6 +333,97 @@ final class KestrelEditorHandle {
         return [UInt8](data)
     }
 
+    // MARK: - Editor-owned fold C ABI (issue #741, docs/vim-folds.md §1.4/§10)
+    //
+    // Direct, additive bindings to the fold exports pinned by core main
+    // bafa63f (slice 9, core #869). Nothing in the view calls these yet
+    // — shell slice S is held pending the viewport-architecture decision
+    // (the shell view still renders from Swift `EditorFrameBuilder`
+    // rather than core `kestrel_frame` blobs) — but they pin the linked
+    // header/ABI and let unit tests exercise fold hiding + metadata
+    // through the real XCFramework.
+
+    /// Last frame's additive `FrameInfo` JSON (`kestrel_editor_frame_info`),
+    /// or nil on an inert handle/core error. Pre-frame it returns the
+    /// documented zeroed shape (`first_row: 0`, empty `rows`).
+    func frameInfoJSON() -> String? {
+        guard let handle else { return nil }
+        var out = KestrelString(ptr: nil, len: 0)
+        guard kestrel_editor_frame_info(handle, &out).rawValue == 0 else {
+            _ = kestrel_string_free(&out)
+            return nil
+        }
+        return CoreTaskRunner.takeString(&out)
+    }
+
+    /// Whole-buffer composed display-row count at `widthPoints`
+    /// (`kestrel_editor_display_row_count`; width is the full viewport
+    /// width including the gutter, like `frame`). Nil on error.
+    func displayRowCount(widthPoints: Float) -> Int? {
+        guard let handle else { return nil }
+        var out = 0
+        guard kestrel_editor_display_row_count(handle, widthPoints, &out).rawValue == 0
+        else { return nil }
+        return out
+    }
+
+    /// Maps composed display row `row` to its logical buffer line
+    /// (`kestrel_editor_logical_line_for_display_row`). Nil when out of
+    /// range or on error.
+    func logicalLine(forDisplayRow row: Int, widthPoints: Float) -> Int? {
+        guard let handle else { return nil }
+        var out = 0
+        guard kestrel_editor_logical_line_for_display_row(
+            handle, widthPoints, row, &out).rawValue == 0 else { return nil }
+        return out
+    }
+
+    /// Maps logical buffer line `line` to its composed display row
+    /// (`kestrel_editor_display_row_for_logical_line`); a hidden line
+    /// maps to its enclosing closed fold's header row. Nil when out of
+    /// range or on error.
+    func displayRow(forLogicalLine line: Int, widthPoints: Float) -> Int? {
+        guard let handle else { return nil }
+        var out = 0
+        guard kestrel_editor_display_row_for_logical_line(
+            handle, widthPoints, line, &out).rawValue == 0 else { return nil }
+        return out
+    }
+
+    /// Applies one editor-owned fold action at 0-based logical buffer
+    /// line `line` (`kestrel_editor_fold_action`). `action` takes the
+    /// `FoldAction::as_str()` spelling shared with the `fold` effect
+    /// JSON (`"close"`, `"toggle_recursive"`, …); `count` nil means no
+    /// count. False on an inert handle or unknown spelling.
+    @discardableResult
+    func foldAction(_ action: String, line: Int, count: Int? = nil) -> Bool {
+        guard let handle else { return false }
+        let countValue = Int64(count ?? -1)
+        return action.withCString {
+            kestrel_editor_fold_action(handle, $0, line, countValue).rawValue == 0
+        }
+    }
+
+    /// Installs programmatic manual fold ranges from 0-based inclusive
+    /// `startRows[i]...endRows[i]` line pairs
+    /// (`kestrel_editor_set_fold_ranges`). Empty arrays (or nil arrays
+    /// with count 0) clear back to syntax folds; mismatched counts or an
+    /// inert handle return false.
+    @discardableResult
+    func setFoldRanges(startRows: [Int], endRows: [Int]) -> Bool {
+        guard let handle, startRows.count == endRows.count else { return false }
+        if startRows.isEmpty {
+            return kestrel_editor_set_fold_ranges(handle, nil, nil, 0).rawValue == 0
+        }
+        return startRows.withUnsafeBufferPointer { starts in
+            endRows.withUnsafeBufferPointer { ends in
+                kestrel_editor_set_fold_ranges(
+                    handle, starts.baseAddress, ends.baseAddress, startRows.count
+                ).rawValue == 0
+            }
+        }
+    }
+
     // MARK: - Dirty tracking, external change, save (issue #50)
 
     /// The buffer serialized the way a save writes it
