@@ -106,13 +106,23 @@ extension MetalEditorView {
         // Shipped-config reset raw-feeds `:set highlightedyank<CR>`
         // after core `apply_config` (main behavior; pre-existing #131
         // corruption is unchanged and not fixed by #130). Clear the
-        // shell pending-mark mirror unconditionally: core `pending_mark`
-        // is only set in Normal/Visual/operator-pending paths
-        // (state.rs:5744/6387/6876), is consumed by the raw leading `:`
-        // in Normal/Visual (5512/6579) or cleared by `replace_text`
-        // (1715), and is always None in Insert/Replace/Select (and no
-        // transition carries it there). `revealNextLanding` is consumed
-        // by the refresh snapshot as usual.
+        // shell pending-mark mirror unconditionally and also clear
+        // `revealNextLanding` (both are #130-only shell state, not
+        // core state).
+        //
+        // Core `pending_mark` is consumed by the raw leading `:` in
+        // Normal/Visual (state.rs:5512/6579), but it is NOT always None
+        // in Insert: Insert `<C-o>` + `'` sets pending_mark in the
+        // Normal transient and resumes Insert with it still Some
+        // (state.rs:4888-4898, 2609-2647; tail `busy` list omits
+        // pending_mark). Pinned status JSON exposes no pending_mark
+        // field, so the shell cannot resync authoritatively. We keep
+        // the unconditional clear (avoiding a stale mapping-timeout
+        // shell flag in Insert) and document the resulting #130-only
+        // limitation in issue #131: after a Ctrl-O pending-mark reset,
+        // the next real hidden-mark landing may snap to the fold header
+        // instead of revealing the fold. Main has no fold reveal and
+        // text/modified/undo/gv parity stay exact.
         let diagnostics = text.map { controller.loadIdeavimrc($0) }
             ?? controller.loadShippedIdeavimrc()
         if text == nil {

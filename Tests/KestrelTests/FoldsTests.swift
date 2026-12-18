@@ -763,10 +763,11 @@ final class FoldsTests: XCTestCase {
         XCTAssertFalse(normalView.pendingMarkLanding)
         XCTAssertFalse(normalView.revealNextLanding)
 
-        // Insert: core pending_mark is always None in Insert/Replace/
-        // Select (it is only set Normal/Visual/operator-pending), so the
-        // shell mirror must clear too — not be preserved as if core held
-        // one.
+        // Insert: clear unconditionally. Core can hold pending_mark in
+        // Insert via Ctrl-O + `'`, but pinned status ABI exposes no
+        // pending_mark to resync from; clearing avoids leaking a stale
+        // mapping-timeout shell flag (documented #131 limitation: that
+        // Ctrl-O real landing after reset will not fold-reveal).
         let insertView = makeView(text: javaSource)
         feed(insertView, "i")
         XCTAssertEqual(insertView.vimController?.lastSnapshot?.mode, .insert)
@@ -778,9 +779,10 @@ final class FoldsTests: XCTestCase {
     }
 
     func testShippedVimrcResetClearsMappingTimeoutStaleMarkPrefixInInsert() throws {
-        // Exact comment repro: shorten timeout + `'` mapping to Insert,
-        // with a longer `'x` mapping so `'` buffers; timeout poll maps
-        // `'` -> `i` (Insert) while shell pendingMarkLanding stays armed.
+        // Exact mapping-timeout repro: shorten timeout + `'` mapping to
+        // Insert, with a longer `'x` mapping so `'` buffers; timeout poll
+        // maps `'` -> `i` (Insert) while shell pendingMarkLanding stays
+        // armed (core pending_mark is None there).
         let view = makeView(text: javaSource)
         let diagnostics = view.loadVimrc(
             "set timeoutlen=20\nnnoremap ' i\nnnoremap 'x <Nop>\n")
