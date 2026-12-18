@@ -18,10 +18,37 @@ import Network
 /// in order and flushed on ready, so callers can send the opening
 /// `Hello` immediately after creation. Inbound bytes arrive in
 /// arbitrary chunks; consumers re-split them with `FrameSplitter`.
-/// All mutable state is confined to `queue`.
+/// Connection/buffer state is confined to `queue`; callback handlers
+/// and the pending-close state are lock-guarded so installing a
+/// handler late never misses an early close.
 final class TCPRemoteFrameChannel: RemoteFrameChannel {
-    var onData: ((Data) -> Void)?
-    var onClose: ((String?) -> Void)?
+    var onData: ((Data) -> Void)? {
+        get {
+            handlerLock.lock()
+            defer { handlerLock.unlock() }
+            return dataHandler
+        }
+        set {
+            handlerLock.lock()
+            dataHandler = newValue
+            handlerLock.unlock()
+        }
+    }
+    var onClose: ((String?) -> Void)? {
+        get {
+            handlerLock.lock()
+            defer { handlerLock.unlock() }
+            return closeHandler
+        }
+        set {
+            handlerLock.lock()
+            closeHandler = newValue
+            handlerLock.unlock()
+            queue.async { [weak self] in
+                self?.deliverPendingCloseIfNeeded()
+            }
+        }
+    }
 
     /// How long the initial connect may take before the channel
     /// reports itself closed (mirrors the core client's default
@@ -31,20 +58,31 @@ final class TCPRemoteFrameChannel: RemoteFrameChannel {
     private let host: String
     private let port: Int
     private let timeout: TimeInterval
-    private let queue = DispatchQueue(label: "com.willcraig.kestrel.tcpRemoteFrameChannel")
+    private let queue: DispatchQueue
 
     private var connection: NWConnection?
     private var isReady = false
     /// Set by `close()` so the resulting `.cancelled` state is not
     /// reported as a failure.
     private var isClosed = false
+    /// Guards the callback handlers and pending-close state: handlers
+    /// are installed from the caller's thread while the channel queue
+    /// can be failing/closing concurrently (an early connect failure
+    /// must not be dropped before `onClose` is installed).
+    private let handlerLock = NSLock()
+    private var dataHandler: ((Data) -> Void)?
+    private var closeHandler: ((String?) -> Void)?
     private var didReportClose = false
+    private var didDeliverClose = false
+    private var storedCloseReason: String?
     private var pendingFrames: [Data] = []
 
-    init(host: String, port: Int, timeout: TimeInterval = TCPRemoteFrameChannel.connectTimeout) {
+    init(host: String, port: Int, timeout: TimeInterval = TCPRemoteFrameChannel.connectTimeout,
+         queue: DispatchQueue? = nil) {
         self.host = host
         self.port = port
         self.timeout = timeout
+        self.queue = queue ?? DispatchQueue(label: "com.willcraig.kestrel.tcpRemoteFrameChannel")
         start()
     }
 
@@ -72,9 +110,11 @@ final class TCPRemoteFrameChannel: RemoteFrameChannel {
     // MARK: - Connection lifecycle (all on `queue`)
 
     private func start() {
-        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)) else {
+        guard (1 ... 65_535).contains(port),
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
             queue.async { [weak self] in
-                self?.reportClose("Port \(self?.port ?? 0) is out of range.")
+                guard let self else { return }
+                self.reportClose("Port \(self.port) is out of range.")
             }
             return
         }
@@ -137,8 +177,30 @@ final class TCPRemoteFrameChannel: RemoteFrameChannel {
     }
 
     private func reportClose(_ reason: String?) {
-        guard !didReportClose else { return }
+        handlerLock.lock()
+        guard !didReportClose else {
+            handlerLock.unlock()
+            return
+        }
         didReportClose = true
-        onClose?(reason)
+        storedCloseReason = reason
+        handlerLock.unlock()
+        deliverPendingCloseIfNeeded()
+    }
+
+    /// Delivers the terminal close once a handler is present, so a
+    /// connect failure that lands between channel creation and the
+    /// consumer installing `onClose` is never lost. Called on the
+    /// channel queue (from `reportClose` or `onClose`'s setter).
+    private func deliverPendingCloseIfNeeded() {
+        handlerLock.lock()
+        guard didReportClose, !didDeliverClose, let handler = closeHandler else {
+            handlerLock.unlock()
+            return
+        }
+        didDeliverClose = true
+        let reason = storedCloseReason
+        handlerLock.unlock()
+        handler(reason)
     }
 }

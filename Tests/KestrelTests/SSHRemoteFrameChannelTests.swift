@@ -126,13 +126,14 @@ final class SSHRemoteFrameChannelTests: XCTestCase {
         super.tearDown()
     }
 
-    private func makeShim() -> SSHRemoteFrameChannel {
+    private func makeShim(queue: DispatchQueue? = nil) -> SSHRemoteFrameChannel {
         SSHRemoteFrameChannel(
             host: host,
             identityPEM: "test-pem",
             knownHosts: knownHosts,
             promptCoordinator: coordinator,
-            carrierFactory: factory.make)
+            carrierFactory: factory.make,
+            queue: queue)
     }
 
     private func waitUntilOrFail(
@@ -331,6 +332,90 @@ final class SSHRemoteFrameChannelTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 150_000_000)
         XCTAssertNil(closed.value, "local close surfaced as a remote failure")
         XCTAssertEqual(factory.last?.closeCount, 1)
+    }
+
+    /// Regression (#98): the standalone factory-derivation case. The
+    /// init-time key failure close can run on the channel queue before
+    /// the caller assigns `onClose`; it must stay pending and deliver
+    /// once the handler is installed, exactly once.
+    func testInitFailureCloseIsDeliveredToLateHandler() {
+        let queue = DispatchQueue(label: "test.SSHRemoteFrameChannel.initFailure")
+        let shim = SSHRemoteFrameChannel(
+            host: host,
+            identityPEM: nil,
+            knownHosts: knownHosts,
+            promptCoordinator: coordinator,
+            carrierFactory: { _ in nil },
+            queue: queue)
+        // Drain the init block while no handler is installed.
+        queue.sync {}
+        var delivered: [String?] = []
+        shim.onClose = { delivered.append($0) }
+        queue.sync {}
+        XCTAssertEqual(delivered.count, 1)
+        XCTAssertEqual(delivered.first.flatMap { $0 },
+                       SSHRemoteFrameChannel.missingKeyMessage(host: host))
+        // No duplicate close from a later frame or local close.
+        shim.sendFrame(Data("hello".utf8))
+        queue.sync {}
+        shim.close()
+        queue.sync {}
+        XCTAssertEqual(delivered.count, 1)
+    }
+
+    /// Regression (#98): a carrier failure arriving before the caller
+    /// installs `onClose` (same construction gap) still surfaces.
+    func testCarrierCloseBeforeHandlerInstalledStillDelivered() {
+        let queue = DispatchQueue(label: "test.SSHRemoteFrameChannel.lateCarrierClose")
+        let shim = makeShim(queue: queue)
+        factory.last?.fireClose(kind: .unreachable, message: "link dropped")
+        queue.sync {}
+        XCTAssertEqual(shim.failureKind, .unreachable)
+        var delivered: [String?] = []
+        shim.onClose = { delivered.append($0) }
+        queue.sync {}
+        XCTAssertEqual(delivered.count, 1)
+        let message = delivered.first.flatMap { $0 } ?? ""
+        XCTAssertTrue(message.contains("link dropped"), message)
+        shim.close()
+        queue.sync {}
+        XCTAssertEqual(delivered.count, 1)
+    }
+
+    /// Regression (#98): the contextless SSH failure channel can also
+    /// close before `onClose` is installed; delivery must wait for the
+    /// handler and still happen exactly once.
+    func testFailedChannelEarlyCloseIsDeliveredToLateHandler() {
+        let queue = DispatchQueue(label: "test.FailedRemoteFrameChannel.lateClose")
+        let channel = FailedRemoteFrameChannel(message: "SSH context missing", queue: queue)
+        channel.sendFrame(Data("hello".utf8))
+        queue.sync {}
+        var delivered: [String?] = []
+        channel.onClose = { delivered.append($0) }
+        queue.sync {}
+        XCTAssertEqual(delivered.count, 1)
+        XCTAssertEqual(delivered.first ?? nil, "SSH context missing")
+        channel.sendFrame(Data("again".utf8))
+        queue.sync {}
+        XCTAssertEqual(delivered.count, 1)
+    }
+
+    /// Regression (#98): same lost-close class in the plaintext TCP
+    /// channel — an early connect failure reported before the consumer
+    /// installs `onClose` must be replayed once to the late handler.
+    func testEarlyConnectFailureCloseIsDeliveredToLateHandler() {
+        let queue = DispatchQueue(label: "test.TCPRemoteFrameChannel.earlyClose")
+        let channel = TCPRemoteFrameChannel(host: "127.0.0.1", port: 70_000, queue: queue)
+        queue.sync {}
+        var delivered: [String?] = []
+        channel.onClose = { delivered.append($0) }
+        queue.sync {}
+        XCTAssertEqual(delivered.count, 1)
+        XCTAssertTrue((delivered.first ?? nil)?.contains("out of range") == true,
+                      delivered.first.flatMap { $0 } ?? "")
+        channel.close()
+        queue.sync {}
+        XCTAssertEqual(delivered.count, 1)
     }
 
     // MARK: - Derivation / no downgrade

@@ -131,31 +131,73 @@ enum RemoteFrameChannelFactory {
 /// first send (plus a short timer backstop) cannot be missed.
 final class FailedRemoteFrameChannel: RemoteFrameChannel {
     var onData: ((Data) -> Void)?
-    var onClose: ((String?) -> Void)?
+    var onClose: ((String?) -> Void)? {
+        get {
+            closeLock.lock()
+            defer { closeLock.unlock() }
+            return closeHandler
+        }
+        set {
+            closeLock.lock()
+            closeHandler = newValue
+            closeLock.unlock()
+            queue.async { [weak self] in
+                self?.deliverPendingCloseIfNeeded()
+            }
+        }
+    }
 
     private let message: String
-    private let queue = DispatchQueue(label: "com.willcraig.kestrel.failedRemoteFrameChannel")
-    private var didReportClose = false
+    private let queue: DispatchQueue
+    /// Guards `closeHandler` and the pending-close state: `onClose` is
+    /// installed from the caller's thread while the channel queue may
+    /// report the failure concurrently.
+    private let closeLock = NSLock()
+    private var closeHandler: ((String?) -> Void)?
+    private var hasClosed = false
+    private var didDeliverClose = false
 
-    init(message: String) {
+    init(message: String, queue: DispatchQueue? = nil) {
         self.message = message
-        queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+        self.queue = queue ?? DispatchQueue(label: "com.willcraig.kestrel.failedRemoteFrameChannel")
+        self.queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             self?.reportClose()
         }
     }
 
     func sendFrame(_ frame: Data) {
-        reportClose()
+        queue.async { [weak self] in
+            self?.reportClose()
+        }
     }
 
     func close() {}
 
     private func reportClose() {
-        queue.async { [weak self] in
-            guard let self, !self.didReportClose else { return }
-            self.didReportClose = true
-            self.onClose?(self.message)
+        closeLock.lock()
+        guard !hasClosed else {
+            closeLock.unlock()
+            return
         }
+        hasClosed = true
+        closeLock.unlock()
+        deliverPendingCloseIfNeeded()
+    }
+
+    /// A consumer installs `onClose` immediately after the channel is
+    /// constructed; the failure may already have been determined on
+    /// the channel queue by then. Keep the reason until a handler is
+    /// present so an early close is never silently dropped.
+    private func deliverPendingCloseIfNeeded() {
+        closeLock.lock()
+        guard hasClosed, !didDeliverClose, let handler = closeHandler else {
+            closeLock.unlock()
+            return
+        }
+        didDeliverClose = true
+        closeLock.unlock()
+        // Call out of the lock: a handler may re-enter the channel.
+        handler(message)
     }
 }
 
@@ -174,8 +216,33 @@ final class FailedRemoteFrameChannel: RemoteFrameChannel {
 /// - `host.port`/`host.username` and the Keychain identity are
 ///   load-bearing (this channel owns no daemon-port logic).
 final class SSHRemoteFrameChannel: RemoteFrameChannel {
-    var onData: ((Data) -> Void)?
-    var onClose: ((String?) -> Void)?
+    var onData: ((Data) -> Void)? {
+        get {
+            handlerLock.lock()
+            defer { handlerLock.unlock() }
+            return dataHandler
+        }
+        set {
+            handlerLock.lock()
+            dataHandler = newValue
+            handlerLock.unlock()
+        }
+    }
+    var onClose: ((String?) -> Void)? {
+        get {
+            handlerLock.lock()
+            defer { handlerLock.unlock() }
+            return closeHandler
+        }
+        set {
+            handlerLock.lock()
+            closeHandler = newValue
+            handlerLock.unlock()
+            queue.async { [weak self] in
+                self?.deliverPendingCloseIfNeeded()
+            }
+        }
+    }
 
     /// Typed classification of the terminal failure, for surfaces
     /// that branch on it (the connection tester distinguishes a
@@ -186,12 +253,20 @@ final class SSHRemoteFrameChannel: RemoteFrameChannel {
     private let knownHosts: RemoteKnownHostsStore
     private let promptCoordinator: RemoteHostKeyPromptCoordinator
     private let promptChannelID = UUID()
-    private let queue = DispatchQueue(label: "com.willcraig.kestrel.sshRemoteFrameChannel")
+    private let queue: DispatchQueue
 
     private var carrier: RemoteSshCarrier?
     private var isReady = false
     private var isClosed = false
-    private var didReportClose = false
+    /// Guards the callback handlers and pending-close state: handlers
+    /// are installed from the caller's thread while the channel queue
+    /// can be closing concurrently (the init-time / early-close race).
+    private let handlerLock = NSLock()
+    private var dataHandler: ((Data) -> Void)?
+    private var closeHandler: ((String?) -> Void)?
+    private var hasClosed = false
+    private var didDeliverClose = false
+    private var storedCloseReason: String?
     private var pendingFrames: [Data] = []
 
     /// - Parameter carrierFactory: injected in tests with a fake
@@ -204,11 +279,13 @@ final class SSHRemoteFrameChannel: RemoteFrameChannel {
         identityPEM: String?,
         knownHosts: RemoteKnownHostsStore,
         promptCoordinator: RemoteHostKeyPromptCoordinator,
-        carrierFactory: RemoteSshCarrierFactory? = nil
+        carrierFactory: RemoteSshCarrierFactory? = nil,
+        queue: DispatchQueue? = nil
     ) {
         self.host = host
         self.knownHosts = knownHosts
         self.promptCoordinator = promptCoordinator
+        self.queue = queue ?? DispatchQueue(label: "com.willcraig.kestrel.sshRemoteFrameChannel")
 
         let handlers = RemoteSshCarrierHandlers(
             data: { [weak self] data in
@@ -249,7 +326,7 @@ final class SSHRemoteFrameChannel: RemoteFrameChannel {
             // Live open refused the arguments (e.g. unparseable
             // identity): surface as an SSH failure, asynchronously
             // so consumers can install their handlers first.
-            queue.async { [weak self] in
+            self.queue.async { [weak self] in
                 guard let self else { return }
                 self.failureKind = .other
                 self.reportClose(Self.missingKeyMessage(host: host))
@@ -360,10 +437,36 @@ final class SSHRemoteFrameChannel: RemoteFrameChannel {
         reportClose(Self.failureMessage(kind: failureKind, coreReason: reason, host: host))
     }
 
+    /// Records the terminal close once and delivers it when a handler
+    /// exists. A consumer installs `onClose` right after construction
+    /// (the factory returns the channel before the caller can assign
+    /// handlers), so an init-time or early carrier failure can land
+    /// while `onClose` is still nil — never drop that close.
     private func reportClose(_ reason: String?) {
-        guard !didReportClose else { return }
-        didReportClose = true
-        onClose?(reason)
+        handlerLock.lock()
+        guard !hasClosed else {
+            handlerLock.unlock()
+            return
+        }
+        hasClosed = true
+        storedCloseReason = reason
+        handlerLock.unlock()
+        deliverPendingCloseIfNeeded()
+    }
+
+    /// Delivers the stored close once a handler is present. Guarded
+    /// by `handlerLock`, so it is safe from the channel queue and the
+    /// caller's handler-install thread; the handler runs out of lock.
+    private func deliverPendingCloseIfNeeded() {
+        handlerLock.lock()
+        guard hasClosed, !didDeliverClose, let handler = closeHandler else {
+            handlerLock.unlock()
+            return
+        }
+        didDeliverClose = true
+        let reason = storedCloseReason
+        handlerLock.unlock()
+        handler(reason)
     }
 
     // MARK: - Host-key prompting (main actor)

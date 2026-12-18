@@ -53,6 +53,97 @@ enum RemoteLspEvent: Equatable {
     case exited(code: Int32)
 }
 
+/// One inbound event from a `RemoteFrameChannel`, queued in arrival
+/// order onto a single serial drain.
+enum RemoteChannelEvent: Sendable {
+    case data(Data)
+    case closed(String?)
+}
+
+/// Delivers channel callbacks to an async consumer strictly in arrival
+/// order. `RemoteFrameChannel` callbacks may arrive on any thread and
+/// must return quickly, while the daemon client is an actor: spawning
+/// one unstructured `Task` per callback lets a later `exit` frame run
+/// before an earlier `search_result`, finishing the stream early.
+/// Events are buffered under a lock and drained by one sequential task
+/// per burst (`scheduler` is injectable for deterministic ordering
+/// tests).
+final class RemoteChannelEventPump: @unchecked Sendable {
+    typealias Scheduler = @Sendable (@escaping @Sendable () async -> Void) -> Void
+    static let defaultScheduler: Scheduler = { operation in
+        Task { await operation() }
+    }
+
+    private let lock = NSLock()
+    private var pending: [RemoteChannelEvent] = []
+    private var isDraining = false
+    private var isFinished = false
+    private let scheduler: Scheduler
+    private let handler: @Sendable (RemoteChannelEvent) async -> Void
+
+    init(
+        scheduler: @escaping Scheduler = RemoteChannelEventPump.defaultScheduler,
+        handler: @escaping @Sendable (RemoteChannelEvent) async -> Void
+    ) {
+        self.scheduler = scheduler
+        self.handler = handler
+    }
+
+    /// Queue one event; starts the single drain task if idle.
+    func enqueue(_ event: RemoteChannelEvent) {
+        var shouldStart = false
+        lock.lock()
+        if !isFinished {
+            pending.append(event)
+            if !isDraining {
+                isDraining = true
+                shouldStart = true
+            }
+        }
+        lock.unlock()
+        if shouldStart {
+            scheduler { [weak self] in
+                await self?.drain()
+            }
+        }
+    }
+
+    /// Stop accepting events and drop anything still queued (session
+    /// torn down). An event already being handled finishes normally.
+    func finish() {
+        lock.lock()
+        isFinished = true
+        pending.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+
+    private func nextEvent() -> RemoteChannelEvent? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isFinished, !pending.isEmpty else { return nil }
+        return pending.removeFirst()
+    }
+
+    private func drain() async {
+        while let event = nextEvent() {
+            await handler(event)
+        }
+        var shouldRestart = false
+        lock.lock()
+        if isFinished || pending.isEmpty {
+            isDraining = false
+        } else {
+            shouldRestart = true
+        }
+        lock.unlock()
+        if shouldRestart {
+            scheduler { [weak self] in
+                await self?.drain()
+            }
+        }
+    }
+}
+
 /// Client for one `kestrel-remote` daemon session.
 ///
 /// The wire protocol itself lives in kestrel-core: this actor
@@ -80,6 +171,17 @@ actor RemoteDaemonClient {
     private var streams: [UInt64: AsyncStream<CoreRemoteEvent>.Continuation] = [:]
     private var spawnWaiters: [UInt64: CheckedContinuation<Void, Error>] = [:]
     private var sessionClosed = true
+    private var sessionCounter: UInt64 = 0
+    private var activeSession: UInt64 = 0
+    private var channelPump: RemoteChannelEventPump?
+    private let frameScheduler: RemoteChannelEventPump.Scheduler
+
+    init(
+        frameScheduler: @escaping RemoteChannelEventPump.Scheduler
+            = RemoteChannelEventPump.defaultScheduler
+    ) {
+        self.frameScheduler = frameScheduler
+    }
 
     /// Capabilities the daemon enabled for this session (post-intersection).
     private(set) var negotiatedCapabilities: RemoteCapabilities?
@@ -110,13 +212,16 @@ actor RemoteDaemonClient {
         self.channel = channel
         self.workspace = workspace
         sessionClosed = false
+        sessionCounter &+= 1
+        let sessionID = sessionCounter
+        activeSession = sessionID
         splitter.reset()
-        channel.onData = { [weak self] data in
-            Task { await self?.handleIncoming(data) }
+        let pump = RemoteChannelEventPump(scheduler: frameScheduler) { [weak self] event in
+            await self?.handleChannelEvent(event, sessionID: sessionID)
         }
-        channel.onClose = { [weak self] reason in
-            Task { await self?.handleClose(reason) }
-        }
+        channelPump = pump
+        channel.onData = { data in pump.enqueue(.data(data)) }
+        channel.onClose = { reason in pump.enqueue(.closed(reason)) }
         do {
             let hello = try build {
                 try workspace.hello(
@@ -156,6 +261,8 @@ actor RemoteDaemonClient {
         let closing = channel
         channel = nil
         workspace = nil
+        channelPump?.finish()
+        channelPump = nil
         closing?.close()
     }
 
@@ -395,6 +502,19 @@ actor RemoteDaemonClient {
 
     // MARK: - Incoming routing
 
+    /// Single serial entry point for channel events: data frames and
+    /// close arrive in the order the channel emitted them and are
+    /// handled one at a time, never reordered by unstructured tasks.
+    private func handleChannelEvent(_ event: RemoteChannelEvent, sessionID: UInt64) async {
+        guard !sessionClosed, sessionID == activeSession else { return }
+        switch event {
+        case .data(let data):
+            handleIncoming(data)
+        case .closed(let reason):
+            handleClose(reason)
+        }
+    }
+
     private func handleIncoming(_ data: Data) {
         guard let workspace else { return }
         let frames: [Data]
@@ -452,6 +572,8 @@ actor RemoteDaemonClient {
         failAllSessions(with: RemoteClientError.closed(reason))
         channel = nil
         workspace = nil
+        channelPump?.finish()
+        channelPump = nil
     }
 
     /// Protocol failures poison the session: fail every pending
