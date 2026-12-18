@@ -751,19 +751,9 @@ final class FoldsTests: XCTestCase {
                        "shipped vimrc setup key feed consumes core pending mark")
     }
 
-    func testShippedVimrcResetShellMarkMirrorFollowsCoreDispatch() throws {
-        // Normal/Visual dispatch consume pending_mark on the raw
-        // leading `:`; Insert/Replace/Select do not.
-        for mode: VimMode in [.normal, .visual, .visualLine, .visualBlock] {
-            XCTAssertTrue(MetalEditorView.shippedResetConsumesPendingMark(from: mode))
-        }
-        for mode: VimMode in [.insert, .replace, .select, .selectLine, .selectBlock] {
-            XCTAssertFalse(MetalEditorView.shippedResetConsumesPendingMark(from: mode))
-        }
-        XCTAssertTrue(MetalEditorView.shippedResetConsumesPendingMark(from: nil))
-
+    func testShippedVimrcResetClearsShellMarkMirrorInNormalAndInsert() throws {
         // Normal: pressing `'` arms pendingMarkLanding; reset raw feed
-        // consumes core pending_mark at the leading `:`, so the shell
+        // consumes core pending_mark at the leading `:`, and the shell
         // mirror clears (text corruption on this path is pre-existing
         // #131 and not asserted here).
         let normalView = makeView(text: javaSource)
@@ -773,18 +763,52 @@ final class FoldsTests: XCTestCase {
         XCTAssertFalse(normalView.pendingMarkLanding)
         XCTAssertFalse(normalView.revealNextLanding)
 
-        // Insert mapping-timeout edge simulation: core does not consume
-        // pending_mark in Insert, so the shell flags must be preserved
-        // rather than cleared (no silent claim that they are always false).
+        // Insert: core pending_mark is always None in Insert/Replace/
+        // Select (it is only set Normal/Visual/operator-pending), so the
+        // shell mirror must clear too — not be preserved as if core held
+        // one.
         let insertView = makeView(text: javaSource)
         feed(insertView, "i")
         XCTAssertEqual(insertView.vimController?.lastSnapshot?.mode, .insert)
         insertView.pendingMarkLanding = true
         insertView.revealNextLanding = true
         _ = insertView.loadVimrc(nil)
-        XCTAssertTrue(insertView.pendingMarkLanding)
-        XCTAssertFalse(insertView.revealNextLanding,
-                       "reveal flag is consumed by the refresh snapshot as usual")
+        XCTAssertFalse(insertView.pendingMarkLanding)
+        XCTAssertFalse(insertView.revealNextLanding)
+    }
+
+    func testShippedVimrcResetClearsMappingTimeoutStaleMarkPrefixInInsert() throws {
+        // Exact comment repro: shorten timeout + `'` mapping to Insert,
+        // with a longer `'x` mapping so `'` buffers; timeout poll maps
+        // `'` -> `i` (Insert) while shell pendingMarkLanding stays armed.
+        let view = makeView(text: javaSource)
+        let diagnostics = view.loadVimrc(
+            "set timeoutlen=20\nnnoremap ' i\nnnoremap 'x <Nop>\n")
+        XCTAssertTrue(diagnostics.isEmpty, "test vimrc should parse: \(diagnostics)")
+        XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .normal)
+        feed(view, "'")
+        XCTAssertTrue(view.pendingMarkLanding)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .normal,
+                       "exact prefix is buffered for longer mapping")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .insert,
+                       "timeout flushes exact `'` mapping -> Insert")
+        XCTAssertTrue(view.pendingMarkLanding,
+                      "shell mirror was armed before mapping resolved")
+
+        _ = view.loadVimrc(nil)
+
+        XCTAssertFalse(view.pendingMarkLanding,
+                       "reset clears stale shell mirror in Insert (core pending_mark is None)")
+        XCTAssertFalse(view.revealNextLanding)
+        // Next Insert character is ordinary insertion, not consumed as a
+        // mark-landing key that arms a fold reveal.
+        let before = view.text
+        _ = view.feedVimKey(.char("x"))
+        XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .insert)
+        XCTAssertEqual(view.text.count, before.count + 1)
+        XCTAssertFalse(view.pendingMarkLanding)
+        XCTAssertFalse(view.revealNextLanding)
     }
 
     func testShippedVimrcResetNormalPreservesLastVisualForGv() throws {
