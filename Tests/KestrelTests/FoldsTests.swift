@@ -639,6 +639,75 @@ final class FoldsTests: XCTestCase {
                        "hidden lines are not read by VoiceOver paging")
     }
 
+    // MARK: - Re-master bounce regressions (fix slice 2)
+
+    private let twoEqualFoldSource = """
+    func a() {
+        let a1 = 1
+        let a2 = 2
+        let a3 = 3
+    }
+
+    func b() {
+        let b1 = 1
+        let b2 = 2
+        let b3 = 3
+    }
+    """
+
+    func testFoldActionEqualRowCountSwapRebuildsMap() throws {
+        let controller = EditorFoldController()
+        _ = controller.synchronize(text: twoEqualFoldSource, filename: "Two.swift")
+        // zM closes both equal-size top-level sibling folds.
+        XCTAssertTrue(controller.applyFoldAction("close_all", line: 0))
+        XCTAssertEqual(controller.map.rows.map(\.logicalLine), [0, 5, 6])
+        // zo on `a`'s header opens only `a`.
+        XCTAssertTrue(controller.applyFoldAction("open", line: 0))
+        let beforeSwap = controller.map
+        XCTAssertEqual(beforeSwap.rows.map(\.logicalLine),
+                       [0, 1, 2, 3, 4, 5, 6])
+        XCTAssertFalse(beforeSwap.isHidden(1))
+        // zx (`update`) on `b`'s header clears manual overrides (closing
+        // `a`) and reveals `b`. Core swaps the hidden ranges while the
+        // visible row count stays 7; the shell map must still rebuild.
+        XCTAssertTrue(controller.applyFoldAction("update", line: 6),
+                      "equal-display-row-count fold swap must report changed")
+        let afterSwap = controller.map
+        XCTAssertEqual(afterSwap.displayRowCount, beforeSwap.displayRowCount,
+                       "regression premise: display row count is equal across the swap")
+        XCTAssertEqual(afterSwap.rows.map(\.logicalLine),
+                       [0, 5, 6, 7, 8, 9, 10])
+        XCTAssertTrue(afterSwap.isHidden(1), "`a` is closed again after zx")
+        XCTAssertFalse(afterSwap.isHidden(7), "`b` is revealed open after zx")
+        XCTAssertEqual(afterSwap.closedHeader(covering: 0)?.logicalLine, 0)
+        XCTAssertNil(afterSwap.closedHeader(covering: 6))
+    }
+
+    func testPendingMarkLandingClearedByExternalSync() throws {
+        let view = makeView(text: javaSource)
+        feed(view, "jzc")
+        XCTAssertTrue(view.foldMap.hasFolds)
+        XCTAssertTrue(view.foldMap.isHidden(2))
+        XCTAssertEqual(caretLine(in: view), 1)
+        // Arm the two-key mark prefix, then let an external text sync
+        // (like undo/touch edit) apply a snapshot with no fed key; core
+        // drops its pending mark prefix there.
+        feed(view, "'")
+        XCTAssertTrue(view.pendingMarkLanding)
+        view.text = javaSource + "\n// external edit\n"
+        XCTAssertFalse(view.pendingMarkLanding,
+                       "external snapshot must clear pending mark prefix")
+        XCTAssertTrue(view.foldMap.hasFolds)
+        XCTAssertEqual(caretLine(in: view), 1)
+        // A plain `j` must step over the closed fold to the next visible
+        // line, NOT be consumed as a mark character that reveals the fold.
+        feed(view, "j")
+        XCTAssertTrue(view.foldMap.hasFolds,
+                      "j must step over the closed fold, not reveal it")
+        XCTAssertEqual(caretLine(in: view), 7)
+        XCTAssertFalse(view.foldMap.isHidden(caretLine(in: view)))
+    }
+
     func testDecodeFoldEffectFixtureCarriesActionLineCount() {
         let json = """
         [{"kind":"fold","action":"close","line":3,"count":2},

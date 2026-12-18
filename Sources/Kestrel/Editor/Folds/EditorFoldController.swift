@@ -173,10 +173,12 @@ final class EditorFoldController {
         guard editor.foldAction(action, line: line, count: count) else {
             return false
         }
-        // Core's fold action already updated fold state; a visible row
-        // count change rewrites the mapping, otherwise the cached core
-        // answer is still current.
-        return rebuildMapFromCoreIfNeeded()
+        // Fold actions are rare; always re-walk core's authoritative
+        // display rows because a fold action can swap hidden ranges
+        // while keeping the visible row count identical (e.g. zx after
+        // a manual open: rows [0,1,2,...] become [0,4,5,...] with the
+        // same count). Typing/ticks keep the cheap count-compare path.
+        return rebuildMapFromCoreIfNeeded(force: true)
     }
 
     /// Opens every closed fold covering `line` (core `zv` /

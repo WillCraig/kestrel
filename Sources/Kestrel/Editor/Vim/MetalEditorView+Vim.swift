@@ -21,6 +21,8 @@ extension MetalEditorView {
     /// windows that never enable Vim pay nothing at launch (#9).
     func handleVimEnabledChanged(from oldValue: Bool) {
         guard vimEnabled != oldValue else { return }
+        pendingMarkLanding = false
+        revealNextLanding = false
         if vimEnabled {
             installVimControllerIfNeeded()
             if let controller = vimController {
@@ -339,6 +341,15 @@ extension MetalEditorView {
 
         let fedKeys = fedKeysSinceApply
         fedKeysSinceApply = []
+        // External syncs, undo restores, polls and Vim toggles apply a
+        // snapshot with no key fed. Core drops any pending mark prefix
+        // on those paths, so clear the shell's prefix state too; keeping
+        // it would consume the next `j` as a mark character and reveal
+        // a fold instead of stepping over it.
+        if fedKeys.isEmpty {
+            pendingMarkLanding = false
+            revealNextLanding = false
+        }
         let stepDirection = snapshot.cmdline == nil
             ? Self.verticalStepDirection(for: fedKeys) : nil
         let revealLanding = revealNextLanding
@@ -589,6 +600,8 @@ extension MetalEditorView {
     /// (or reopening the document) re-tries the engine.
     private func fallBackToPlainSwiftEditing() {
         let last = vimController?.lastSnapshot
+        pendingMarkLanding = false
+        revealNextLanding = false
         stopVimPollTimer()
         vimController = nil
         vimCurrentMode = .normal
