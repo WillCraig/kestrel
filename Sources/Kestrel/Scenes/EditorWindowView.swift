@@ -3191,6 +3191,12 @@ public struct EditorWindowView: View {
                 try "hello from the smoke test\n".write(
                     to: file, atomically: true, encoding: .utf8)
             }
+            // Issue #101 UI-test fixture: a known multi-line buffer
+            // for the :marks / :jumps panel XCUITests. Rewritten on
+            // every launch so earlier runs' edits never leak in.
+            let marks = workspace.appendingPathComponent("marks.txt")
+            try "alpha\nbeta\ngamma\ndelta\n".write(
+                to: marks, atomically: true, encoding: .utf8)
         } catch {
             session.errorMessage = "Couldn't seed the UI test workspace. \(error.localizedDescription)"
             return

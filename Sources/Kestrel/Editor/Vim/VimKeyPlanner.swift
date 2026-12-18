@@ -395,24 +395,35 @@ public enum VimLetterKeyCommands {
         var commands: [UIKeyCommand] = []
         for letter in "abcdefghijklmnopqrstuvwxyz" {
             let input = String(letter)
-            commands.append(UIKeyCommand(
+            let ctrl = UIKeyCommand(
                 title: "Ctrl-\(input.uppercased())",
                 image: nil, action: actionSelector, input: input,
                 modifierFlags: .control, propertyList: nil, alternates: [],
-                discoverabilityTitle: nil, attributes: [], state: .off))
-            commands.append(UIKeyCommand(
+                discoverabilityTitle: nil, attributes: [], state: .off)
+            let alt = UIKeyCommand(
                 title: "Option-\(input.uppercased())",
                 image: nil, action: actionSelector, input: input,
                 modifierFlags: .alternate, propertyList: nil, alternates: [],
-                discoverabilityTitle: nil, attributes: [], state: .off))
+                discoverabilityTitle: nil, attributes: [], state: .off)
+            // Issue #101: Ctrl-O / Ctrl-I (jump list) and the other
+            // Ctrl/Option letter keys collide with UIKit text-editing
+            // system commands; without priority the system consumes
+            // them (e.g. Ctrl-O moved the caret to line end instead
+            // of reaching the Vim engine).
+            ctrl.wantsPriorityOverSystemBehavior = true
+            alt.wantsPriorityOverSystemBehavior = true
+            commands.append(ctrl)
+            commands.append(alt)
         }
         // Ctrl-[ is Escape on iPad hardware keyboards (the [ key
         // with Control sends no Esc scancode on many keyboards).
-        commands.append(UIKeyCommand(
+        let escape = UIKeyCommand(
             title: "Ctrl-[ (Escape)",
             image: nil, action: actionSelector, input: "[",
             modifierFlags: .control, propertyList: nil, alternates: [],
-            discoverabilityTitle: nil, attributes: [], state: .off))
+            discoverabilityTitle: nil, attributes: [], state: .off)
+        escape.wantsPriorityOverSystemBehavior = true
+        commands.append(escape)
         return commands
     }
 }
