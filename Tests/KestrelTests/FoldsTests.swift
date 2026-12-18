@@ -683,6 +683,93 @@ final class FoldsTests: XCTestCase {
         XCTAssertNil(afterSwap.closedHeader(covering: 6))
     }
 
+    /// Builds the mark-jump scenario: mark `a` on hidden line 4, fold
+    /// closed at line 1, caret on the fold header, `'` prefix armed.
+    private func makeArmedMarkScenario() throws -> MetalEditorView {
+        let view = makeView(text: javaSource)
+        feed(view, "4j")
+        XCTAssertEqual(caretLine(in: view), 4)
+        feed(view, "ma")
+        feed(view, "ggjzc")
+        XCTAssertTrue(view.foldMap.hasFolds)
+        XCTAssertTrue(view.foldMap.isHidden(4))
+        XCTAssertEqual(caretLine(in: view), 1)
+        feed(view, "'")
+        XCTAssertTrue(view.pendingMarkLanding)
+        return view
+    }
+
+    private func assertArmedMarkReveals(
+        _ view: MetalEditorView, path: String,
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertTrue(view.pendingMarkLanding,
+                      "\(path): empty-key refresh that preserves core pending_mark must keep shell prefix",
+                      file: file, line: line)
+        feed(view, "a")
+        XCTAssertFalse(view.foldMap.hasFolds,
+                       "\(path): mark jump should reveal the covering fold",
+                       file: file, line: line)
+        XCTAssertEqual(caretLine(in: view), 4,
+                       "\(path): mark jump should land on the marked line",
+                       file: file, line: line)
+    }
+
+    func testPendingMarkLandingSurvivesCaretSyncAndReveals() throws {
+        let view = try makeArmedMarkScenario()
+        // Tap/caret sync path: setCaret -> syncCursorToVimIfNeeded ->
+        // controller.refresh -> applyVimSnapshot with no fed keys (core
+        // set_cursor keeps pending_mark). Move caret to line 0 via the
+        // shell caret API, not a Vim key.
+        view.applyCaretSelection(index: 0, anchor: nil)
+        XCTAssertEqual(caretLine(in: view), 0)
+        XCTAssertTrue(view.foldMap.hasFolds)
+        assertArmedMarkReveals(view, path: "caret sync")
+    }
+
+    func testPendingMarkLandingSurvivesMarkSavedModifiedAndVimrcRefresh() throws {
+        let savedView = try makeArmedMarkScenario()
+        savedView.markVimSaved()
+        assertArmedMarkReveals(savedView, path: "markVimSaved")
+
+        let modifiedView = try makeArmedMarkScenario()
+        modifiedView.markVimModified()
+        assertArmedMarkReveals(modifiedView, path: "markVimModified")
+
+        let vimrcView = try makeArmedMarkScenario()
+        let diagnostics = vimrcView.loadVimrc("set number\n")
+        XCTAssertTrue(diagnostics.isEmpty)
+        assertArmedMarkReveals(vimrcView, path: "loadVimrc(user)")
+
+        // The shipped-config reload feeds `:set highlightedyank<CR>`
+        // through core in VimBridge.loadShippedIdeavimrc; that setup key
+        // feed does not preserve the pending mark, so the shell must
+        // drop its mirror rather than desync.
+        let shippedView = try makeArmedMarkScenario()
+        _ = shippedView.loadVimrc(nil)
+        XCTAssertFalse(shippedView.pendingMarkLanding,
+                       "shipped vimrc setup key feed consumes core pending mark")
+    }
+
+    func testPendingMarkLandingSurvivesMappingTimeoutPollFlush() throws {
+        let view = makeView(text: javaSource)
+        let diagnostics = view.loadVimrc("set timeoutlen=20\nnnoremap 'x <Nop>\n")
+        XCTAssertTrue(diagnostics.isEmpty, "test vimrc should parse cleanly: \(diagnostics)")
+        feed(view, "4j")
+        XCTAssertEqual(caretLine(in: view), 4)
+        feed(view, "ma")
+        feed(view, "ggjzc")
+        XCTAssertTrue(view.foldMap.hasFolds)
+        XCTAssertTrue(view.foldMap.isHidden(4))
+        feed(view, "'")
+        XCTAssertTrue(view.pendingMarkLanding)
+        // Let the mapping-timeout poll flush the `'`-prefixed mapping to
+        // a literal pending mark prefix; the poll snapshot has no fed
+        // keys and must not clear the shell prefix.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+        assertArmedMarkReveals(view, path: "mapping timeout poll")
+    }
+
     func testPendingMarkLandingClearedByExternalSync() throws {
         let view = makeView(text: javaSource)
         feed(view, "jzc")

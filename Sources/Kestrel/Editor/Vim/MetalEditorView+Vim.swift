@@ -105,6 +105,15 @@ extension MetalEditorView {
         guard let controller = vimController else { return [] }
         let diagnostics = text.map { controller.loadIdeavimrc($0) }
             ?? controller.loadShippedIdeavimrc()
+        if text == nil {
+            // The shipped-config path feeds `:set highlightedyank<CR>`
+            // through the core engine to enable the flash; that setup
+            // key feed consumes any pending mark prefix in core, unlike
+            // a user-vimrc load (pure config apply) and the refresh
+            // snapshots (which preserve core pending_mark).
+            pendingMarkLanding = false
+            revealNextLanding = false
+        }
         if let snapshot = controller.refresh() {
             applyVimSnapshot(snapshot)
         }
@@ -341,15 +350,6 @@ extension MetalEditorView {
 
         let fedKeys = fedKeysSinceApply
         fedKeysSinceApply = []
-        // External syncs, undo restores, polls and Vim toggles apply a
-        // snapshot with no key fed. Core drops any pending mark prefix
-        // on those paths, so clear the shell's prefix state too; keeping
-        // it would consume the next `j` as a mark character and reveal
-        // a fold instead of stepping over it.
-        if fedKeys.isEmpty {
-            pendingMarkLanding = false
-            revealNextLanding = false
-        }
         let stepDirection = snapshot.cmdline == nil
             ? Self.verticalStepDirection(for: fedKeys) : nil
         let revealLanding = revealNextLanding
@@ -575,6 +575,14 @@ extension MetalEditorView {
         guard controller.lastSnapshot?.text != text else { return }
         if let snapshot = controller.syncExternalText(
             text, caretCharacterIndex: caretCharIndex) {
+            // Core's replace_text/reseed path drops any pending mark
+            // prefix; clear the shell's mirror here and only here (plus
+            // Vim toggle/fallback). Caret-sync refreshes, markSaved/
+            // markModified/loadVimrc refreshes, and mapping-timeout poll
+            // snapshots all preserve core's pending_mark, so their
+            // `pendingMarkLanding` must survive.
+            pendingMarkLanding = false
+            revealNextLanding = false
             applyVimSnapshot(snapshot)
         } else {
             // Refused sync (interior NUL: the pinned core's
