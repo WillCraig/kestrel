@@ -19,7 +19,37 @@
 set -euo pipefail
 
 CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
-# Pinned kestrel-core revision: core main @ ec8444c (issue #99),
+# Pinned kestrel-core revision: core main @ bafa63f (fold C ABI, core
+# #869 / docs/vim-folds.md §7 slice 9), bumping the pin from ec8444c
+# (issue #99). The header diff against ec8444c is additive plus
+# doc-comment updates; no existing C signature changes, KDL1 stays
+# v1 and the wire protocol stays v2:
+# - Fold C ABI on the editor handle (`docs/vim-folds.md` §1.4/§10,
+#   core slices 3-9): `kestrel_editor_frame_info` (last frame's
+#   `FrameInfo` JSON: row mapping, totals, `anchored_first_row`),
+#   `kestrel_editor_display_row_count`,
+#   `kestrel_editor_logical_line_for_display_row`,
+#   `kestrel_editor_display_row_for_logical_line` (all taking the
+#   frame's full `width_points`), `kestrel_editor_fold_action`
+#   (`FoldAction::as_str` spellings + optional count) and
+#   `kestrel_editor_set_fold_ranges` (0-based inclusive row pairs;
+#   count 0 clears back to syntax folds). Doc-comment updates:
+#   `kestrel_editor_set_selection_line_col` keeps logical-line
+#   semantics and now reveals its line (opening covering folds);
+#   `kestrel_editor_vim_set_viewport_top` stays logical-line based
+#   (a hidden line normalizes to its enclosing closed fold's header).
+# - Engine-side: editor-owned folds slices 3-9 (`Editor` fold state /
+#   display map, hidden-row frames with background rect + ASCII
+#   `  ... N line(s)` suffix and `FrameInfo`, fold-aware motions/
+#   operators/visual, Vim `foldenable`/`foldlevel` options + fold
+#   snapshot + additive `count` on the `fold` effect JSON, bridge
+#   fold sync + hunk-level editor edits, capi syntax fold refresh
+#   lifecycle); six #52 Vim engine gaps; wire protocol stays v2.
+#   The shell viewport still renders from Swift `EditorFrameBuilder`
+#   (core frames feed only the syntax-highlight oracle), so shell
+#   fold slice S is held for an architecture decision — the pin bump
+#   alone changes no shell behavior (all folds default open).
+# Previous pin: core main @ ec8444c (issue #99),
 # bumping the pin from wave-2B SSH carrier c258500. The header diff
 # against c258500 is purely additive except doc-comment updates
 # (task_runner_start_task stdin semantics, core #720/#750):
@@ -95,7 +125,7 @@ CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
 # highlightedyank effect #471) is unchanged.
 # Bump deliberately, in its own commit, together with any Swift
 # bridge changes it requires.
-CORE_REF="${KESTREL_CORE_REF:-ec8444cf65f8d89fd5e1323fa01615597d85ef18}"
+CORE_REF="${KESTREL_CORE_REF:-bafa63fcb8328387d22ceafa6ecae4c1327e38d5}"
 DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 SIM_ONLY="${KESTREL_CORE_SIM_ONLY:-0}"
 case "$SIM_ONLY" in

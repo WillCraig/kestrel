@@ -62,4 +62,59 @@ final class KestrelCoreTests: XCTestCase {
         XCTAssertTrue(core.insert("c\u{0}", atCharIndex: 3))
         XCTAssertEqual(core.characterCount, 5)
     }
+
+    /// Pin/ABI smoke for core main bafa63f (issue #741 slice 9, core
+    /// #869): the linked KestrelCore.xcframework exposes the additive
+    /// editor-owned fold surface, and a manually closed fold hides its
+    /// rows from the encoded frame and reports them in `FrameInfo` and
+    /// the display-row mapping exports. This drives the raw
+    /// `KestrelEditorHandle` bridge only — it does not claim shell fold
+    /// rendering (slice S is held pending the viewport decision).
+    func testLinkedCoreFoldABIHidesRowsAndReportsFrameInfo() throws {
+        let handle = KestrelEditorHandle(
+            text: "func a() {\n    one()\n    two()\n}")
+        XCTAssertTrue(handle.isOpen)
+
+        // Manual fold over logical lines 0..=2 (0-based inclusive).
+        XCTAssertTrue(handle.setFoldRanges(startRows: [0], endRows: [2]))
+        // Closing at hidden line 1 targets the covering fold's header.
+        XCTAssertTrue(handle.foldAction("close", line: 1))
+
+        // Mapping exports take the frame's full width; unwrapped here.
+        let width: Float = 400
+        XCTAssertEqual(handle.displayRowCount(widthPoints: width), 2)
+        XCTAssertEqual(handle.logicalLine(forDisplayRow: 1, widthPoints: width), 3)
+        XCTAssertNil(handle.logicalLine(forDisplayRow: 2, widthPoints: width))
+        XCTAssertEqual(handle.displayRow(forLogicalLine: 2, widthPoints: width), 0,
+                       "a hidden line maps to its closed fold's header row")
+        XCTAssertEqual(handle.displayRow(forLogicalLine: 3, widthPoints: width), 1)
+        XCTAssertNil(handle.displayRow(forLogicalLine: 4, widthPoints: width))
+
+        // The encoded frame records FrameInfo: 4 logical lines, 2 display
+        // rows, hidden lines 1–2 reported on the header row.
+        let bytes = try XCTUnwrap(handle.frame(firstRow: 0, rowCount: 10, widthPoints: width))
+        XCTAssertFalse(bytes.isEmpty)
+        let infoJSON = try XCTUnwrap(handle.frameInfoJSON())
+        let info = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(infoJSON.utf8)) as? [String: Any])
+        XCTAssertEqual(info["first_row"] as? Int, 0)
+        XCTAssertEqual(info["row_count"] as? Int, 2)
+        XCTAssertEqual(info["total_display_rows"] as? Int, 2)
+        XCTAssertEqual(info["total_logical_lines"] as? Int, 4)
+        XCTAssertEqual(info["first_logical_line"] as? Int, 0)
+        XCTAssertEqual(info["last_logical_line"] as? Int, 3)
+        let rows = try XCTUnwrap(info["rows"] as? [[String: Any]])
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows.map { $0["logical_line"] as? Int }, [0, 3])
+        let fold = try XCTUnwrap(rows[0]["fold"] as? [String: Any])
+        XCTAssertEqual(fold["hidden_lines"] as? Int, 2)
+        XCTAssertEqual(fold["level"] as? Int, 1)
+        XCTAssertEqual(fold["end_line"] as? Int, 2)
+        XCTAssertTrue(rows[1]["fold"] is NSNull)
+
+        // Opening restores all four logical rows.
+        XCTAssertTrue(handle.foldAction("open", line: 0))
+        XCTAssertEqual(handle.displayRowCount(widthPoints: width), 4)
+        XCTAssertEqual(handle.displayRow(forLogicalLine: 2, widthPoints: width), 2)
+    }
 }
