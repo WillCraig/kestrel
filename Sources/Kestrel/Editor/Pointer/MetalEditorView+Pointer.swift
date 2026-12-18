@@ -34,7 +34,11 @@ extension MetalEditorView {
     func lineAndDisplayColumn(forPoint point: CGPoint) -> (line: Int, column: Int) {
         let metrics = currentFontMetrics
         guard metrics.lineHeight > 0, metrics.charAdvance > 0 else { return (0, 0) }
-        let line = Int(floor((point.y + scrollOffset.y - builder.contentInsetTop) / metrics.lineHeight))
+        let rawDisplayRow = Int(floor(
+            (point.y + scrollOffset.y - builder.contentInsetTop) / metrics.lineHeight))
+        let map = foldMap
+        let displayRow = max(0, min(rawDisplayRow, max(0, map.displayRowCount - 1)))
+        let line = map.logicalLine(forDisplayRow: displayRow) ?? displayRow
         let leftInset = builder.textLeftInset(
             lineCount: currentLineCount(), metrics: metrics, theme: theme)
         let rawColumn = (point.x + scrollOffset.x - leftInset) / metrics.charAdvance
@@ -51,6 +55,13 @@ extension MetalEditorView {
     func handlePointerTouchBegan(_ touch: UITouch, modifiers: UIKeyModifierFlags) {
         let point = touch.location(in: self)
         cancelMomentum()
+        // Issue #741 shell slice S: a plain click on a closed fold's
+        // gutter indicator or placeholder toggles it open.
+        if modifiers.isEmpty, touch.tapCount <= 1,
+           let header = foldToggleTarget(forPoint: point) {
+            _ = toggleFoldAtTap(headerLine: header)
+            return
+        }
         if modifiers.contains(.alternate) {
             let cell = lineAndDisplayColumn(forPoint: point)
             columnDragAnchorLine = cell.line

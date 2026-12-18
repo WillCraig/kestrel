@@ -81,17 +81,25 @@ public enum TouchSelectionPlanner {
         builder: EditorFrameBuilder,
         metrics: EditorFontMetrics,
         scrollOffset: CGPoint,
-        theme: EditorFrameBuilder.Theme = .kestrelNight
+        theme: EditorFrameBuilder.Theme = .kestrelNight,
+        foldMap: FoldDisplayMap? = nil
     ) -> Int {
         guard metrics.lineHeight > 0, metrics.charAdvance > 0 else { return 0 }
-        let line = Int(floor((point.y + scrollOffset.y - builder.contentInsetTop) / metrics.lineHeight))
+        let lines = builder.splitLines(text)
+        let activeFoldMap: FoldDisplayMap? =
+            foldMap?.logicalLineCount == lines.count ? foldMap : nil
+        let rowCount = activeFoldMap?.displayRowCount ?? lines.count
+        let line = max(0, min(
+            Int(floor((point.y + scrollOffset.y - builder.contentInsetTop) / metrics.lineHeight)),
+            max(0, rowCount - 1)))
         // Column 0 sits after the gutter strip when the theme
         // shows line numbers (issue #45) — same inset the builder
         // paints with, so taps land where glyphs are drawn.
         let leftInset = builder.textLeftInset(
-            lineCount: builder.splitLines(text).count, metrics: metrics, theme: theme)
+            lineCount: lines.count, metrics: metrics, theme: theme)
         let column = Double(point.x + scrollOffset.x - leftInset) / metrics.charAdvance
-        return builder.charIndex(forLine: line, displayColumn: column, in: text)
+        return builder.charIndex(
+            forDisplayRow: line, displayColumn: column, in: text, foldMap: activeFoldMap)
     }
 
     // MARK: - Word / line ranges (double-/triple-tap)

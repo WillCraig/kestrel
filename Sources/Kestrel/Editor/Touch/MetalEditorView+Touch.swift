@@ -138,6 +138,15 @@ extension MetalEditorView {
             return
         }
         let point = touchPoint(for: touch)
+        // Issue #741 shell slice S: tapping a closed fold's gutter
+        // indicator or placeholder suffix toggles the fold open
+        // (never places a caret on a hidden row).
+        if let header = foldToggleTarget(forPoint: point) {
+            foldTogglePressActive = true
+            touchPressState.cancel()
+            _ = toggleFoldAtTap(headerLine: header)
+            return
+        }
         let index = charIndex(forPoint: point)
         touchPressState.begin(
             kind: touchInputKind(for: touch), point: point,
@@ -173,6 +182,13 @@ extension MetalEditorView {
         for touch in touches { touchSequence.removeValue(forKey: touch) }
         guard touchSequence.isEmpty else { return }
         cancelLoupeTimer()
+        if foldTogglePressActive {
+            foldTogglePressActive = false
+            tapSequenceTracker.reset()
+            touchPressState.cancel()
+            refreshTouchOverlays()
+            return
+        }
         guard touchPressState.isActive else {
             refreshTouchOverlays()
             return
@@ -300,7 +316,8 @@ extension MetalEditorView {
         touchLoupeView.show(snippet: snippet.text, caretOffset: snippet.caretOffset)
         let caretRect = builder.caretRect(
             text: text, caretCharIndex: caretCharIndex,
-            scrollOffset: scrollOffset, metrics: currentFontMetrics, theme: theme)
+            scrollOffset: scrollOffset, metrics: currentFontMetrics, theme: theme,
+            foldMap: foldMap)
         let loupeSize = touchLoupeView.frame.size
         var originX = caretRect.midX - loupeSize.width / 2
         var originY = caretRect.minY - loupeSize.height - 10
@@ -344,10 +361,12 @@ extension MetalEditorView {
         let range = selectedRange
         let startRect = builder.caretRect(
             text: text, caretCharIndex: range.lowerBound,
-            scrollOffset: scrollOffset, metrics: currentFontMetrics, theme: theme)
+            scrollOffset: scrollOffset, metrics: currentFontMetrics, theme: theme,
+            foldMap: foldMap)
         let endRect = builder.caretRect(
             text: text, caretCharIndex: range.upperBound,
-            scrollOffset: scrollOffset, metrics: currentFontMetrics, theme: theme)
+            scrollOffset: scrollOffset, metrics: currentFontMetrics, theme: theme,
+            foldMap: foldMap)
         // Start handle hangs below its line with its tail tip at
         // the line's bottom edge; end handle floats above its
         // line with its tail tip at the line's top edge. Tips
@@ -409,7 +428,8 @@ extension MetalEditorView {
             candidate: candidate, textCount: text.count)
         let rect = builder.caretRect(
             text: text, caretCharIndex: index,
-            scrollOffset: scrollOffset, metrics: currentFontMetrics, theme: theme)
+            scrollOffset: scrollOffset, metrics: currentFontMetrics, theme: theme,
+            foldMap: foldMap)
         pencilHoverPreviewView.show(at: rect)
     }
 

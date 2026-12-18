@@ -3165,6 +3165,25 @@ public struct EditorWindowView: View {
         ProcessInfo.processInfo.arguments.contains("--kestrel-uitest-reset-state")
     }
 
+    /// Deterministic Java fixture seeded into the UI-test workspace
+    /// (issue #741 folds UI test). Twelve lines; the `alpha` method
+    /// body (lines 2–6, 1-based) is a five-line syntax fold.
+    static let foldsUITestFixture = """
+    class FoldDemo {
+        static int alpha(int x) {
+            int a = x + 1;
+            int b = a * 2;
+            int c = b - 3;
+            return c;
+        }
+
+        static int beta(int y) {
+            return y + 1;
+        }
+    }
+
+    """
+
     /// Issue #2 UI-test seam: with `--kestrel-uitest-workspace`,
     /// create (once) Documents/UITestWorkspace/hello.txt in the app
     /// container, open it as the workspace, and open the file — the
@@ -3191,6 +3210,12 @@ public struct EditorWindowView: View {
                 try "hello from the smoke test\n".write(
                     to: file, atomically: true, encoding: .utf8)
             }
+            // Issue #741 UI-test fixture: a deterministic Java source
+            // with a multi-line method body (a syntax fold) so the
+            // FoldsUITests can close/open folds on a real document.
+            let folds = workspace.appendingPathComponent("folds.java")
+            try Self.foldsUITestFixture.write(
+                to: folds, atomically: true, encoding: .utf8)
         } catch {
             session.errorMessage = "Couldn't seed the UI test workspace. \(error.localizedDescription)"
             return
@@ -3580,6 +3605,11 @@ public struct EditorWindowView: View {
             case .yankHighlight:
                 // Painted by the editor view itself (issue #51
                 // flash); nothing for the window model to do.
+                break
+            case .fold:
+                // Applied by the editor view against the editor-owned
+                // core fold authority (issue #741 shell slice S);
+                // the window model has no fold state of its own.
                 break
             }
         }

@@ -255,12 +255,50 @@ extension MetalEditorView {
         var effects: [VimEffect] = []
         var last: VimSnapshot?
         for key in keys {
+            if Self.isFoldRevealLandingKey(key, snapshot: controller.lastSnapshot) {
+                revealNextLanding = true
+            }
+            fedKeysSinceApply.append(key)
             guard let snapshot = controller.feed(key) else { return }
             effects.append(contentsOf: snapshot.effects)
             last = snapshot
         }
         if let last {
             applyVimSnapshot(last, accumulatedEffects: effects)
+        }
+    }
+
+    /// Class-B Vim landings (docs/vim-folds.md §4.1: search, percent,
+    /// marks, undo/redo) reveal covering folds in core; the standalone
+    /// Vim handle has no fold snapshot, so the shell classifies the key
+    /// it fed and lets core's `open_at_cursor` do the reveal.
+    static func isFoldRevealLandingKey(_ key: VimKey, snapshot: VimSnapshot?) -> Bool {
+        guard let snapshot, snapshot.mode == .normal else { return false }
+        if key == .enter, case .search = snapshot.cmdline { return true }
+        switch key {
+        case .char(let c):
+            if snapshot.pendingOperator != nil { return false }
+            switch c {
+            case "n", "N", "*", "#", "%", "`", "'", "u":
+                return snapshot.cmdline == nil
+            default:
+                return false
+            }
+        case .ctrl(let c):
+            return c == "r" && snapshot.cmdline == nil
+        default:
+            return false
+        }
+    }
+
+    /// Direction of a vertical visible-line stepping key (`j`/`k`/
+    /// arrows) when it was the key just fed; nil for other motions.
+    static func verticalStepDirection(for keys: [VimKey]) -> Int? {
+        guard let last = keys.last else { return nil }
+        switch last {
+        case .char("j"), .down: return 1
+        case .char("k"), .up: return -1
+        default: return nil
         }
     }
 
@@ -276,6 +314,17 @@ extension MetalEditorView {
         applyingVimSync = true
         defer { applyingVimSync = false }
 
+        let fedKeys = fedKeysSinceApply
+        fedKeysSinceApply = []
+        let stepDirection = snapshot.cmdline == nil
+            ? Self.verticalStepDirection(for: fedKeys) : nil
+        let revealLanding = revealNextLanding
+        revealNextLanding = false
+
+        _ = syncFoldsForCurrentText()
+        let oldLogicalLine = builder.lineAndCharacterColumn(
+            forCharIndex: caretCharIndex, in: text).line
+
         var appliedTextEdit = false
         if snapshot.text != text,
            let diff = VimTextDiff.edit(old: text, new: snapshot.text) {
@@ -283,8 +332,56 @@ extension MetalEditorView {
             appliedTextEdit = true
         }
 
-        let caret = VimOffsetConverter.characterOffset(
+        // Issue #741 shell slice S: route core Vim `fold` effects to the
+        // editor-owned fold authority instead of dropping them. Use the
+        // accumulated feed effects when present (a single feed's last
+        // snapshot repeats its own effects in `snapshot.effects`).
+        let foldEffectSource = accumulatedEffects.isEmpty
+            ? snapshot.effects : accumulatedEffects
+        for effect in foldEffectSource {
+            guard case .fold(let action, let line, let count) = effect else { continue }
+            _ = applyFoldActionInView(action, line: line, count: count)
+        }
+
+        var caret = VimOffsetConverter.characterOffset(
             forScalarOffset: snapshot.cursor, in: snapshot.text)
+        // Core cursor invariant (§3.4) + fold-aware landing semantics:
+        // never rest on a hidden line. A class-B landing (search/mark/
+        // undo) reveals the covering fold; a vertical `j`/`k` step
+        // crosses the closed fold to the next visible display row; any
+        // other motion snaps to the closed fold's header line start.
+        let currentMap = foldMap
+        let (rawLogicalLine, rawColumn) = builder.lineAndDisplayColumn(
+            forCharIndex: caret, in: snapshot.text)
+        if currentMap.hasFolds, currentMap.isHidden(rawLogicalLine) {
+            if revealLanding {
+                _ = revealFoldForLine(rawLogicalLine)
+            } else if let direction = stepDirection {
+                let rawDelta = rawLogicalLine - oldLogicalLine
+                let oldDisplayRow = currentMap.displayRow(
+                    forLogicalLine: oldLogicalLine) ?? oldLogicalLine
+                if rawDelta * direction > 0 {
+                    let targetRow = max(0, min(
+                        oldDisplayRow + rawDelta,
+                        max(0, currentMap.displayRowCount - 1)))
+                    if let targetLogical = currentMap.logicalLine(
+                        forDisplayRow: targetRow) {
+                        caret = builder.charIndex(
+                            forLine: targetLogical,
+                            displayColumn: Double(rawColumn), in: text)
+                    }
+                } else if let headerRow = currentMap.displayRow(
+                    forLogicalLine: rawLogicalLine),
+                    let header = currentMap.logicalLine(forDisplayRow: headerRow) {
+                    caret = builder.splitLines(text)[header].startCharIndex
+                }
+            } else if let headerRow = currentMap.displayRow(
+                forLogicalLine: rawLogicalLine),
+                let header = currentMap.logicalLine(forDisplayRow: headerRow) {
+                caret = builder.splitLines(text)[header].startCharIndex
+            }
+        }
+
         let convertedSelections = snapshot.visualSelections.map {
             VimOffsetConverter.characterRange(forScalarRange: $0, in: snapshot.text)
         }
@@ -348,6 +445,18 @@ extension MetalEditorView {
         onVimSnapshot?(published)
         if !published.effects.isEmpty {
             onVimEffects?(published.effects, published)
+        }
+
+        // If a fold-aware landing correction moved the shell caret off a
+        // hidden line, keep the core Vim cursor in sync so the next
+        // motion starts from the visible position.
+        let rawCoreCaret = VimOffsetConverter.characterOffset(
+            forScalarOffset: snapshot.cursor, in: snapshot.text)
+        if rawCoreCaret != caretCharIndex || snapshot.text != text {
+            if vimController?.syncExternalCursor(caretCharIndex, in: text) == true,
+               let refreshed = vimController?.refresh() {
+                onVimSnapshot?(refreshed)
+            }
         }
     }
 

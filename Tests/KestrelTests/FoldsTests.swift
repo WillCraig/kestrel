@@ -1,0 +1,475 @@
+import XCTest
+
+@testable import Kestrel
+
+/// Issue #741 shell slice S: usable editor-owned folds through the
+/// shell's core fold authority (real KestrelCore.xcframework), pure
+/// display-row mapping, fold-aware rendering hit-testing, Vim fold
+/// keys, navigation never resting on hidden lines, and edit/undo
+/// around closed folds without text or fold corruption.
+final class FoldsTests: XCTestCase {
+    private let javaSource = """
+    class FoldDemo {
+        static int alpha(int x) {
+            int a = x + 1;
+            int b = a * 2;
+            int c = b - 3;
+            return c;
+        }
+
+        static int beta(int y) {
+            return y + 1;
+        }
+    }
+    """
+
+    private lazy var font: CTFont = MetalEditorView.ctFont(
+        from: UIFont.monospacedSystemFont(ofSize: 17, weight: .regular))
+    private lazy var metrics = EditorFontMetrics.metrics(for: font)
+
+    // MARK: - Pure display map
+
+    func testFoldDisplayMapIdentity() {
+        let map = FoldDisplayMap(logicalLineCount: 4)
+        XCTAssertFalse(map.hasFolds)
+        XCTAssertTrue(map.isIdentity)
+        XCTAssertEqual(map.displayRowCount, 4)
+        for line in 0..<4 {
+            XCTAssertEqual(map.displayRow(forLogicalLine: line), line)
+            XCTAssertEqual(map.logicalLine(forDisplayRow: line), line)
+            XCTAssertFalse(map.isHidden(line))
+        }
+        XCTAssertNil(map.logicalLine(forDisplayRow: 4))
+        XCTAssertNil(map.displayRow(forLogicalLine: -1))
+    }
+
+    func testFoldDisplayMapHiddenHeaderAndRoundTrips() throws {
+        // Display rows 0, 3, 4, 5 out of 7 logical lines: header 0 hides
+        // lines 1...2, and the last row 5 hides line 6.
+        let map = FoldDisplayMap(
+            logicalLines: [0, 3, 4, 5], logicalLineCount: 7)
+        XCTAssertTrue(map.hasFolds)
+        XCTAssertFalse(map.isIdentity)
+        XCTAssertEqual(map.displayRowCount, 4)
+        let first = try XCTUnwrap(map.row(at: 0))
+        XCTAssertEqual(first.logicalLine, 0)
+        XCTAssertEqual(first.hiddenLines, 2)
+        XCTAssertEqual(first.endLine, 2)
+        XCTAssertEqual(first.placeholderText, "  ... 2 lines")
+        XCTAssertEqual(map.row(at: 1)?.hiddenLines, 0)
+        XCTAssertTrue(map.isHidden(1))
+        XCTAssertTrue(map.isHidden(2))
+        XCTAssertFalse(map.isHidden(0))
+        XCTAssertEqual(map.displayRow(forLogicalLine: 1), 0)
+        XCTAssertEqual(map.displayRow(forLogicalLine: 2), 0)
+        XCTAssertEqual(map.logicalLine(forDisplayRow: 0), 0)
+        XCTAssertEqual(map.logicalLine(forDisplayRow: 1), 3)
+        XCTAssertEqual(map.closedHeader(covering: 0)?.hiddenLines, 2)
+        XCTAssertEqual(map.closedHeader(covering: 2)?.endLine, 2)
+        XCTAssertNil(map.closedHeader(covering: 3))
+        XCTAssertEqual(map.nextVisibleLine(after: 0), 3)
+        XCTAssertEqual(map.previousVisibleLine(before: 3), 0)
+        XCTAssertEqual(map.rows.map(\.hiddenLines), [2, 0, 0, 1])
+        XCTAssertEqual(map.row(at: 3)?.placeholderText, "  ... 1 line")
+        XCTAssertEqual(map.row(at: 3)?.endLine, 6)
+    }
+
+    // MARK: - Core fold authority (syntax folds, actions, edit/undo)
+
+    func testControllerSyntaxFoldsCloseOpenToggleAndAll() throws {
+        let controller = EditorFoldController()
+        _ = controller.synchronize(text: javaSource, filename: "Folds.java")
+        XCTAssertTrue(controller.isActive)
+        XCTAssertFalse(controller.hasClosedFolds,
+                       "syntax folds install open by default (identity map)")
+        XCTAssertTrue(controller.map.isIdentity)
+
+        // Line 1 is the `alpha` method body's opening brace line; its
+        // block is a multi-line Java syntax fold.
+        XCTAssertTrue(controller.applyFoldAction("close", line: 1),
+                      "closing a syntax fold changes the display map")
+        XCTAssertTrue(controller.hasClosedFolds)
+        let closedRows = controller.map.rows.map {
+            "row \($0.displayRow): logical \($0.logicalLine) hidden \($0.hiddenLines) end \($0.endLine.map(String.init) ?? "-")"
+        }.joined(separator: "; ")
+        let map = controller.map
+        XCTAssertLessThan(map.displayRowCount, map.logicalLineCount)
+        let header = try XCTUnwrap(map.closedHeader(covering: 1),
+                                   "line 1 should be inside a closed syntax fold: \(closedRows)")
+        XCTAssertEqual(header.logicalLine, 1, closedRows)
+        XCTAssertGreaterThan(header.hiddenLines, 0, closedRows)
+        XCTAssertTrue(map.isHidden(2), closedRows)
+        XCTAssertEqual(map.displayRow(forLogicalLine: 2),
+                       map.displayRow(forLogicalLine: 1), closedRows)
+
+        // `open` restores the identity map.
+        XCTAssertTrue(controller.applyFoldAction("open", line: 1))
+        XCTAssertFalse(controller.hasClosedFolds)
+        XCTAssertTrue(controller.map.isIdentity)
+
+        // `toggle` closes and opens again.
+        XCTAssertTrue(controller.applyFoldAction("toggle", line: 1))
+        XCTAssertTrue(controller.hasClosedFolds)
+        XCTAssertTrue(controller.applyFoldAction("toggle", line: 1))
+        XCTAssertFalse(controller.hasClosedFolds)
+
+        // `close_all` (zM) / `open_all` (zR) work on syntax ranges.
+        XCTAssertTrue(controller.applyFoldAction("close_all", line: 0))
+        XCTAssertTrue(controller.hasClosedFolds)
+        XCTAssertLessThan(controller.map.displayRowCount, controller.map.logicalLineCount)
+        XCTAssertTrue(controller.applyFoldAction("open_all", line: 0))
+        XCTAssertFalse(controller.hasClosedFolds)
+
+        // Fold actions on a language-less / plain-text document are a
+        // no-op, never corrupting the map.
+        let plain = EditorFoldController()
+        _ = plain.synchronize(text: "one\ntwo\nthree", filename: "notes.txt")
+        XCTAssertFalse(plain.applyFoldAction("close", line: 0))
+        XCTAssertFalse(plain.hasClosedFolds)
+        XCTAssertTrue(plain.map.isIdentity)
+    }
+
+    func testControllerEditAndUndoOutsideFoldPreserveClosedFold() throws {
+        let controller = EditorFoldController()
+        _ = controller.synchronize(text: javaSource, filename: "Folds.java")
+        XCTAssertTrue(controller.applyFoldAction("close", line: 1))
+        let before = controller.map
+        let header = try XCTUnwrap(before.closedHeader(covering: 1))
+        let hiddenBefore = header.hiddenLines
+
+        // Insert a comment line above the whole class (edit outside
+        // the fold): core remaps fold identity; the fold stays closed
+        // and shifts down one logical line.
+        let edited = "// header note\n" + javaSource
+        XCTAssertTrue(controller.synchronize(text: edited, filename: "Folds.java"),
+                      "shifted closed fold changes the display mapping")
+        let afterEdit = controller.map
+        let shifted = try XCTUnwrap(afterEdit.closedHeader(covering: 2),
+                                    "fold header should move from line 1 to line 2")
+        XCTAssertEqual(shifted.logicalLine, 2)
+        XCTAssertEqual(shifted.hiddenLines, hiddenBefore)
+        XCTAssertTrue(afterEdit.isHidden(3))
+        XCTAssertFalse(afterEdit.isHidden(1), "the new comment line is visible")
+
+        // Undo the edit by restoring the original text: the fold maps
+        // back to line 1 with the same closed state/span.
+        XCTAssertTrue(controller.synchronize(text: javaSource, filename: "Folds.java"))
+        let afterUndo = controller.map
+        let restored = try XCTUnwrap(afterUndo.closedHeader(covering: 1))
+        XCTAssertEqual(restored.logicalLine, 1)
+        XCTAssertEqual(restored.hiddenLines, hiddenBefore)
+        XCTAssertTrue(afterUndo.isHidden(2))
+    }
+
+    func testControllerEditInsideHiddenFoldOpensItWithoutCorruptingText() throws {
+        let controller = EditorFoldController()
+        _ = controller.synchronize(text: javaSource, filename: "Folds.java")
+        XCTAssertTrue(controller.applyFoldAction("close", line: 1))
+        XCTAssertTrue(controller.hasClosedFolds)
+
+        // Programmatic edit to a hidden body line (the UI cannot do
+        // this; core's edit-opens-fold contract must open the fold
+        // before applying, matching the new text exactly).
+        let edited = javaSource.replacingOccurrences(
+            of: "int b = a * 2;", with: "int b = a * 3;")
+        XCTAssertTrue(controller.synchronize(text: edited, filename: "Folds.java"))
+        XCTAssertEqual(controller.map.logicalLineCount, 12)
+        // The edit-opens-fold contract opened the covering fold before
+        // applying, so the edited line is visible (identity map) and
+        // the core buffer carries the exact new text.
+        let dbgRows = controller.map.rows.map {
+            "row \($0.displayRow) logical \($0.logicalLine) hidden \($0.hiddenLines) end \($0.endLine.map(String.init) ?? "-")"
+        }.joined(separator: "; ")
+        XCTAssertEqual(controller.currentText, edited)
+        XCTAssertTrue(controller.map.isIdentity, dbgRows)
+    }
+
+    func testControllerLargeDocumentDegradesToIdentity() {
+        let controller = EditorFoldController()
+        let big = String(repeating: "x\n", count: EditorFoldController.maximumBytes / 2 + 10)
+        _ = controller.synchronize(text: big, filename: "Folds.java")
+        XCTAssertFalse(controller.isActive)
+        XCTAssertFalse(controller.hasClosedFolds)
+        XCTAssertTrue(controller.map.isIdentity)
+    }
+
+    // MARK: - Frame builder rendering / hit-testing
+
+    func testBuilderDrawsPlaceholderGutterIndicatorAndSkipHiddenRows() throws {
+        let text = "func a() {\n    one()\n    two()\n}\nlet z = 3"
+        let map = FoldDisplayMap(
+            logicalLines: [0, 4], logicalLineCount: 5)
+        let theme = EditorFrameBuilder.Theme.draculaColorful
+        let builder = EditorFrameBuilder()
+        let frame = builder.build(
+            text: text,
+            viewportSize: CGSize(width: 400, height: 300),
+            scrollOffset: .zero, caretCharIndex: 0, selection: nil,
+            font: font, metrics: metrics, theme: theme,
+            precomputedLines: builder.splitLines(text), foldMap: map)
+
+        let glyphRuns = frame.primitives.compactMap { primitive -> (Float, Float, [EncodedGlyph])? in
+            if case .glyphRun(let x, let y, _, let glyphs) = primitive {
+                return (x, y, glyphs)
+            }
+            return nil
+        }
+        let allGlyphIDs = glyphRuns.flatMap { $0.2.map(\.glyphID) }
+        // The placeholder suffix is shaped after the header text in the
+        // placeholder colour (glyph ids here are CoreText glyphs, so the
+        // run is identified by colour and x position past the header).
+        let placeholderColor = theme.foldPlaceholder != 0
+            ? theme.foldPlaceholder : theme.lineNumberForeground
+        let headerExpandedCount = builder.expandedLine("func a() {").count
+        let suffixStart = builder.textLeftInset(
+            lineCount: 5, metrics: metrics, theme: theme)
+            + CGFloat(headerExpandedCount) * metrics.charAdvance
+        let suffixRuns = glyphRuns.filter { run in
+            let (x, y, glyphs) = run
+            let isPlaceholderColor = frame.primitives.contains { primitive in
+                if case .glyphRun(_, _, let rgba, let runGlyphs) = primitive {
+                    return rgba == placeholderColor && runGlyphs == glyphs
+                }
+                return false
+            }
+            return isPlaceholderColor && CGFloat(x) >= suffixStart - 0.5
+                && abs(CGFloat(y) - (builder.contentInsetTop + metrics.ascent)) < 0.5
+        }
+        XCTAssertFalse(suffixRuns.isEmpty,
+                       "placeholder suffix run should be painted after the header")
+        // Only two display rows are shaped (header + trailing line),
+        // never the three hidden body rows.
+        let distinctBaselines = Set(glyphRuns.map { Int(($0.1 * 10).rounded()) })
+        XCTAssertEqual(distinctBaselines.count, 2,
+                       "hidden rows are never shaped: baselines \(distinctBaselines)")
+
+        // Placeholder suffix colour is the theme placeholder colour.
+        let placeholderRuns = frame.primitives.compactMap {
+            if case .glyphRun(_, _, let rgba, _) = $0,
+               rgba == (theme.foldPlaceholder != 0 ? theme.foldPlaceholder : theme.lineNumberForeground) {
+                return rgba
+            }
+            return nil
+        }
+        XCTAssertFalse(placeholderRuns.isEmpty, "placeholder suffix uses fold placeholder colour")
+
+        // Closed-fold background rect uses currentLine fallback.
+        let foldBg = theme.foldBackground ?? theme.currentLine ?? theme.gutterBackground
+        XCTAssertTrue(frame.primitives.contains {
+            if case .rect(0, _, let w, _, let rgba) = $0 {
+                return rgba == foldBg && w == 400
+            }
+            return false
+        }, "closed header gets a full-width fold background row")
+
+        // Content height collapses to display-row count.
+        let size = builder.contentSize(text: text, metrics: metrics, theme: theme, foldMap: map)
+        XCTAssertEqual(
+            size.height,
+            builder.contentInsetTop * 2 + 2 * metrics.lineHeight, accuracy: 0.01)
+
+        // Caret rect for a line after the fold maps to display row 1.
+        let caretRect = builder.caretRect(
+            text: text, caretCharIndex: (text as NSString).range(of: "let z").location,
+            scrollOffset: .zero, metrics: metrics, theme: theme, foldMap: map)
+        // Char index in Characters (no multibyte here), line 4 -> display row 1.
+        let line4Start = builder.splitLines(text)[4].startCharIndex
+        XCTAssertEqual(builder.lineAndCharacterColumn(forCharIndex: line4Start, in: text).line, 4)
+        XCTAssertEqual(caretRect.minY,
+                       builder.contentInsetTop + metrics.lineHeight, accuracy: 0.01)
+        _ = caretRect
+    }
+
+    func testBuilderHitTestingResolvesDisplayRowsOnly() {
+        let text = "func a() {\n    one()\n    two()\n}\nlet z = 3"
+        let map = FoldDisplayMap(logicalLines: [0, 4], logicalLineCount: 5)
+        let builder = EditorFrameBuilder()
+        let theme = EditorFrameBuilder.Theme.draculaColorful
+        let leftInset = builder.textLeftInset(
+            lineCount: 5, metrics: metrics, theme: theme)
+        // Row 1 is display row for logical line 4 (`let z = 3`).
+        let point = CGPoint(
+            x: leftInset + CGFloat(metrics.charAdvance) * 4, y: builder.contentInsetTop + metrics.lineHeight)
+        let index = TouchSelectionPlanner.charIndex(
+            forPoint: point, in: text, builder: builder, metrics: metrics,
+            scrollOffset: .zero, theme: theme, foldMap: map)
+        let (line, column) = builder.lineAndCharacterColumn(forCharIndex: index, in: text)
+        XCTAssertEqual(line, 4, "tapping row 1 must land on the visible line after the fold")
+        XCTAssertEqual(column, 4)
+        XCTAssertFalse(map.isHidden(line))
+    }
+
+    // MARK: - View: Vim fold keys, navigation, search reveal, tap
+
+    private func makeView(text: String, filename: String = "Folds.java") -> MetalEditorView {
+        let view = MetalEditorView(text: text)
+        view.bounds = CGRect(x: 0, y: 0, width: 600, height: 800)
+        view.applySettingsTheme(.draculaColorful, explicitly: true)
+        view.highlightFilename = filename
+        view.vimFilename = "/tmp/\(filename)"
+        _ = view.syncFoldsForCurrentText()
+        view.vimEnabled = true
+        XCTAssertNotNil(view.vimController)
+        return view
+    }
+
+    private func feed(_ view: MetalEditorView, _ keys: String) {
+        for character in keys {
+            _ = view.feedVimKey(.char(character))
+        }
+    }
+
+    private func caretLine(in view: MetalEditorView) -> Int {
+        EditorFrameBuilder().lineAndCharacterColumn(
+            forCharIndex: view.caretCharIndex, in: view.text).line
+    }
+
+    func testViewVimZcCloseNavigateVisibleZoOpenAndPlaceholder() throws {
+        let view = makeView(text: javaSource)
+        XCTAssertTrue(view.foldMap.isIdentity)
+        // Move to line 1 (`alpha` body header) and close with zc.
+        feed(view, "jzc")
+        XCTAssertTrue(view.foldMap.hasFolds, "zc must apply core fold_action")
+        let closedMap = view.foldMap
+        let header = try XCTUnwrap(closedMap.closedHeader(covering: 1))
+        XCTAssertEqual(header.logicalLine, 1)
+        let hidden = header.hiddenLines
+        XCTAssertGreaterThan(hidden, 0)
+        XCTAssertTrue(closedMap.isHidden(2))
+        XCTAssertEqual(caretLine(in: view), 1, "cursor snaps to the fold header")
+        XCTAssertFalse(closedMap.isHidden(caretLine(in: view)))
+        let value = try XCTUnwrap(view.accessibilityValue)
+        XCTAssertTrue(value.contains("Fold, \(hidden) line\(hidden == 1 ? "" : "s") hidden"),
+                      "accessibility value reports closed fold state: \(value)")
+
+        // `j` crosses the closed fold to the next visible logical line,
+        // never resting on a hidden line.
+        let foldEnd = try XCTUnwrap(header.endLine)
+        feed(view, "j")
+        let lineAfterJ = caretLine(in: view)
+        XCTAssertGreaterThan(lineAfterJ, foldEnd,
+                             "j from a closed header lands after the fold")
+        XCTAssertFalse(view.foldMap.isHidden(lineAfterJ))
+
+        // `k` returns to the fold header (still closed).
+        feed(view, "k")
+        XCTAssertEqual(caretLine(in: view), 1)
+        XCTAssertTrue(view.foldMap.hasFolds)
+
+        // `zo` opens the fold and restores all rows.
+        feed(view, "zo")
+        XCTAssertFalse(view.foldMap.hasFolds)
+        XCTAssertTrue(view.foldMap.isIdentity)
+        XCTAssertFalse(view.accessibilityValue?.contains("hidden") ?? false)
+
+        // `za` toggles closed then open.
+        feed(view, "za")
+        XCTAssertTrue(view.foldMap.hasFolds)
+        feed(view, "za")
+        XCTAssertFalse(view.foldMap.hasFolds)
+
+        // `zM` closes all, `zR` opens all.
+        feed(view, "zM")
+        XCTAssertTrue(view.foldMap.hasFolds)
+        feed(view, "zR")
+        XCTAssertFalse(view.foldMap.hasFolds)
+    }
+
+    func testViewSearchIntoClosedFoldRevealsInsteadOfLandingHidden() throws {
+        let view = makeView(text: javaSource)
+        feed(view, "jzc")
+        let map = view.foldMap
+        let header = try XCTUnwrap(map.closedHeader(covering: 1))
+        let hiddenTargetLine = min(header.logicalLine + 1, header.endLine ?? 2)
+        XCTAssertTrue(map.isHidden(hiddenTargetLine))
+        // Search for a word inside the hidden fold (`int b`).
+        feed(view, "/")
+        for character in "int b" { _ = view.feedVimKey(.char(character)) }
+        _ = view.feedVimKey(.enter)
+        XCTAssertFalse(view.foldMap.hasFolds,
+                       "a class-B search landing reveals the covering fold")
+        let landing = caretLine(in: view)
+        XCTAssertFalse(view.foldMap.isHidden(landing))
+        XCTAssertTrue(view.text.split(separator: "\n", omittingEmptySubsequences: false)
+            .indices.contains(landing))
+        XCTAssertTrue(view.text.split(separator: "\n", omittingEmptySubsequences: false)[landing]
+            .contains("int b"),
+            "search landing sits on the match line, not the fold header")
+    }
+
+    func testViewTapOnFoldIndicatorOpensClosedFold() throws {
+        let view = makeView(text: javaSource)
+        feed(view, "jzc")
+        let map = view.foldMap
+        let header = try XCTUnwrap(map.rows.first { $0.isClosedHeader })
+        let theme = view.theme
+        let leftInset = EditorFrameBuilder().textLeftInset(
+            lineCount: EditorFrameBuilder().splitLines(view.text).count,
+            metrics: view.currentFontMetrics, theme: theme)
+        let gutterW = leftInset - EditorFrameBuilder().contentInsetLeft
+        XCTAssertGreaterThan(gutterW, 0, "fixture theme shows line numbers")
+        let y = EditorFrameBuilder().contentInsetTop
+            + CGFloat(header.displayRow) * view.currentFontMetrics.lineHeight
+            + view.currentFontMetrics.lineHeight / 2
+            - view.scrollOffset.y
+        let point = CGPoint(x: 2, y: y)
+        XCTAssertEqual(view.foldToggleTarget(forPoint: point), header.logicalLine)
+        XCTAssertTrue(view.toggleFoldAtTap(headerLine: header.logicalLine))
+        XCTAssertFalse(view.foldMap.hasFolds, "tapping the + indicator opens the fold")
+    }
+
+    func testViewEditAndUndoWithOpenWindowPreserveFoldAndText() throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 700, height: 900))
+        let view = makeView(text: javaSource)
+        view.frame = window.bounds
+        window.addSubview(view)
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+        }
+        feed(view, "jzc")
+        XCTAssertTrue(view.foldMap.hasFolds)
+        let headerBefore = try XCTUnwrap(view.foldMap.closedHeader(covering: 1))
+        let hiddenBefore = headerBefore.hiddenLines
+
+        // Move to the top and insert a line outside the fold (plain
+        // Swift edit path because Vim is off for this insertion).
+        view.vimEnabled = false
+        view.applyCaretSelection(index: 0, anchor: nil)
+        view.insertText("// note\n")
+        XCTAssertEqual(view.text.split(separator: "\n", omittingEmptySubsequences: false).count, 13)
+        XCTAssertTrue(view.foldMap.hasFolds, "edit outside the fold keeps it closed")
+        let headerAfter = try XCTUnwrap(view.foldMap.closedHeader(covering: 2))
+        XCTAssertEqual(headerAfter.logicalLine, 2)
+        XCTAssertEqual(headerAfter.hiddenLines, hiddenBefore)
+        XCTAssertTrue(view.foldMap.isHidden(3))
+
+        // Undo restores the text and maps the closed fold back.
+        let undo = try XCTUnwrap(view.undoManager)
+        undo.undo()
+        XCTAssertEqual(view.text, javaSource)
+        XCTAssertTrue(view.foldMap.hasFolds)
+        let restored = try XCTUnwrap(view.foldMap.closedHeader(covering: 1))
+        XCTAssertEqual(restored.logicalLine, 1)
+        XCTAssertEqual(restored.hiddenLines, hiddenBefore)
+
+        // Redo applies again and the fold is still consistent.
+        undo.redo()
+        XCTAssertEqual(view.text, "// note\n" + javaSource)
+        XCTAssertTrue(view.foldMap.hasFolds)
+        XCTAssertTrue(view.foldMap.isHidden(3))
+    }
+
+    func testDecodeFoldEffectFixtureCarriesActionLineCount() {
+        let json = """
+        [{"kind":"fold","action":"close","line":3,"count":2},
+         {"kind":"fold","action":"open","line":0,"count":null}]
+        """
+        let effects = VimBridge.decodeEffects(json)
+        XCTAssertEqual(effects, [
+            .fold(action: "close", line: 3, count: 2),
+            .fold(action: "open", line: 0, count: nil),
+        ])
+    }
+
+}

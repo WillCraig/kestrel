@@ -55,6 +55,10 @@ public final class MetalEditorView: UIView {
             if let anchor = selectionAnchor {
                 selectionAnchor = min(anchor, text.count)
             }
+            // Issue #741 shell slice S: mirror the text into the
+            // core-owned fold authority before layout/clamp math reads
+            // the fold-aware display map.
+            syncFoldsForCurrentText()
             clampScrollOffset()
             refreshTouchOverlays()
             // Edit transactions set `text` too, but request their own
@@ -166,6 +170,7 @@ public final class MetalEditorView: UIView {
         didSet {
             if oldValue != vimFilename {
                 syntaxHighlighter.invalidate()
+                syncFoldsForCurrentText()
             }
         }
     }
@@ -181,6 +186,7 @@ public final class MetalEditorView: UIView {
         didSet {
             if oldValue != highlightFilename {
                 syntaxHighlighter.invalidate()
+                syncFoldsForCurrentText()
             }
         }
     }
@@ -205,6 +211,21 @@ public final class MetalEditorView: UIView {
 
     /// The engine bridge owner; nil until Vim is first enabled.
     var vimController: VimController?
+    /// Core-owned fold authority for this document (issue #741 shell
+    /// slice S); folds are installed by core syntax refresh and changed
+    /// through core fold actions, never modelled Swift-side.
+    let foldController = EditorFoldController()
+    /// True when the key sequence just fed is a class-B Vim landing
+    /// (search/mark/undo style) that should reveal a fold rather than
+    /// snap to its header.
+    var revealNextLanding = false
+    /// Keys fed to the Vim controller since the last snapshot apply
+    /// (lets the fold-aware landing correction tell a vertical `j`/`k`
+    /// step apart from class-C motions).
+    var fedKeysSinceApply: [VimKey] = []
+    /// True while a touch press was consumed as a fold tap (no caret
+    /// placement/tap escalation on release).
+    var foldTogglePressActive = false
     /// True while applying a snapshot to this view (sync hooks off).
     var applyingVimSync = false
     /// Extra painted selection ranges from the engine (visual
@@ -381,6 +402,10 @@ public final class MetalEditorView: UIView {
     private var caretBlinkVisible = true
     private var cachedContentSize: CGSize = .zero
     private var cachedContentText: String?
+    /// Fold map snapshot the cached content size was computed with
+    /// (issue #741): fold toggles can change scroll extent with the
+    /// same text.
+    private var cachedContentFoldMap: FoldDisplayMap?
     /// Line count for the current text, cached alongside the
     /// content size so the per-frame visible-window computation
     /// for highlighting (issue #39) does not re-split the document
@@ -586,21 +611,41 @@ public final class MetalEditorView: UIView {
             fullRedrawPending = false
         }
 
+        // Issue #741: poll a pending incremental syntax parse for fold
+        // ranges while frames render; a changed mapping needs a full
+        // repaint and a fresh scroll clamp.
+        if foldController.tick(text: text, filename: highlightFilename ?? vimFilename) {
+            cachedContentText = nil
+            cachedContentFoldMap = nil
+            clampScrollOffset()
+            fullRedrawPending = true
+            pendingDamage.removeAll()
+        }
         let damage = fullRedrawPending ? [] : pendingDamage
         // One line split serves the highlight window, the
         // extractor zip, and the frame build (wave-2C S3);
         // `builder` memoizes it by exact text, so unchanged-text
         // frames (scroll, caret blink) pay no re-split.
         let frameLines = builder.splitLines(text)
-        // Syntax colours for exactly the rows being painted
-        // (issue #39); memoized inside the highlighter, so an
-        // unchanged window costs one cache-key comparison.
-        let visibleLines = builder.visibleLineRange(
+        let currentFoldMap = foldMap
+        // Syntax colours for the logical lines covered by the display
+        // rows being painted (issue #39, fold-aware since #741);
+        // memoized inside the highlighter, so an unchanged window
+        // costs one cache-key comparison.
+        let visibleRows = builder.visibleLineRange(
             scrollOffsetY: scrollOffset.y, viewportHeight: bounds.height,
-            lineCount: frameLines.count, metrics: fontMetrics)
+            lineCount: currentFoldMap.displayRowCount, metrics: fontMetrics)
+        let firstVisibleRow = visibleRows.lowerBound
+        let lastVisibleRow = max(firstVisibleRow, visibleRows.upperBound - 1)
+        let firstLogicalLine = currentFoldMap.logicalLine(forDisplayRow: firstVisibleRow)
+            ?? firstVisibleRow
+        let lastLogicalLine = currentFoldMap.logicalLine(forDisplayRow: lastVisibleRow)
+            ?? firstLogicalLine
+        let visibleLogicalRowCount = max(
+            1, min(frameLines.count - 1, lastLogicalLine) - firstLogicalLine + 1)
         let highlightSpans = highlightSpans(
             forText: text,
-            firstLine: visibleLines.lowerBound, rowCount: visibleLines.count,
+            firstLine: firstLogicalLine, rowCount: visibleLogicalRowCount,
             lines: frameLines)
         let frame = builder.build(
             text: text,
@@ -621,7 +666,8 @@ public final class MetalEditorView: UIView {
             highlightSpans: highlightSpans,
             problemUnderlines: problemUnderlines,
             easymotionLabels: vimEasymotionLabels ?? [],
-            precomputedLines: frameLines)
+            precomputedLines: frameLines,
+            foldMap: currentFoldMap)
         guard let blob = try? DisplayListCodec.encode(frame) else { return }
         let c = displayListColorComponents(theme.background)
         renderer.renderToDrawable(
@@ -671,11 +717,39 @@ public final class MetalEditorView: UIView {
 
     // MARK: - Scrolling & content size
 
+    /// Fold-aware display map for the current text (identity when no
+    /// fold is closed or the core authority has not synced this line
+    /// count yet). Core-derived, cached by `EditorFoldController`.
+    var foldMap: FoldDisplayMap {
+        let currentMap = foldController.map
+        let lineCount = currentLineCount()
+        return currentMap.logicalLineCount == lineCount
+            ? currentMap
+            : FoldDisplayMap(logicalLineCount: lineCount)
+    }
+
+    /// Mirrors the current text + language designator into the core
+    /// fold authority and invalidates caches if the mapping changed.
+    /// Returns true when the display mapping changed.
+    @discardableResult
+    func syncFoldsForCurrentText() -> Bool {
+        let changed = foldController.synchronize(
+            text: text, filename: highlightFilename ?? vimFilename)
+        if changed {
+            cachedContentText = nil
+            cachedContentFoldMap = nil
+            requestRedraw(.full)
+        }
+        return changed
+    }
+
     private func currentContentSize() -> CGSize {
-        if cachedContentText != text {
+        let currentMap = foldMap
+        if cachedContentText != text || cachedContentFoldMap != currentMap {
             cachedContentText = text
+            cachedContentFoldMap = currentMap
             cachedContentSize = builder.contentSize(
-                text: text, metrics: fontMetrics, theme: theme)
+                text: text, metrics: fontMetrics, theme: theme, foldMap: currentMap)
         }
         return cachedContentSize
     }
@@ -800,7 +874,145 @@ public final class MetalEditorView: UIView {
     func charIndex(forPoint point: CGPoint) -> Int {
         TouchSelectionPlanner.charIndex(
             forPoint: point, in: text, builder: builder,
-            metrics: fontMetrics, scrollOffset: scrollOffset, theme: theme)
+            metrics: fontMetrics, scrollOffset: scrollOffset, theme: theme,
+            foldMap: foldMap)
+    }
+
+    /// Logical header line of a closed fold when `point` lands on its
+    /// gutter indicator or placeholder suffix (issue #741 shell slice S).
+    /// Nil everywhere else, so ordinary taps still place the caret.
+    func foldToggleTarget(forPoint point: CGPoint) -> Int? {
+        let map = foldMap
+        guard map.hasFolds, fontMetrics.lineHeight > 0, fontMetrics.charAdvance > 0 else {
+            return nil
+        }
+        let lines = builder.splitLines(text)
+        let displayRow = Int(floor(
+            (point.y + scrollOffset.y - builder.contentInsetTop) / fontMetrics.lineHeight))
+        guard let row = map.row(at: displayRow), row.isClosedHeader,
+              row.logicalLine >= 0, row.logicalLine < lines.count
+        else { return nil }
+        let leftInset = builder.textLeftInset(
+            lineCount: lines.count, metrics: fontMetrics, theme: theme)
+        let gutterW = leftInset - builder.contentInsetLeft
+        // Gutter indicator target: the gutter's fold cell for the row.
+        if gutterW > 0, point.x < gutterW {
+            return row.logicalLine
+        }
+        // Placeholder suffix target (`  ... N line(s)`).
+        let line = lines[row.logicalLine]
+        let suffixStartX = leftInset
+            + CGFloat(builder.expandedLine(line.text).count) * fontMetrics.charAdvance
+            - scrollOffset.x
+        let suffixWidth = CGFloat(row.placeholderText.count) * fontMetrics.charAdvance
+        if point.x >= suffixStartX, point.x <= suffixStartX + suffixWidth {
+            return row.logicalLine
+        }
+        return nil
+    }
+
+    /// Applies a fold action to the core authority, keeps the view
+    /// anchored on its top logical line across the mapping change
+    /// (core's `anchored_first_row` rule), preserves the no-hidden-
+    /// cursor invariant, and repaints.
+    @discardableResult
+    func applyFoldActionInView(_ action: String, line: Int, count: Int? = nil) -> Bool {
+        _ = syncFoldsForCurrentText()
+        let oldMap = foldMap
+        let metrics = currentFontMetrics
+        let oldTopRow = anchoredTopDisplayRow(in: oldMap)
+        let oldTopLogical = oldTopRow.flatMap {
+            oldMap.logicalLine(forDisplayRow: $0)
+        }
+        let changed = foldController.applyFoldAction(action, line: line, count: count)
+        guard changed else { return false }
+        let newMap = foldMap
+        if let oldTopLogical, let oldTopRow {
+            let newTopRow = newMap.displayRow(forLogicalLine: oldTopLogical)
+                ?? min(oldTopRow, max(0, newMap.displayRowCount - 1))
+            scrollOffset.y += CGFloat(newTopRow - oldTopRow) * metrics.lineHeight
+        }
+        cachedContentText = nil
+        cachedContentFoldMap = nil
+        clampScrollOffset()
+        snapCaretIfHidden()
+        requestRedraw(.full)
+        updateAccessibility()
+        refreshTouchOverlays()
+        return true
+    }
+
+    /// Performs a tap on a closed fold's gutter indicator/placeholder:
+    /// toggles that core fold open.
+    @discardableResult
+    func toggleFoldAtTap(headerLine: Int) -> Bool {
+        applyFoldActionInView("toggle", line: headerLine)
+    }
+
+    /// Reveals a hidden line's covering closed fold (core `zv`) before a
+    /// programmatic jump/find/reveal lands on it. Returns true when the
+    /// mapping changed.
+    @discardableResult
+    func revealFoldForLine(_ line: Int) -> Bool {
+        let oldMap = foldMap
+        guard oldMap.hasFolds, oldMap.isHidden(line),
+              foldController.revealLine(line)
+        else { return false }
+        cachedContentText = nil
+        cachedContentFoldMap = nil
+        clampScrollOffset()
+        requestRedraw(.full)
+        refreshTouchOverlays()
+        return true
+    }
+
+    private func anchoredTopDisplayRow(in map: FoldDisplayMap) -> Int? {
+        guard currentFontMetrics.lineHeight > 0, map.displayRowCount > 0 else {
+            return nil
+        }
+        let row = Int(floor(
+            (scrollOffset.y - builder.contentInsetTop) / currentFontMetrics.lineHeight))
+        return max(0, min(row, map.displayRowCount - 1))
+    }
+
+    /// Snaps a caret that somehow rests on a hidden logical line to its
+    /// closed fold's header line start (core's §3.4 cursor invariant).
+    /// Returns true when it moved the caret.
+    @discardableResult
+    func snapCaretIfHidden() -> Bool {
+        let map = foldMap
+        guard map.hasFolds else { return false }
+        let lines = builder.splitLines(text)
+        func visibleIndex(_ index: Int) -> Int? {
+            let (line, _) = builder.lineAndCharacterColumn(
+                forCharIndex: index, in: text)
+            guard map.isHidden(line),
+                  let row = map.displayRow(forLogicalLine: line),
+                  let header = map.logicalLine(forDisplayRow: row),
+                  header >= 0, header < lines.count
+            else { return nil }
+            return lines[header].startCharIndex
+        }
+        var target = caretCharIndex
+        var changed = false
+        if let snapped = visibleIndex(target), snapped != target {
+            target = snapped
+            changed = true
+        }
+        var snappedAnchor = selectionAnchor
+        if let anchor = selectionAnchor, let snapped = visibleIndex(anchor), snapped != anchor {
+            snappedAnchor = snapped
+            changed = true
+        }
+        guard changed else { return false }
+        caretCharIndex = max(0, min(target, text.count))
+        selectionAnchor = snappedAnchor.map { max(0, min($0, text.count)) }
+        columnSelectionRanges = nil
+        cachedContentText = nil
+        clampScrollOffset()
+        requestRedraw(.full)
+        refreshTouchOverlays()
+        return true
     }
 
     // MARK: - Caret / selection mutation
@@ -814,7 +1026,8 @@ public final class MetalEditorView: UIView {
 
     private func caretDamageRect() -> DisplayListDamageRect {
         let rect = builder.caretRect(text: text, caretCharIndex: caretCharIndex,
-                                     scrollOffset: scrollOffset, metrics: fontMetrics, theme: theme)
+                                     scrollOffset: scrollOffset, metrics: fontMetrics,
+                                     theme: theme, foldMap: foldMap)
         // Pad horizontally so the previous caret pixels are repainted.
         let padded = rect.insetBy(dx: -2, dy: 0)
         return DisplayListDamageRect(x: Float(padded.minX), y: Float(padded.minY),
@@ -826,11 +1039,14 @@ public final class MetalEditorView: UIView {
         guard range.lowerBound < range.upperBound else { return [] }
         let metrics = fontMetrics
         let lines = builder.splitLines(text)
+        let map = foldMap
         var rects: [DisplayListDamageRect] = []
         for (i, line) in lines.enumerated() {
+            if map.hasFolds, map.isHidden(i) { continue }
             let lineEnd = line.startCharIndex + line.text.count
             guard range.lowerBound <= lineEnd, range.upperBound > line.startCharIndex else { continue }
-            let y = builder.contentInsetTop + CGFloat(i) * metrics.lineHeight - scrollOffset.y
+            let row = map.displayRow(forLogicalLine: i) ?? i
+            let y = builder.contentInsetTop + CGFloat(row) * metrics.lineHeight - scrollOffset.y
             rects.append(DisplayListDamageRect(
                 x: 0, y: Float(y), w: Float(bounds.width), h: Float(metrics.lineHeight)))
         }
@@ -841,8 +1057,29 @@ public final class MetalEditorView: UIView {
         let oldCaretDamage = caretDamageRect()
         let oldSelectionDamage = selectionDamageRects()
         notifyTextInputDelegateSelectionWillChange()
-        caretCharIndex = max(0, min(index, text.count))
-        selectionAnchor = anchor.map { max(0, min($0, text.count)) }
+        var targetIndex = max(0, min(index, text.count))
+        var targetAnchor = anchor.map { max(0, min($0, text.count)) }
+        // Core cursor invariant (§3.4): no selection endpoint may rest
+        // on a hidden line; snap a hidden landing to its fold header's
+        // line start.
+        let map = foldMap
+        if map.hasFolds {
+            let lines = builder.splitLines(text)
+            func snap(_ value: Int) -> Int {
+                let (line, _) = builder.lineAndCharacterColumn(
+                    forCharIndex: value, in: text)
+                guard map.isHidden(line),
+                      let row = map.displayRow(forLogicalLine: line),
+                      let header = map.logicalLine(forDisplayRow: row),
+                      header >= 0, header < lines.count
+                else { return value }
+                return lines[header].startCharIndex
+            }
+            targetIndex = snap(targetIndex)
+            if let anchorValue = targetAnchor { targetAnchor = snap(anchorValue) }
+        }
+        caretCharIndex = targetIndex
+        selectionAnchor = targetAnchor
         // A linear caret move ends any column selection (issue #7);
         // the column-drag path re-publishes its ranges after this.
         columnSelectionRanges = nil
@@ -897,7 +1134,8 @@ public final class MetalEditorView: UIView {
 
         let damage = builder.damageRects(oldText: oldText, newText: newText,
                                          viewportSize: bounds.size,
-                                         scrollOffset: scrollOffset, metrics: fontMetrics, theme: theme)
+                                         scrollOffset: scrollOffset, metrics: fontMetrics,
+                                         theme: theme, foldMap: foldMap)
         if damage.isEmpty {
             requestRedraw(.full)
         } else {
@@ -973,6 +1211,18 @@ public final class MetalEditorView: UIView {
         if vimEnabled, let snapshot = vimController?.lastSnapshot, snapshot.showMode {
             accessibilityValue = (accessibilityValue ?? "")
                 + ". \(snapshot.mode.indicatorText) mode."
+        }
+        // Issue #741 shell slice S: when the caret sits on a closed
+        // fold's header, announce the hidden-line count (also the
+        // observable state the UI test asserts).
+        let map = foldMap
+        if map.hasFolds {
+            let (line, _) = builder.lineAndCharacterColumn(
+                forCharIndex: caretCharIndex, in: text)
+            if let fold = map.closedHeader(covering: line), fold.isClosedHeader {
+                accessibilityValue = (accessibilityValue ?? "")
+                    + ". Fold, \(fold.hiddenLines) line\(fold.hiddenLines == 1 ? "" : "s") hidden."
+            }
         }
         accessibilityHint = "Tap to place cursor. Double-tap to select word. Drag to select text. Trackpad: click, double-click a word, triple-click a line; Shift-click extends; Option-drag selects columns. Use the Diagnostics and Symbols rotors, or swipe up and down, to jump between problems and declarations."
         // Note (issue #5): the stored custom-actions array is
@@ -1067,7 +1317,11 @@ public final class MetalEditorView: UIView {
 
     func moveVertically(by delta: Int, anchor: Int?) {
         let (line, column) = builder.lineAndDisplayColumn(forCharIndex: caretCharIndex, in: text)
-        let target = builder.charIndex(forLine: line + delta, displayColumn: Double(column), in: text)
+        let map = foldMap
+        let displayRow = map.displayRow(forLogicalLine: line) ?? line
+        let targetRow = max(0, min(displayRow + delta, max(0, map.displayRowCount - 1)))
+        let target = builder.charIndex(
+            forDisplayRow: targetRow, displayColumn: Double(column), in: text, foldMap: map)
         setCaret(target, anchor: anchor)
     }
 
@@ -1258,6 +1512,16 @@ extension MetalEditorView {
     /// `PointerSelectionPlanner.columnRanges` produces.
     func performColumnEdit(ranges: [Range<Int>], insertions: [String]) {
         guard !ranges.isEmpty, insertions.count == ranges.count else { return }
+        // Core semantics for visual-block over folds: reveal covering
+        // closed folds before materializing column segments so an edit
+        // never touches hidden text.
+        if foldMap.hasFolds {
+            for range in ranges {
+                let (line, _) = builder.lineAndCharacterColumn(
+                    forCharIndex: range.lowerBound, in: text)
+                _ = revealFoldForLine(line)
+            }
+        }
         let oldText = text
         var newText = ""
         var position = 0
@@ -1283,7 +1547,8 @@ extension MetalEditorView {
 
         let damage = builder.damageRects(oldText: oldText, newText: newText,
                                          viewportSize: bounds.size,
-                                         scrollOffset: scrollOffset, metrics: fontMetrics, theme: theme)
+                                         scrollOffset: scrollOffset, metrics: fontMetrics,
+                                         theme: theme, foldMap: foldMap)
         if damage.isEmpty {
             requestRedraw(.full)
         } else {
@@ -1325,7 +1590,8 @@ extension MetalEditorView {
         let metrics = currentFontMetrics
         guard bounds.height > 0, metrics.lineHeight > 0 else { return }
         let (line, _) = builder.lineAndCharacterColumn(forCharIndex: index, in: text)
-        let top = builder.contentInsetTop + CGFloat(line) * metrics.lineHeight - scrollOffset.y
+        let row = foldMap.displayRow(forLogicalLine: line) ?? line
+        let top = builder.contentInsetTop + CGFloat(row) * metrics.lineHeight - scrollOffset.y
         let bottom = top + metrics.lineHeight
         if top < 0 {
             scrollOffset.y += top

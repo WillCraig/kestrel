@@ -130,6 +130,11 @@ extension MetalEditorView {
         let count = text.count
         let lower = max(0, min(charRange.lowerBound, count))
         let upper = max(lower, min(charRange.upperBound, count))
+        if foldMap.hasFolds {
+            let (line, _) = builder.lineAndCharacterColumn(
+                forCharIndex: lower, in: text)
+            _ = revealFoldForLine(line)
+        }
         applyCaretSelection(index: upper, anchor: lower)
         revealCharIndexInViewport(lower)
         return lower..<upper

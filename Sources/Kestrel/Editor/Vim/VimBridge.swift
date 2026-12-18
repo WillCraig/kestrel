@@ -678,9 +678,15 @@ private struct EffectDTO: Decodable {
     var buffer: Int?
     var name: String?
     var range: BufferRangeDTO?
+    /// Fold effect payload (issue #741 slice 5): action spelling,
+    /// 0-based logical line, and optional count.
+    var action: String?
+    var line: Int?
+    var count: Int?
 
     enum CodingKeys: String, CodingKey {
         case kind, path, force, text, id, ranges, raw, buffer, name, range
+        case action, line, count
         case onlyIfModified = "only_if_modified"
     }
 
@@ -716,6 +722,9 @@ private struct EffectDTO: Decodable {
                 return pair[0]..<pair[1]
             }
             return ranges.isEmpty ? nil : .yankHighlight(ranges: ranges)
+        case "fold":
+            guard let action, !action.isEmpty, let line else { return nil }
+            return .fold(action: action, line: line, count: count)
         default: return nil
         }
     }
