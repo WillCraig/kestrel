@@ -412,6 +412,13 @@ final class FileBrowserTests: XCTestCase {
         }
     }
 
+    private func waitUntilLoadCalls(_ counter: LoadCounter, reach expected: Int) async {
+        for _ in 0..<200 {
+            if await counter.value >= expected { return }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+    }
+
     func testTreeStoreWindowsLargeListings() async {
         let all = fakeEntries(in: tempRoot, count: 600)
         let store = await MainActor.run {
@@ -477,6 +484,84 @@ final class FileBrowserTests: XCTestCase {
         XCTAssertEqual(entries.map(\.name), ["fresh.txt"])
     }
 
+    /// The sidebar `.task` can start the switched workspace's root load
+    /// before `treeStore.reset()` runs for the workspace change (issue
+    /// #98): reset cancels it, and the editor then calls `reload(newRoot)`
+    /// while the re-rendered `.task` calls `loadIfNeeded(newRoot)`. That
+    /// combined path must load the new root exactly once and drop the
+    /// cancelled load's late result.
+    func testTreeStoreResetThenReloadLoadsNewRootOnceAndDropsStale() async {
+        let newRoot = item("new-root")
+        let stale = [DirectoryEntry(url: item("stale-root.txt"), isDirectory: false)]
+        let fresh = [DirectoryEntry(url: item("fresh-root.txt"), isDirectory: false)]
+        let counter = LoadCounter()
+        let gate = LoadGate()
+        let store = await MainActor.run {
+            WorkspaceTreeStore(loader: { _ in
+                let call = await counter.next()
+                if call == 1 {
+                    await gate.wait() // stale load ignores cancellation
+                    return stale
+                }
+                return fresh
+            })
+        }
+        await store.loadIfNeeded(newRoot)
+        await waitUntilLoadCalls(counter, reach: 1)
+        await store.reset()
+        await store.reload(newRoot)
+        await store.loadIfNeeded(newRoot)
+        await waitUntilLoaded(store, newRoot)
+        var names = await store.entries(for: newRoot).map(\.name)
+        XCTAssertEqual(names, ["fresh-root.txt"])
+        let callsBeforeRelease = await counter.value
+        XCTAssertEqual(callsBeforeRelease, 2,
+                       "reload plus task loadIfNeeded must not double-load")
+
+        await gate.release()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        names = await store.entries(for: newRoot).map(\.name)
+        XCTAssertEqual(names, ["fresh-root.txt"],
+                       "the cancelled load must not overwrite fresh rows")
+        let callsAfterRelease = await counter.value
+        XCTAssertEqual(callsAfterRelease, 2)
+    }
+
+    /// Closing the workspace (nil workspace URL) only resets the store:
+    /// an in-flight load must be cancelled and its late result discarded,
+    /// leaving the tree blank rather than resurrecting rows (issue #98).
+    func testTreeStoreResetDropsInFlightLoadWhenWorkspaceCloses() async {
+        let root = item("closed-root")
+        let stale = [DirectoryEntry(url: item("closed-root.txt"), isDirectory: false)]
+        let counter = LoadCounter()
+        let gate = LoadGate()
+        let store = await MainActor.run {
+            WorkspaceTreeStore(loader: { _ in
+                _ = await counter.next()
+                await gate.wait()
+                return stale
+            })
+        }
+        await store.loadIfNeeded(root)
+        await waitUntilLoadCalls(counter, reach: 1)
+        await store.reset()
+        let loadedAfterReset = await store.isLoaded(root)
+        let loadingAfterReset = await store.isLoading(root)
+        let entriesAfterReset = await store.entries(for: root)
+        XCTAssertFalse(loadedAfterReset)
+        XCTAssertFalse(loadingAfterReset)
+        XCTAssertTrue(entriesAfterReset.isEmpty)
+
+        await gate.release()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        let loadedAfterStale = await store.isLoaded(root)
+        let entriesAfterStale = await store.entries(for: root)
+        XCTAssertFalse(loadedAfterStale, "reset must discard the cancelled load's late result")
+        XCTAssertTrue(entriesAfterStale.isEmpty)
+        let calls = await counter.value
+        XCTAssertEqual(calls, 1)
+    }
+
     func testTreeStoreRemoveStateDropsSubtree() async {
         let child = item("sub")
         let childEntries = fakeEntries(in: child, count: 2)
@@ -539,5 +624,26 @@ private actor LoadCounter {
     func next() -> Int {
         value += 1
         return value
+    }
+}
+
+/// One-shot async gate: holds a test loader in flight until the test
+/// releases it, without timing-dependent sleeps.
+private actor LoadGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func release() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending { waiter.resume() }
     }
 }
