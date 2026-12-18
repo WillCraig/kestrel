@@ -495,6 +495,29 @@ final class VimUITests: XCTestCase {
 
     // MARK: - :jumps / :marks listings (issue #101)
 
+    func testVimLetterKeyCommandsTakePriorityOverSystemBehavior() {
+        // Issue #101: Ctrl-O / Ctrl-I (jump list navigation) and the
+        // other Vim Ctrl/Option letter keys collide with UIKit
+        // text-editing commands. Without priority, iPadOS consumed
+        // Ctrl-O as a caret-to-line-end command instead of feeding
+        // the engine (caught by the marks/jumps XCUITests).
+        let commands = VimLetterKeyCommands.makeUIKeyCommands(
+            actionSelector: #selector(MetalEditorView.handleEditorKeyCommand(_:)))
+        XCTAssertFalse(commands.isEmpty)
+        for command in commands {
+            XCTAssertTrue(
+                command.wantsPriorityOverSystemBehavior,
+                "\(command.title) must take priority over system text-editing commands")
+        }
+        for letter in ["o", "i"] {
+            XCTAssertTrue(commands.contains { command in
+                command.input == letter
+                    && command.modifierFlags == .control
+                    && command.wantsPriorityOverSystemBehavior
+            }, "Ctrl-\(letter.uppercased()) should be a priority command")
+        }
+    }
+
     func testBridgeJumpListTracksSearchOriginAndCtrlO() throws {
         let bridge = VimBridge(text: "alpha\nbeta\ngamma\ndelta")
         XCTAssertEqual(bridge.snapshot()?.jumps, [])
