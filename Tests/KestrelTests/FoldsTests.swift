@@ -802,6 +802,105 @@ final class FoldsTests: XCTestCase {
         }, "highlightedyank should be enabled by the shipped-config setup command")
     }
 
+    func testVimrcTransientResetModeGate() {
+        for mode in ["normal", "visual", "visual_line", "visual_block",
+                     "select", "select_line", "select_block"] {
+            XCTAssertTrue(VimBridge.canResetTransientInput(mode: mode),
+                          "\(mode) is safe for same-text transient reset")
+        }
+        for mode in ["insert", "replace", "unknown_future_mode"] {
+            XCTAssertFalse(VimBridge.canResetTransientInput(mode: mode),
+                           "\(mode) must keep main raw-feed semantics (no reset)")
+        }
+    }
+
+    func testShippedVimrcResetInInsertModePreservesMainSessionUndoAndModified() throws {
+        let view = makeView(text: javaSource)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.modified, false)
+        feed(view, "i")
+        XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .insert)
+        XCTAssertFalse(view.pendingMarkLanding)
+        XCTAssertFalse(view.revealNextLanding)
+
+        _ = view.loadVimrc(nil)
+
+        // In Insert mode the reset is skipped: the raw setup feed runs
+        // exactly as on main, inserting literal text and keeping the
+        // main-mode Insert session alive (option not applied; #131).
+        XCTAssertEqual(view.text, ":set highlightedyank\n" + javaSource)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .insert)
+        XCTAssertFalse(view.pendingMarkLanding)
+        XCTAssertFalse(view.revealNextLanding)
+
+        // Esc commits the live Insert session like main: undo stack
+        // entry recorded, modified true; Vim `u` restores pre-reset text.
+        _ = view.feedVimKey(.esc)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .normal)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.modified, true,
+                       "Esc must commit the main-mode Insert session")
+        feed(view, "u")
+        XCTAssertEqual(view.text, javaSource,
+                       "undo must restore the pre-reset clean text")
+        // Honest disclosure: the setup option was NOT applied on this path.
+        var yankEffects: [VimEffect] = []
+        view.onVimEffects = { effects, _ in yankEffects.append(contentsOf: effects) }
+        feed(view, "yiw")
+        XCTAssertFalse(yankEffects.contains { effect in
+            if case .yankHighlight = effect { return true }
+            return false
+        }, "option not applied when Insert reset keeps main raw-feed path")
+    }
+
+    func testShippedVimrcResetInReplaceModePreservesMainSessionUndoAndModified() throws {
+        let view = makeView(text: javaSource)
+        feed(view, "R")
+        XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .replace)
+        XCTAssertFalse(view.pendingMarkLanding)
+        XCTAssertFalse(view.revealNextLanding)
+
+        _ = view.loadVimrc(nil)
+
+        let overwrittenPrefix = "class FoldDemo {\n    "
+        XCTAssertEqual(view.text,
+                       ":set highlightedyank\n" + String(javaSource.dropFirst(overwrittenPrefix.count)),
+                       "Replace reset keeps main behavior (overwrite + newline)")
+        XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .replace)
+        XCTAssertFalse(view.pendingMarkLanding)
+        XCTAssertFalse(view.revealNextLanding)
+
+        _ = view.feedVimKey(.esc)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .normal)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.modified, true)
+        feed(view, "u")
+        XCTAssertEqual(view.text, javaSource,
+                       "undo restores the pre-reset text after Replace session commit")
+    }
+
+    func testShippedVimrcResetInInsertModeOnDirtyBufferUndoRestoresDirtyText() throws {
+        let view = makeView(text: javaSource)
+        view.vimEnabled = false
+        view.applyCaretSelection(index: 0, anchor: nil)
+        view.insertText("// dirty\n")
+        let dirtyText = view.text
+        XCTAssertEqual(dirtyText, "// dirty\n" + javaSource)
+        view.vimEnabled = true
+        XCTAssertNotNil(view.vimController)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.modified, true)
+        feed(view, "ggi")
+        XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .insert)
+
+        _ = view.loadVimrc(nil)
+
+        XCTAssertEqual(view.text, ":set highlightedyank\n" + dirtyText)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .insert)
+        _ = view.feedVimKey(.esc)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .normal)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.modified, true)
+        feed(view, "u")
+        XCTAssertEqual(view.text, dirtyText,
+                       "undo must restore the dirty pre-reset text, not skip past it")
+    }
+
     func testShippedVimrcResetDirtyBufferPreservesTextUndoMarksAndFolds() throws {
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 700, height: 900))
         let view = makeView(text: javaSource)

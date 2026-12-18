@@ -106,11 +106,13 @@ extension MetalEditorView {
         let diagnostics = text.map { controller.loadIdeavimrc($0) }
             ?? controller.loadShippedIdeavimrc()
         if text == nil {
-            // The shipped-config path feeds `:set highlightedyank<CR>`
-            // through the core engine to enable the flash; that setup
-            // key feed consumes any pending mark prefix in core, unlike
-            // a user-vimrc load (pure config apply) and the refresh
-            // snapshots (which preserve core pending_mark).
+            // Shipped-config reset: `VimBridge.loadShippedIdeavimrc`
+            // mode-gates its same-text transient reset (Normal/Visual/
+            // Select only; Insert/Replace keep main behavior per #131).
+            // In Normal/Visual/Select it consumes core pending mark, so
+            // clear the shell mirror to match; in Insert/Replace both
+            // mirrors are already false because mark prefixes are only
+            // armed from Normal snapshots.
             pendingMarkLanding = false
             revealNextLanding = false
         }
