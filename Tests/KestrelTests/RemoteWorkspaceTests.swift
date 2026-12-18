@@ -829,6 +829,66 @@ final class RemoteDaemonClientTests: XCTestCase {
         pump.finish()
     }
 
+    /// Teardown (#98): `finish` drops queued events and ignores later
+    /// ones, so a torn-down session's channel callbacks cannot leak
+    /// into a newer session or keep the pump draining.
+    func testEventPumpFinishDropsQueuedAndIgnoresLateEvents() async {
+        let scheduler = ManualFrameScheduler()
+        let box = EventPumpTestBox()
+        let pump = RemoteChannelEventPump(scheduler: scheduler.schedule) { event in
+            switch event {
+            case .data(let data): box.append(String(decoding: data, as: UTF8.self))
+            case .closed: box.append("closed")
+            }
+        }
+        pump.enqueue(.data(Data("first".utf8)))
+        pump.enqueue(.data(Data("second".utf8)))
+        pump.enqueue(.closed("bye"))
+        XCTAssertEqual(scheduler.pendingCount, 1)
+        pump.finish()
+        await scheduler.runAllInReverse()
+        XCTAssertEqual(box.snapshot, [])
+
+        pump.enqueue(.data(Data("late".utf8)))
+        XCTAssertEqual(scheduler.pendingCount, 0)
+        await scheduler.runAllInReverse()
+        XCTAssertEqual(box.snapshot, [])
+    }
+
+    /// Regression (#98): a channel close emitted in the same burst as
+    /// the search results stays ordered behind them — the terminal
+    /// close must not finish the stream before both hits are routed.
+    func testSearchBurstDeliversHitsBeforeCloseDespiteReorderedScheduling() async throws {
+        let scheduler = ManualFrameScheduler()
+        let channel = SynchronousSearchChannel()
+        channel.terminateWithClose = true
+        let client = RemoteDaemonClient(frameScheduler: scheduler.schedule)
+        let connectTask = Task { try await client.connect(channel: channel) }
+        await scheduler.waitForPending(atLeast: 1)
+        await scheduler.runAllInReverse()
+        try await withTimeout { try await connectTask.value }
+
+        let stream = try await withTimeout {
+            try await client.search(root: self.root, pattern: "TODO",
+                                    regex: false, caseSensitive: true)
+        }
+        XCTAssertEqual(scheduler.pendingCount, 1)
+        await scheduler.runAllInReverse()
+
+        var hits: [RemoteSearchHit] = []
+        do {
+            for try await hit in stream { hits.append(hit) }
+            XCTFail("stream should end with the closed error, not cleanly")
+        } catch let error as RemoteClientError {
+            guard case .closed = error else {
+                return XCTFail("unexpected error: \(error)")
+            }
+        }
+        XCTAssertEqual(hits.map(\.path),
+                       ["/remote/ws/Day01.java", "/remote/ws/lib/Util.java"])
+        await client.disconnect()
+    }
+
     func testWatchDeliversExternalChange() async throws {
         let (client, fake) = try await makeConnectedClient()
         let stream = try await client.watch(path: root, recursive: true)
@@ -947,6 +1007,9 @@ final class ManualFrameScheduler: @unchecked Sendable {
 final class SynchronousSearchChannel: RemoteFrameChannel {
     var onData: ((Data) -> Void)?
     var onClose: ((String?) -> Void)?
+    /// When true, the search burst ends with a channel close instead
+    /// of an `exit` frame (close-ordered-behind-data regression).
+    var terminateWithClose = false
 
     func sendFrame(_ frame: Data) {
         guard let json = RemoteProtoFrame.decodeJSON(frame),
@@ -977,7 +1040,11 @@ final class SynchronousSearchChannel: RemoteFrameChannel {
             send(["type": "search_result", "id": id,
                   "hit": ["path": "/remote/ws/lib/Util.java", "line": 2,
                           "text": "// TODO helper", "column": 4]])
-            send(["type": "exit", "id": id, "code": 0])
+            if terminateWithClose {
+                onClose?(nil)
+            } else {
+                send(["type": "exit", "id": id, "code": 0])
+            }
         default:
             break
         }

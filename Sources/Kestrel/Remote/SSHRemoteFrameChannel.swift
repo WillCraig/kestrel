@@ -132,7 +132,15 @@ enum RemoteFrameChannelFactory {
 final class FailedRemoteFrameChannel: RemoteFrameChannel {
     var onData: ((Data) -> Void)?
     var onClose: ((String?) -> Void)? {
-        didSet {
+        get {
+            closeLock.lock()
+            defer { closeLock.unlock() }
+            return closeHandler
+        }
+        set {
+            closeLock.lock()
+            closeHandler = newValue
+            closeLock.unlock()
             queue.async { [weak self] in
                 self?.deliverPendingCloseIfNeeded()
             }
@@ -141,6 +149,11 @@ final class FailedRemoteFrameChannel: RemoteFrameChannel {
 
     private let message: String
     private let queue: DispatchQueue
+    /// Guards `closeHandler` and the pending-close state: `onClose` is
+    /// installed from the caller's thread while the channel queue may
+    /// report the failure concurrently.
+    private let closeLock = NSLock()
+    private var closeHandler: ((String?) -> Void)?
     private var hasClosed = false
     private var didDeliverClose = false
 
@@ -161,8 +174,13 @@ final class FailedRemoteFrameChannel: RemoteFrameChannel {
     func close() {}
 
     private func reportClose() {
-        guard !hasClosed else { return }
+        closeLock.lock()
+        guard !hasClosed else {
+            closeLock.unlock()
+            return
+        }
         hasClosed = true
+        closeLock.unlock()
         deliverPendingCloseIfNeeded()
     }
 
@@ -171,8 +189,14 @@ final class FailedRemoteFrameChannel: RemoteFrameChannel {
     /// the channel queue by then. Keep the reason until a handler is
     /// present so an early close is never silently dropped.
     private func deliverPendingCloseIfNeeded() {
-        guard hasClosed, !didDeliverClose, let handler = onClose else { return }
+        closeLock.lock()
+        guard hasClosed, !didDeliverClose, let handler = closeHandler else {
+            closeLock.unlock()
+            return
+        }
         didDeliverClose = true
+        closeLock.unlock()
+        // Call out of the lock: a handler may re-enter the channel.
         handler(message)
     }
 }
@@ -192,9 +216,28 @@ final class FailedRemoteFrameChannel: RemoteFrameChannel {
 /// - `host.port`/`host.username` and the Keychain identity are
 ///   load-bearing (this channel owns no daemon-port logic).
 final class SSHRemoteFrameChannel: RemoteFrameChannel {
-    var onData: ((Data) -> Void)?
+    var onData: ((Data) -> Void)? {
+        get {
+            handlerLock.lock()
+            defer { handlerLock.unlock() }
+            return dataHandler
+        }
+        set {
+            handlerLock.lock()
+            dataHandler = newValue
+            handlerLock.unlock()
+        }
+    }
     var onClose: ((String?) -> Void)? {
-        didSet {
+        get {
+            handlerLock.lock()
+            defer { handlerLock.unlock() }
+            return closeHandler
+        }
+        set {
+            handlerLock.lock()
+            closeHandler = newValue
+            handlerLock.unlock()
             queue.async { [weak self] in
                 self?.deliverPendingCloseIfNeeded()
             }
@@ -215,6 +258,12 @@ final class SSHRemoteFrameChannel: RemoteFrameChannel {
     private var carrier: RemoteSshCarrier?
     private var isReady = false
     private var isClosed = false
+    /// Guards the callback handlers and pending-close state: handlers
+    /// are installed from the caller's thread while the channel queue
+    /// can be closing concurrently (the init-time / early-close race).
+    private let handlerLock = NSLock()
+    private var dataHandler: ((Data) -> Void)?
+    private var closeHandler: ((String?) -> Void)?
     private var hasClosed = false
     private var didDeliverClose = false
     private var storedCloseReason: String?
@@ -394,17 +443,30 @@ final class SSHRemoteFrameChannel: RemoteFrameChannel {
     /// handlers), so an init-time or early carrier failure can land
     /// while `onClose` is still nil — never drop that close.
     private func reportClose(_ reason: String?) {
-        guard !hasClosed else { return }
+        handlerLock.lock()
+        guard !hasClosed else {
+            handlerLock.unlock()
+            return
+        }
         hasClosed = true
         storedCloseReason = reason
+        handlerLock.unlock()
         deliverPendingCloseIfNeeded()
     }
 
-    /// Queue-confined (also called from `onClose`'s didSet via queue).
+    /// Delivers the stored close once a handler is present. Guarded
+    /// by `handlerLock`, so it is safe from the channel queue and the
+    /// caller's handler-install thread; the handler runs out of lock.
     private func deliverPendingCloseIfNeeded() {
-        guard hasClosed, !didDeliverClose, let handler = onClose else { return }
+        handlerLock.lock()
+        guard hasClosed, !didDeliverClose, let handler = closeHandler else {
+            handlerLock.unlock()
+            return
+        }
         didDeliverClose = true
-        handler(storedCloseReason)
+        let reason = storedCloseReason
+        handlerLock.unlock()
+        handler(reason)
     }
 
     // MARK: - Host-key prompting (main actor)

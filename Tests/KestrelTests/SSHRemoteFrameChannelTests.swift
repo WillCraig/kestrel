@@ -382,6 +382,42 @@ final class SSHRemoteFrameChannelTests: XCTestCase {
         XCTAssertEqual(delivered.count, 1)
     }
 
+    /// Regression (#98): the contextless SSH failure channel can also
+    /// close before `onClose` is installed; delivery must wait for the
+    /// handler and still happen exactly once.
+    func testFailedChannelEarlyCloseIsDeliveredToLateHandler() {
+        let queue = DispatchQueue(label: "test.FailedRemoteFrameChannel.lateClose")
+        let channel = FailedRemoteFrameChannel(message: "SSH context missing", queue: queue)
+        channel.sendFrame(Data("hello".utf8))
+        queue.sync {}
+        var delivered: [String?] = []
+        channel.onClose = { delivered.append($0) }
+        queue.sync {}
+        XCTAssertEqual(delivered.count, 1)
+        XCTAssertEqual(delivered.first ?? nil, "SSH context missing")
+        channel.sendFrame(Data("again".utf8))
+        queue.sync {}
+        XCTAssertEqual(delivered.count, 1)
+    }
+
+    /// Regression (#98): same lost-close class in the plaintext TCP
+    /// channel — an early connect failure reported before the consumer
+    /// installs `onClose` must be replayed once to the late handler.
+    func testEarlyConnectFailureCloseIsDeliveredToLateHandler() {
+        let queue = DispatchQueue(label: "test.TCPRemoteFrameChannel.earlyClose")
+        let channel = TCPRemoteFrameChannel(host: "127.0.0.1", port: 70_000, queue: queue)
+        queue.sync {}
+        var delivered: [String?] = []
+        channel.onClose = { delivered.append($0) }
+        queue.sync {}
+        XCTAssertEqual(delivered.count, 1)
+        XCTAssertTrue((delivered.first ?? nil)?.contains("out of range") == true,
+                      delivered.first.flatMap { $0 } ?? "")
+        channel.close()
+        queue.sync {}
+        XCTAssertEqual(delivered.count, 1)
+    }
+
     // MARK: - Derivation / no downgrade
 
     func testFactoryDerivationNeverFallsBackToTCP() async {
