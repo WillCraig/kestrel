@@ -2,8 +2,9 @@ import SwiftUI
 
 /// Source-control panel (issue #12): changes grouped into Staged /
 /// Changes / Untracked with status badges, tap-through to the diff
-/// view, commit, a branch picker with checkout, and pull/push/fetch
-/// backed by kestrel-core's git transport (issue #105).
+/// view, commit + amend, a branch picker with checkout, and
+/// pull/push/fetch backed by kestrel-core's git transport (issue
+/// #105) with Keychain/known-hosts auth backing (issue #118).
 struct SourceControlPanel: View {
     @ObservedObject var model: SourceControlModel
     var workspaceRoot: URL?
@@ -222,6 +223,14 @@ struct SourceControlPanel: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
+            NavigationLink {
+                GitAuthView(model: model)
+            } label: {
+                Label("Credentials & SSH Keys", systemImage: "key")
+                    .font(.body)
+            }
+            .accessibilityLabel("Git credentials and SSH keys")
+            .accessibilityIdentifier("sourceControl.authLink")
         } header: {
             Text("Remote")
         }
@@ -233,21 +242,27 @@ struct SourceControlPanel: View {
                 .lineLimit(2...5)
                 .accessibilityLabel("Commit message")
                 .accessibilityIdentifier("sourceControl.commitMessage")
+            Toggle("Amend previous commit", isOn: $model.amend)
+                .accessibilityLabel("Amend previous commit")
+                .accessibilityHint("Rewrites the last commit with the staged changes and the message above")
+                .accessibilityIdentifier("sourceControl.amendToggle")
             Button {
                 Task { await model.commit() }
             } label: {
-                Text("Commit")
+                Text(model.amend ? "Amend Commit" : "Commit")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
             .disabled(model.isWorking || !model.canCommit)
-            .accessibilityLabel("Commit staged changes")
-            .accessibilityHint("Creates a commit from the staged changes")
+            .accessibilityLabel(model.amend ? "Amend commit" : "Commit staged changes")
+            .accessibilityHint(model.amend ? "Rewrites the previous commit" : "Creates a commit from the staged changes")
             .accessibilityIdentifier("sourceControl.commitButton")
         } header: {
             Text("Commit")
         } footer: {
-            Text("\(model.stagedCount) staged file\(model.stagedCount == 1 ? "" : "s") will be committed.")
+            Text(model.amend
+                ? "Leave the message empty to keep the previous one."
+                : "\(model.stagedCount) staged file\(model.stagedCount == 1 ? "" : "s") will be committed.")
         }
     }
 

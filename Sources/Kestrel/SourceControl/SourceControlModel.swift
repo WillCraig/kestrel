@@ -7,7 +7,8 @@ import SwiftUI
 /// branch list, commit-box state, and serialized async operations
 /// (status scans and mutations run off the main actor; results land
 /// back on it). Push/pull/fetch go through the `GitRemoteTransport`
-/// seam, backed by the core git C ABI (issue #105).
+/// seam, backed by the core git C ABI (issue #105); its credential/SSH
+/// callbacks are backed by `GitAuthContext` (issue #118).
 @MainActor
 final class SourceControlModel: ObservableObject {
     enum LoadState: Equatable {
@@ -26,13 +27,25 @@ final class SourceControlModel: ObservableObject {
     @Published var progressText: String?
     @Published var errorMessage: String?
     @Published var commitMessage = ""
+    @Published var amend = false
 
     let remoteTransport: GitRemoteTransport
+    /// Keychain/known-hosts backing for git remote callbacks (#118).
+    let authContext: GitAuthContext
+    /// Unknown SSH host-key trust prompts raised by a running transport.
+    let hostKeyPrompts: GitHostKeyPromptCoordinator
 
     private var repository: CoreGitRepository?
     private var loadedRoot: URL?
 
-    init(remoteTransport: GitRemoteTransport = CoreGitRemoteTransport()) {
+    init(
+        remoteTransport: GitRemoteTransport = CoreGitRemoteTransport(),
+        authContext: GitAuthContext? = nil,
+        hostKeyPrompts: GitHostKeyPromptCoordinator? = nil
+    ) {
+        let prompts = hostKeyPrompts ?? GitHostKeyPromptCoordinator()
+        self.hostKeyPrompts = prompts
+        self.authContext = authContext ?? GitAuthContext.live(prompts: prompts)
         self.remoteTransport = remoteTransport
     }
 
@@ -43,7 +56,11 @@ final class SourceControlModel: ObservableObject {
     var hasConflicts: Bool { report?.entries.contains(where: \.isConflicted) ?? false }
 
     var canCommit: Bool {
-        stagedCount > 0
+        // Amend with an empty message keeps HEAD's message (reword
+        // optional) and includes whatever is staged, so it is always
+        // available on a branch.
+        if amend { return true }
+        return stagedCount > 0
             && !commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -66,8 +83,9 @@ final class SourceControlModel: ObservableObject {
             return
         }
         do {
+            let auth = authContext
             let discovered = try await Task.detached(priority: .userInitiated) {
-                try CoreGitRepository.discover(from: root)
+                try CoreGitRepository.discover(from: root, auth: auth)
             }.value
             repository = discovered
             loadState = .ready
@@ -102,11 +120,7 @@ final class SourceControlModel: ObservableObject {
         }
     }
 
-    // MARK: - File operations
-    //
-    // File-level only: the core C ABI has no per-hunk staging or
-    // discard exports yet (engine APIs exist; additive exports are
-    // the follow-up — see the #105 PR notes).
+    // MARK: - File and hunk operations
 
     func stage(path: String) async {
         await perform("Staging \(path)…") { try $0.stageFile(path: path) }
@@ -116,15 +130,50 @@ final class SourceControlModel: ObservableObject {
         await perform("Unstaging \(path)…") { try $0.unstageFile(path: path) }
     }
 
-    // MARK: - Commit
+    func stageHunk(path: String, hunk: GitHunk) async {
+        await perform("Staging hunk in \(path)…") { try $0.stageHunk(path: path, hunk: hunk) }
+    }
+
+    func unstageHunk(path: String, hunk: GitHunk) async {
+        await perform("Unstaging hunk in \(path)…") { try $0.unstageHunk(path: path, hunk: hunk) }
+    }
+
+    /// Reverts one worktree hunk. Callers confirm destructively with
+    /// the user first; the repository sends `confirmed: true` only
+    /// from this post-confirmation entry point.
+    func discardHunk(path: String, hunk: GitHunk) async {
+        await perform("Discarding hunk in \(path)…") {
+            try $0.discardHunk(path: path, hunk: hunk, confirmed: true)
+        }
+    }
+
+    /// Discards all worktree changes to one path after user confirmation.
+    func discardFile(path: String) async {
+        await perform("Discarding changes to \(path)…") {
+            try $0.discardFile(path: path, confirmed: true)
+        }
+    }
+
+    // MARK: - Commit / amend
 
     func commit() async {
         let message = commitMessage
-        await perform("Committing…") { repository in
-            _ = try repository.commit(message: message)
+        let shouldAmend = amend
+        await perform(shouldAmend ? "Amending commit…" : "Committing…") { repository in
+            if shouldAmend {
+                // Empty message on amend keeps HEAD's existing message
+                // (core `kestrel_git_amend` nil-message contract).
+                let explicit = message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? nil
+                    : message
+                _ = try repository.amend(message: explicit)
+            } else {
+                _ = try repository.commit(message: message)
+            }
         }
         if errorMessage == nil {
             commitMessage = ""
+            amend = false
         }
     }
 

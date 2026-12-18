@@ -16,23 +16,30 @@ import KestrelCore
 /// any thread; transport operations additionally hop to a detached
 /// task because they block on network I/O.
 ///
-/// Credential/SSH callbacks deliberately give up for now: no HTTPS
-/// credentials are supplied and no SSH key or host-key trust is
-/// granted, so authenticated remotes fail with the engine's message
-/// instead of hanging on a prompt that does not exist yet. Local
-/// and anonymous remotes work. Wiring Keychain-backed credentials
-/// and the known-hosts prompt is the follow-up; the setters below
-/// are the single place to change.
+/// Per-hunk operations and amend call core's additive exports
+/// (core #853/#854, present in pin ec8444c). Discard operations pass
+/// `confirmed` only after an explicit user confirmation; core rejects
+/// an unconfirmed discard.
+///
+/// Remote credential/SSH callbacks (issue #118) come from the
+/// `GitAuthContext` installed on discovery: HTTPS credentials and SSH
+/// identities from the Keychain, and a fail-closed known-hosts gate
+/// for SSH host keys. Without a context the transport installs
+/// give-up/no-key/trust-nothing callbacks instead — the safe default.
+/// `runTransport` clears every callback before its box is released.
 final class CoreGitRepository: @unchecked Sendable {
     private var handle: OpaquePointer?
     private let lock = NSRecursiveLock()
 
     /// Worktree root as reported by core (`kestrel_git_workdir`).
     let worktreeRoot: URL
+    /// Auth backing for remote transport callbacks, if configured.
+    let auth: GitAuthContext?
 
-    private init(handle: OpaquePointer, worktreeRoot: URL) {
+    private init(handle: OpaquePointer, worktreeRoot: URL, auth: GitAuthContext?) {
         self.handle = handle
         self.worktreeRoot = worktreeRoot
+        self.auth = auth
     }
 
     deinit {
@@ -46,7 +53,7 @@ final class CoreGitRepository: @unchecked Sendable {
     /// Discovers the repository containing `root` (walking up).
     /// Throws `GitError.notARepository` when no repository is found,
     /// mirroring the old Swift engine's contract with the model.
-    static func discover(from root: URL) throws -> CoreGitRepository {
+    static func discover(from root: URL, auth: GitAuthContext? = nil) throws -> CoreGitRepository {
         var status = KestrelStatus(rawValue: 0)
         var errorOut = KestrelString(ptr: nil, len: 0)
         let handle: OpaquePointer? = root.path.withCString { pathPtr in
@@ -60,7 +67,7 @@ final class CoreGitRepository: @unchecked Sendable {
             _ = kestrel_git_workdir(handle, &workdirOut)
             let workdir = CoreTaskRunner.takeString(&workdirOut)
             let resolved = workdir.isEmpty ? root : URL(fileURLWithPath: workdir, isDirectory: true)
-            return CoreGitRepository(handle: handle, worktreeRoot: resolved)
+            return CoreGitRepository(handle: handle, worktreeRoot: resolved, auth: auth)
         }
         if let handle {
             _ = kestrel_git_close(handle)
@@ -184,7 +191,7 @@ final class CoreGitRepository: @unchecked Sendable {
         }
     }
 
-    // MARK: - Staging and commit (file-level; core has no hunk staging yet)
+    // MARK: - Staging and commit (file + hunk; core #853/#854 exports)
 
     func stageFile(path: String) throws {
         try call { handle in
@@ -200,6 +207,63 @@ final class CoreGitRepository: @unchecked Sendable {
         }
     }
 
+    /// Stages one worktree hunk (index→worktree change-only range).
+    /// Core rejects a stale hunk (the file changed since the diff
+    /// was shown) instead of splicing the wrong lines.
+    func stageHunk(path: String, hunk: GitHunk) throws {
+        try call { handle in
+            let status = path.withCString { pathPtr in
+                kestrel_git_stage_hunk(
+                    handle, pathPtr,
+                    hunk.oldRange.lowerBound, hunk.oldRange.count,
+                    hunk.newRange.lowerBound, hunk.newRange.count)
+            }
+            try check(status)
+        }
+    }
+
+    /// Unstages one staged hunk (HEAD→index change-only range).
+    func unstageHunk(path: String, hunk: GitHunk) throws {
+        try call { handle in
+            let status = path.withCString { pathPtr in
+                kestrel_git_unstage_hunk(
+                    handle, pathPtr,
+                    hunk.oldRange.lowerBound, hunk.oldRange.count,
+                    hunk.newRange.lowerBound, hunk.newRange.count)
+            }
+            try check(status)
+        }
+    }
+
+    /// Reverts one worktree hunk to its index content. Destructive:
+    /// `confirmed` must only be true after an explicit user
+    /// confirmation; core rejects `confirmed: false` and changes nothing.
+    func discardHunk(path: String, hunk: GitHunk, confirmed: Bool) throws {
+        try call { handle in
+            let status = path.withCString { pathPtr in
+                kestrel_git_discard_hunk(
+                    handle, pathPtr,
+                    hunk.oldRange.lowerBound, hunk.oldRange.count,
+                    hunk.newRange.lowerBound, hunk.newRange.count,
+                    confirmed ? 1 : 0)
+            }
+            try check(status)
+        }
+    }
+
+    /// Discards all worktree changes to one path (tracked files revert
+    /// to index content; untracked files and staged deletions are
+    /// removed). Destructive: `confirmed` must only be true after an
+    /// explicit user confirmation.
+    func discardFile(path: String, confirmed: Bool) throws {
+        try call { handle in
+            let status = path.withCString { pathPtr in
+                kestrel_git_discard_file(handle, pathPtr, confirmed ? 1 : 0)
+            }
+            try check(status)
+        }
+    }
+
     /// Commits the index with `message` (`git commit -m` semantics
     /// in core). Identity comes from the repository config; returns
     /// the new commit OID.
@@ -209,6 +273,29 @@ final class CoreGitRepository: @unchecked Sendable {
             var out = KestrelString(ptr: nil, len: 0)
             let status = message.withCString { messagePtr in
                 kestrel_git_commit(handle, messagePtr, nil, nil, nil, nil, 0, &out)
+            }
+            let oid = CoreTaskRunner.takeString(&out)
+            try check(status)
+            return oid
+        }
+    }
+
+    /// Amends HEAD (`git commit --amend` semantics in core): staged
+    /// changes are included, author identity/timestamp are preserved
+    /// from HEAD, committer comes from config. A `nil` message keeps
+    /// HEAD's message (reword-only amend is allowed with no staged
+    /// changes); a non-empty message replaces it.
+    @discardableResult
+    func amend(message: String?) throws -> String {
+        try call { handle in
+            var out = KestrelString(ptr: nil, len: 0)
+            let status: KestrelStatus
+            if let message {
+                status = message.withCString { messagePtr in
+                    kestrel_git_amend(handle, messagePtr, nil, nil, nil, nil, &out)
+                }
+            } else {
+                status = kestrel_git_amend(handle, nil, nil, nil, nil, nil, &out)
             }
             let oid = CoreTaskRunner.takeString(&out)
             try check(status)
@@ -601,13 +688,31 @@ extension CoreGitRepository {
                     let label = maximum > 0 && current >= 0 ? "\(text) (\(current)/\(maximum))" : text
                     box.handler?(label)
                 }, boxPtr)
-                // No credentials supplied yet: authenticated remotes
-                // fail with the engine's message (see type docs).
-                _ = kestrel_git_set_credential_callback(handle, { _, _, _, _, _ in 0 }, nil, { _, _, _, _ in }, nil)
-                _ = kestrel_git_set_ssh_callback(handle, { _, _, _, _ in 0 }, nil, { _, _, _, _, _ in 0 }, nil)
+                // Install auth callbacks backed by the configured
+                // context (Keychain HTTPS credentials, Keychain SSH
+                // identity, fail-closed known-hosts gate). Without a
+                // context, give up / supply no key / trust nothing so
+                // authenticated remotes fail visibly instead of
+                // trusting anything. The context box outlives the
+                // callbacks and every callback is cleared before it
+                // can be released.
+                let authBox = auth.map(GitAuthBox.init(context:))
+                if let authBox {
+                    let authPtr = Unmanaged.passUnretained(authBox).toOpaque()
+                    _ = kestrel_git_set_credential_callback(
+                        handle, gitCredentialGetCallback, authPtr, gitCredentialStoreCallback, authPtr)
+                    _ = kestrel_git_set_ssh_callback(
+                        handle, gitSSHKeyCallback, authPtr, gitSSHHostKeyCallback, authPtr)
+                } else {
+                    _ = kestrel_git_set_credential_callback(handle, { _, _, _, _, _ in 0 }, nil, { _, _, _, _ in }, nil)
+                    _ = kestrel_git_set_ssh_callback(handle, { _, _, _, _ in 0 }, nil, { _, _, _, _, _ in 0 }, nil)
+                }
                 defer {
                     _ = kestrel_git_set_progress_callback(handle, nil, nil)
+                    _ = kestrel_git_set_credential_callback(handle, nil, nil, nil, nil)
+                    _ = kestrel_git_set_ssh_callback(handle, nil, nil, nil, nil)
                     withExtendedLifetime(box) {}
+                    withExtendedLifetime(authBox) {}
                 }
                 var out = KestrelString(ptr: nil, len: 0)
                 let status = remote.withCString { operation(handle, $0, &out) }

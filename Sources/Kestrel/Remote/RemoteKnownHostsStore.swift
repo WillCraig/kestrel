@@ -33,11 +33,25 @@ final class RemoteKnownHostsStore {
     static let defaultsKey = "kestrel.remote.knownHosts.v1"
 
     private let defaults: UserDefaults
+    /// Defaults key this store persists under. Remote hosts use
+    /// `defaultsKey`; git remotes use a separate namespace
+    /// (`GitAuthContext.gitKnownHostsDefaultsKey`) so the two
+    /// subsystems never share a stale in-memory pin cache.
+    private let storageKey: String
     private let lock = NSLock()
     private var pinsByKey: [String: RemoteHostKeyPin] = [:]
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        self.storageKey = Self.defaultsKey
+        loadLocked()
+    }
+
+    /// Creates a pin store under an explicit defaults key (used by
+    /// the git transport's known-hosts store).
+    init(defaults: UserDefaults, defaultsKey: String) {
+        self.defaults = defaults
+        self.storageKey = defaultsKey
         loadLocked()
     }
 
@@ -116,7 +130,7 @@ final class RemoteKnownHostsStore {
     }
 
     private func loadLockedBody() {
-        guard let data = defaults.data(forKey: Self.defaultsKey) else { return }
+        guard let data = defaults.data(forKey: storageKey) else { return }
         // A corrupt pins blob decodes as an empty store: the safe
         // direction (first-use prompting), never silent trust. The
         // next recorded pin overwrites the blob.
@@ -125,7 +139,7 @@ final class RemoteKnownHostsStore {
 
     private func persistLocked() {
         if let data = try? JSONEncoder().encode(pinsByKey) {
-            defaults.set(data, forKey: Self.defaultsKey)
+            defaults.set(data, forKey: storageKey)
         }
     }
 }

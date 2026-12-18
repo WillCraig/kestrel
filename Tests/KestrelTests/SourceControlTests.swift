@@ -309,4 +309,197 @@ final class SourceControlTests: XCTestCase {
         await model.push()
         XCTAssertNotNil(model.errorMessage)
     }
+    // MARK: - Hunk staging/discard and amend (core #853/#854 exports)
+
+    /// Two distant edits in code.py: change line 2 and append lines
+    /// 9-14, so core's diff yields two independent display hunks.
+    private func writeTwoHunkCodeEdit(_ root: URL) throws -> String {
+        let edited = "one\nTWO\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve\nthirteen\nFOURTEEN\n"
+        try edited.write(
+            to: root.appendingPathComponent("code.py"), atomically: true, encoding: .utf8)
+        return edited
+    }
+
+    func testHunkStageUnstageDiscardAndStaleRejection() throws {
+        let root = try copyFixture("LooseRepo")
+        let repo = try CoreGitRepository.discover(from: root)
+        let codeURL = root.appendingPathComponent("code.py")
+        _ = try writeTwoHunkCodeEdit(root)
+
+        var entry = try XCTUnwrap(try repo.status().entries.first(where: { $0.path == "code.py" }))
+        let initial = try repo.diffs(for: entry)
+        XCTAssertEqual(initial.unstaged.count, 2, "two distant edits produce two display hunks")
+        let first = initial.unstaged[0]
+        let second = initial.unstaged[1]
+
+        // Stage only the first hunk: the second stays in the worktree.
+        try repo.stageHunk(path: "code.py", hunk: first.core)
+        entry = try XCTUnwrap(try repo.status().entries.first(where: { $0.path == "code.py" }))
+        XCTAssertEqual(entry.indexStatus, .modified)
+        XCTAssertEqual(entry.worktreeStatus, .modified)
+        var diffs = try repo.diffs(for: entry)
+        XCTAssertEqual(diffs.staged.count, 1)
+        XCTAssertEqual(diffs.unstaged.count, 1)
+        XCTAssertEqual(diffs.unstaged.first?.core, second.core)
+
+        // The first hunk is no longer in the worktree diff: stale.
+        XCTAssertThrowsError(try repo.stageHunk(path: "code.py", hunk: first.core)) { error in
+            guard case GitError.io = error else {
+                return XCTFail("expected GitError.io, got \(error)")
+            }
+        }
+
+        // Stage the remaining hunk, then unstage only the first staged one.
+        let remaining = try XCTUnwrap(diffs.unstaged.first)
+        try repo.stageHunk(path: "code.py", hunk: remaining.core)
+        entry = try XCTUnwrap(try repo.status().entries.first(where: { $0.path == "code.py" }))
+        diffs = try repo.diffs(for: entry)
+        XCTAssertTrue(diffs.unstaged.isEmpty)
+        XCTAssertEqual(diffs.staged.count, 2)
+        try repo.unstageHunk(path: "code.py", hunk: diffs.staged[0].core)
+        entry = try XCTUnwrap(try repo.status().entries.first(where: { $0.path == "code.py" }))
+        diffs = try repo.diffs(for: entry)
+        XCTAssertEqual(diffs.staged.count, 1)
+        XCTAssertEqual(diffs.unstaged.count, 1)
+
+        // Discard is confirmation-gated: unconfirmed changes nothing.
+        let unstagedHunk = try XCTUnwrap(diffs.unstaged.first)
+        let beforeDiscard = try String(contentsOf: codeURL, encoding: .utf8)
+        XCTAssertThrowsError(
+            try repo.discardHunk(path: "code.py", hunk: unstagedHunk.core, confirmed: false))
+        XCTAssertEqual(try String(contentsOf: codeURL, encoding: .utf8), beforeDiscard)
+
+        try repo.discardHunk(path: "code.py", hunk: unstagedHunk.core, confirmed: true)
+        let afterDiscard = try String(contentsOf: codeURL, encoding: .utf8)
+        XCTAssertTrue(
+            afterDiscard.hasPrefix("one\ntwo\nthree\n"),
+            "only the discarded hunk reverts to the index: \(afterDiscard)")
+        XCTAssertTrue(afterDiscard.contains("FOURTEEN"))
+        entry = try XCTUnwrap(try repo.status().entries.first(where: { $0.path == "code.py" }))
+        diffs = try repo.diffs(for: entry)
+        XCTAssertEqual(diffs.staged.count, 1, "the staged hunk is untouched by discard")
+        XCTAssertTrue(diffs.unstaged.isEmpty)
+
+        // Discard file: tracked file reverts to index content; untracked
+        // is deleted. Both are confirmation-gated.
+        let aURL = root.appendingPathComponent("a.txt")
+        let aBefore = try String(contentsOf: aURL, encoding: .utf8)
+        XCTAssertTrue(aBefore.contains("EXTRA"))
+        XCTAssertThrowsError(try repo.discardFile(path: "a.txt", confirmed: false))
+        XCTAssertEqual(try String(contentsOf: aURL, encoding: .utf8), aBefore)
+        try repo.discardFile(path: "a.txt", confirmed: true)
+        XCTAssertFalse(try String(contentsOf: aURL, encoding: .utf8).contains("EXTRA"))
+        XCTAssertFalse(try repo.status().entries.contains(where: { $0.path == "a.txt" }))
+
+        let untracked = root.appendingPathComponent("untracked.txt")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: untracked.path))
+        try repo.discardFile(path: "untracked.txt", confirmed: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: untracked.path))
+    }
+
+    func testAmendRewordAndStagedChanges() throws {
+        let root = try copyFixture("LooseRepo")
+        let repo = try CoreGitRepository.discover(from: root)
+        let originalHead = try XCTUnwrap(repo.headOID())
+
+        // Amend carries the current index tree: the staged fixture
+        // file becomes part of the amended commit (git --amend
+        // semantics), and the message replacement changes HEAD's OID.
+        let reworded = try repo.amend(message: "Reworded via Kestrel")
+        XCTAssertEqual(reworded.count, 40)
+        XCTAssertNotEqual(reworded, originalHead)
+        XCTAssertEqual(repo.headOID(), reworded)
+        XCTAssertTrue(try repo.status().stagedEntries.isEmpty)
+
+        // Nil message keeps HEAD's message while including newly
+        // staged changes (the tree change makes HEAD differ).
+        try repo.stageFile(path: "a.txt")
+        let included = try repo.amend(message: nil)
+        XCTAssertEqual(included.count, 40)
+        XCTAssertNotEqual(included, reworded)
+        XCTAssertEqual(repo.headOID(), included)
+        XCTAssertFalse(try repo.status().entries.contains(where: { $0.path == "a.txt" }))
+
+        // Core rejects an empty replacement message and leaves HEAD.
+        XCTAssertThrowsError(try repo.amend(message: "")) { error in
+            guard case GitError.io = error else {
+                return XCTFail("expected GitError.io, got \(error)")
+            }
+        }
+        XCTAssertEqual(repo.headOID(), included)
+        // Author identity/timestamp preservation and exact reword
+        // message semantics are core #854's tested contract; the
+        // bridge passes nil overrides so config/HEAD win.
+    }
+
+    @MainActor
+    func testModelStagesHunkDiscardsAndAmends() async throws {
+        let root = try copyFixture("LooseRepo")
+        let model = SourceControlModel()
+        await model.load(root: root)
+        XCTAssertEqual(model.loadState, .ready)
+
+        _ = try writeTwoHunkCodeEdit(root)
+        await model.refresh()
+        let entry = try XCTUnwrap(model.report?.entries.first(where: { $0.path == "code.py" }))
+        var diffs = await model.diffs(for: entry)
+        XCTAssertEqual(diffs.unstaged.count, 2)
+        let first = try XCTUnwrap(diffs.unstaged.first)
+        let second = try XCTUnwrap(diffs.unstaged.last)
+
+        // Stage one hunk through the model.
+        await model.stageHunk(path: "code.py", hunk: first.core)
+        XCTAssertNil(model.errorMessage)
+        let afterStage = try XCTUnwrap(model.report?.entries.first(where: { $0.path == "code.py" }))
+        diffs = await model.diffs(for: afterStage)
+        XCTAssertEqual(diffs.staged.count, 1)
+        XCTAssertEqual(diffs.unstaged.count, 1)
+
+        // Discard the remaining worktree hunk through the model.
+        await model.discardHunk(path: "code.py", hunk: second.core)
+        XCTAssertNil(model.errorMessage)
+        let afterDiscard = try XCTUnwrap(model.report?.entries.first(where: { $0.path == "code.py" }))
+        diffs = await model.diffs(for: afterDiscard)
+        XCTAssertTrue(diffs.unstaged.isEmpty)
+        XCTAssertEqual(diffs.staged.count, 1)
+
+        // Amend with a new message: staged hunk is included.
+        model.amend = true
+        model.commitMessage = "Amended via model"
+        XCTAssertTrue(model.canCommit)
+        let headBefore = model.repositoryForTesting?.headOID()
+        await model.commit()
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(model.amend)
+        XCTAssertEqual(model.commitMessage, "")
+        XCTAssertNotEqual(model.repositoryForTesting?.headOID(), headBefore)
+        XCTAssertEqual(model.stagedCount, 0)
+
+        // A second reword with a different message rewrites HEAD again.
+        model.amend = true
+        model.commitMessage = "Reworded again"
+        XCTAssertTrue(model.canCommit)
+        let headAfterFirstAmend = model.repositoryForTesting?.headOID()
+        await model.commit()
+        XCTAssertNil(model.errorMessage)
+        XCTAssertNotEqual(model.repositoryForTesting?.headOID(), headAfterFirstAmend)
+        XCTAssertFalse(model.amend)
+
+        // Reword-only amend with an empty message keeps HEAD's message
+        // (nil passed to core) and is accepted without staged changes.
+        model.amend = true
+        model.commitMessage = ""
+        XCTAssertTrue(model.canCommit)
+        await model.commit()
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.commitMessage, "")
+        XCTAssertFalse(model.amend)
+        XCTAssertEqual(model.stagedCount, 0)
+
+        // Discard file through the model (a.txt has an unstaged edit).
+        await model.discardFile(path: "a.txt")
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(model.report?.entries.contains(where: { $0.path == "a.txt" }) ?? true)
+    }
+
 }
