@@ -240,6 +240,79 @@ fn lazyvim_n_and_n_after_reverse_search() {
 }
 
 #[test]
+fn shipped_visual_and_operator_search_gaps_849() {
+    // search-dn-001: `d` sits behind the shipped `ds` mapping prefix
+    // and flushes into operator-pending when `n` arrives; `n` must
+    // then resolve `onoremap n` (v:searchforward is false after `?`,
+    // so it becomes `dN`, forward) rather than running built-in `dn`
+    // backward and deleting the previous match.
+    let mut s = shipped("start Foo middle foo FOO end foo");
+    s.set_cursor(29);
+    s.feed("?foo<CR>");
+    assert_eq!(s.cursor(), 21);
+    s.feed("dn");
+    assert_eq!(s.text(), "start Foo middle foo foo");
+    assert_eq!(s.cursor(), 21);
+
+    // search-vis-q-001 / search-vis-n-001: `?` starts a backward
+    // search in Visual mode, keeping the anchor at offset 29 and
+    // landing the cursor on the previous match start 21; LazyVim's
+    // visual `n` then goes forward (xnoremap n -> N after `?`) to
+    // match start 29.
+    let mut s = shipped("start Foo middle foo FOO end foo");
+    s.set_cursor(29);
+    s.feed("v?foo<CR>");
+    assert_eq!(s.mode(), Mode::Visual);
+    assert_eq!(s.cursor(), 21);
+    assert_eq!(s.visual_selections(), vec![21..30]);
+    s.feed("n");
+    assert_eq!(s.mode(), Mode::Visual);
+    assert_eq!(s.cursor(), 29);
+    assert_eq!(s.visual_selections(), vec![29..30]);
+
+    // vis-vip-001: visual `ip` keeps the starting cursor as its
+    // anchor and puts the linewise head at column 0 of the last
+    // paragraph line.
+    let mut s = shipped("first para line\nsecond line\n\nnext para here\nmore text");
+    s.set_cursor(2);
+    s.feed("vip");
+    assert_eq!(s.mode(), Mode::VisualLine);
+    assert_eq!(s.cursor(), 16);
+    assert_eq!(s.visual_selections().len(), 1);
+}
+
+#[test]
+fn visual_paragraph_from_later_line_anchors_at_object_start() {
+    // nvim 0.12.6 probed: `vip`/`vap` from a middle or last line of a
+    // paragraph keep the whole paragraph selected, anchoring at the
+    // object's first line start (not at the starting line, which
+    // would collapse the linewise selection to the tail). From the
+    // first line the starting cursor stays the anchor (vis-vip-001).
+    let mut s = shipped("one\ntwo\nthree");
+    s.set_cursor(5); // line 1, column 1
+    s.feed("vip");
+    assert_eq!(s.mode(), Mode::VisualLine);
+    assert_eq!(s.cursor(), 8, "head on column 0 of the last line");
+    assert_eq!(s.visual_selections(), vec![0..13]);
+
+    let mut s = shipped("aa\nbb\n\ncc\ndd");
+    s.set_cursor(4); // last line of the first paragraph
+    s.feed("vap");
+    assert_eq!(s.mode(), Mode::VisualLine);
+    assert_eq!(s.cursor(), 3);
+    assert_eq!(s.visual_selections(), vec![0..5]);
+
+    // Single-line paragraph from a nonzero column keeps the head at
+    // the line start and still selects the whole line.
+    let mut s = shipped("only line");
+    s.set_cursor(3);
+    s.feed("vip");
+    assert_eq!(s.mode(), Mode::VisualLine);
+    assert_eq!(s.cursor(), 0);
+    assert_eq!(s.visual_selections(), vec![0..9]);
+}
+
+#[test]
 fn visual_indent_reselects() {
     let mut s = shipped("a\nb");
     s.set_shiftwidth(4);
@@ -1470,22 +1543,34 @@ fn gn_gn_select_next_and_previous_matches() {
     );
     assert_eq!(s.cursor(), 6, "head on the match's last char");
 
-    // Repeat walks to the following match, gN back.
+    // Repeat extends the selection to include the following match
+    // while keeping the first match's start as the anchor (Vim-probed:
+    // anchor 4, cursor 14); gN moves the head back to a match start
+    // keeping the anchor (cursor 12, then 4).
     s.feed("gn");
-    assert_eq!(s.visual_selections(), vec![12..15]);
+    assert_eq!(s.visual_selections(), vec![4..15]);
+    assert_eq!(s.cursor(), 14);
     s.feed("gN");
-    assert_eq!(s.visual_selections(), vec![4..7]);
+    assert_eq!(s.visual_selections(), vec![4..13]);
+    assert_eq!(s.cursor(), 12);
+    s.feed("gN");
+    assert_eq!(s.visual_selections(), vec![4..5]);
+    assert_eq!(s.cursor(), 4);
 
     // Corpus shape (smartcase-insensitive `foo`): after `/foo<CR>`
-    // the cursor sits on `Foo`; gn selects it, gn again the next.
+    // the cursor sits on `Foo`; gn selects it, gn again extends
+    // through the next match keeping anchor 6 (corpus search-gn2-001).
     let mut s = shipped("start Foo middle foo FOO end foo");
     s.feed("/foo<CR>");
     s.feed("gn");
     assert_eq!(s.visual_selections(), vec![6..9]);
     assert_eq!(s.cursor(), 8);
     s.feed("gn");
-    assert_eq!(s.visual_selections(), vec![17..20]);
+    assert_eq!(s.visual_selections(), vec![6..20]);
     assert_eq!(s.cursor(), 19);
+    s.feed("gn");
+    assert_eq!(s.visual_selections(), vec![6..24]);
+    assert_eq!(s.cursor(), 23);
 
     // Cursor inside a match selects the enclosing match.
     let mut s = shipped("one two one two");
@@ -1511,7 +1596,10 @@ fn gn_gn_select_next_and_previous_matches() {
         "gn wraps to the first match"
     );
 
-    // gN from Normal selects the enclosing/previous match.
+    // gN from Normal selects the enclosing/previous match (head on
+    // its first char); a following visual gN moves the head back to
+    // the previous match start without moving the anchor (Vim-probed:
+    // selection spans offsets 4..=14).
     let mut s = shipped("one two one two");
     s.feed("/two<CR>n");
     s.feed("gN");
@@ -1521,7 +1609,8 @@ fn gn_gn_select_next_and_previous_matches() {
         "cursor on match: gN selects it"
     );
     s.feed("gN");
-    assert_eq!(s.visual_selections(), vec![4..7]);
+    assert_eq!(s.visual_selections(), vec![4..15]);
+    assert_eq!(s.cursor(), 4);
 
     // Operators over the match.
     let mut s = shipped("one two one two");
