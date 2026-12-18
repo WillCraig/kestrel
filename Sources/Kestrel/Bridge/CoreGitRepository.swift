@@ -26,7 +26,9 @@ import KestrelCore
 /// identities from the Keychain, and a fail-closed known-hosts gate
 /// for SSH host keys. Without a context the transport installs
 /// give-up/no-key/trust-nothing callbacks instead — the safe default.
-/// `runTransport` clears every callback before its box is released.
+/// `runTransport` clears every callback when the call returns; the
+/// auth box itself lives as long as the handle, and any pending
+/// host-key prompt is withdrawn when the call ends.
 final class CoreGitRepository: @unchecked Sendable {
     private var handle: OpaquePointer?
     private let lock = NSRecursiveLock()
@@ -35,11 +37,19 @@ final class CoreGitRepository: @unchecked Sendable {
     let worktreeRoot: URL
     /// Auth backing for remote transport callbacks, if configured.
     let auth: GitAuthContext?
+    /// Box carrying `auth` across the C callback boundary. Retained for
+    /// the handle's whole lifetime (core's callback contract: user_data
+    /// pointers stay valid while the handle is alive). Core clones the
+    /// SSH bridge into its worker thread, which can outlive a failed
+    /// transport call (e.g. its 30 s connect timeout), so a box scoped
+    /// to one call would leave that worker holding a dangling pointer.
+    private let authBox: GitAuthBox?
 
     private init(handle: OpaquePointer, worktreeRoot: URL, auth: GitAuthContext?) {
         self.handle = handle
         self.worktreeRoot = worktreeRoot
         self.auth = auth
+        self.authBox = auth.map(GitAuthBox.init(context:))
     }
 
     deinit {
@@ -693,10 +703,10 @@ extension CoreGitRepository {
                 // identity, fail-closed known-hosts gate). Without a
                 // context, give up / supply no key / trust nothing so
                 // authenticated remotes fail visibly instead of
-                // trusting anything. The context box outlives the
-                // callbacks and every callback is cleared before it
-                // can be released.
-                let authBox = auth.map(GitAuthBox.init(context:))
+                // trusting anything. `authBox` is owned by the
+                // repository for the handle's lifetime (see the
+                // property docs); every callback is cleared when the
+                // call returns.
                 if let authBox {
                     let authPtr = Unmanaged.passUnretained(authBox).toOpaque()
                     _ = kestrel_git_set_credential_callback(
@@ -708,11 +718,14 @@ extension CoreGitRepository {
                     _ = kestrel_git_set_ssh_callback(handle, { _, _, _, _ in 0 }, nil, { _, _, _, _, _ in 0 }, nil)
                 }
                 defer {
+                    // The operation is over: withdraw any host-key
+                    // trust sheet still waiting on it, then clear all
+                    // callbacks before returning.
+                    auth?.hostKeys.cancelPending()
                     _ = kestrel_git_set_progress_callback(handle, nil, nil)
                     _ = kestrel_git_set_credential_callback(handle, nil, nil, nil, nil)
                     _ = kestrel_git_set_ssh_callback(handle, nil, nil, nil, nil)
                     withExtendedLifetime(box) {}
-                    withExtendedLifetime(authBox) {}
                 }
                 var out = KestrelString(ptr: nil, len: 0)
                 let status = remote.withCString { operation(handle, $0, &out) }

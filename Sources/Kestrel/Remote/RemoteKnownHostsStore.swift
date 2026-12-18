@@ -39,12 +39,16 @@ final class RemoteKnownHostsStore {
     /// subsystems never share a stale in-memory pin cache.
     private let storageKey: String
     private let lock = NSLock()
+    /// Serializes read-modify-write persistence across store instances
+    /// in this process (one per editor window), so two windows pinning
+    /// different hosts cannot drop each other's pin.
+    private static let persistenceLock = NSLock()
     private var pinsByKey: [String: RemoteHostKeyPin] = [:]
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         self.storageKey = Self.defaultsKey
-        loadLocked()
+        reloadLocked()
     }
 
     /// Creates a pin store under an explicit defaults key (used by
@@ -52,7 +56,7 @@ final class RemoteKnownHostsStore {
     init(defaults: UserDefaults, defaultsKey: String) {
         self.defaults = defaults
         self.storageKey = defaultsKey
-        loadLocked()
+        reloadLocked()
     }
 
     /// Store key for one endpoint: the SSH host and port (the pin
@@ -80,6 +84,7 @@ final class RemoteKnownHostsStore {
     func pin(host: String, port: Int) -> RemoteHostKeyPin? {
         lock.lock()
         defer { lock.unlock() }
+        reloadLocked()
         return pinsByKey[Self.key(host: host, port: port)]
     }
 
@@ -91,6 +96,9 @@ final class RemoteKnownHostsStore {
         let normalized = Self.normalizedFingerprint(fingerprint)
         lock.lock()
         defer { lock.unlock() }
+        Self.persistenceLock.lock()
+        defer { Self.persistenceLock.unlock() }
+        reloadLocked()
         let key = Self.key(host: host, port: port)
         if let existing = pinsByKey[key], existing.fingerprint == normalized {
             return existing
@@ -110,6 +118,9 @@ final class RemoteKnownHostsStore {
     func forget(host: String, port: Int) {
         lock.lock()
         defer { lock.unlock() }
+        Self.persistenceLock.lock()
+        defer { Self.persistenceLock.unlock() }
+        reloadLocked()
         pinsByKey.removeValue(forKey: Self.key(host: host, port: port))
         persistLocked()
     }
@@ -118,19 +129,23 @@ final class RemoteKnownHostsStore {
     var allPins: [String: RemoteHostKeyPin] {
         lock.lock()
         defer { lock.unlock() }
+        reloadLocked()
         return pinsByKey
     }
 
     // MARK: - Persistence
 
-    private func loadLocked() {
-        lock.lock()
-        defer { lock.unlock() }
-        loadLockedBody()
-    }
-
-    private func loadLockedBody() {
-        guard let data = defaults.data(forKey: storageKey) else { return }
+    /// Re-reads the persisted pins under the lock. Called before every
+    /// read and write so separate store instances over the same
+    /// defaults (one editor window each) never decide on a stale
+    /// snapshot: a pin recorded in one window is a hard changed-key
+    /// failure in another, never a fresh first-use prompt that could
+    /// overwrite it.
+    private func reloadLocked() {
+        guard let data = defaults.data(forKey: storageKey) else {
+            pinsByKey = [:]
+            return
+        }
         // A corrupt pins blob decodes as an empty store: the safe
         // direction (first-use prompting), never silent trust. The
         // next recorded pin overwrites the blob.

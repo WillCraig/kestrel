@@ -280,6 +280,11 @@ final class KeychainGitSSHKeyResolver: GitSSHKeyResolving, @unchecked Sendable {
 /// return false (hard failure, never auto-trusted).
 protocol GitHostKeyDeciding: AnyObject, Sendable {
     func trust(host: String, port: Int, fingerprint: String) -> Bool
+    /// Withdraws any outstanding trust question, failing it closed.
+    /// Called when a transport operation ends (completed, failed, or
+    /// core's SSH connect timeout fired) so a sheet can never outlive
+    /// the connection it belongs to.
+    func cancelPending()
 }
 
 /// Presenter seam for the unknown-host-key trust question. The
@@ -290,6 +295,9 @@ protocol GitHostKeyPrompting: AnyObject, Sendable {
     /// Returns true only on an explicit user Trust. Must return false
     /// on Cancel, timeout, or when no UI is attached.
     func ask(host: String, port: Int, fingerprint: String, timeout: TimeInterval) -> Bool
+    /// Withdraws every outstanding question and fails it closed
+    /// (Cancel). Safe to call from any thread.
+    func cancelPending()
 }
 
 /// Fail-closed host-key gate backed by a known-hosts pin store:
@@ -299,7 +307,13 @@ protocol GitHostKeyPrompting: AnyObject, Sendable {
 /// - unknown host → explicit Trust prompt only; the pin is recorded
 ///   only after the user trusts. Cancel/timeout/no UI → rejected.
 final class GitHostKeyGate: GitHostKeyDeciding, @unchecked Sendable {
-    static let defaultPromptTimeout: TimeInterval = 120
+    /// Kept below core's SSH establish budget (`ssh_connect` waits
+    /// 30 s for the worker to connect, handshake and run the
+    /// host-key callback). Answering inside this window means the
+    /// sheet withdraws and fails closed *before* core times the
+    /// connection out, instead of staying on screen after the
+    /// fetch/push already failed.
+    static let defaultPromptTimeout: TimeInterval = 20
 
     private let knownHosts: RemoteKnownHostsStore
     private let prompts: GitHostKeyPrompting
@@ -328,8 +342,21 @@ final class GitHostKeyGate: GitHostKeyDeciding, @unchecked Sendable {
         guard prompts.ask(host: cleanHost, port: port, fingerprint: normalized, timeout: timeout) else {
             return false
         }
+        // A concurrent request (or another window's prompt) may have
+        // pinned this endpoint while the question was open. Re-check
+        // the persisted pin before trusting: a key that changed while
+        // the sheet was up is a changed key (reject, pin untouched),
+        // never a fresh first-use that overwrites the pin.
+        if let raced = knownHosts.pin(host: cleanHost, port: port) {
+            let pinned = RemoteKnownHostsStore.normalizedFingerprint(raced.fingerprint)
+            return pinned == normalized
+        }
         knownHosts.record(fingerprint: normalized, keyType: "ssh", host: cleanHost, port: port)
         return true
+    }
+
+    func cancelPending() {
+        prompts.cancelPending()
     }
 }
 
@@ -413,6 +440,14 @@ final class GitHostKeyPromptCoordinator: ObservableObject, GitHostKeyPrompting {
         }
     }
 
+    /// Withdraws every outstanding question and fails it closed.
+    /// Called from the transport thread when a fetch/pull/push ends.
+    nonisolated func cancelPending() {
+        Task { @MainActor [weak self] in
+            self?.cancelAll()
+        }
+    }
+
     // MARK: - Synchronous callback bridge (background thread)
 
     nonisolated func ask(
@@ -463,11 +498,25 @@ final class GitHostKeyPromptCoordinator: ObservableObject, GitHostKeyPrompting {
         // The question may already have timed out before this main-actor
         // task ran; never present a sheet for a resolved question.
         guard box.resolvedValue == nil else { return }
+        let normalizedFingerprint = RemoteKnownHostsStore.normalizedFingerprint(fingerprint)
+        // A different host key for an endpoint that already has a
+        // question open is a changed-key race: hard-fail it closed
+        // without showing a second sheet (a changed key never gets a
+        // trust prompt). Non-blocking: fail the caller now.
+        let conflicting = queue.contains { pending in
+            pending.host == host && pending.port == port
+                && RemoteKnownHostsStore.normalizedFingerprint(pending.fingerprint)
+                    != normalizedFingerprint
+        }
+        if conflicting {
+            if box.resolve(false) { box.signal() }
+            return
+        }
         let prompt = Prompt(
             id: id,
             host: host,
             port: port,
-            fingerprint: RemoteKnownHostsStore.normalizedFingerprint(fingerprint))
+            fingerprint: normalizedFingerprint)
         boxes[id] = box
         handlers[id] = { trusted in
             if box.resolve(trusted) { box.signal() }

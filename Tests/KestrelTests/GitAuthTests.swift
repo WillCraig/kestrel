@@ -67,6 +67,7 @@ final class StubHostKeyPrompter: GitHostKeyPrompting, @unchecked Sendable {
     private let lock = NSLock()
     var answer = false
     private(set) var questions: [(host: String, port: Int, fingerprint: String)] = []
+    private(set) var cancelCount = 0
 
     func ask(host: String, port: Int, fingerprint: String, timeout: TimeInterval) -> Bool {
         lock.lock()
@@ -74,6 +75,35 @@ final class StubHostKeyPrompter: GitHostKeyPrompting, @unchecked Sendable {
         questions.append((host, port, fingerprint))
         return answer
     }
+
+    func cancelPending() {
+        lock.lock()
+        defer { lock.unlock() }
+        cancelCount += 1
+    }
+}
+
+/// Prompter double that pins the endpoint with `pinnedFingerprint`
+/// while the trust question is open (another request or window won
+/// the race) and then answers Trust.
+final class RacingHostKeyPrompter: GitHostKeyPrompting, @unchecked Sendable {
+    private let knownHosts: RemoteKnownHostsStore
+    private let pinnedFingerprint: String
+    private(set) var questions = 0
+
+    init(knownHosts: RemoteKnownHostsStore, pinnedFingerprint: String) {
+        self.knownHosts = knownHosts
+        self.pinnedFingerprint = pinnedFingerprint
+    }
+
+    func ask(host: String, port: Int, fingerprint: String, timeout: TimeInterval) -> Bool {
+        questions += 1
+        knownHosts.record(
+            fingerprint: pinnedFingerprint, keyType: "ssh", host: host, port: port)
+        return true
+    }
+
+    func cancelPending() {}
 }
 
 private final class LockedBool {
@@ -317,6 +347,74 @@ final class GitAuthTests: XCTestCase {
 
     // MARK: - Fail-closed known-hosts gate
 
+    func testDefaultPromptTimeoutStaysInsideCoreSSHConnectBudget() {
+        // Core's `ssh_connect` waits 30 s for connect + handshake +
+        // the host-key callback; the prompt must give up before that
+        // so the sheet withdraws and fails closed first.
+        XCTAssertGreaterThan(GitHostKeyGate.defaultPromptTimeout, 0)
+        XCTAssertLessThan(GitHostKeyGate.defaultPromptTimeout, 30)
+    }
+
+    func testGateCancelPendingReachesPrompter() {
+        let knownHosts = RemoteKnownHostsStore(defaults: defaults, defaultsKey: "test.cancel")
+        let prompter = StubHostKeyPrompter()
+        let gate = GitHostKeyGate(knownHosts: knownHosts, prompts: prompter)
+        gate.cancelPending()
+        XCTAssertEqual(prompter.cancelCount, 1)
+    }
+
+    func testTrustDoesNotOverwritePinRecordedWhilePromptWasOpen() {
+        let knownHosts = RemoteKnownHostsStore(defaults: defaults, defaultsKey: "test.race.diff")
+        let prompter = RacingHostKeyPrompter(knownHosts: knownHosts, pinnedFingerprint: "fp-first")
+        let gate = GitHostKeyGate(knownHosts: knownHosts, prompts: prompter)
+
+        XCTAssertFalse(
+            gate.trust(host: "example.com", port: 22, fingerprint: "fp-second"),
+            "a key that differs from the one pinned while the sheet was open is a changed key")
+        XCTAssertEqual(prompter.questions, 1)
+        XCTAssertEqual(
+            knownHosts.pin(host: "example.com", port: 22)?.fingerprint, "fp-first",
+            "the concurrent pin must stay untouched")
+    }
+
+    func testTrustAcceptsSameFingerprintPinnedWhilePromptWasOpen() {
+        let knownHosts = RemoteKnownHostsStore(defaults: defaults, defaultsKey: "test.race.same")
+        let prompter = RacingHostKeyPrompter(knownHosts: knownHosts, pinnedFingerprint: "fp-same")
+        let gate = GitHostKeyGate(knownHosts: knownHosts, prompts: prompter)
+
+        XCTAssertTrue(gate.trust(host: "example.com", port: 22, fingerprint: "SHA256:fp-same="))
+        XCTAssertEqual(knownHosts.pin(host: "example.com", port: 22)?.fingerprint, "fp-same")
+    }
+
+    func testSeparateStoresOverSameDefaultsSeeCurrentPins() {
+        // One store per editor window: a window opened before the pin
+        // was recorded must still see it (and a Forget elsewhere).
+        let storeA = RemoteKnownHostsStore(defaults: defaults, defaultsKey: "test.shared")
+        let storeB = RemoteKnownHostsStore(defaults: defaults, defaultsKey: "test.shared")
+        storeA.record(fingerprint: "fp-original", keyType: "ssh", host: "example.com", port: 22)
+        XCTAssertEqual(storeB.pin(host: "example.com", port: 22)?.fingerprint, "fp-original")
+        XCTAssertEqual(storeB.allPins["example.com:22"]?.fingerprint, "fp-original")
+
+        storeB.forget(host: "example.com", port: 22)
+        XCTAssertNil(storeA.pin(host: "example.com", port: 22))
+    }
+
+    func testChangedHostKeyHardFailsAcrossSeparateStoresOverSameDefaults() {
+        let storeA = RemoteKnownHostsStore(defaults: defaults, defaultsKey: "test.shared.window")
+        // Window B's store is created before the pin exists.
+        let storeB = RemoteKnownHostsStore(defaults: defaults, defaultsKey: "test.shared.window")
+        storeA.record(fingerprint: "fp-original", keyType: "ssh", host: "example.com", port: 22)
+
+        let prompter = StubHostKeyPrompter()
+        prompter.answer = true // a prompt would trust; there must not be one
+        let gateB = GitHostKeyGate(knownHosts: storeB, prompts: prompter)
+
+        XCTAssertFalse(gateB.trust(host: "example.com", port: 22, fingerprint: "fp-changed"))
+        XCTAssertTrue(prompter.questions.isEmpty, "pinned host must hard-fail, never re-prompt")
+        XCTAssertEqual(storeB.pin(host: "example.com", port: 22)?.fingerprint, "fp-original")
+        XCTAssertEqual(storeA.pin(host: "example.com", port: 22)?.fingerprint, "fp-original")
+    }
+
     func testUnknownHostRequiresExplicitTrustThenPins() {
         let knownHosts = RemoteKnownHostsStore(defaults: defaults, defaultsKey: "test.gate")
         let prompter = StubHostKeyPrompter()
@@ -430,13 +528,87 @@ final class GitAuthTests: XCTestCase {
     }
 
     @MainActor
-    func testDetachedCoordinatorRejectsImmediately() {
+    func testDetachedCoordinatorRejectsImmediately() async {
         let coordinator = GitHostKeyPromptCoordinator()
         coordinator.setAttached(false)
+        let result = LockedBool()
+        let done = expectation(description: "ask returns")
         let start = Date()
-        let trusted = coordinator.ask(host: "example.com", port: 22, fingerprint: "fp", timeout: 30)
-        XCTAssertFalse(trusted)
+        DispatchQueue.global(qos: .userInitiated).async {
+            // Ask off the main thread (as core's transport does) so
+            // this exercises the detached path, not the main-thread
+            // fail-closed guard.
+            result.value = coordinator.ask(
+                host: "example.com", port: 22, fingerprint: "fp", timeout: 30)
+            done.fulfill()
+        }
+        await fulfillment(of: [done], timeout: 5)
+        XCTAssertEqual(result.value, false)
         XCTAssertLessThan(Date().timeIntervalSince(start), 2, "no UI attached must fail closed, not wait")
+        XCTAssertNil(coordinator.pending)
+    }
+
+    @MainActor
+    func testMainThreadAskFailsClosedImmediately() {
+        let coordinator = GitHostKeyPromptCoordinator()
+        coordinator.setAttached(true)
+        XCTAssertFalse(coordinator.ask(host: "example.com", port: 22, fingerprint: "fp", timeout: 5))
+        XCTAssertNil(coordinator.pending)
+    }
+
+    @MainActor
+    func testPromptCoordinatorCancelPendingWithdrawsAndRejects() async throws {
+        let coordinator = GitHostKeyPromptCoordinator()
+        coordinator.setAttached(true)
+        let result = LockedBool()
+        let done = expectation(description: "ask returns")
+        DispatchQueue.global(qos: .userInitiated).async {
+            result.value = coordinator.ask(host: "example.com", port: 22, fingerprint: "fp", timeout: 5)
+            done.fulfill()
+        }
+        for _ in 0..<300 where coordinator.pending == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNotNil(coordinator.pending)
+        coordinator.cancelPending()
+        await fulfillment(of: [done], timeout: 5)
+        XCTAssertEqual(result.value, false)
+        for _ in 0..<50 where coordinator.pending != nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNil(coordinator.pending)
+    }
+
+    @MainActor
+    func testConflictingHostKeyWhilePromptOpenFailsHardWithoutSecondSheet() async throws {
+        let coordinator = GitHostKeyPromptCoordinator()
+        coordinator.setAttached(true)
+        let first = LockedBool()
+        let second = LockedBool()
+        let doneFirst = expectation(description: "first ask returns")
+        let doneSecond = expectation(description: "second ask returns")
+        DispatchQueue.global(qos: .userInitiated).async {
+            first.value = coordinator.ask(
+                host: "example.com", port: 22, fingerprint: "fp-a", timeout: 5)
+            doneFirst.fulfill()
+        }
+        for _ in 0..<300 where coordinator.pending == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(coordinator.pending?.fingerprint, "fp-a")
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            second.value = coordinator.ask(
+                host: "example.com", port: 22, fingerprint: "fp-b", timeout: 5)
+            doneSecond.fulfill()
+        }
+        await fulfillment(of: [doneSecond], timeout: 5)
+        XCTAssertEqual(second.value, false, "a different key must fail hard, not queue a sheet")
+        XCTAssertEqual(coordinator.pending?.fingerprint, "fp-a", "the original question stays alone")
+
+        coordinator.cancelCurrent()
+        await fulfillment(of: [doneFirst], timeout: 5)
+        XCTAssertEqual(first.value, false)
         XCTAssertNil(coordinator.pending)
     }
 

@@ -397,6 +397,29 @@ final class SourceControlTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: untracked.path))
     }
 
+    func testStaleDiscardHunkIsRejectedAndLeavesWorktreeUntouched() throws {
+        let root = try copyFixture("LooseRepo")
+        let repo = try CoreGitRepository.discover(from: root)
+        let codeURL = root.appendingPathComponent("code.py")
+        _ = try writeTwoHunkCodeEdit(root)
+
+        let entry = try XCTUnwrap(try repo.status().entries.first(where: { $0.path == "code.py" }))
+        let shown = try repo.diffs(for: entry)
+        let staleHunk = try XCTUnwrap(shown.unstaged.first).core
+
+        // The file changes after the diff was shown, so that hunk is
+        // no longer in the current diff.
+        let editedLater = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n"
+            + "eleven\ntwelve\nthirteen\nFOURTEEN\nfifteen\n"
+        try editedLater.write(to: codeURL, atomically: true, encoding: .utf8)
+
+        XCTAssertThrowsError(
+            try repo.discardHunk(path: "code.py", hunk: staleHunk, confirmed: true))
+        XCTAssertEqual(
+            try String(contentsOf: codeURL, encoding: .utf8), editedLater,
+            "a stale hunk must be rejected before anything is written")
+    }
+
     func testAmendRewordAndStagedChanges() throws {
         let root = try copyFixture("LooseRepo")
         let repo = try CoreGitRepository.discover(from: root)

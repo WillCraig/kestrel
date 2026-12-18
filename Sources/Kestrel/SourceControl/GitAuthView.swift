@@ -283,14 +283,15 @@ struct GitHostKeyTrustPromptView: View {
     }
 }
 
-extension View {
-    /// Attaches the git SSH host-key trust sheet to a presenting
-    /// surface. While the surface is off screen the coordinator is
-    /// detached and every unknown host is rejected immediately.
-    func gitHostKeyPromptSheet(
-        coordinator: GitHostKeyPromptCoordinator
-    ) -> some View {
-        self
+/// Observes the coordinator so a queued prompt actually presents:
+/// `pending` is published from the transport's main-actor task, not
+/// by the presenting window, so a plain reference would only update
+/// the sheet when some unrelated view state happened to re-render.
+private struct GitHostKeyPromptSheetModifier: ViewModifier {
+    @ObservedObject var coordinator: GitHostKeyPromptCoordinator
+
+    func body(content: Content) -> some View {
+        content
             .onAppear { coordinator.setAttached(true) }
             .onDisappear { coordinator.setAttached(false) }
             .sheet(
@@ -309,5 +310,16 @@ extension View {
                         onCancel: { coordinator.cancelCurrent() })
                 }
             }
+    }
+}
+
+extension View {
+    /// Attaches the git SSH host-key trust sheet to a presenting
+    /// surface. While the surface is off screen the coordinator is
+    /// detached and every unknown host is rejected immediately.
+    func gitHostKeyPromptSheet(
+        coordinator: GitHostKeyPromptCoordinator
+    ) -> some View {
+        modifier(GitHostKeyPromptSheetModifier(coordinator: coordinator))
     }
 }
