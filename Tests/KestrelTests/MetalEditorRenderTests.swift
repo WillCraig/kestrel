@@ -13,12 +13,18 @@ import XCTest
 ///
 /// Issue #98 (CI): frames are awaited through a completion handler +
 /// `XCTExpectation`, never `waitUntilCompleted()` on the test thread
-/// (see `renderAndWait`). On GitHub-hosted macOS VMs a stalled GPU
-/// completion blocked the main thread until xcodebuild killed the
-/// test process mid-test (~30 s, "Restarting after unexpected exit"),
-/// which surfaced as e.g. `testGlyphRunDrawsInkInExpectedPlace`
-/// "crashing" with no diagnostic. The handler wait keeps the main
-/// thread responsive and turns a stall into an explicit failure.
+/// (see `renderAndWait`), so a stalled GPU completion fails the test
+/// explicitly instead of blocking the main thread. The residual
+/// "process kill at pixel readback" (#107, reproduced Dec 17 2026)
+/// was not a GPU stall: `testGlyphRunDrawsInkInExpectedPlace` passed
+/// the texture's full 200px row stride (800 bytes) to `getBytes`
+/// while reading a 140px-wide region into a 140×64×4 buffer, so
+/// Metal wrote 64 rows at an 800-byte stride past the end of the
+/// heap allocation. The overflow bytes were the theme background
+/// (`#282A36`, BGRA `36 2A 28 FF`) and the crash report showed
+/// `-[MTLSimCommandBuffer dealloc]` faulting on that pattern. All
+/// readbacks now go through `readbackPixels`, which derives both
+/// the buffer size and `bytesPerRow` from the same region.
 final class MetalEditorRenderTests: XCTestCase {
     private func makeRenderer() throws -> MetalDisplayListRenderer {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
@@ -33,14 +39,25 @@ final class MetalEditorRenderTests: XCTestCase {
         return try XCTUnwrap(device.makeTexture(descriptor: descriptor))
     }
 
-    /// Reads one pixel as (r, g, b, a) 0...255 from a .bgra8Unorm texture.
-    private func pixel(in texture: MTLTexture, x: Int, y: Int) -> (Int, Int, Int, Int) {
-        var bytes = [UInt8](repeating: 0, count: 4)
+    /// Copies a region of a .bgra8Unorm shared texture into a tightly
+    /// packed BGRA buffer. `getBytes` treats `bytesPerRow` as the
+    /// destination row stride, so it must be the region's byte width
+    /// and the buffer must hold `bytesPerRow × height` bytes — using
+    /// the texture's full width here overflows the smaller buffer
+    /// (issue #98). Returns row-major BGRA bytes.
+    private func readbackPixels(in texture: MTLTexture, region: MTLRegion) -> [UInt8] {
+        let bytesPerRow = region.size.width * 4
+        var bytes = [UInt8](repeating: 0, count: bytesPerRow * region.size.height)
         bytes.withUnsafeMutableBufferPointer { buffer in
             guard let base = buffer.baseAddress else { return }
-            texture.getBytes(base, bytesPerRow: texture.width * 4,
-                             from: MTLRegionMake2D(x, y, 1, 1), mipmapLevel: 0)
+            texture.getBytes(base, bytesPerRow: bytesPerRow, from: region, mipmapLevel: 0)
         }
+        return bytes
+    }
+
+    /// Reads one pixel as (r, g, b, a) 0...255 from a .bgra8Unorm texture.
+    private func pixel(in texture: MTLTexture, x: Int, y: Int) -> (Int, Int, Int, Int) {
+        let bytes = readbackPixels(in: texture, region: MTLRegionMake2D(x, y, 1, 1))
         // .bgra8Unorm byte order in memory: B, G, R, A.
         return (Int(bytes[2]), Int(bytes[1]), Int(bytes[0]), Int(bytes[3]))
     }
@@ -201,14 +218,11 @@ final class MetalEditorRenderTests: XCTestCase {
 
         // Bright ink (foreground) must exist in the glyph's expected
         // region: the first line, starting at the left inset. The
-        // texture is 200px wide (100pt @2x), so scan the left half.
+        // texture is 200px wide (100pt @2x), so read the left 140px
+        // of every row (tight 140×4 row stride; see readbackPixels).
         var inkPixels = 0
-        var regionBytes = [UInt8](repeating: 0, count: 140 * 64 * 4)
-        regionBytes.withUnsafeMutableBufferPointer { buffer in
-            guard let base = buffer.baseAddress else { return }
-            target.getBytes(base, bytesPerRow: 200 * 4,
-                            from: MTLRegionMake2D(0, 0, 140, 64), mipmapLevel: 0)
-        }
+        let regionBytes = readbackPixels(
+            in: target, region: MTLRegionMake2D(0, 0, 140, 64))
         for i in stride(from: 0, to: regionBytes.count, by: 4) {
             let brightness = Int(regionBytes[i + 2]) // R channel headroom
             if brightness > 120 { inkPixels += 1 }
