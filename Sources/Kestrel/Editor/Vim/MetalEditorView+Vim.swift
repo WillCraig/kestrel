@@ -255,7 +255,14 @@ extension MetalEditorView {
         var effects: [VimEffect] = []
         var last: VimSnapshot?
         for key in keys {
-            if Self.isFoldRevealLandingKey(key, snapshot: controller.lastSnapshot) {
+            if pendingMarkLanding {
+                pendingMarkLanding = false
+                if case .char = key {
+                    revealNextLanding = true
+                }
+            } else if Self.isFoldRevealPrefixKey(key, snapshot: controller.lastSnapshot) {
+                pendingMarkLanding = true
+            } else if Self.isFoldRevealLandingKey(key, snapshot: controller.lastSnapshot) {
                 revealNextLanding = true
             }
             fedKeysSinceApply.append(key)
@@ -279,13 +286,29 @@ extension MetalEditorView {
         case .char(let c):
             if snapshot.pendingOperator != nil { return false }
             switch c {
-            case "n", "N", "*", "#", "%", "`", "'", "u":
+            case "n", "N", "*", "#", "%", "u":
                 return snapshot.cmdline == nil
             default:
                 return false
             }
         case .ctrl(let c):
             return c == "r" && snapshot.cmdline == nil
+        default:
+            return false
+        }
+    }
+
+    /// Two-key mark-jump prefixes (`'a`, `` `a ``): the prefix itself does
+    /// not move the cursor, so arming reveal here and consuming it on the
+    /// prefix snapshot would leave the actual mark landing snapping to a
+    /// closed fold's header instead of revealing it.
+    static func isFoldRevealPrefixKey(_ key: VimKey, snapshot: VimSnapshot?) -> Bool {
+        guard let snapshot, snapshot.mode == .normal,
+              snapshot.cmdline == nil, snapshot.pendingOperator == nil
+        else { return false }
+        switch key {
+        case .char("'"), .char("`"):
+            return true
         default:
             return false
         }

@@ -301,15 +301,25 @@ final class FoldsTests: XCTestCase {
 
     // MARK: - View: Vim fold keys, navigation, search reveal, tap
 
-    private func makeView(text: String, filename: String = "Folds.java") -> MetalEditorView {
+    private func hostWindow() -> UIWindow? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let windows = scenes.flatMap(\.windows)
+        return windows.first { $0.isKeyWindow } ?? windows.first
+    }
+
+    private func makeView(
+        text: String, filename: String = "Folds.java", vim: Bool = true
+    ) -> MetalEditorView {
         let view = MetalEditorView(text: text)
         view.bounds = CGRect(x: 0, y: 0, width: 600, height: 800)
         view.applySettingsTheme(.draculaColorful, explicitly: true)
         view.highlightFilename = filename
         view.vimFilename = "/tmp/\(filename)"
         _ = view.syncFoldsForCurrentText()
-        view.vimEnabled = true
-        XCTAssertNotNil(view.vimController)
+        if vim {
+            view.vimEnabled = true
+            XCTAssertNotNil(view.vimController)
+        }
         return view
     }
 
@@ -458,6 +468,175 @@ final class FoldsTests: XCTestCase {
         XCTAssertEqual(view.text, "// note\n" + javaSource)
         XCTAssertTrue(view.foldMap.hasFolds)
         XCTAssertTrue(view.foldMap.isHidden(3))
+    }
+
+    // MARK: - Master bounce regressions (six findings)
+
+    func testViewMarkJumpIntoClosedFoldRevealsForQuoteAndBacktick() throws {
+        let view = makeView(text: javaSource)
+        // Put mark `a` on line 4 (`int b = a * 2;`) while the fold is open.
+        feed(view, "4j")
+        XCTAssertEqual(caretLine(in: view), 4)
+        feed(view, "ma")
+        // Close the fold at the method header; line 4 is now hidden.
+        feed(view, "ggjzc")
+        XCTAssertTrue(view.foldMap.hasFolds)
+        XCTAssertTrue(view.foldMap.isHidden(4))
+
+        // `'a` (prefix then mark char) must reveal, not snap to the header.
+        feed(view, "'a")
+        XCTAssertFalse(view.foldMap.hasFolds,
+                       "'a landing inside a closed fold must reveal via open_at_cursor")
+        XCTAssertEqual(caretLine(in: view), 4)
+
+        // Close again and test the exact-position backtick jump.
+        feed(view, "ggjzc")
+        XCTAssertTrue(view.foldMap.hasFolds)
+        XCTAssertTrue(view.foldMap.isHidden(4))
+        feed(view, "`a")
+        XCTAssertFalse(view.foldMap.hasFolds,
+                       "`a landing inside a closed fold must reveal via open_at_cursor")
+        XCTAssertEqual(caretLine(in: view), 4)
+    }
+
+    func testDisplayLinkPollsDeferredSyntaxFoldAfterEdit() throws {
+        let base = "class Grow {\n    void a() {\n    }\n}\n"
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 700, height: 900))
+        let view = makeView(text: base, filename: "Grow.java", vim: false)
+        view.frame = window.bounds
+        window.addSubview(view)
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+        }
+        // Insert a brand-new multi-line method body through the normal
+        // edit path: its syntax fold range is committed by a deferred
+        // incremental parse that only display-link polling refreshes.
+        let closeIndex = try XCTUnwrap(
+            base.distance(from: base.startIndex, to: base.lastIndex(of: "}")!))
+        view.applyCaretSelection(index: closeIndex, anchor: nil)
+        view.insertText("\n    void b() {\n        int x = 1;\n    }\n")
+        // Less than the ~0.53s caret-blink render interval: the old
+        // needsFrame-gated tick never ran again in this window.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+
+        view.applyCaretSelection(index: 0, anchor: nil)
+        view.vimEnabled = true
+        XCTAssertNotNil(view.vimController)
+        let lines = EditorFrameBuilder().splitLines(view.text)
+        let headerLine = try XCTUnwrap(lines.firstIndex { $0.text.contains("void b") })
+        for _ in 0..<headerLine { _ = view.feedVimKey(.char("j")) }
+        XCTAssertEqual(caretLine(in: view), headerLine)
+        feed(view, "zc")
+        XCTAssertTrue(view.foldMap.hasFolds,
+                      "deferred parse folds should be installed before zc")
+        let header = try XCTUnwrap(view.foldMap.closedHeader(covering: headerLine))
+        XCTAssertGreaterThan(header.hiddenLines, 0)
+    }
+
+    func testControllerFoldedLargeDocumentTypingDoesNotWalkAllRows() throws {
+        let header = "class Big {\n    static void foldMe() {\n        int a = 1;\n        int b = 2;\n        return;\n    }\n"
+        let body = String(repeating: "    int x = 1;\n", count: 12_000)
+        let source = header + body + "}\n"
+        XCTAssertLessThanOrEqual(source.utf8.count, EditorFoldController.maximumBytes)
+        let controller = EditorFoldController()
+        _ = controller.synchronize(text: source, filename: "Big.java")
+        XCTAssertTrue(controller.applyFoldAction("close", line: 1))
+        XCTAssertTrue(controller.hasClosedFolds)
+        XCTAssertGreaterThan(controller.map.displayRowCount, 11_000)
+        let hidden = try XCTUnwrap(controller.map.closedHeader(covering: 1)).hiddenLines
+        let rebuildsAfterFold = controller.fullMapRebuildCount
+
+        let markerRange = try XCTUnwrap(source.range(of: "    int x = 1;\n"))
+        let start = Date()
+        for index in 0..<20 {
+            let edited = source.replacingCharacters(
+                in: markerRange, with: "    int x = 1; // typing \(index)\n")
+            _ = controller.synchronize(text: edited, filename: "Big.java")
+        }
+        let elapsed = Date().timeIntervalSince(start)
+        print("folded large-doc 20 edits: \(elapsed)s")
+        XCTAssertEqual(
+            controller.fullMapRebuildCount, rebuildsAfterFold,
+            "typing on a visible line must not re-walk every display row")
+        XCTAssertLessThan(elapsed, 5.0,
+                          "20 folded large-document edits took \(elapsed)s")
+        XCTAssertTrue(controller.hasClosedFolds)
+        XCTAssertEqual(controller.map.displayRowCount,
+                       controller.map.logicalLineCount - hidden)
+
+        // An edit that changes the visible row count still rebuilds the
+        // map from core (cache is invalidated, not stale).
+        _ = controller.synchronize(text: source + "\n", filename: "Big.java")
+        XCTAssertGreaterThan(controller.fullMapRebuildCount, rebuildsAfterFold)
+    }
+
+    func testContentSizeIncludesClosedFoldPlaceholderWidth() throws {
+        let header = "a very long header line that fills the right edge of the viewport {"
+        let text = header + "\n    one\n    two\n}\n"
+        let map = FoldDisplayMap(logicalLines: [0, 4], logicalLineCount: 5)
+        let builder = EditorFrameBuilder()
+        let theme = EditorFrameBuilder.Theme.draculaColorful
+        let row = try XCTUnwrap(map.row(at: 0))
+        XCTAssertTrue(row.isClosedHeader)
+        let size = builder.contentSize(text: text, metrics: metrics, theme: theme, foldMap: map)
+        let leftInset = builder.textLeftInset(lineCount: 5, metrics: metrics, theme: theme)
+        let expectedColumns = header.count + row.placeholderText.count
+        let expectedWidth = leftInset + CGFloat(expectedColumns) * metrics.charAdvance
+            + builder.contentInsetLeft
+        XCTAssertEqual(size.width, expectedWidth, accuracy: 0.01)
+        let headerOnlyWidth = leftInset + CGFloat(header.count) * metrics.charAdvance
+            + builder.contentInsetLeft
+        XCTAssertGreaterThan(size.width, headerOnlyWidth,
+                             "placeholder suffix width must be scrollable")
+        XCTAssertEqual(size.height,
+                       builder.contentInsetTop * 2 + 2 * metrics.lineHeight,
+                       accuracy: 0.01)
+    }
+
+    func testCancelledTouchClearsFoldTogglePressFlag() {
+        let view = makeView(text: javaSource, vim: false)
+        view.foldTogglePressActive = true
+        view.cancelActiveTouchPress()
+        XCTAssertFalse(view.foldTogglePressActive,
+                       "a cancelled fold tap must not swallow the next touch")
+    }
+
+    func testAccessibilityReadingUsesDisplayRowsWithClosedFold() throws {
+        let view = makeView(text: javaSource)
+        let window = try XCTUnwrap(hostWindow(), "test host app must have a window")
+        window.addSubview(view)
+        window.layoutIfNeeded()
+        defer { view.removeFromSuperview() }
+        feed(view, "jzc")
+        let map = view.foldMap
+        XCTAssertTrue(map.hasFolds)
+        let betaRowIndex = try XCTUnwrap(
+            map.rows.firstIndex { $0.logicalLine == 8 })
+        let betaRow = map.rows[betaRowIndex]
+        let metrics = view.currentFontMetrics
+        let point = CGPoint(
+            x: 80,
+            y: view.builder.contentInsetTop
+                + CGFloat(betaRow.displayRow) * metrics.lineHeight
+                + metrics.lineHeight / 2 - view.scrollOffset.y)
+        XCTAssertEqual(view.accessibilityLineNumber(for: point), betaRow.displayRow)
+        let content = try XCTUnwrap(
+            view.accessibilityContent(forLineNumber: betaRow.displayRow))
+        XCTAssertTrue(content.contains("static int beta"),
+                      "display row \(betaRow.displayRow) maps to its visible logical line")
+        // Display row 1 is the closed fold header (logical line 1), not
+        // hidden line 2; content and frame use the same display-row space.
+        let headerContent = try XCTUnwrap(view.accessibilityContent(forLineNumber: 1))
+        XCTAssertTrue(headerContent.contains("static int alpha"))
+        let frame = view.accessibilityFrame(forLineNumber: betaRow.displayRow)
+        let nextRow = try XCTUnwrap(map.row(at: betaRow.displayRow + 1))
+        let nextFrame = view.accessibilityFrame(forLineNumber: nextRow.displayRow)
+        XCTAssertEqual(nextFrame.minY - frame.minY, metrics.lineHeight, accuracy: 0.01)
+        let page = try XCTUnwrap(view.accessibilityPageContent())
+        XCTAssertTrue(page.contains("static int beta"))
+        XCTAssertFalse(page.contains("int a = x + 1"),
+                       "hidden lines are not read by VoiceOver paging")
     }
 
     func testDecodeFoldEffectFixtureCarriesActionLineCount() {

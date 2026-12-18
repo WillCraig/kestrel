@@ -748,7 +748,11 @@ public struct EditorFrameBuilder {
         if let activeFoldMap, activeFoldMap.hasFolds {
             for row in activeFoldMap.rows {
                 guard row.logicalLine >= 0, row.logicalLine < lines.count else { continue }
-                widest = max(widest, expandedLine(lines[row.logicalLine].text).count)
+                var columns = expandedLine(lines[row.logicalLine].text).count
+                if row.isClosedHeader {
+                    columns += row.placeholderText.count
+                }
+                widest = max(widest, columns)
             }
         } else {
             for line in lines {

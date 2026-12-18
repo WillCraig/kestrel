@@ -40,7 +40,16 @@ final class EditorFoldController {
     private var pollDeadline: UInt64 = 0
     private var lastTickUptime: UInt64 = 0
     private let tickIntervalNanoseconds: UInt64 = 50_000_000
-    private let reparseSettleNanoseconds: UInt64 = 300_000_000
+    private let reparseSettleNanoseconds: UInt64 = 500_000_000
+
+    /// Last display-row count observed from core; the full row walk is
+    /// rebuilt only when this count or the logical line count changes
+    /// (or a fold range install forces it), so typing on a visible line
+    /// of a large folded document stays O(1) FFI calls, not O(rows).
+    private var cachedDisplayRowCount: Int?
+    /// Number of full display-row mappings rebuilt from core (diagnostic
+    /// for the folded large-document perf regression test).
+    private(set) var fullMapRebuildCount = 0
 
     /// Whether a live core fold authority is attached.
     var isActive: Bool { editor?.isOpen == true }
@@ -69,7 +78,7 @@ final class EditorFoldController {
 
         if editor == nil || installedFilename != filename {
             rebuild(text: text, filename: filename)
-            return updateMap(currentMapFromCore())
+            return rebuildMapFromCoreIfNeeded(force: true)
         }
 
         var textChanged = false
@@ -101,7 +110,7 @@ final class EditorFoldController {
                 if opened {
                     _ = editor.frame(
                         firstRow: 0, rowCount: 1, widthPoints: Self.widthPoints)
-                    if updateMap(currentMapFromCore()) {
+                    if rebuildMapFromCoreIfNeeded(force: true) {
                         mappingChanged = true
                     }
                 }
@@ -113,7 +122,7 @@ final class EditorFoldController {
                 // reseed of the same document (fold state is in-memory;
                 // the core handle's contract clears it on reseed).
                 rebuild(text: text, filename: filename)
-                return updateMap(currentMapFromCore())
+                return rebuildMapFromCoreIfNeeded(force: true)
             }
             installedText = text
             textChanged = true
@@ -124,7 +133,7 @@ final class EditorFoldController {
             _ = editor.frame(
                 firstRow: 0, rowCount: 1, widthPoints: Self.widthPoints)
         }
-        if textChanged, updateMap(currentMapFromCore()) {
+        if textChanged, rebuildMapFromCoreIfNeeded() {
             mappingChanged = true
         }
         return mappingChanged
@@ -143,14 +152,14 @@ final class EditorFoldController {
         else { return false }
         lastTickUptime = now
         _ = editor.frame(firstRow: 0, rowCount: 1, widthPoints: Self.widthPoints)
-        return updateMap(currentMapFromCore())
+        return rebuildMapFromCoreIfNeeded()
     }
 
     /// Re-reads the mapping from core (used after a fold action or a
     /// frame refresh). Returns true when the shell-visible map changed.
     @discardableResult
     func refreshMap() -> Bool {
-        updateMap(currentMapFromCore())
+        rebuildMapFromCoreIfNeeded(force: true)
     }
 
     // MARK: - Fold commands
@@ -164,9 +173,10 @@ final class EditorFoldController {
         guard editor.foldAction(action, line: line, count: count) else {
             return false
         }
-        // Core's fold action already updated fold state; refresh the
-        // cached display mapping from core's authoritative answer.
-        return updateMap(currentMapFromCore())
+        // Core's fold action already updated fold state; a visible row
+        // count change rewrites the mapping, otherwise the cached core
+        // answer is still current.
+        return rebuildMapFromCoreIfNeeded()
     }
 
     /// Opens every closed fold covering `line` (core `zv` /
@@ -183,7 +193,7 @@ final class EditorFoldController {
               editor.setFoldRanges(startRows: startRows, endRows: endRows)
         else { return false }
         _ = editor.frame(firstRow: 0, rowCount: 1, widthPoints: Self.widthPoints)
-        return updateMap(currentMapFromCore())
+        return rebuildMapFromCoreIfNeeded(force: true)
     }
 
     /// Replaces the shadow buffer text without altering fold state for
@@ -213,6 +223,7 @@ final class EditorFoldController {
         installedText = nil
         installedFilename = nil
         pollDeadline = 0
+        cachedDisplayRowCount = nil
     }
 
     private func rebuild(text: String, filename: String?) {
@@ -252,15 +263,27 @@ final class EditorFoldController {
         return line
     }
 
-    private func currentMapFromCore() -> FoldDisplayMap {
+    /// Refreshes the cached display-row map from core when the visible
+    /// row count or logical line count changed (or `force`). Core remains
+    /// the fold authority; the Swift map is only its cached answers.
+    @discardableResult
+    private func rebuildMapFromCoreIfNeeded(force: Bool = false) -> Bool {
         let logicalCount = FoldDisplayMap.logicalLineCount(in: installedText ?? "")
         guard let editor, editor.isOpen else {
-            return FoldDisplayMap(logicalLineCount: logicalCount)
+            cachedDisplayRowCount = logicalCount
+            return updateMap(FoldDisplayMap(logicalLineCount: logicalCount))
         }
         let width = Self.widthPoints
         let displayCount = editor.displayRowCount(widthPoints: width) ?? logicalCount
+        if !force,
+           map.logicalLineCount == logicalCount,
+           cachedDisplayRowCount == displayCount {
+            return false
+        }
+        cachedDisplayRowCount = displayCount
+        fullMapRebuildCount += 1
         guard displayCount > 0, displayCount != logicalCount else {
-            return FoldDisplayMap(logicalLineCount: logicalCount)
+            return updateMap(FoldDisplayMap(logicalLineCount: logicalCount))
         }
         var logicalLines: [Int] = []
         logicalLines.reserveCapacity(displayCount)
@@ -269,14 +292,14 @@ final class EditorFoldController {
                 forDisplayRow: row, widthPoints: width),
                 line >= 0, line < logicalCount
             else {
-                return FoldDisplayMap(logicalLineCount: logicalCount)
+                return updateMap(FoldDisplayMap(logicalLineCount: logicalCount))
             }
             if let last = logicalLines.last, line <= last {
-                return FoldDisplayMap(logicalLineCount: logicalCount)
+                return updateMap(FoldDisplayMap(logicalLineCount: logicalCount))
             }
             logicalLines.append(line)
         }
-        return FoldDisplayMap(
-            logicalLines: logicalLines, logicalLineCount: logicalCount)
+        return updateMap(FoldDisplayMap(
+            logicalLines: logicalLines, logicalLineCount: logicalCount))
     }
 }

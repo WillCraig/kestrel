@@ -138,6 +138,7 @@ extension MetalEditorView {
             return
         }
         let point = touchPoint(for: touch)
+        foldTogglePressActive = false
         // Issue #741 shell slice S: tapping a closed fold's gutter
         // indicator or placeholder suffix toggles the fold open
         // (never places a caret on a hidden row).
@@ -298,6 +299,7 @@ extension MetalEditorView {
     func cancelActiveTouchPress() {
         cancelLoupeTimer()
         touchPressState.cancel()
+        foldTogglePressActive = false
         touchLoupeView.hide()
         refreshTouchOverlays()
     }

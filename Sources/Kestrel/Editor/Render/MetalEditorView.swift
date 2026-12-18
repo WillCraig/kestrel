@@ -219,6 +219,9 @@ public final class MetalEditorView: UIView {
     /// (search/mark/undo style) that should reveal a fold rather than
     /// snap to its header.
     var revealNextLanding = false
+    /// True after a two-key class-B prefix (`'` / `` ` ``) has been fed;
+    /// the mark character on the next key arms `revealNextLanding`.
+    var pendingMarkLanding = false
     /// Keys fed to the Vim controller since the last snapshot apply
     /// (lets the fold-aware landing correction tell a vertical `j`/`k`
     /// step apart from class-C motions).
@@ -598,6 +601,19 @@ public final class MetalEditorView: UIView {
             advanceMomentum(at: link.timestamp)
         }
         advanceSmoothScroll(at: link.timestamp)
+        // Issue #741: poll a pending incremental syntax parse for fold
+        // ranges on every display-link tick, even when no frame is due
+        // (the next render would otherwise be the ~0.53s caret blink,
+        // after the settle deadline). A changed mapping schedules a
+        // full redraw and fresh scroll clamp.
+        if foldController.tick(text: text, filename: highlightFilename ?? vimFilename) {
+            cachedContentText = nil
+            cachedContentFoldMap = nil
+            clampScrollOffset()
+            fullRedrawPending = true
+            pendingDamage.removeAll()
+            needsFrame = true
+        }
         guard needsFrame, let renderer, let metalLayer,
               bounds.width > 0, bounds.height > 0,
               let drawable = metalLayer.nextDrawable()
@@ -611,16 +627,6 @@ public final class MetalEditorView: UIView {
             fullRedrawPending = false
         }
 
-        // Issue #741: poll a pending incremental syntax parse for fold
-        // ranges while frames render; a changed mapping needs a full
-        // repaint and a fresh scroll clamp.
-        if foldController.tick(text: text, filename: highlightFilename ?? vimFilename) {
-            cachedContentText = nil
-            cachedContentFoldMap = nil
-            clampScrollOffset()
-            fullRedrawPending = true
-            pendingDamage.removeAll()
-        }
         let damage = fullRedrawPending ? [] : pendingDamage
         // One line split serves the highlight window, the
         // extractor zip, and the frame build (wave-2C S3);
