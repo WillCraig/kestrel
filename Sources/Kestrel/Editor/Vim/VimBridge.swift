@@ -451,14 +451,20 @@ public final class VimBridge {
         // (`:set` has no dedicated setter export, hence the
         // direct setup feed; its effects JSON is discarded.)
         //
-        // Fix slice 4: core `apply_config` preserves a pending mark
-        // prefix (`pending_mark`), and feeding `:set …` as raw keys
+        // Pre-existing on main: core `apply_config` preserves a pending
+        // mark prefix (`pending_mark`), and feeding `:set …` as raw keys
         // while one is pending consumes the leading `:` as a mark name
         // and runs the rest as Normal-mode edits (corrupting the
-        // document). Reset core's transient pending input through the
-        // existing `replace_text` sync (`setText` with unchanged text +
-        // cursor), which clears pending mark/operator/mapping/visual
-        // while preserving text, registers and options — no new ABI.
+        // document). Reset core's cleared transient pendings through
+        // the existing `replace_text` sync (`setText` with unchanged
+        // text + cursor): pending mark/operator/count/mapping/search/ex
+        // and visual selection are cleared while text, registers,
+        // marks, folds, undo and modified are preserved — no new ABI.
+        // Narrow truth: `replace_text` preserves Insert/Replace mode
+        // and does not clear `pending_bracket`/Insert-only flags, so
+        // reset while in Insert/Replace or with a pending `[`/`]` is
+        // still the pre-existing corruption tracked in the vimrc-reset
+        // issue (needs core ABI/config work, not a Swift hack).
         let currentText = stringOut { kestrel_vim_text(handle, $0) }
         let statusJSON = stringOut { kestrel_vim_status(handle, $0) }
         let currentCursor = statusJSON.flatMap(Self.decodeStatus)?.cursor

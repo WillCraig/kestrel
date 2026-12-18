@@ -802,6 +802,53 @@ final class FoldsTests: XCTestCase {
         }, "highlightedyank should be enabled by the shipped-config setup command")
     }
 
+    func testShippedVimrcResetDirtyBufferPreservesTextUndoMarksAndFolds() throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 700, height: 900))
+        let view = makeView(text: javaSource)
+        view.frame = window.bounds
+        window.addSubview(view)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        // Dirty the buffer through the plain shell edit path, then
+        // re-enable Vim on the edited text.
+        view.vimEnabled = false
+        view.applyCaretSelection(index: 0, anchor: nil)
+        view.insertText("// dirty\n")
+        let dirtyText = view.text
+        XCTAssertEqual(dirtyText, "// dirty\n" + javaSource)
+        view.vimEnabled = true
+        XCTAssertNotNil(view.vimController)
+        // Mark line 5 (original line 4) before closing the alpha fold
+        // shifted to line 2 (original line 1). The insert left the
+        // caret on line 1, so go to line 0 first.
+        feed(view, "gg5jma")
+        feed(view, "gg2jzc")
+        XCTAssertTrue(view.foldMap.hasFolds)
+        XCTAssertTrue(view.foldMap.isHidden(5))
+        XCTAssertEqual(view.vimController?.lastSnapshot?.modified, true,
+                       "dirty buffer should be modified before reset")
+
+        _ = view.loadVimrc(nil)
+
+        // Dirty-buffer reset: text unchanged, still modified, Normal
+        // mode, undo history preserved, dirty state not lost.
+        XCTAssertEqual(view.text, dirtyText)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.modified, true)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .normal)
+        XCTAssertEqual(view.undoManager?.canUndo, true,
+                       "dirty buffer undo history preserved across reset")
+        // Mark and closed fold survive the equal-text reset: `'a`
+        // jumps to the marked hidden line and reveals the fold.
+        XCTAssertTrue(view.foldMap.hasFolds)
+        feed(view, "'a")
+        XCTAssertFalse(view.foldMap.hasFolds,
+                       "mark on hidden line survives reset and reveals fold")
+        XCTAssertEqual(caretLine(in: view), 5)
+        // Reset added no undo step: one undo restores the pre-edit text.
+        view.undoManager?.undo()
+        XCTAssertEqual(view.text, javaSource)
+    }
+
     func testPendingMarkLandingSurvivesMappingTimeoutPollFlush() throws {
         let view = makeView(text: javaSource)
         let diagnostics = view.loadVimrc("set timeoutlen=20\nnnoremap 'x <Nop>\n")
