@@ -765,6 +765,70 @@ final class RemoteDaemonClientTests: XCTestCase {
         await client.disconnect()
     }
 
+    /// Regression (#98): the daemon delivers both search_result frames
+    /// and the terminal exit in one synchronous burst on the channel
+    /// thread. Frame handling must stay strictly FIFO through a single
+    /// serial drain — scheduling fetches in reverse order must not let
+    /// `exit` finish the stream before the hits are routed.
+    func testSearchBurstDeliversHitsBeforeExitDespiteReorderedScheduling() async throws {
+        let scheduler = ManualFrameScheduler()
+        let channel = SynchronousSearchChannel()
+        let client = RemoteDaemonClient(frameScheduler: scheduler.schedule)
+        let connectTask = Task { try await client.connect(channel: channel) }
+        await scheduler.waitForPending(atLeast: 1)
+        await scheduler.runAllInReverse()
+        try await withTimeout { try await connectTask.value }
+
+        let stream = try await withTimeout {
+            try await client.search(root: self.root, pattern: "TODO",
+                                    regex: false, caseSensitive: true)
+        }
+        // The whole burst is queued behind one serial drain, not one
+        // independently schedulable task per frame.
+        XCTAssertEqual(scheduler.pendingCount, 1)
+        await scheduler.runAllInReverse()
+
+        var hits: [RemoteSearchHit] = []
+        for try await hit in stream { hits.append(hit) }
+        XCTAssertEqual(hits.map(\.path),
+                       ["/remote/ws/Day01.java", "/remote/ws/lib/Util.java"])
+        await client.disconnect()
+    }
+
+    /// Regression (#98) at the pump seam: when the consumer suspends
+    /// inside the first event, later events wait rather than racing
+    /// ahead, and draining resumes in arrival order.
+    func testEventPumpSerializesWhileHandlerSuspends() async {
+        let firstStarted = expectation(description: "first event started")
+        let allDelivered = expectation(description: "all events delivered")
+        let box = EventPumpTestBox()
+        let pump = RemoteChannelEventPump { event in
+            let name: String
+            switch event {
+            case .data(let data): name = String(decoding: data, as: UTF8.self)
+            case .closed: name = "closed"
+            }
+            box.append(name)
+            if name == "first" {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    box.setResume(continuation)
+                    firstStarted.fulfill()
+                }
+            }
+            if name == "third" { allDelivered.fulfill() }
+        }
+        pump.enqueue(.data(Data("first".utf8)))
+        pump.enqueue(.data(Data("second".utf8)))
+        pump.enqueue(.data(Data("third".utf8)))
+        await fulfillment(of: [firstStarted], timeout: 2)
+        // The handler is suspended on the first event: nothing else may run.
+        XCTAssertEqual(box.snapshot, ["first"])
+        box.takeResume()?.resume()
+        await fulfillment(of: [allDelivered], timeout: 2)
+        XCTAssertEqual(box.snapshot, ["first", "second", "third"])
+        pump.finish()
+    }
+
     func testWatchDeliversExternalChange() async throws {
         let (client, fake) = try await makeConnectedClient()
         let stream = try await client.watch(path: root, recursive: true)
@@ -791,6 +855,135 @@ final class RemoteDaemonClientTests: XCTestCase {
             XCTAssertEqual(error, .notConnected)
         }
     }
+}
+
+/// Lock-guarded event/continuation capture for the pump ordering test.
+final class EventPumpTestBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [String] = []
+    private var resume: CheckedContinuation<Void, Never>?
+
+    func append(_ event: String) {
+        lock.lock()
+        events.append(event)
+        lock.unlock()
+    }
+
+    var snapshot: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return events
+    }
+
+    func setResume(_ continuation: CheckedContinuation<Void, Never>) {
+        lock.lock()
+        resume = continuation
+        lock.unlock()
+    }
+
+    func takeResume() -> CheckedContinuation<Void, Never>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return resume
+    }
+}
+
+/// Scheduler seam for deterministic frame-delivery ordering tests:
+/// stores each scheduled drain instead of running it, and can run all
+/// pending drains in reverse order (simulating worst-case scheduling).
+final class ManualFrameScheduler: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: [@Sendable () async -> Void] = []
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    var pendingCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending.count
+    }
+
+    func schedule(_ operation: @escaping @Sendable () async -> Void) {
+        lock.lock()
+        pending.append(operation)
+        let toResume = waiters
+        waiters.removeAll()
+        lock.unlock()
+        for waiter in toResume { waiter.resume() }
+    }
+
+    func waitForPending(atLeast count: Int) async {
+        while pendingCount < count {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                lock.lock()
+                if pending.count >= count {
+                    lock.unlock()
+                    continuation.resume()
+                } else {
+                    waiters.append(continuation)
+                    lock.unlock()
+                }
+            }
+        }
+    }
+
+    func runAllInReverse() async {
+        while true {
+            lock.lock()
+            let operations = pending
+            pending.removeAll()
+            lock.unlock()
+            if operations.isEmpty { return }
+            for operation in operations.reversed() {
+                await operation()
+            }
+        }
+    }
+}
+
+/// Synchronous protocol-v1 responder for the ordering regression test:
+/// answers Hello with Pong and a Search request with two search_result
+/// frames followed by exit, all inside `sendFrame` (no queue hop), so
+/// the ordering comes solely from the client's delivery path.
+final class SynchronousSearchChannel: RemoteFrameChannel {
+    var onData: ((Data) -> Void)?
+    var onClose: ((String?) -> Void)?
+
+    func sendFrame(_ frame: Data) {
+        guard let json = RemoteProtoFrame.decodeJSON(frame),
+              let type = json["type"] as? String else { return }
+        let id = (json["id"] as? NSNumber)?.uint64Value ?? 0
+        func send(_ object: [String: Any]) {
+            onData?(RemoteProtoFrame.encode(json: object))
+        }
+        switch type {
+        case "hello":
+            let proto = (json["protocol"] as? NSNumber)?.intValue ?? 2
+            let caps = json["capabilities"] as? [String: Any] ?? [:]
+            func asked(_ key: String) -> Bool {
+                (caps[key] as? NSNumber)?.boolValue ?? false
+            }
+            send(["type": "pong", "id": id, "protocol": proto,
+                  "version": "0.9.9-sync",
+                  "capabilities": [
+                    "exec": asked("exec"), "pty": asked("pty"), "lsp": asked("lsp"),
+                    "fs_read": asked("fs_read"), "fs_write": asked("fs_write"),
+                    "fs_watch": asked("fs_watch"), "search": asked("search"),
+                    "fs_mutate": asked("fs_mutate"),
+                  ]])
+        case "search":
+            send(["type": "search_result", "id": id,
+                  "hit": ["path": "/remote/ws/Day01.java", "line": 2,
+                          "text": "  // TODO parse input", "column": 6]])
+            send(["type": "search_result", "id": id,
+                  "hit": ["path": "/remote/ws/lib/Util.java", "line": 2,
+                          "text": "// TODO helper", "column": 4]])
+            send(["type": "exit", "id": id, "code": 0])
+        default:
+            break
+        }
+    }
+
+    func close() {}
 }
 
 // MARK: - Session + LSP tests
