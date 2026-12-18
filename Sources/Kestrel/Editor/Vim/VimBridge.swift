@@ -450,66 +450,9 @@ public final class VimBridge {
         // vimrc load replaces them with the file's own values.
         // (`:set` has no dedicated setter export, hence the
         // direct setup feed; its effects JSON is discarded.)
-        //
-        // Pre-existing on main (#131): core `apply_config` preserves
-        // pending input and `replace_text` preserves Insert/Replace
-        // mode and does not clear `pending_bracket`/Insert-only flags.
-        //
-        // Mode-gated improvement (issue #741 slice 6): read the live
-        // core mode from the fresh status JSON just before deciding.
-        // In Normal/Visual/Select, reset core's cleared transient
-        // pendings (pending mark/operator/count/mapping/search/ex and
-        // visual selection; text, registers, marks, folds, undo and
-        // modified are preserved) through the existing `replace_text`
-        // sync (`setText` with unchanged text + cursor) before feeding
-        // the setup ex command — no new ABI.
-        //
-        // Do NOT run that reset in Insert/Replace (or an unknown mode):
-        // `replace_text` clears `insert_session` (`state.rs:1732`),
-        // which on main survives so Esc commits the insert/replace undo
-        // snapshot, sets `modified = true`, and `u` restores pre-reset
-        // text. Skipping the reset in Insert/Replace keeps the main
-        // path exactly (raw setup feed still runs; pre-existing #131
-        // corruption and option-not-applied remain, with session/undo
-        // semantics no worse than main). `pending_bracket` is also not
-        // cleared by `replace_text`, so Normal with a pending `[`/`]`
-        // remains the pre-existing #131 corruption.
-        let statusJSON = stringOut { out in kestrel_vim_status(handle, out) }
-        let status = statusJSON.flatMap(Self.decodeStatus)
-        let coreMode = status?.mode
-        let resetIsSafe = coreMode.map(Self.canResetTransientInput(mode:)) ?? false
-        let resetSucceeded: Bool
-        if resetIsSafe, let status,
-           let currentText = stringOut({ out in kestrel_vim_text(handle, out) }),
-           setText(currentText, cursorScalarOffset: status.cursor) {
-            resetSucceeded = true
-        } else {
-            resetSucceeded = false
-        }
-        // Safe mode with a failed reset skips the raw feed (prevents
-        // corruption); Insert/Replace/unknown skip the reset and keep
-        // main's raw feed so session/undo/modified behavior is unchanged.
-        if resetSucceeded || !resetIsSafe {
-            feedSetupNotation(":set highlightedyank<CR>")
-        }
+        feedSetupNotation(":set highlightedyank<CR>")
         _ = setEasymotionOverlay(true)
         return diagnostics
-    }
-
-    /// Modes where the same-text `replace_text` reset is a strict
-    /// improvement (it clears pending mark/operator/count/mapping/
-    /// search/ex/visual without dropping an active insert session).
-    /// Insert/Replace are excluded because `replace_text` preserves
-    /// the mode but clears `insert_session`, making reset corruption
-    /// un-undoable/unmodified versus main (#131).
-    static func canResetTransientInput(mode: String) -> Bool {
-        switch mode {
-        case "normal", "visual", "visual_line", "visual_block",
-             "select", "select_line", "select_block":
-            return true
-        default:
-            return false
-        }
     }
 
     /// Composes the `showcmd` status text from the status parts

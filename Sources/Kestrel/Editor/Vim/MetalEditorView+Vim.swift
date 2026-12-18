@@ -103,16 +103,20 @@ extension MetalEditorView {
     public func loadVimrc(_ text: String?) -> [VimDiagnostic] {
         installVimControllerIfNeeded()
         guard let controller = vimController else { return [] }
+        // Shipped-config reset raw-feeds `:set highlightedyank<CR>`
+        // after core `apply_config` (main behavior; pre-existing #131
+        // corruption is unchanged and not fixed by #130). Core consumes
+        // any pending mark prefix in Normal and Visual dispatch when
+        // the leading `:` arrives (state.rs:5512/6579), so clear the
+        // shell mirror for those prior modes. Insert/Replace/Select raw
+        // keys do not dispatch through pending-mark handling, so core
+        // may retain `pending_mark`; preserve the shell flags there to
+        // match it (e.g. a mapping-timeout edge can leave the flag set
+        // on entering Insert).
+        let modeBeforeReset = controller.lastSnapshot?.mode
         let diagnostics = text.map { controller.loadIdeavimrc($0) }
             ?? controller.loadShippedIdeavimrc()
-        if text == nil {
-            // Shipped-config reset: `VimBridge.loadShippedIdeavimrc`
-            // mode-gates its same-text transient reset (Normal/Visual/
-            // Select only; Insert/Replace keep main behavior per #131).
-            // In Normal/Visual/Select it consumes core pending mark, so
-            // clear the shell mirror to match; in Insert/Replace both
-            // mirrors are already false because mark prefixes are only
-            // armed from Normal snapshots.
+        if text == nil, Self.shippedResetConsumesPendingMark(from: modeBeforeReset) {
             pendingMarkLanding = false
             revealNextLanding = false
         }
@@ -129,6 +133,21 @@ extension MetalEditorView {
             controller.syncCommentstring(commentstring)
         }
         return diagnostics
+    }
+
+    /// Whether the raw shipped-reset setup feed dispatches through
+    /// core's pending-mark consumption first: Normal and Visual
+    /// dispatch take `pending_mark` on the leading `:` (clearing it);
+    /// Insert/Replace/Select do not. Nil (fresh install) is Normal.
+    static func shippedResetConsumesPendingMark(
+        from mode: VimMode?
+    ) -> Bool {
+        switch mode ?? .normal {
+        case .normal, .visual, .visualLine, .visualBlock:
+            return true
+        case .insert, .replace, .select, .selectLine, .selectBlock:
+            return false
+        }
     }
 
     /// Marks the buffer saved after a `:w` write completed.
