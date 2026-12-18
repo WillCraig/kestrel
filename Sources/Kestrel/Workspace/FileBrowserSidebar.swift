@@ -820,10 +820,21 @@ private struct DirectoryRow: View {
                             // No lineLimit (issue #5): at accessibility
                             // Dynamic Type sizes a one-line cap truncates
                             // file names; the row wraps and grows instead.
-                            Label(entry.name, systemImage: fileIconName(for: entry.url))
+                            // Issue #98: keep the icon out of the text
+                            // label and put the text-style font directly
+                            // on the Text — Label(icon+title) inside these
+                            // plain sidebar rows failed the strict Dynamic
+                            // Type audit ("partially unsupported") once
+                            // the workspace tree actually had entries.
+                            Image(systemName: fileIconName(for: entry.url))
+                                .font(.body)
+                                .foregroundStyle(.primary)
+                                .accessibilityHidden(true)
+                            Text(entry.name)
                                 .font(.body)
                                 .foregroundStyle(.primary)
                                 .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityLabel(entry.name)
                             if entry.isEvictedFromCloud {
                                 // Cloud badge (issue #73): an evicted
                                 // iCloud file, downloaded on open.
@@ -839,6 +850,7 @@ private struct DirectoryRow: View {
                         entry.isEvictedFromCloud
                             ? "Open file \(entry.name), not downloaded, in iCloud"
                             : "Open file \(entry.name)")
+                    .accessibilityIdentifier("sidebar.workspace.entry")
                     .accessibilityAddTraits(selectedFileURL == entry.url ? [.isSelected] : [])
                 }
             }
@@ -961,13 +973,22 @@ private struct DirectoryRow: View {
         Button {
             store.toggleExpanded(entry.url)
         } label: {
-            Label(entry.name, systemImage: isExpanded ? "folder.fill" : "folder")
-                .font(.body)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                // Issue #98: direct font on the Text (see file row).
+                Image(systemName: isExpanded ? "folder.fill" : "folder")
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                    .accessibilityHidden(true)
+                Text(entry.name)
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel(entry.name)
+            }
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(isExpanded ? "Collapse" : "Expand") folder \(entry.name)")
+        .accessibilityIdentifier("sidebar.workspace.entry")
     }
 
     private func fileIconName(for url: URL) -> String {

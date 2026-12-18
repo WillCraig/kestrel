@@ -191,8 +191,14 @@ final class KestrelSmokeTests: XCTestCase {
         // focus for the chord, fall back to the button so the
         // workspace switch itself is still covered).
         app.typeKey("j", modifierFlags: [.command, .shift])
-        let scratchpadHeader = app.staticTexts["Scratchpad"].firstMatch
-        if !wait(scratchpadHeader, timeout: 5) {
+        // Issue #98: wait for the Scratchpad pin to become the selected
+        // workspace (a real state change) rather than matching the
+        // always-present "Scratchpad" pin/header text, which let the
+        // test move on before the workspace switch and tree load had
+        // happened.
+        let scratchpadPin = app.descendants(matching: .any)
+            .matching(identifier: "sidebar.scratchpad").firstMatch
+        if !waitUntil(timeout: 5, condition: { scratchpadPin.isSelected }) {
             // Button fallback: direct in the toolbar at this
             // width; if a future width tier compacts it into
             // the More menu (issue #96), open the menu first.
@@ -210,14 +216,26 @@ final class KestrelSmokeTests: XCTestCase {
             }
         }
         XCTAssertTrue(
-            wait(scratchpadHeader, timeout: 15),
-            "⌘⇧J should open the Scratchpad workspace (sidebar header)")
-        attach("07-scratchpad")
+            waitUntil(timeout: 15, condition: { scratchpadPin.isSelected }),
+            "⌘⇧J should make the Scratchpad the current workspace")
 
-        // Let the switched workspace's sidebar rows settle (the
-        // tree loads asynchronously) before auditing, so the
-        // audit measures laid-out rows, not rows in flight.
-        Thread.sleep(forTimeInterval: 2)
+        // Issue #98: wait for the switched workspace's root listing to
+        // finish loading before auditing (a settled listing is either
+        // the empty-folder row or a real workspace entry row), instead
+        // of sleeping a fixed interval. The audit's Dynamic Type pass
+        // resizes the UI and can re-render the sidebar; auditing while
+        // the async tree load is still settling caught transient rows
+        // and reported "Dynamic Type font sizes are unsupported" with
+        // Element:(null).
+        let scratchpadListingSettled = app.descendants(matching: .any)
+            .matching(NSPredicate(
+                format: "identifier == %@ OR label == %@",
+                "sidebar.workspace.entry", "Empty folder"))
+            .firstMatch
+        XCTAssertTrue(
+            wait(scratchpadListingSettled, timeout: 15),
+            "Scratchpad root listing should finish loading before the audit")
+        attach("07-scratchpad")
 
         // Issue #2 acceptance, enforced strictly since issue #84:
         // the full accessibility audit on the final screen (iOS
@@ -235,6 +253,15 @@ final class KestrelSmokeTests: XCTestCase {
 
     private func wait(_ element: XCUIElement, timeout: TimeInterval) -> Bool {
         element.waitForExistence(timeout: timeout)
+    }
+
+    private func waitUntil(timeout: TimeInterval, condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        return condition()
     }
 
     private func waitForNonExistence(_ element: XCUIElement, timeout: TimeInterval) -> Bool {

@@ -915,6 +915,18 @@ public struct EditorWindowView: View {
             // Issue #43: a new folder starts with an empty tree and
             // a fresh watch set.
             treeStore.reset()
+            // Issue #98: the sidebar's WorkspaceTreeSection `.task`
+            // can begin loading the new root before this handler
+            // runs; reset() then cancels that load and clears its
+            // state, leaving the tree blank until an unrelated
+            // re-render restarts the task (the accessibility audit's
+            // Dynamic Type pass did that mid-audit, inserting rows
+            // while it queried the tree). Start the new root's load
+            // after the reset so ordering cannot drop it; the task's
+            // loadIfNeeded is then a no-op.
+            if let newURL {
+                treeStore.reload(newURL)
+            }
             updateDirectoryWatch()
             restoreScratchpadSessionIfRequested(opened: newURL)
             // Issue #73: a New Scratch File requested from another
