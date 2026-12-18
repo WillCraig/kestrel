@@ -751,6 +751,57 @@ final class FoldsTests: XCTestCase {
                        "shipped vimrc setup key feed consumes core pending mark")
     }
 
+    func testShippedVimrcResetWithPendingMarkDoesNotCorruptDocument() throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 700, height: 900))
+        let view = makeView(text: javaSource)
+        view.frame = window.bounds
+        window.addSubview(view)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        var edits: [String] = []
+        view.onTextChange = { text, _ in edits.append(text) }
+        // Put a mark on line 4 so a stray pending-mark interpretation
+        // would be observable, return to line 0, and arm the mark
+        // prefix with `'` (pending_mark in core + shell mirror).
+        feed(view, "4jma")
+        feed(view, "gg")
+        XCTAssertEqual(caretLine(in: view), 0)
+        feed(view, "'")
+        XCTAssertTrue(view.pendingMarkLanding)
+        edits.removeAll()
+
+        _ = view.loadVimrc(nil)
+
+        // Exact text unchanged, Normal mode, no stray edits/undo step,
+        // pending mark cleared in both core and shell mirror.
+        XCTAssertEqual(view.text, javaSource,
+                       "shipped vimrc reset with pending mark must not edit the buffer")
+        XCTAssertTrue(edits.allSatisfy { $0 == javaSource },
+                      "no callback may observe stray edited text from the reset")
+        XCTAssertNotEqual(view.undoManager?.canUndo, true,
+                          "reset must not record an undo step")
+        XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .normal,
+                       "reset must leave Normal mode, not insert/edit residue")
+        XCTAssertFalse(view.pendingMarkLanding)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.modified, false,
+                       "unchanged reset should not mark the buffer modified")
+        // Core pending mark is cleared too: `j` is an ordinary vertical
+        // step to line 1, not consumed as a mark name.
+        feed(view, "j")
+        XCTAssertEqual(caretLine(in: view), 1)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .normal)
+
+        // Shipped option actually applied: highlightedyank emits its
+        // yank_highlight effect on a yank after the reset.
+        var yankEffects: [VimEffect] = []
+        view.onVimEffects = { effects, _ in yankEffects.append(contentsOf: effects) }
+        feed(view, "yiw")
+        XCTAssertTrue(yankEffects.contains { effect in
+            if case .yankHighlight = effect { return true }
+            return false
+        }, "highlightedyank should be enabled by the shipped-config setup command")
+    }
+
     func testPendingMarkLandingSurvivesMappingTimeoutPollFlush() throws {
         let view = makeView(text: javaSource)
         let diagnostics = view.loadVimrc("set timeoutlen=20\nnnoremap 'x <Nop>\n")

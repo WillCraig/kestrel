@@ -450,7 +450,27 @@ public final class VimBridge {
         // vimrc load replaces them with the file's own values.
         // (`:set` has no dedicated setter export, hence the
         // direct setup feed; its effects JSON is discarded.)
-        feedSetupNotation(":set highlightedyank<CR>")
+        //
+        // Fix slice 4: core `apply_config` preserves a pending mark
+        // prefix (`pending_mark`), and feeding `:set …` as raw keys
+        // while one is pending consumes the leading `:` as a mark name
+        // and runs the rest as Normal-mode edits (corrupting the
+        // document). Reset core's transient pending input through the
+        // existing `replace_text` sync (`setText` with unchanged text +
+        // cursor), which clears pending mark/operator/mapping/visual
+        // while preserving text, registers and options — no new ABI.
+        let currentText = stringOut { kestrel_vim_text(handle, $0) }
+        let statusJSON = stringOut { kestrel_vim_status(handle, $0) }
+        let currentCursor = statusJSON.flatMap(Self.decodeStatus)?.cursor
+        let resetPending: Bool
+        if let currentText, let currentCursor {
+            resetPending = setText(currentText, cursorScalarOffset: currentCursor)
+        } else {
+            resetPending = false
+        }
+        if resetPending {
+            feedSetupNotation(":set highlightedyank<CR>")
+        }
         _ = setEasymotionOverlay(true)
         return diagnostics
     }
