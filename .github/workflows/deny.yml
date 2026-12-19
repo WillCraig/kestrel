@@ -46,9 +46,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # Official cargo-deny action; v2 pins a cargo-deny version whose
-      # config schema deny.toml is written for (see its header).
-      # `check` with no further arguments runs all four checks.
+      # Official cargo-deny action. @v2 is a floating major tag, not a SHA
+      # pin: its Dockerfile pins deny_version per release (0.22.2 at time of
+      # writing, Dec 2026), matching the deny.toml schema.
+      # `arguments` are top-level cargo-deny flags, which the action places
+      # BEFORE `command` -- effective argv:
+      #   cargo-deny --log-level warn --manifest-path ./Cargo.toml --all-features --locked check
+      # Do not "fix" this by moving flags after `check` or into
+      # `command-arguments`; cargo-deny rejects top-level flags there.
       # --locked: audit exactly the committed Cargo.lock, never a lockfile
       # silently rewritten during the check.
       - uses: EmbarkStudios/cargo-deny-action@v2
