@@ -43,8 +43,19 @@ extension MetalEditorView {
     /// the viewport. The text-change callback fires as usual, so
     /// the window model's status-bar caret follows.
     public func reveal(line: Int, column: Int, selectionRange: Range<Int>? = nil) {
+        // Core semantics §3.4/§4.6: a programmatic jump reveals any
+        // closed folds covering its target before landing there.
+        let targetLogicalLine = max(0, line - 1)
+        if foldMap.hasFolds {
+            _ = revealFoldForLine(targetLogicalLine)
+            if let selectionRange, selectionRange.lowerBound < text.count {
+                let (selLine, _) = builder.lineAndCharacterColumn(
+                    forCharIndex: selectionRange.lowerBound, in: text)
+                _ = revealFoldForLine(selLine)
+            }
+        }
         let target = builder.charIndex(
-            forLine: max(0, line - 1),
+            forLine: targetLogicalLine,
             displayColumn: Double(max(1, column) - 1),
             in: text)
         if let selectionRange,
@@ -62,7 +73,8 @@ extension MetalEditorView {
         // then nudge the scroll offset to bring it into view.
         let rect = builder.caretRect(
             text: text, caretCharIndex: caretCharIndex,
-            scrollOffset: .zero, metrics: currentFontMetrics, theme: theme)
+            scrollOffset: .zero, metrics: currentFontMetrics, theme: theme,
+            foldMap: foldMap)
         let margin = currentFontMetrics.lineHeight
         var offset = scrollOffset
         if rect.minY < offset.y + margin {

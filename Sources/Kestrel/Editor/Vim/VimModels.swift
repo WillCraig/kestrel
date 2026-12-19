@@ -256,6 +256,12 @@ public enum VimEffect: Equatable {
     /// (`{"kind":"yank_highlight","ranges":[[start,end],…]}`), so
     /// older cores simply never emit it.
     case yankHighlight(ranges: [Range<Int>])
+    /// Fold command from the core Vim engine (issue #741, slice 5:
+    /// `{"kind":"fold","action":"close","line":3,"count":2}`).
+    /// `line` is a 0-based logical buffer line and `count` nil when
+    /// absent. The Metal editor routes this to the editor-owned fold
+    /// authority (`kestrel_editor_fold_action`), never dropping it.
+    case fold(action: String, line: Int, count: Int?)
 }
 
 /// One `:bd` leading address range (`:1,3bd`, `:%bd`, core

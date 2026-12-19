@@ -130,6 +130,11 @@ extension MetalEditorView {
         let count = text.count
         let lower = max(0, min(charRange.lowerBound, count))
         let upper = max(lower, min(charRange.upperBound, count))
+        if foldMap.hasFolds {
+            let (line, _) = builder.lineAndCharacterColumn(
+                forCharIndex: lower, in: text)
+            _ = revealFoldForLine(line)
+        }
         applyCaretSelection(index: upper, anchor: lower)
         revealCharIndexInViewport(lower)
         return lower..<upper
@@ -343,35 +348,48 @@ private let accessibilitySignposter = OSSignposter(
 // MARK: - UIAccessibilityReadingContent
 
 /// Line-by-line VoiceOver reading (issue #5). Line numbers are
-/// 0-based and consistent across the four methods — the number
-/// `accessibilityLineNumber(for:)` returns is the number the
-/// other methods are then asked about. Frames are converted to
-/// screen coordinates, as the protocol requires.
+/// 0-based **display rows** (visible lines under the core fold map),
+/// consistent across all four methods — the number
+/// `accessibilityLineNumber(for:)` returns is the display row the
+/// other methods then map to its visible logical line and paint at that
+/// display row's frame (issue #741 shell slice S). Frames are converted
+/// to screen coordinates, as the protocol requires.
 extension MetalEditorView: UIAccessibilityReadingContent {
     public func accessibilityLineNumber(for point: CGPoint) -> Int {
         let metrics = currentFontMetrics
-        let lines = accessibilityLines()
-        guard metrics.lineHeight > 0, !lines.isEmpty else { return 0 }
+        let rowCount = foldMap.displayRowCount
+        guard metrics.lineHeight > 0, rowCount > 0 else { return 0 }
         let raw = Int(floor(
             (point.y + scrollOffset.y - builder.contentInsetTop) / metrics.lineHeight))
-        return max(0, min(raw, lines.count - 1))
+        return max(0, min(raw, rowCount - 1))
     }
 
     public func accessibilityContent(forLineNumber lineNumber: Int) -> String? {
-        EditorAccessibilityPlanner.lineContent(
-            forLine: lineNumber, in: text, diagnostics: diagnostics)
+        let map = foldMap
+        guard lineNumber >= 0, lineNumber < map.displayRowCount,
+              let logicalLine = map.logicalLine(forDisplayRow: lineNumber)
+        else { return nil }
+        return EditorAccessibilityPlanner.lineContent(
+            forLine: logicalLine, in: text, diagnostics: diagnostics)
     }
 
     public func accessibilityFrame(forLineNumber lineNumber: Int) -> CGRect {
         let metrics = currentFontMetrics
         let lines = accessibilityLines()
-        guard lineNumber >= 0, lineNumber < lines.count, metrics.lineHeight > 0 else {
-            return .zero
+        let map = foldMap
+        guard lineNumber >= 0, lineNumber < map.displayRowCount,
+              let logicalLine = map.logicalLine(forDisplayRow: lineNumber),
+              logicalLine >= 0, logicalLine < lines.count,
+              metrics.lineHeight > 0
+        else { return .zero }
+        let line = lines[logicalLine]
+        var columns = builder.expandedLine(line.text).count
+        if let foldRow = map.row(at: lineNumber), foldRow.isClosedHeader {
+            columns += foldRow.placeholderText.count
         }
-        let line = lines[lineNumber]
         let width = max(
             metrics.charAdvance,
-            CGFloat(builder.expandedLine(line.text).count) * metrics.charAdvance)
+            CGFloat(columns) * metrics.charAdvance)
         let bounds = CGRect(
             x: builder.textLeftInset(
                 lineCount: lines.count, metrics: metrics, theme: theme) - scrollOffset.x,
@@ -384,11 +402,17 @@ extension MetalEditorView: UIAccessibilityReadingContent {
     public func accessibilityPageContent() -> String? {
         let metrics = currentFontMetrics
         let lines = accessibilityLines()
+        let map = foldMap
         let visible = builder.visibleLineRange(
             scrollOffsetY: scrollOffset.y,
             viewportHeight: bounds.height,
-            lineCount: lines.count,
+            lineCount: map.displayRowCount,
             metrics: metrics)
-        return EditorAccessibilityPlanner.pageContent(in: text, visibleLines: visible)
+        let logicalLines = map.logicalLines(inDisplayRows: visible)
+        guard !logicalLines.isEmpty else { return "" }
+        return logicalLines.map { lineNumber in
+            guard lineNumber >= 0, lineNumber < lines.count else { return "" }
+            return lines[lineNumber].text
+        }.joined(separator: "\n")
     }
 }

@@ -178,9 +178,14 @@ extension MetalEditorView: UITextInput {
         let charIndex = charIndex(forUTF16Offset: pos.offset16)
         let targetChar: Int
         if direction == .up || direction == .down {
-            let (line, column) = builder.lineAndDisplayColumn(forCharIndex: charIndex, in: text)
+            let (line, column) = builder.lineAndCharacterColumn(forCharIndex: charIndex, in: text)
+            let map = foldMap
+            let displayRow = map.displayRow(forLogicalLine: line) ?? line
+            let targetRow = max(0, min(
+                displayRow + step * offset, max(0, map.displayRowCount - 1)))
             targetChar = builder.charIndex(
-                forLine: line + step * offset, displayColumn: Double(column), in: text)
+                forDisplayRow: targetRow, displayColumn: Double(column),
+                in: text, foldMap: map)
         } else {
             targetChar = max(0, min(charIndex + step * offset, text.count))
         }
@@ -270,7 +275,8 @@ extension MetalEditorView: UITextInput {
         let charIndex = charIndex(forUTF16Offset: pos.offset16)
         return builder.caretRect(text: text, caretCharIndex: charIndex,
                                  scrollOffset: scrollOffset,
-                                 metrics: currentFontMetrics, theme: theme)
+                                 metrics: currentFontMetrics, theme: theme,
+                                 foldMap: foldMap)
     }
 
     public func selectionRects(for range: UITextRange) -> [UITextSelectionRect] {
@@ -282,20 +288,23 @@ extension MetalEditorView: UITextInput {
         }
         let metrics = currentFontMetrics
         let lines = builder.splitLines(text)
+        let map = foldMap
         var rects: [UITextSelectionRect] = []
         for (i, line) in lines.enumerated() {
+            if map.hasFolds, map.isHidden(i) { continue }
             let lineEnd = line.startCharIndex + line.text.count
             let lo = max(charRange.lowerBound, line.startCharIndex)
             let hi = min(charRange.upperBound, lineEnd)
             guard lo < hi else { continue }
             let (_, startCol) = builder.lineAndDisplayColumn(forCharIndex: lo, in: text)
             let (_, endCol) = builder.lineAndDisplayColumn(forCharIndex: hi, in: text)
+            let row = map.displayRow(forLogicalLine: i) ?? i
             let rect = CGRect(
                 x: builder.textLeftInset(
-                    lineCount: builder.splitLines(text).count,
+                    lineCount: lines.count,
                     metrics: metrics, theme: theme)
                     + CGFloat(startCol) * metrics.charAdvance - scrollOffset.x,
-                y: builder.contentInsetTop + CGFloat(i) * metrics.lineHeight - scrollOffset.y,
+                y: builder.contentInsetTop + CGFloat(row) * metrics.lineHeight - scrollOffset.y,
                 width: max(metrics.charAdvance, CGFloat(endCol - startCol) * metrics.charAdvance),
                 height: metrics.lineHeight)
             rects.append(EditorSelectionRect(
@@ -316,8 +325,11 @@ extension MetalEditorView: UITextInput {
         let lower = charIndex(forUTF16Offset: range.lowerBound)
         let upper = charIndex(forUTF16Offset: range.upperBound)
         let metrics = currentFontMetrics
+        let map = foldMap
         let (startLine, startCol) = builder.lineAndDisplayColumn(forCharIndex: lower, in: text)
         let (endLine, endCol) = builder.lineAndDisplayColumn(forCharIndex: upper, in: text)
+        let startRow = map.displayRow(forLogicalLine: startLine) ?? startLine
+        let endRow = map.displayRow(forLogicalLine: endLine) ?? endLine
         let lines = builder.splitLines(text)
         let lastLineEndCol: Int = {
             guard let last = lines.last else { return 0 }
@@ -328,19 +340,19 @@ extension MetalEditorView: UITextInput {
             lineCount: lines.count, metrics: metrics, theme: theme)
             + CGFloat(startCol) * metrics.charAdvance - scrollOffset.x
         let width: CGFloat
-        if startLine == endLine {
+        if startRow == endRow {
             width = max(metrics.charAdvance, CGFloat(endCol - startCol) * metrics.charAdvance)
         } else {
             return CGRect(
                 x: builder.textLeftInset(
                     lineCount: lines.count, metrics: metrics, theme: theme) - scrollOffset.x,
-                y: builder.contentInsetTop + CGFloat(startLine) * metrics.lineHeight - scrollOffset.y,
+                y: builder.contentInsetTop + CGFloat(startRow) * metrics.lineHeight - scrollOffset.y,
                 width: max(1, CGFloat(lastLineEndCol) * metrics.charAdvance),
-                height: CGFloat(endLine - startLine + 1) * metrics.lineHeight)
+                height: CGFloat(endRow - startRow + 1) * metrics.lineHeight)
         }
         return CGRect(
             x: x,
-            y: builder.contentInsetTop + CGFloat(startLine) * metrics.lineHeight - scrollOffset.y,
+            y: builder.contentInsetTop + CGFloat(startRow) * metrics.lineHeight - scrollOffset.y,
             width: width, height: metrics.lineHeight)
     }
 

@@ -21,6 +21,8 @@ extension MetalEditorView {
     /// windows that never enable Vim pay nothing at launch (#9).
     func handleVimEnabledChanged(from oldValue: Bool) {
         guard vimEnabled != oldValue else { return }
+        pendingMarkLanding = false
+        revealNextLanding = false
         if vimEnabled {
             installVimControllerIfNeeded()
             if let controller = vimController {
@@ -101,8 +103,32 @@ extension MetalEditorView {
     public func loadVimrc(_ text: String?) -> [VimDiagnostic] {
         installVimControllerIfNeeded()
         guard let controller = vimController else { return [] }
+        // Shipped-config reset raw-feeds `:set highlightedyank<CR>`
+        // after core `apply_config` (main behavior; pre-existing #131
+        // corruption is unchanged and not fixed by #130). Clear the
+        // shell pending-mark mirror unconditionally and also clear
+        // `revealNextLanding` (both are #130-only shell state, not
+        // core state).
+        //
+        // Core `pending_mark` is consumed by the raw leading `:` in
+        // Normal/Visual (state.rs:5512/6579), but it is NOT always None
+        // in Insert: Insert `<C-o>` + `'` sets pending_mark in the
+        // Normal transient and resumes Insert with it still Some
+        // (state.rs:4888-4898, 2609-2647; tail `busy` list omits
+        // pending_mark). Pinned status JSON exposes no pending_mark
+        // field, so the shell cannot resync authoritatively. We keep
+        // the unconditional clear (avoiding a stale mapping-timeout
+        // shell flag in Insert) and document the resulting #130-only
+        // limitation in issue #131: after a Ctrl-O pending-mark reset,
+        // the next real hidden-mark landing may snap to the fold header
+        // instead of revealing the fold. Main has no fold reveal and
+        // text/modified/undo/gv parity stay exact.
         let diagnostics = text.map { controller.loadIdeavimrc($0) }
             ?? controller.loadShippedIdeavimrc()
+        if text == nil {
+            pendingMarkLanding = false
+            revealNextLanding = false
+        }
         if let snapshot = controller.refresh() {
             applyVimSnapshot(snapshot)
         }
@@ -255,12 +281,73 @@ extension MetalEditorView {
         var effects: [VimEffect] = []
         var last: VimSnapshot?
         for key in keys {
+            if pendingMarkLanding {
+                pendingMarkLanding = false
+                if case .char = key {
+                    revealNextLanding = true
+                }
+            } else if Self.isFoldRevealPrefixKey(key, snapshot: controller.lastSnapshot) {
+                pendingMarkLanding = true
+            } else if Self.isFoldRevealLandingKey(key, snapshot: controller.lastSnapshot) {
+                revealNextLanding = true
+            }
+            fedKeysSinceApply.append(key)
             guard let snapshot = controller.feed(key) else { return }
             effects.append(contentsOf: snapshot.effects)
             last = snapshot
         }
         if let last {
             applyVimSnapshot(last, accumulatedEffects: effects)
+        }
+    }
+
+    /// Class-B Vim landings (docs/vim-folds.md §4.1: search, percent,
+    /// marks, undo/redo) reveal covering folds in core; the standalone
+    /// Vim handle has no fold snapshot, so the shell classifies the key
+    /// it fed and lets core's `open_at_cursor` do the reveal.
+    static func isFoldRevealLandingKey(_ key: VimKey, snapshot: VimSnapshot?) -> Bool {
+        guard let snapshot, snapshot.mode == .normal else { return false }
+        if key == .enter, case .search = snapshot.cmdline { return true }
+        switch key {
+        case .char(let c):
+            if snapshot.pendingOperator != nil { return false }
+            switch c {
+            case "n", "N", "*", "#", "%", "u":
+                return snapshot.cmdline == nil
+            default:
+                return false
+            }
+        case .ctrl(let c):
+            return c == "r" && snapshot.cmdline == nil
+        default:
+            return false
+        }
+    }
+
+    /// Two-key mark-jump prefixes (`'a`, `` `a ``): the prefix itself does
+    /// not move the cursor, so arming reveal here and consuming it on the
+    /// prefix snapshot would leave the actual mark landing snapping to a
+    /// closed fold's header instead of revealing it.
+    static func isFoldRevealPrefixKey(_ key: VimKey, snapshot: VimSnapshot?) -> Bool {
+        guard let snapshot, snapshot.mode == .normal,
+              snapshot.cmdline == nil, snapshot.pendingOperator == nil
+        else { return false }
+        switch key {
+        case .char("'"), .char("`"):
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Direction of a vertical visible-line stepping key (`j`/`k`/
+    /// arrows) when it was the key just fed; nil for other motions.
+    static func verticalStepDirection(for keys: [VimKey]) -> Int? {
+        guard let last = keys.last else { return nil }
+        switch last {
+        case .char("j"), .down: return 1
+        case .char("k"), .up: return -1
+        default: return nil
         }
     }
 
@@ -276,6 +363,17 @@ extension MetalEditorView {
         applyingVimSync = true
         defer { applyingVimSync = false }
 
+        let fedKeys = fedKeysSinceApply
+        fedKeysSinceApply = []
+        let stepDirection = snapshot.cmdline == nil
+            ? Self.verticalStepDirection(for: fedKeys) : nil
+        let revealLanding = revealNextLanding
+        revealNextLanding = false
+
+        _ = syncFoldsForCurrentText()
+        let oldLogicalLine = builder.lineAndCharacterColumn(
+            forCharIndex: caretCharIndex, in: text).line
+
         var appliedTextEdit = false
         if snapshot.text != text,
            let diff = VimTextDiff.edit(old: text, new: snapshot.text) {
@@ -283,8 +381,56 @@ extension MetalEditorView {
             appliedTextEdit = true
         }
 
-        let caret = VimOffsetConverter.characterOffset(
+        // Issue #741 shell slice S: route core Vim `fold` effects to the
+        // editor-owned fold authority instead of dropping them. Use the
+        // accumulated feed effects when present (a single feed's last
+        // snapshot repeats its own effects in `snapshot.effects`).
+        let foldEffectSource = accumulatedEffects.isEmpty
+            ? snapshot.effects : accumulatedEffects
+        for effect in foldEffectSource {
+            guard case .fold(let action, let line, let count) = effect else { continue }
+            _ = applyFoldActionInView(action, line: line, count: count)
+        }
+
+        var caret = VimOffsetConverter.characterOffset(
             forScalarOffset: snapshot.cursor, in: snapshot.text)
+        // Core cursor invariant (§3.4) + fold-aware landing semantics:
+        // never rest on a hidden line. A class-B landing (search/mark/
+        // undo) reveals the covering fold; a vertical `j`/`k` step
+        // crosses the closed fold to the next visible display row; any
+        // other motion snaps to the closed fold's header line start.
+        let currentMap = foldMap
+        let (rawLogicalLine, rawColumn) = builder.lineAndDisplayColumn(
+            forCharIndex: caret, in: snapshot.text)
+        if currentMap.hasFolds, currentMap.isHidden(rawLogicalLine) {
+            if revealLanding {
+                _ = revealFoldForLine(rawLogicalLine)
+            } else if let direction = stepDirection {
+                let rawDelta = rawLogicalLine - oldLogicalLine
+                let oldDisplayRow = currentMap.displayRow(
+                    forLogicalLine: oldLogicalLine) ?? oldLogicalLine
+                if rawDelta * direction > 0 {
+                    let targetRow = max(0, min(
+                        oldDisplayRow + rawDelta,
+                        max(0, currentMap.displayRowCount - 1)))
+                    if let targetLogical = currentMap.logicalLine(
+                        forDisplayRow: targetRow) {
+                        caret = builder.charIndex(
+                            forLine: targetLogical,
+                            displayColumn: Double(rawColumn), in: text)
+                    }
+                } else if let headerRow = currentMap.displayRow(
+                    forLogicalLine: rawLogicalLine),
+                    let header = currentMap.logicalLine(forDisplayRow: headerRow) {
+                    caret = builder.splitLines(text)[header].startCharIndex
+                }
+            } else if let headerRow = currentMap.displayRow(
+                forLogicalLine: rawLogicalLine),
+                let header = currentMap.logicalLine(forDisplayRow: headerRow) {
+                caret = builder.splitLines(text)[header].startCharIndex
+            }
+        }
+
         let convertedSelections = snapshot.visualSelections.map {
             VimOffsetConverter.characterRange(forScalarRange: $0, in: snapshot.text)
         }
@@ -348,6 +494,18 @@ extension MetalEditorView {
         onVimSnapshot?(published)
         if !published.effects.isEmpty {
             onVimEffects?(published.effects, published)
+        }
+
+        // If a fold-aware landing correction moved the shell caret off a
+        // hidden line, keep the core Vim cursor in sync so the next
+        // motion starts from the visible position.
+        let rawCoreCaret = VimOffsetConverter.characterOffset(
+            forScalarOffset: snapshot.cursor, in: snapshot.text)
+        if rawCoreCaret != caretCharIndex || snapshot.text != text {
+            if vimController?.syncExternalCursor(caretCharIndex, in: text) == true,
+               let refreshed = vimController?.refresh() {
+                onVimSnapshot?(refreshed)
+            }
         }
     }
 
@@ -432,6 +590,14 @@ extension MetalEditorView {
         guard controller.lastSnapshot?.text != text else { return }
         if let snapshot = controller.syncExternalText(
             text, caretCharacterIndex: caretCharIndex) {
+            // Core's replace_text/reseed path drops any pending mark
+            // prefix; clear the shell's mirror here and only here (plus
+            // Vim toggle/fallback). Caret-sync refreshes, markSaved/
+            // markModified/loadVimrc refreshes, and mapping-timeout poll
+            // snapshots all preserve core's pending_mark, so their
+            // `pendingMarkLanding` must survive.
+            pendingMarkLanding = false
+            revealNextLanding = false
             applyVimSnapshot(snapshot)
         } else {
             // Refused sync (interior NUL: the pinned core's
@@ -457,6 +623,8 @@ extension MetalEditorView {
     /// (or reopening the document) re-tries the engine.
     private func fallBackToPlainSwiftEditing() {
         let last = vimController?.lastSnapshot
+        pendingMarkLanding = false
+        revealNextLanding = false
         stopVimPollTimer()
         vimController = nil
         vimCurrentMode = .normal

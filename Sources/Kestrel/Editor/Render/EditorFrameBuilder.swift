@@ -192,6 +192,15 @@ public struct EditorFrameBuilder {
         public var diagnosticError: UInt32
         public var diagnosticWarning: UInt32
         public var diagnosticNote: UInt32
+        /// Closed-fold header background (issue #741 shell slice S);
+        /// nil falls back to `currentLine` then `gutterBackground`.
+        public var foldBackground: UInt32?
+        /// Closed-fold placeholder suffix colour; 0 falls back to
+        /// `lineNumberForeground` then `foreground`.
+        public var foldPlaceholder: UInt32
+        /// Closed-fold gutter indicator colour; 0 falls back to
+        /// `lineNumberActiveForeground` then `foreground`.
+        public var foldIndicator: UInt32
 
         public init(
             background: UInt32, foreground: UInt32, caret: UInt32, selection: UInt32,
@@ -204,7 +213,10 @@ public struct EditorFrameBuilder {
             vimPalette: VimModePalette = .dracula,
             diagnosticError: UInt32 = 0xFF5555FF,
             diagnosticWarning: UInt32 = 0xF1FA8CFF,
-            diagnosticNote: UInt32 = 0x8BE9FDFF
+            diagnosticNote: UInt32 = 0x8BE9FDFF,
+            foldBackground: UInt32? = nil,
+            foldPlaceholder: UInt32 = 0,
+            foldIndicator: UInt32 = 0
         ) {
             self.background = background
             self.foreground = foreground
@@ -220,6 +232,9 @@ public struct EditorFrameBuilder {
             self.diagnosticError = diagnosticError
             self.diagnosticWarning = diagnosticWarning
             self.diagnosticNote = diagnosticNote
+            self.foldBackground = foldBackground
+            self.foldPlaceholder = foldPlaceholder
+            self.foldIndicator = foldIndicator
         }
 
         /// Dracula-flavoured dark theme matching the window chrome in
@@ -315,6 +330,8 @@ public struct EditorFrameBuilder {
     ///   - precomputedLines: the `splitLines(text)` result, when the
     ///     caller already split this frame's text (wave-2C S3);
     ///     nil (the default) splits here, memoized per instance.
+    ///   - foldMap: core-derived display-row mapping (issue #741 shell
+    ///     slice S); nil means the identity mapping (no closed folds).
     /// - Returns: primitives in paint order: background rect, selection
     ///   rects, problem underlines/gutter markers, visible glyph
     ///   runs, caret.
@@ -334,26 +351,69 @@ public struct EditorFrameBuilder {
         highlightSpans: [SyntaxHighlightSpan] = [],
         problemUnderlines: [RunProblemUnderline] = [],
         easymotionLabels: [EasymotionLabelOverlay] = [],
-        precomputedLines: [TextLine]? = nil
+        precomputedLines: [TextLine]? = nil,
+        foldMap: FoldDisplayMap? = nil
     ) -> DisplayListFrame {
         let metrics = metrics ?? EditorFontMetrics.metrics(for: font)
         let lines = precomputedLines ?? splitLines(text)
+        // Ignore a stale map whose line count no longer matches the
+        // text (defensive: the controller syncs before rendering).
+        let activeFoldMap: FoldDisplayMap? =
+            foldMap?.logicalLineCount == lines.count ? foldMap : nil
+        func logicalLine(forDisplayRow row: Int) -> Int {
+            activeFoldMap?.logicalLine(forDisplayRow: row) ?? row
+        }
+        func displayRow(forLogicalLine line: Int) -> Int {
+            activeFoldMap?.displayRow(forLogicalLine: line) ?? line
+        }
+        let displayRowCount = activeFoldMap?.displayRowCount ?? lines.count
         let leftInset = textLeftInset(lineCount: lines.count, metrics: metrics, theme: theme)
         let gutterW = leftInset - contentInsetLeft
         let caretColor = caretColor ?? theme.caret
         let (caretLine, _) = lineAndDisplayColumn(forCharIndex: caretCharIndex, lines: lines)
+        let caretDisplayRow = displayRow(forLogicalLine: caretLine)
+        let resolvedFoldBackground = theme.foldBackground
+            ?? theme.currentLine ?? (theme.gutterBackground != 0 ? theme.gutterBackground : nil)
+        let resolvedFoldPlaceholder = theme.foldPlaceholder != 0
+            ? theme.foldPlaceholder
+            : (theme.lineNumberForeground != 0 ? theme.lineNumberForeground : theme.foreground)
+        let resolvedFoldIndicator = theme.foldIndicator != 0
+            ? theme.foldIndicator
+            : (theme.lineNumberActiveForeground != 0
+                ? theme.lineNumberActiveForeground
+                : (theme.lineNumberForeground != 0
+                    ? theme.lineNumberForeground : theme.foreground))
         var primitives: [DisplayListPrimitive] = []
         primitives.append(.rect(x: 0, y: 0, w: Float(viewportSize.width),
                                 h: Float(viewportSize.height), rgba: theme.background))
+
+        let visible = visibleLineRange(
+            scrollOffsetY: scrollOffset.y, viewportHeight: viewportSize.height,
+            lineCount: displayRowCount, metrics: metrics)
+        let firstVisible = visible.lowerBound
+        let lastVisible = visible.upperBound
 
         // Caret-line highlight (issue #45) under everything, the
         // gutter strip over it (its own background, fixed while
         // the text scrolls horizontally beneath).
         if let currentLine = theme.currentLine {
-            let y = contentInsetTop + CGFloat(caretLine) * metrics.lineHeight - scrollOffset.y
+            let y = contentInsetTop + CGFloat(caretDisplayRow) * metrics.lineHeight - scrollOffset.y
             primitives.append(.rect(
                 x: 0, y: Float(y), w: Float(viewportSize.width),
                 h: Float(metrics.lineHeight), rgba: currentLine))
+        }
+        // Closed-fold header backgrounds (issue #741 shell slice S):
+        // same visual slot as core's `fold_background` rect.
+        if let activeFoldMap, activeFoldMap.hasFolds, let resolvedFoldBackground {
+            for rowIndex in firstVisible..<lastVisible {
+                guard let row = activeFoldMap.row(at: rowIndex), row.isClosedHeader else {
+                    continue
+                }
+                let y = contentInsetTop + CGFloat(rowIndex) * metrics.lineHeight - scrollOffset.y
+                primitives.append(.rect(
+                    x: 0, y: Float(y), w: Float(viewportSize.width),
+                    h: Float(metrics.lineHeight), rgba: resolvedFoldBackground))
+            }
         }
         if gutterW > 0 {
             primitives.append(.rect(
@@ -361,30 +421,42 @@ public struct EditorFrameBuilder {
                 rgba: theme.gutterBackground))
         }
 
-        let visible = visibleLineRange(
-            scrollOffsetY: scrollOffset.y, viewportHeight: viewportSize.height,
-            lineCount: lines.count, metrics: metrics)
-        let firstVisible = visible.lowerBound
-        let lastVisible = visible.upperBound
-
-        // Selection rects next (painted under the glyphs).
-        if let selection, selection.lowerBound < selection.upperBound {
-            for rect in selectionRects(text: text, lines: lines, selection: selection,
-                                       scrollOffset: scrollOffset, metrics: metrics,
-                                       leftInset: leftInset) {
+        // Selection rects next (painted under the glyphs). A selection
+        // that reaches into a closed fold also paints its header row to
+        // the clip edge (core docs §1.3).
+        func appendSelection(_ range: Range<Int>) {
+            for rect in selectionRects(
+                text: text, lines: lines, selection: range,
+                scrollOffset: scrollOffset, metrics: metrics,
+                leftInset: leftInset, foldMap: activeFoldMap) {
                 primitives.append(.rect(x: Float(rect.minX), y: Float(rect.minY),
                                         w: Float(rect.width), h: Float(rect.height),
                                         rgba: theme.selection))
+            }
+            guard let activeFoldMap, activeFoldMap.hasFolds else { return }
+            for row in activeFoldMap.rows where row.isClosedHeader {
+                guard let endLine = row.endLine,
+                      row.logicalLine + 1 < lines.count,
+                      endLine < lines.count else { continue }
+                let startChar = lines[row.logicalLine + 1].startCharIndex
+                let endChar = endLine + 1 < lines.count
+                    ? lines[endLine + 1].startCharIndex
+                    : text.count
+                let lo = max(range.lowerBound, startChar)
+                let hi = min(range.upperBound, endChar)
+                guard lo < hi else { continue }
+                let y = contentInsetTop + CGFloat(row.displayRow) * metrics.lineHeight
+                    - scrollOffset.y
+                primitives.append(.rect(
+                    x: 0, y: Float(y), w: Float(viewportSize.width),
+                    h: Float(metrics.lineHeight), rgba: theme.selection))
             }
         }
+        if let selection, selection.lowerBound < selection.upperBound {
+            appendSelection(selection)
+        }
         for range in additionalSelectionRanges where range.lowerBound < range.upperBound {
-            for rect in selectionRects(text: text, lines: lines, selection: range,
-                                       scrollOffset: scrollOffset, metrics: metrics,
-                                       leftInset: leftInset) {
-                primitives.append(.rect(x: Float(rect.minX), y: Float(rect.minY),
-                                        w: Float(rect.width), h: Float(rect.height),
-                                        rgba: theme.selection))
-            }
+            appendSelection(range)
         }
 
         // Easymotion label targets grouped by line (core #550,
@@ -410,8 +482,12 @@ public struct EditorFrameBuilder {
                 easymotionByLine[lineIndex, default: []]
                     .append((column: column, label: label.label))
             }
-            for (lineIndex, entries) in easymotionByLine
-            where lineIndex >= firstVisible && lineIndex < lastVisible {
+            for (lineIndex, entries) in easymotionByLine {
+                if activeFoldMap?.isHidden(lineIndex) == true { continue }
+                let displayRowIndex = displayRow(forLogicalLine: lineIndex)
+                guard displayRowIndex >= firstVisible, displayRowIndex < lastVisible else {
+                    continue
+                }
                 let line = lines[lineIndex]
                 for entry in entries {
                     let start = line.startCharIndex + entry.column
@@ -429,7 +505,7 @@ public struct EditorFrameBuilder {
                         CGFloat(endColumn - startColumn) * metrics.charAdvance)
                     primitives.append(.rect(
                         x: Float(x),
-                        y: Float(contentInsetTop + CGFloat(lineIndex) * metrics.lineHeight
+                        y: Float(contentInsetTop + CGFloat(displayRowIndex) * metrics.lineHeight
                             - scrollOffset.y),
                         w: Float(width), h: Float(metrics.lineHeight),
                         rgba: theme.selection))
@@ -450,9 +526,11 @@ public struct EditorFrameBuilder {
                     worstByLine[underline.lineIndex] = underline.severity
                 }
             }
-            for (lineIndex, severity) in worstByLine
-            where lineIndex >= firstVisible && lineIndex < lastVisible {
-                let top = contentInsetTop + CGFloat(lineIndex) * metrics.lineHeight - scrollOffset.y
+            for (lineIndex, severity) in worstByLine {
+                if activeFoldMap?.isHidden(lineIndex) == true { continue }
+                let rowIndex = displayRow(forLogicalLine: lineIndex)
+                guard rowIndex >= firstVisible, rowIndex < lastVisible else { continue }
+                let top = contentInsetTop + CGFloat(rowIndex) * metrics.lineHeight - scrollOffset.y
                 primitives.append(.rect(
                     x: 3, y: Float(top + 3),
                     w: 4, h: Float(max(0, metrics.lineHeight - 6)),
@@ -460,8 +538,10 @@ public struct EditorFrameBuilder {
             }
             for underline in problemUnderlines
             where underline.length > 0
-                && underline.lineIndex >= firstVisible && underline.lineIndex < lastVisible {
-                let baseline = contentInsetTop + CGFloat(underline.lineIndex) * metrics.lineHeight
+                && activeFoldMap?.isHidden(underline.lineIndex) != true {
+                let rowIndex = displayRow(forLogicalLine: underline.lineIndex)
+                guard rowIndex >= firstVisible, rowIndex < lastVisible else { continue }
+                let baseline = contentInsetTop + CGFloat(rowIndex) * metrics.lineHeight
                     + metrics.ascent - scrollOffset.y
                 let rgba = diagnosticColor(underline.severity, theme: theme)
                 for step in 0..<underline.length {
@@ -482,7 +562,7 @@ public struct EditorFrameBuilder {
         // paint under the glyphs (issue #16, Vim cursor shapes).
         let caretCell = caretRect(lines: lines, caretCharIndex: caretCharIndex,
                                   scrollOffset: scrollOffset, metrics: metrics,
-                                  leftInset: leftInset)
+                                  leftInset: leftInset, foldMap: activeFoldMap)
         switch caretShape {
         case .block:
             primitives.append(.rect(x: Float(caretCell.minX), y: Float(caretCell.minY),
@@ -502,13 +582,17 @@ public struct EditorFrameBuilder {
             break
         }
 
-        for lineIndex in firstVisible..<lastVisible {
+        for rowIndex in firstVisible..<lastVisible {
+            let lineIndex = logicalLine(forDisplayRow: rowIndex)
+            guard lineIndex >= 0, lineIndex < lines.count else { continue }
+            let rowInfo = activeFoldMap?.row(at: rowIndex)
             let line = lines[lineIndex]
-            let baselineY = contentInsetTop + CGFloat(lineIndex) * metrics.lineHeight
+            let baselineY = contentInsetTop + CGFloat(rowIndex) * metrics.lineHeight
                 + metrics.ascent - scrollOffset.y
             // Gutter line number (issue #45): right-aligned in the
             // fixed gutter strip; the caret line uses the active
-            // colour. Drawn even for empty lines.
+            // colour. Drawn even for empty lines. A closed fold gets
+            // a `+` fold indicator at the gutter's left edge.
             if gutterW > 0 {
                 let number = "\(lineIndex + 1)"
                 let numberColor = lineIndex == caretLine
@@ -524,8 +608,17 @@ public struct EditorFrameBuilder {
                         x: Float(numberX + run.xOffset), y: Float(baselineY),
                         rgba: run.rgba, glyphs: run.glyphs))
                 }
+                if let rowInfo, rowInfo.isClosedHeader {
+                    let indicatorRuns = coloredRuns(
+                        line: "+", lineStartCharIndex: 0, spans: [],
+                        foreground: resolvedFoldIndicator, font: font)
+                    for run in indicatorRuns {
+                        primitives.append(.glyphRun(
+                            x: Float(1 + run.xOffset), y: Float(baselineY),
+                            rgba: run.rgba, glyphs: run.glyphs))
+                    }
+                }
             }
-            if line.text.isEmpty { continue }
             // Easymotion labels (issue #54) substitute their
             // Characters over the target glyphs, 1:1 and clamped
             // to the line, so highlight-span offsets (original
@@ -543,16 +636,36 @@ public struct EditorFrameBuilder {
             } else {
                 displayText = line.text
             }
-            let runs = coloredRuns(
-                line: displayText, lineStartCharIndex: line.startCharIndex,
-                spans: highlightSpans, foreground: theme.foreground, font: font)
-            for run in runs {
-                primitives.append(.glyphRun(
-                    x: Float(leftInset - scrollOffset.x + run.xOffset),
-                    y: Float(baselineY),
-                    rgba: run.rgba,
-                    glyphs: run.glyphs
-                ))
+            if !displayText.isEmpty {
+                let runs = coloredRuns(
+                    line: displayText, lineStartCharIndex: line.startCharIndex,
+                    spans: highlightSpans, foreground: theme.foreground, font: font)
+                for run in runs {
+                    primitives.append(.glyphRun(
+                        x: Float(leftInset - scrollOffset.x + run.xOffset),
+                        y: Float(baselineY),
+                        rgba: run.rgba,
+                        glyphs: run.glyphs
+                    ))
+                }
+            }
+            // Closed-fold placeholder suffix (`  ... N line(s)`), the
+            // same ASCII text core emits, shaped after the header line
+            // in the placeholder colour (issue #741 shell slice S).
+            if let rowInfo, rowInfo.isClosedHeader {
+                let suffix = rowInfo.placeholderText
+                let suffixX = leftInset - scrollOffset.x
+                    + CGFloat(expandedLine(line.text).count) * metrics.charAdvance
+                let suffixRuns = coloredRuns(
+                    line: suffix, lineStartCharIndex: 0, spans: [],
+                    foreground: resolvedFoldPlaceholder, font: font)
+                for run in suffixRuns {
+                    primitives.append(.glyphRun(
+                        x: Float(suffixX + run.xOffset),
+                        y: Float(baselineY),
+                        rgba: run.rgba,
+                        glyphs: run.glyphs))
+                }
             }
         }
 
@@ -579,14 +692,20 @@ public struct EditorFrameBuilder {
     // MARK: - Layout queries
 
     /// The caret rectangle (viewport coordinates) for `caretCharIndex`.
+    /// `foldMap` places the logical caret line on its display row
+    /// (issue #741 shell slice S).
     public func caretRect(text: String, caretCharIndex: Int, scrollOffset: CGPoint,
                           metrics: EditorFontMetrics,
-                          theme: Theme = .kestrelNight) -> CGRect {
+                          theme: Theme = .kestrelNight,
+                          foldMap: FoldDisplayMap? = nil) -> CGRect {
         let lines = splitLines(text)
+        let activeFoldMap: FoldDisplayMap? =
+            foldMap?.logicalLineCount == lines.count ? foldMap : nil
         return caretRect(
             lines: lines, caretCharIndex: caretCharIndex, scrollOffset: scrollOffset,
             metrics: metrics,
-            leftInset: textLeftInset(lineCount: lines.count, metrics: metrics, theme: theme))
+            leftInset: textLeftInset(lineCount: lines.count, metrics: metrics, theme: theme),
+            foldMap: activeFoldMap)
     }
 
     /// Gutter strip width in points (issue #45): one column per
@@ -615,21 +734,36 @@ public struct EditorFrameBuilder {
         max(6, metrics.charAdvance * 0.75)
     }
 
-    /// Full content size for scrolling: longest expanded line × advance
-    /// plus insets (the left inset carries the gutter strip when
-    /// the theme shows line numbers), and line count × line height
-    /// plus insets.
+    /// Full content size for scrolling: longest expanded visible line ×
+    /// advance plus insets (the left inset carries the gutter strip when
+    /// the theme shows line numbers), and display-row count × line height
+    /// plus insets (closed folds collapse hidden rows, issue #741).
     public func contentSize(text: String, metrics: EditorFontMetrics,
-                            theme: Theme = .kestrelNight) -> CGSize {
+                            theme: Theme = .kestrelNight,
+                            foldMap: FoldDisplayMap? = nil) -> CGSize {
         let lines = splitLines(text)
+        let activeFoldMap: FoldDisplayMap? =
+            foldMap?.logicalLineCount == lines.count ? foldMap : nil
         var widest = 0
-        for line in lines {
-            widest = max(widest, expandedLine(line.text).count)
+        if let activeFoldMap, activeFoldMap.hasFolds {
+            for row in activeFoldMap.rows {
+                guard row.logicalLine >= 0, row.logicalLine < lines.count else { continue }
+                var columns = expandedLine(lines[row.logicalLine].text).count
+                if row.isClosedHeader {
+                    columns += row.placeholderText.count
+                }
+                widest = max(widest, columns)
+            }
+        } else {
+            for line in lines {
+                widest = max(widest, expandedLine(line.text).count)
+            }
         }
+        let rowCount = activeFoldMap?.displayRowCount ?? lines.count
         return CGSize(
             width: textLeftInset(lineCount: lines.count, metrics: metrics, theme: theme)
                 + CGFloat(widest) * metrics.charAdvance + contentInsetLeft,
-            height: contentInsetTop * 2 + CGFloat(lines.count) * metrics.lineHeight
+            height: contentInsetTop * 2 + CGFloat(rowCount) * metrics.lineHeight
         )
     }
 
@@ -653,7 +787,14 @@ public struct EditorFrameBuilder {
     /// texts plus scroll/metrics, so it is unit-testable without a view.
     public func damageRects(oldText: String, newText: String, viewportSize: CGSize,
                             scrollOffset: CGPoint, metrics: EditorFontMetrics,
-                            theme: Theme = .kestrelNight) -> [DisplayListDamageRect] {
+                            theme: Theme = .kestrelNight,
+                            foldMap: FoldDisplayMap? = nil) -> [DisplayListDamageRect] {
+        // While folds are closed the logical-line band no longer maps
+        // 1:1 to display rows; a full repaint is the honest damage.
+        if let foldMap, !foldMap.isIdentity {
+            return [DisplayListDamageRect(
+                x: 0, y: 0, w: Float(viewportSize.width), h: Float(viewportSize.height))]
+        }
         // A gutter width change (line count crossing a digit
         // boundary, issue #45) shifts every glyph horizontally;
         // no partial band is truthful then, so damage everything.
@@ -804,10 +945,35 @@ public struct EditorFrameBuilder {
 
     /// Character index for a tap at (`displayLine`, `displayColumn`).
     /// A column inside a tab's span snaps to the nearer edge, mirroring
-    /// core's `column_for_x` cluster-midpoint rule.
+    /// core's `column_for_x` cluster-midpoint rule. `displayLine` is a
+    /// logical line index here; use `charIndex(forDisplayRow:...)` for
+    /// fold-aware display-row hit-testing.
     public func charIndex(forLine displayLine: Int, displayColumn: Double, in text: String) -> Int {
         let lines = splitLines(text)
         let lineIndex = max(0, min(displayLine, lines.count - 1))
+        return charIndex(
+            inLogicalLine: lineIndex, displayColumn: displayColumn, lines: lines)
+    }
+
+    /// Character index for a tap at (`displayRow`, `displayColumn`) in
+    /// the fold-aware display space (issue #741 shell slice S). A
+    /// display row resolves to its visible logical line through `foldMap`
+    /// (identity when nil); hidden lines have no display row.
+    public func charIndex(forDisplayRow displayRow: Int, displayColumn: Double,
+                          in text: String, foldMap: FoldDisplayMap? = nil) -> Int {
+        let lines = splitLines(text)
+        let activeFoldMap: FoldDisplayMap? =
+            foldMap?.logicalLineCount == lines.count ? foldMap : nil
+        let rowCount = activeFoldMap?.displayRowCount ?? lines.count
+        let clampedRow = max(0, min(displayRow, max(0, rowCount - 1)))
+        let logicalLine = activeFoldMap?.logicalLine(forDisplayRow: clampedRow) ?? clampedRow
+        let lineIndex = max(0, min(logicalLine, lines.count - 1))
+        return charIndex(
+            inLogicalLine: lineIndex, displayColumn: displayColumn, lines: lines)
+    }
+
+    private func charIndex(inLogicalLine lineIndex: Int, displayColumn: Double,
+                           lines: [TextLine]) -> Int {
         let line = lines[lineIndex]
         var column = 0.0
         var charOffset = 0
@@ -843,11 +1009,13 @@ public struct EditorFrameBuilder {
 
     private func caretRect(lines: [TextLine], caretCharIndex: Int,
                            scrollOffset: CGPoint, metrics: EditorFontMetrics,
-                           leftInset: CGFloat) -> CGRect {
+                           leftInset: CGFloat,
+                           foldMap: FoldDisplayMap? = nil) -> CGRect {
         let (line, column) = lineAndDisplayColumn(forCharIndex: caretCharIndex, lines: lines)
+        let displayRow = foldMap?.displayRow(forLogicalLine: line) ?? line
         return CGRect(
             x: leftInset + CGFloat(column) * metrics.charAdvance - scrollOffset.x,
-            y: contentInsetTop + CGFloat(line) * metrics.lineHeight - scrollOffset.y,
+            y: contentInsetTop + CGFloat(displayRow) * metrics.lineHeight - scrollOffset.y,
             width: metrics.charAdvance,
             height: metrics.lineHeight
         )
@@ -855,9 +1023,11 @@ public struct EditorFrameBuilder {
 
     private func selectionRects(text: String, lines: [TextLine], selection: Range<Int>,
                                 scrollOffset: CGPoint, metrics: EditorFontMetrics,
-                                leftInset: CGFloat) -> [CGRect] {
+                                leftInset: CGFloat,
+                                foldMap: FoldDisplayMap? = nil) -> [CGRect] {
         var rects: [CGRect] = []
         for (i, line) in lines.enumerated() {
+            if let foldMap, foldMap.hasFolds, foldMap.isHidden(i) { continue }
             let lineStart = line.startCharIndex
             // Lines are ascending: past the selection's end no
             // later line can intersect it. Find highlights pass
@@ -873,9 +1043,10 @@ public struct EditorFrameBuilder {
             let (_, endCol) = lineAndDisplayColumn(forCharIndex: hi, lines: lines)
             let startX = leftInset + CGFloat(startCol) * metrics.charAdvance - scrollOffset.x
             let width = max(metrics.charAdvance, CGFloat(endCol - startCol) * metrics.charAdvance)
+            let displayRow = foldMap?.displayRow(forLogicalLine: i) ?? i
             rects.append(CGRect(
                 x: startX,
-                y: contentInsetTop + CGFloat(i) * metrics.lineHeight - scrollOffset.y,
+                y: contentInsetTop + CGFloat(displayRow) * metrics.lineHeight - scrollOffset.y,
                 width: width,
                 height: metrics.lineHeight
             ))

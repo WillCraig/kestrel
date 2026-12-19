@@ -69,8 +69,12 @@ extension MetalEditorView {
     func movePage(by delta: Int, extend: Bool) {
         let pageLines = pageLineCount
         let (line, column) = builder.lineAndDisplayColumn(forCharIndex: caretCharIndex, in: text)
+        let map = foldMap
+        let displayRow = map.displayRow(forLogicalLine: line) ?? line
+        let targetRow = max(0, min(
+            displayRow + delta * pageLines, max(0, map.displayRowCount - 1)))
         let target = builder.charIndex(
-            forLine: line + delta * pageLines, displayColumn: Double(column), in: text)
+            forDisplayRow: targetRow, displayColumn: Double(column), in: text, foldMap: map)
         applyCaretSelection(index: target, anchor: extend ? (selectionAnchor ?? caretCharIndex) : nil)
     }
 
