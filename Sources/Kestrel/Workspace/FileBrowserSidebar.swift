@@ -713,18 +713,28 @@ struct WorkspaceTreeSection: View {
             Text("Loading…")
                 .font(.body)
                 .foregroundStyle(.secondary)
+                // Issue #98: label the text, not the HStack container.
+                // A container-level `.accessibilityLabel` on these
+                // HStack rows emitted a second zero-frame `Other`
+                // accessibility element with no font; the Dynamic Type
+                // audit reported that element as unsupported with
+                // Element:(null).
+                .accessibilityLabel("Loading folder contents")
         }
-        .accessibilityLabel("Loading folder contents")
     }
 
     private func emptyRow(depth: Int) -> some View {
-        HStack(spacing: 6) {
-            indent(depth: depth)
-            Text("Empty folder")
-                .font(.body)
-                .foregroundStyle(.secondary)
-        }
-        .accessibilityLabel("Empty folder")
+        // Issue #98: a bare Text with the label directly on it. The
+        // old HStack (hidden indent spacer + Text + container-level
+        // accessibilityLabel) left an extra zero-frame accessibility
+        // element and failed the strict Dynamic Type audit on the
+        // Scratchpad's empty listing ("Empty folder", Element:(null)).
+        Text("Empty folder")
+            .font(.body)
+            .foregroundStyle(.secondary)
+            // Match the old HStack's indent column plus 6pt spacing.
+            .padding(.leading, CGFloat(depth) * 18 + 6)
+            .accessibilityLabel("Empty folder")
     }
 
     private func showMoreRow(directory: URL, depth: Int, total: Int) -> some View {
@@ -919,18 +929,17 @@ private struct DirectoryRow: View {
                 Text("Loading…")
                     .font(.body)
                     .foregroundStyle(.secondary)
+                    .accessibilityLabel("Loading \(entry.name)")
             }
-            .accessibilityLabel("Loading \(entry.name)")
         } else if store.isLoaded(entry.url), window.total == 0 {
-            HStack(spacing: 6) {
-                Color.clear
-                    .frame(width: CGFloat(depth + 1) * 18, height: 1)
-                    .accessibilityHidden(true)
-                Text("Empty folder")
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-            }
-            .accessibilityLabel("Empty folder \(entry.name)")
+            // Issue #98: bare Text (label directly on it) rather than
+            // an HStack whose hidden indent + container-level label
+            // produced an unattributed extra accessibility element.
+            Text("Empty folder")
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .padding(.leading, CGFloat(depth + 1) * 18 + 6)
+                .accessibilityLabel("Empty folder \(entry.name)")
         } else {
             ForEach(window.visible) { child in
                 DirectoryRow(
