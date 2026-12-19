@@ -1334,8 +1334,22 @@ public struct EditorWindowView: View {
                         showFolderPicker = true
                     }
                 } label: {
-                    Label("Source Control", systemImage: "arrow.triangle.branch")
-                        .font(.body)
+                    // Issue #98: a `Label` inside a sidebar List
+                    // NavigationLink left the StaticText partially
+                    // unsupported in the strict Dynamic Type audit
+                    // ("Source Control" when the row is on screen);
+                    // the hidden icon + directly-styled Text with an
+                    // explicit label is the passing sidebar-row shape
+                    // (see DirectoryRow).
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.body)
+                            .accessibilityHidden(true)
+                        Text("Source Control")
+                            .font(.body)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityLabel("Source Control")
+                    }
                 }
                 .badge(sourceControl.changeCount)
                 .accessibilityIdentifier("sidebar.sourceControl")
@@ -1351,9 +1365,17 @@ public struct EditorWindowView: View {
                     RemoteHostsView()
                         .environmentObject(remoteStore)
                 } label: {
-                    Label("Remote Hosts", systemImage: "server.rack")
-                        .font(.body)
-                        .fixedSize(horizontal: false, vertical: true)
+                    // Issue #98: direct scalable text (not Label), same
+                    // sidebar-row shape as Source Control above.
+                    HStack(spacing: 6) {
+                        Image(systemName: "server.rack")
+                            .font(.body)
+                            .accessibilityHidden(true)
+                        Text("Remote Hosts")
+                            .font(.body)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityLabel("Remote Hosts")
+                    }
                 }
                 .accessibilityIdentifier("sidebar.remoteHosts")
                 Button {
