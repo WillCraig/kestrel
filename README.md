@@ -44,11 +44,13 @@ used as libraries** underneath them:
 - **Crash recovery** — recovery entries come from core
   (`Bridge/CoreRecoveryStore.swift`, `kestrel_recovery_list`).
 
-Git is the exception today: the Source Control panel mirrors kestrel-core's
-`kestrel-git` contracts in Swift (object store, index, diff) behind the same
-types the future C ABI will fill, because the git engine is not exported
-yet. Push/pull/fetch hang off a transport seam and stay disabled meanwhile
-(see Known limits).
+- **Source control** — the Git panel is a thin bridge to core's git C ABI
+  (`Bridge/CoreGitRepository.swift`, `kestrel_git_*`): status, branches,
+  diffs, file and per-hunk staging/unstaging/discard, file discard,
+  commit/amend and fetch/pull/push all run in kestrel-core (core PR #228
+  and #853/#854). Swift keeps only the panel types, model and views;
+  remote credential/SSH callbacks are backed by Keychain and a
+  fail-closed known-hosts gate (`Bridge/CoreGitAuth.swift`).
 
 ## Build
 
@@ -330,15 +332,32 @@ Diagnostics rotor (VoiceOver). The next successful run clears them.
 
 `SourceControl/` is the Git panel: the sidebar's **Source Control** item
 (badged with the change count) shows Staged / Changes / Untracked groups
-with status badges, tap-through unified diffs with per-hunk stage /
-unstage / discard, stage/unstage by file or swipe, commit with message and
-amend (reword included), and a branch picker (checkout, create, delete,
-ahead/behind against the configured upstream). As noted under
-Architecture, the engine is a Swift mirror of kestrel-core's git contracts
-(loose + packed objects, delta chains, index v2/v3/v4) until the C ABI
-exports it; push/pull/fetch stay disabled with an in-app explanation until
-the core transport lands, and no hooks, filters or EOL conversion are
-applied — blobs are hashed raw.
+with status badges, tap-through unified diffs, stage/unstage by file,
+swipe or single hunk, discard a hunk or file after an explicit
+confirmation, commit or amend (leave the message empty to keep the
+previous one), a branch picker (checkout, create, delete, ahead/behind
+against the configured upstream), and Pull / Push / Fetch buttons wired
+to kestrel-core's git transport. `Bridge/CoreGitRepository` decodes
+core's JSON payloads into the panel's Swift types; the earlier duplicate
+Swift git engine was deleted in issue #105. No hooks, filters or EOL
+conversion are applied — blobs are hashed raw.
+
+Remote authentication (issue #118) lives under **Remote → Credentials &
+SSH Keys**:
+
+- **HTTPS** — credentials are stored per remote URL in this iPad's
+  Keychain (non-synchronizable, `WhenUnlockedThisDeviceOnly`, never
+  logged). Core asks the shell for them when a remote requests auth and
+  stores any credential the remote accepts.
+- **SSH** — pick one of the SSH identities from Remote Hosts; the private
+  key stays in the Keychain and is handed to core only for an SSH remote.
+- **Host keys** — every SSH host key is verified before authentication.
+  A pinned host whose key changes is refused immediately (hard failure,
+  no prompt, no trust-anyway). An unknown host shows its SHA-256
+  fingerprint and is pinned only if you explicitly tap Trust; Cancel,
+  timeout, or no attached window refuses the connection. If a host was
+  legitimately reinstalled, verify the new fingerprint and Forget the old
+  pin in Credentials & SSH Keys before reconnecting.
 
 ## Keyboard-first daily use
 
@@ -383,10 +402,13 @@ banner says which features are paused. See `LargeFileTests` for the table.
   editor handles act as oracles for syntax colours and find. Vim uses the
   standalone-handle loop (feed notation, read text/status back) until the
   view moves onto `kestrel_editor_open`.
-- **Git sync is not wired.** Push/pull/fetch are disabled (in-app message
-  included) pending kestrel-core #192; sync the folder from your Mac or
-  another Git app meanwhile. No hooks, filters or EOL conversion — blobs
-  are hashed raw.
+- **Git panel limits.** Push/pull/fetch run through core's transport
+  (pull is fetch + fast-forward only; divergence is reported). Local-path
+  remotes need host `git-upload-pack`/`git-receive-pack`, so they are
+  desktop/CI-only and not usable inside the iOS sandbox. No hooks,
+  filters or EOL conversion — blobs are hashed raw. The git SSH key
+  picker chooses one default identity (the store supports per-`user@host`
+  overrides, but there is no per-host picker yet).
 - **Two regex dialects.** Core find uses Rust `regex` (no lookaround or
   backreferences); the Swift mirror fallback uses ICU and accepts them —
   a pattern can be valid in one path and invalid in the other.
@@ -422,7 +444,7 @@ Sources/Kestrel/
   Remote/        hosts, SSH/TCP carriers, daemon client, LSP sessions
   Tasks/         run panel, task specs/defaults, run plans, problems
   Search/        find bar + project search (core + Swift mirror)
-  SourceControl/ Swift git mirror: object store, index, diff, panel
+  SourceControl/ panel model + views over the core git C ABI bridge
   Commands/      Quick Open, command palette, recents
   Settings/      theme/font/settings store + UI
   Accessibility/ VoiceOver reading, rotors, planners, announcer

@@ -10,11 +10,6 @@ struct GitHunk: Equatable {
 
     var oldLength: Int { oldRange.count }
     var newLength: Int { newRange.count }
-
-    /// Swaps the axes — the hunk that undoes this one.
-    var swapped: GitHunk {
-        GitHunk(oldRange: newRange, newRange: oldRange)
-    }
 }
 
 enum DiffLineKind: Equatable {
@@ -32,8 +27,8 @@ struct DiffLine: Equatable {
 }
 
 /// A hunk expanded with unchanged context lines around the change
-/// for display, carrying the core `oldRange`/`newRange` of the change
-/// itself so stage/unstage apply it verbatim.
+/// for display, carrying the change-only `oldRange`/`newRange` the
+/// header is computed from.
 struct DiffHunk: Equatable, Identifiable {
     var core: GitHunk
     var lines: [DiffLine]
@@ -52,15 +47,16 @@ struct DiffHunk: Equatable, Identifiable {
     }
 }
 
-/// Line splitting, hunk computation, and hunk application.
+/// Line splitting and display-hunk computation for arbitrary text
+/// pairs (the unsaved-changes prompt, issue #50).
 ///
-/// Semantics mirror kestrel-core's `crates/git/src/diff.rs` and
-/// `stage.rs`: a line includes its terminator (`\n` or `\r\n`) when
-/// present, the empty text has zero lines, and there is no phantom
-/// final empty line after a trailing newline. The algorithm here is
-/// a plain LCS over the changed middle (after common prefix/suffix
-/// trimming), which is plenty for panel-sized files; the core's
-/// resync-scan + histogram engine replaces it when the C ABI lands.
+/// Git-panel diffs come from core (`kestrel_git_diff_file`, issue
+/// #105) — core exports no generic text-diff for non-repository
+/// buffer-vs-disk pairs, so this small LCS differ remains for that
+/// one caller. Semantics mirror kestrel-core's
+/// `crates/git/src/diff.rs`: a line includes its terminator (`\n`
+/// or `\r\n`) when present, the empty text has zero lines, and
+/// there is no phantom final empty line after a trailing newline.
 enum LineDiffer {
     /// Splits `text` into lines including terminators. Iterates
     /// unicode scalars: `\r\n` is a single Swift `Character`, so a
@@ -304,82 +300,4 @@ enum LineDiffer {
             newRange: (coreNewStart ?? insertionNew)..<(coreNewStart == nil ? insertionNew : coreNewEnd))
         return DiffHunk(core: core, lines: lines)
     }
-
-    /// Applies `hunks` (between `oldText` and `newText`) to `oldText`.
-    /// Throws `GitError.invalidHunk` for degenerate, out-of-bounds, or
-    /// overlapping hunks — mirroring core validation.
-    static func applyHunksTo(oldText: String, newText: String, hunks: [GitHunk]) throws -> String {
-        let oldLines = splitLines(oldText)
-        let newLines = splitLines(newText)
-        var previousOldEnd = 0
-        var previousNewEnd = 0
-        for (index, hunk) in hunks.enumerated() {
-            let degenerate = hunk.oldRange.isEmpty && hunk.newRange.isEmpty
-            let outOfBounds = hunk.oldRange.upperBound > oldLines.count
-                || hunk.newRange.upperBound > newLines.count
-                || hunk.oldRange.lowerBound < 0
-                || hunk.newRange.lowerBound < 0
-            let overlapping = hunk.oldRange.lowerBound < previousOldEnd
-                || hunk.newRange.lowerBound < previousNewEnd
-            if degenerate || outOfBounds || overlapping {
-                throw GitError.invalidHunk(
-                    "hunk \(index) (\(hunk.oldRange) -> \(hunk.newRange)) is invalid "
-                    + "for texts of \(oldLines.count) and \(newLines.count) lines")
-            }
-            previousOldEnd = hunk.oldRange.upperBound
-            previousNewEnd = hunk.newRange.upperBound
-        }
-
-        var out: [String] = []
-        out.reserveCapacity(oldLines.count)
-        var cursor = 0
-        for hunk in hunks {
-            out.append(contentsOf: oldLines[cursor..<hunk.oldRange.lowerBound])
-            out.append(contentsOf: newLines[hunk.newRange])
-            cursor = hunk.oldRange.upperBound
-        }
-        out.append(contentsOf: oldLines[cursor..<oldLines.count])
-        return out.joined()
-    }
-
-    /// Staged text after applying worktree hunks to the index text.
-    static func stageHunkText(indexText: String, worktreeText: String, hunks: [GitHunk]) throws -> String {
-        try applyHunksTo(oldText: indexText, newText: worktreeText, hunks: hunks)
-    }
-
-    /// Index text after unstaging `hunks` (HEAD→index hunks reverted).
-    static func unstageHunkText(headText: String, indexText: String, hunks: [GitHunk]) throws -> String {
-        try applyHunksTo(oldText: indexText, newText: headText, hunks: hunks.map(\.swapped))
-    }
-
-    /// Worktree text after discarding `hunks` (index→worktree hunks reverted).
-    static func discardHunkText(indexText: String, worktreeText: String, hunks: [GitHunk]) throws -> String {
-        try applyHunksTo(oldText: worktreeText, newText: indexText, hunks: hunks.map(\.swapped))
-    }
-}
-
-/// Cleans a commit message the way `git commit` cleans an editor
-/// buffer (mirrors core `clean_commit_message`): `#` comment lines at
-/// column 0 are dropped, trailing whitespace is trimmed per line,
-/// blank runs collapse to one blank line, and leading/trailing blank
-/// lines go. The result ends with a single newline, or is empty.
-func cleanCommitMessage(_ raw: String) -> String {
-    var lines: [String] = []
-    for line in LineDiffer.splitLines(raw) {
-        var content = line.hasSuffix("\n") ? String(line.dropLast()) : line
-        if content.hasSuffix("\r") { content = String(content.dropLast()) }
-        if content.hasPrefix("#") { continue }
-        let trimmed = content.replacingOccurrences(
-            of: "[ \t]+$", with: "", options: .regularExpression)
-        if trimmed.isEmpty {
-            if let last = lines.last, !last.isEmpty {
-                lines.append("")
-            }
-        } else {
-            lines.append(trimmed)
-        }
-    }
-    while let last = lines.last, last.isEmpty { lines.removeLast() }
-    guard !lines.isEmpty else { return "" }
-    return lines.joined(separator: "\n") + "\n"
 }

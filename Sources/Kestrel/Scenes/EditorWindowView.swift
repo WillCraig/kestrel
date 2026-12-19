@@ -910,6 +910,7 @@ public struct EditorWindowView: View {
             }
         }
         .remoteHostKeyPromptSheet(coordinator: hostKeyPrompts)
+        .gitHostKeyPromptSheet(coordinator: sourceControl.hostKeyPrompts)
         .onChange(of: workspaceSession.openWorkspace?.url) { _, newURL in
             refreshAvailableTasks()
             // Issue #43: a new folder starts with an empty tree and

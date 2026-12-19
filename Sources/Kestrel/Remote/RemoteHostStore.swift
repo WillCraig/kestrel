@@ -44,7 +44,8 @@ final class RemoteHostStore: ObservableObject {
     let knownHostsStore: RemoteKnownHostsStore
 
     private static let hostsKey = "kestrel.remote.hosts.v1"
-    private static let keysKey = "kestrel.remote.keys.v1"
+    static let keysDefaultsKey = "kestrel.remote.keys.v1"
+    private static let keysKey = keysDefaultsKey
 
     private var didLoadPersistedMetadata = false
 

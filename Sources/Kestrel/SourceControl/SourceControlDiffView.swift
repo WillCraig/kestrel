@@ -1,7 +1,9 @@
 import SwiftUI
 
 /// Unified diff for one changed file (issue #12): staged hunks can be
-/// unstaged, unstaged hunks staged or discarded, one at a time.
+/// unstaged, unstaged hunks staged or discarded, one at a time, on
+/// core's per-hunk C ABI exports (#117). Discarding a hunk or the
+/// whole file is destructive and always asks for confirmation first.
 /// Binary files get an explanation instead of garbage lines.
 struct SourceControlDiffView: View {
     @ObservedObject var model: SourceControlModel
@@ -9,6 +11,7 @@ struct SourceControlDiffView: View {
 
     @State private var diffs: SourceControlModel.DiffData?
     @State private var isLoading = true
+    @State private var pendingDiscard: PendingDiscard?
 
     var body: some View {
         List {
@@ -56,6 +59,52 @@ struct SourceControlDiffView: View {
         .accessibilityIdentifier("diff.view")
         .task { await reload() }
         .refreshable { await reload() }
+        .alert(item: $pendingDiscard) { pending in
+            discardAlert(for: pending)
+        }
+    }
+
+    // MARK: - Destructive confirmation
+
+    private enum PendingDiscard: Identifiable {
+        case hunk(GitHunk, header: String)
+        case file
+
+        var id: String {
+            switch self {
+            case .hunk(let hunk, _):
+                return "hunk-\(hunk.oldRange.lowerBound)-\(hunk.newRange.lowerBound)"
+            case .file:
+                return "file"
+            }
+        }
+    }
+
+    private func discardAlert(for pending: PendingDiscard) -> Alert {
+        switch pending {
+        case .hunk(let hunk, let header):
+            return Alert(
+                title: Text("Discard hunk?"),
+                message: Text("Reverts the lines in \(header) to the staged content. Discarded edits cannot be recovered."),
+                primaryButton: .destructive(Text("Discard Hunk")) {
+                    Task {
+                        await model.discardHunk(path: entry.path, hunk: hunk)
+                        await reload()
+                    }
+                },
+                secondaryButton: .cancel())
+        case .file:
+            return Alert(
+                title: Text("Discard changes to \(entry.fileName)?"),
+                message: Text("Reverts the file to its staged content. Discarded edits cannot be recovered."),
+                primaryButton: .destructive(Text("Discard Changes")) {
+                    Task {
+                        await model.discardFile(path: entry.path)
+                        await reload()
+                    }
+                },
+                secondaryButton: .cancel())
+        }
     }
 
     private func reload() async {
@@ -67,39 +116,39 @@ struct SourceControlDiffView: View {
     @ViewBuilder
     private func fileActions(diffs: SourceControlModel.DiffData) -> some View {
         Section {
-            HStack(spacing: 12) {
-                if entry.isStaged {
-                    Button {
-                        Task {
-                            await model.unstage(path: entry.path)
-                            await reload()
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 12) {
+                    if entry.isStaged || !diffs.staged.isEmpty {
+                        Button {
+                            Task {
+                                await model.unstage(path: entry.path)
+                                await reload()
+                            }
+                        } label: {
+                            Label("Unstage File", systemImage: "arrow.uturn.backward")
                         }
-                    } label: {
-                        Label("Unstage File", systemImage: "arrow.uturn.backward")
+                        .accessibilityLabel("Unstage \(entry.fileName)")
                     }
-                    .accessibilityLabel("Unstage \(entry.fileName)")
+                    if !diffs.unstaged.isEmpty {
+                        Button {
+                            Task {
+                                await model.stage(path: entry.path)
+                                await reload()
+                            }
+                        } label: {
+                            Label(entry.isUntracked ? "Stage File" : "Stage Changes", systemImage: "arrow.down.doc")
+                        }
+                        .accessibilityLabel("Stage \(entry.fileName)")
+                    }
                 }
                 if !entry.isUntracked && !diffs.unstaged.isEmpty {
-                    Button {
-                        Task {
-                            await model.discardFile(path: entry.path)
-                            await reload()
-                        }
+                    Button(role: .destructive) {
+                        pendingDiscard = .file
                     } label: {
                         Label("Discard Changes", systemImage: "trash")
                     }
                     .accessibilityLabel("Discard all unstaged changes to \(entry.fileName)")
-                }
-                if !entry.isStaged || !diffs.unstaged.isEmpty {
-                    Button {
-                        Task {
-                            await model.stage(path: entry.path)
-                            await reload()
-                        }
-                    } label: {
-                        Label(entry.isUntracked ? "Stage File" : "Stage Changes", systemImage: "arrow.down.doc")
-                    }
-                    .accessibilityLabel("Stage \(entry.fileName)")
+                    .accessibilityHint("Asks for confirmation before reverting the file")
                 }
             }
             .buttonStyle(.bordered)
@@ -156,20 +205,19 @@ struct SourceControlDiffView: View {
             } label: {
                 Label("Unstage Hunk", systemImage: "arrow.uturn.backward")
             }
+            .disabled(model.isWorking)
             .accessibilityLabel("Unstage hunk \(hunk.header)")
             .accessibilityHint("Removes only these lines from the index")
         case .unstaged:
             HStack(spacing: 14) {
                 Button(role: .destructive) {
-                    Task {
-                        await model.discardHunk(path: entry.path, hunk: hunk.core)
-                        await reload()
-                    }
+                    pendingDiscard = .hunk(hunk.core, header: hunk.header)
                 } label: {
                     Label("Discard Hunk", systemImage: "trash")
                 }
+                .disabled(model.isWorking)
                 .accessibilityLabel("Discard hunk \(hunk.header)")
-                .accessibilityHint("Reverts only these lines in the working copy")
+                .accessibilityHint("Asks for confirmation before reverting only these lines in the working copy")
 
                 Button {
                     Task {
@@ -179,6 +227,7 @@ struct SourceControlDiffView: View {
                 } label: {
                     Label("Stage Hunk", systemImage: "arrow.down.doc")
                 }
+                .disabled(model.isWorking)
                 .accessibilityLabel("Stage hunk \(hunk.header)")
                 .accessibilityHint("Stages only these lines")
             }

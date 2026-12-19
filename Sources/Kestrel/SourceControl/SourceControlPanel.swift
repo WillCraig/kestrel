@@ -3,8 +3,8 @@ import SwiftUI
 /// Source-control panel (issue #12): changes grouped into Staged /
 /// Changes / Untracked with status badges, tap-through to the diff
 /// view, commit + amend, a branch picker with checkout, and
-/// pull/push/fetch wired to the remote-transport seam (enabled when
-/// kestrel-core's transport export lands).
+/// pull/push/fetch backed by kestrel-core's git transport (issue
+/// #105) with Keychain/known-hosts auth backing (issue #118).
 struct SourceControlPanel: View {
     @ObservedObject var model: SourceControlModel
     var workspaceRoot: URL?
@@ -143,15 +143,6 @@ struct SourceControlPanel: View {
                     .accessibilityIdentifier("sourceControl.clean")
                 }
             }
-            if report.untrackedTruncated {
-                Section {
-                    Text("Showing the first 5,000 untracked files; the rest are hidden. Stage some files or refresh to continue.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } header: {
-                    Text("Truncated")
-                }
-            }
         }
     }
 
@@ -208,7 +199,7 @@ struct SourceControlPanel: View {
                 } label: {
                     Label("Pull", systemImage: "arrow.down.circle")
                 }
-                .disabled(model.isWorking || !model.remoteTransport.isAvailable)
+                .disabled(model.isWorking)
                 .accessibilityLabel("Pull")
                 .accessibilityIdentifier("sourceControl.pull")
 
@@ -217,7 +208,7 @@ struct SourceControlPanel: View {
                 } label: {
                     Label("Push", systemImage: "arrow.up.circle")
                 }
-                .disabled(model.isWorking || !model.remoteTransport.isAvailable)
+                .disabled(model.isWorking)
                 .accessibilityLabel("Push")
                 .accessibilityIdentifier("sourceControl.push")
 
@@ -226,18 +217,20 @@ struct SourceControlPanel: View {
                 } label: {
                     Label("Fetch", systemImage: "arrow.triangle.2.circlepath.circle")
                 }
-                .disabled(model.isWorking || !model.remoteTransport.isAvailable)
+                .disabled(model.isWorking)
                 .accessibilityLabel("Fetch")
                 .accessibilityIdentifier("sourceControl.fetch")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            if !model.remoteTransport.isAvailable {
-                Text("Push, pull, and fetch arrive with the core git transport (kestrel-core #192). Sync this folder from your Mac or Working Copy meanwhile.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("sourceControl.remoteUnavailable")
+            NavigationLink {
+                GitAuthView(model: model)
+            } label: {
+                Label("Credentials & SSH Keys", systemImage: "key")
+                    .font(.body)
             }
+            .accessibilityLabel("Git credentials and SSH keys")
+            .accessibilityIdentifier("sourceControl.authLink")
         } header: {
             Text("Remote")
         }
