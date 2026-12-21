@@ -663,6 +663,28 @@ final class VimUITests: XCTestCase {
         XCTAssertEqual(inEx.cmdline?.displayText, ":wq")
     }
 
+    func testBridgeExposesPendingMarkStatus() throws {
+        let bridge = VimBridge(text: "one two")
+        let quote = try XCTUnwrap(feedChars(bridge, "'"))
+        XCTAssertEqual(quote.pendingMark, "'")
+        let cancelled = try XCTUnwrap(bridge.feedAndSnapshot(
+            .esc, atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertNil(cancelled.pendingMark)
+        let backtick = try XCTUnwrap(feedChars(bridge, "`"))
+        XCTAssertEqual(backtick.pendingMark, "`")
+
+        // Insert <C-o>' resumes Insert with core pending_mark still set.
+        let insertBridge = VimBridge(text: "one two")
+        _ = insertBridge.feedAndSnapshot(
+            .char("i"), atMilliseconds: VimBridge.nowMilliseconds())
+        _ = insertBridge.feedAndSnapshot(
+            .ctrl("o"), atMilliseconds: VimBridge.nowMilliseconds())
+        let pending = try XCTUnwrap(insertBridge.feedAndSnapshot(
+            .char("'"), atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertEqual(pending.mode, .insert)
+        XCTAssertEqual(pending.pendingMark, "'")
+    }
+
     func testBridgeLoadIdeavimrcDiagnostics() {
         let bridge = VimBridge(text: "hello")
         let diagnostics = bridge.loadIdeavimrc("nmap <leader>x <Action>(NoSuchThing)\nset number")

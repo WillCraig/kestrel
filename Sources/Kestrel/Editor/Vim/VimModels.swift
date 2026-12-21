@@ -396,6 +396,11 @@ public struct VimSnapshot: Equatable {
     public var showcmdText: String
     public var pendingKeys: String
     public var pendingOperator: String?
+    /// Pending mark-jump key (`'` or `` ` ``) from the status
+    /// JSON's additive `pending_mark` field (kestrel#131 core
+    /// slice); nil when no mark key awaits its name (including on
+    /// cores that predate the field).
+    public var pendingMark: String?
     public var typedCount: Int?
     public var exInput: String?
     public var searchInput: VimSearchInput?
@@ -433,7 +438,9 @@ public struct VimSnapshot: Equatable {
     public init(
         mode: VimMode, text: String, cursor: Int, modified: Bool,
         showMode: Bool, showCmd: Bool, showcmdText: String,
-        pendingKeys: String, pendingOperator: String?, typedCount: Int?,
+        pendingKeys: String, pendingOperator: String?,
+        pendingMark: String? = nil,
+        typedCount: Int?,
         exInput: String?, searchInput: VimSearchInput?,
         incsearchRange: Range<Int>?, visualSelections: [Range<Int>],
         sneakEnabled: Bool, whichKeyDelayMs: Int,
@@ -451,6 +458,7 @@ public struct VimSnapshot: Equatable {
         self.showcmdText = showcmdText
         self.pendingKeys = pendingKeys
         self.pendingOperator = pendingOperator
+        self.pendingMark = pendingMark
         self.typedCount = typedCount
         self.exInput = exInput
         self.searchInput = searchInput

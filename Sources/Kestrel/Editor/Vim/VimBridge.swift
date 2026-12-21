@@ -147,6 +147,7 @@ public final class VimBridge {
                 pendingMapping: status.pendingMapping),
             pendingKeys: status.pendingMapping,
             pendingOperator: status.pendingOperator,
+            pendingMark: status.pendingMark,
             typedCount: status.typedCount,
             exInput: status.exInput,
             searchInput: status.searchInput.map {
@@ -376,19 +377,6 @@ public final class VimBridge {
         }
     }
 
-    /// Feeds one setup ex command directly through the C ABI,
-    /// discarding its effects JSON (nothing lands in
-    /// `pendingEffects`): shell-side opt-ins with no dedicated
-    /// setter export (see `loadShippedIdeavimrc`).
-    private func feedSetupNotation(_ notation: String) {
-        guard let handle else { return }
-        _ = notation.withCString { notationPtr in
-            stringOut { out in
-                kestrel_vim_feed_at(handle, notationPtr, Self.nowMilliseconds(), out)
-            }
-        }
-    }
-
     /// Installs system-clipboard callbacks for
     /// `clipboard=unnamedplus` routing
     /// (`kestrel_vim_set_clipboard_callbacks`): `get` supplies the
@@ -442,15 +430,12 @@ public final class VimBridge {
         guard let handle else { return [] }
         let json = stringOut { out in kestrel_vim_load_shipped_ideavimrc(handle, out) }
         let diagnostics = Self.decodeDiagnostics(json)
-        // Shipped-defaults opt-ins (issue #54): core defaults
-        // `highlightedyank` off and the shipped config does not
-        // set it, so the #52 flash would never fire live; the
-        // easymotion overlay (core #550) likewise defaults off.
-        // Turn both on for the shipped config only — a user
-        // vimrc load replaces them with the file's own values.
-        // (`:set` has no dedicated setter export, hence the
-        // direct setup feed; its effects JSON is discarded.)
-        feedSetupNotation(":set highlightedyank<CR>")
+        // Core's shipped config enables `highlightedyank` itself
+        // (kestrel#131 core slice), so no raw `:set` key feed is
+        // needed (feeding one corrupted Insert/Replace text). The
+        // easymotion overlay (core #550) is still a C-ABI opt-in;
+        // enable it for the shipped config only — a user vimrc load
+        // replaces options with the file's own values.
         _ = setEasymotionOverlay(true)
         return diagnostics
     }
@@ -537,6 +522,9 @@ private struct StatusDTO: Decodable {
     var cursor: Int
     var modified: Bool
     var pendingOperator: String?
+    /// Additive pending mark-jump key (`'` or `` ` ``, kestrel#131
+    /// core slice); nil when no mark key is awaiting its name.
+    var pendingMark: String?
     var typedCount: Int?
     var searchInput: SearchInputDTO?
     var incsearchPreview: [Int]?
@@ -566,6 +554,7 @@ private struct StatusDTO: Decodable {
     enum CodingKeys: String, CodingKey {
         case mode, cursor, modified, exInput = "ex_input"
         case pendingOperator = "pending_operator"
+        case pendingMark = "pending_mark"
         case typedCount = "typed_count"
         case searchInput = "search_input"
         case incsearchPreview = "incsearch_preview"

@@ -838,41 +838,52 @@ final class FoldsTests: XCTestCase {
         XCTAssertTrue(diagnostics.isEmpty)
         assertArmedMarkReveals(vimrcView, path: "loadVimrc(user)")
 
-        // The shipped-config reload feeds `:set highlightedyank<CR>`
-        // through core in VimBridge.loadShippedIdeavimrc; that setup key
-        // feed does not preserve the pending mark, so the shell must
-        // drop its mirror rather than desync.
+        // The shipped-config reload no longer raw-feeds
+        // `:set highlightedyank<CR>`; core's shipped load preserves
+        // pending_mark, and the shell mirror resyncs from status
+        // `pending_mark` so the armed mark landing still reveals.
         let shippedView = try makeArmedMarkScenario()
-        _ = shippedView.loadVimrc(nil)
-        XCTAssertFalse(shippedView.pendingMarkLanding,
-                       "shipped vimrc setup key feed consumes core pending mark")
+        let shippedDiagnostics = shippedView.loadVimrc(nil)
+        XCTAssertTrue(shippedDiagnostics.isEmpty)
+        assertArmedMarkReveals(shippedView, path: "loadVimrc(shipped)")
     }
 
-    func testShippedVimrcResetClearsShellMarkMirrorInNormalAndInsert() throws {
-        // Normal: pressing `'` arms pendingMarkLanding; reset raw feed
-        // consumes core pending_mark at the leading `:`, and the shell
-        // mirror clears (text corruption on this path is pre-existing
-        // #131 and not asserted here).
+    func testShippedVimrcResetResyncsShellMarkMirrorFromCoreStatus() throws {
+        // Normal: pressing `'` arms core pending_mark; shipped reset
+        // preserves it (no raw setup feed) and the shell mirror
+        // resyncs from status `pending_mark`.
         let normalView = makeView(text: javaSource)
         feed(normalView, "'")
         XCTAssertTrue(normalView.pendingMarkLanding)
         _ = normalView.loadVimrc(nil)
-        XCTAssertFalse(normalView.pendingMarkLanding)
+        XCTAssertTrue(normalView.pendingMarkLanding,
+                      "core pending_mark survives shipped reset")
         XCTAssertFalse(normalView.revealNextLanding)
 
-        // Insert: clear unconditionally. Core can hold pending_mark in
-        // Insert via Ctrl-O + `'`, but pinned status ABI exposes no
-        // pending_mark to resync from; clearing avoids leaking a stale
-        // mapping-timeout shell flag (documented #131 limitation: that
-        // Ctrl-O real landing after reset will not fold-reveal).
+        // Insert with no core pending_mark: a stale shell mirror is
+        // cleared by the status resync.
         let insertView = makeView(text: javaSource)
         feed(insertView, "i")
         XCTAssertEqual(insertView.vimController?.lastSnapshot?.mode, .insert)
         insertView.pendingMarkLanding = true
         insertView.revealNextLanding = true
         _ = insertView.loadVimrc(nil)
-        XCTAssertFalse(insertView.pendingMarkLanding)
+        XCTAssertFalse(insertView.pendingMarkLanding,
+                       "resync clears stale shell mirror when core pending_mark is nil")
         XCTAssertFalse(insertView.revealNextLanding)
+
+        // Insert `<C-o>'` resumes Insert with core pending_mark still
+        // set; shipped reset preserves it and the mirror resyncs to
+        // armed from status `pending_mark`.
+        let ctrlOView = makeView(text: javaSource)
+        _ = ctrlOView.feedVimKey(.char("i"))
+        _ = ctrlOView.feedVimKey(.ctrl("o"))
+        _ = ctrlOView.feedVimKey(.char("'"))
+        XCTAssertEqual(ctrlOView.vimController?.lastSnapshot?.mode, .insert)
+        XCTAssertEqual(ctrlOView.vimController?.lastSnapshot?.pendingMark, "'")
+        _ = ctrlOView.loadVimrc(nil)
+        XCTAssertTrue(ctrlOView.pendingMarkLanding,
+                      "Insert <C-o>' pending mark survives shipped reset via status resync")
     }
 
     func testShippedVimrcResetClearsMappingTimeoutStaleMarkPrefixInInsert() throws {
@@ -936,10 +947,12 @@ final class FoldsTests: XCTestCase {
 
         _ = view.loadVimrc(nil)
 
-        // Main parity in Visual: the range-prefilled raw ex attempt
-        // records last_visual + '< / '> and leaves text unchanged; mode
-        // ends Normal.
+        // Reset loads in place: text unchanged, the live VisualLine
+        // session and its last-visual/marks survive (no raw ex feed).
         XCTAssertEqual(view.text, javaSource)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .visualLine)
+        XCTAssertFalse(view.selectedRange.isEmpty)
+        _ = view.feedVimKey(.esc)
         XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .normal)
         feed(view, "gv")
         XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .visualLine,
@@ -962,16 +975,18 @@ final class FoldsTests: XCTestCase {
 
         _ = view.loadVimrc(nil)
 
-        // Shipped-reset path is main parity (no reset): the raw setup
-        // feed inserts literal text and keeps the main-mode Insert
-        // session alive (option not applied; pre-existing #131).
-        XCTAssertEqual(view.text, ":set highlightedyank\n" + javaSource)
+        // Shipped reset loads in place: no raw setup feed is inserted,
+        // and the live Insert session stays open.
+        XCTAssertEqual(view.text, javaSource)
         XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .insert)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.modified, false)
         XCTAssertFalse(view.pendingMarkLanding)
         XCTAssertFalse(view.revealNextLanding)
 
-        // Esc commits the live Insert session like main: undo stack
-        // entry recorded, modified true; Vim `u` restores pre-reset text.
+        // Typing continues in the same Insert session; Esc commits one
+        // undo step and Vim `u` restores the pre-reset clean text.
+        _ = view.feedVimKey(.char("X"))
+        XCTAssertEqual(view.text, "X" + javaSource)
         _ = view.feedVimKey(.esc)
         XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .normal)
         XCTAssertEqual(view.vimController?.lastSnapshot?.modified, true,
@@ -979,14 +994,15 @@ final class FoldsTests: XCTestCase {
         feed(view, "u")
         XCTAssertEqual(view.text, javaSource,
                        "undo must restore the pre-reset clean text")
-        // Honest disclosure: the setup option was NOT applied on this path.
+        // Shipped config itself enables `highlightedyank` (no raw ex
+        // setup feed needed).
         var yankEffects: [VimEffect] = []
         view.onVimEffects = { effects, _ in yankEffects.append(contentsOf: effects) }
         feed(view, "yiw")
-        XCTAssertFalse(yankEffects.contains { effect in
+        XCTAssertTrue(yankEffects.contains { effect in
             if case .yankHighlight = effect { return true }
             return false
-        }, "option not applied when Insert reset keeps main raw-feed path")
+        }, "shipped config enables highlightedyank natively")
     }
 
     func testShippedVimrcResetInReplaceModePreservesMainSessionUndoAndModified() throws {
@@ -998,14 +1014,15 @@ final class FoldsTests: XCTestCase {
 
         _ = view.loadVimrc(nil)
 
-        let overwrittenPrefix = "class FoldDemo {\n    "
-        XCTAssertEqual(view.text,
-                       ":set highlightedyank\n" + String(javaSource.dropFirst(overwrittenPrefix.count)),
-                       "shipped reset keeps main behavior (overwrite + newline)")
+        XCTAssertEqual(view.text, javaSource,
+                       "shipped reset leaves the Replace buffer untouched")
         XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .replace)
         XCTAssertFalse(view.pendingMarkLanding)
         XCTAssertFalse(view.revealNextLanding)
 
+        // Typing continues in Replace; Esc commits and undo restores.
+        _ = view.feedVimKey(.char("X"))
+        XCTAssertEqual(view.text, "X" + String(javaSource.dropFirst()))
         _ = view.feedVimKey(.esc)
         XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .normal)
         XCTAssertEqual(view.vimController?.lastSnapshot?.modified, true)
@@ -1029,8 +1046,10 @@ final class FoldsTests: XCTestCase {
 
         _ = view.loadVimrc(nil)
 
-        XCTAssertEqual(view.text, ":set highlightedyank\n" + dirtyText)
+        XCTAssertEqual(view.text, dirtyText)
         XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .insert)
+        _ = view.feedVimKey(.char("X"))
+        XCTAssertEqual(view.text, "X" + dirtyText)
         _ = view.feedVimKey(.esc)
         XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .normal)
         XCTAssertEqual(view.vimController?.lastSnapshot?.modified, true)
@@ -1067,16 +1086,16 @@ final class FoldsTests: XCTestCase {
 
         _ = view.loadVimrc(nil)
 
-        // Dirty-buffer shipped reset (main parity, no reset): Normal
-        // raw `:set` ex runs cleanly; text unchanged, still modified,
-        // Normal mode, undo history preserved, dirty state not lost.
+        // Dirty-buffer shipped reset loads in place: text unchanged,
+        // still modified, Normal mode, undo history preserved, dirty
+        // state not lost.
         XCTAssertEqual(view.text, dirtyText)
         XCTAssertEqual(view.vimController?.lastSnapshot?.modified, true)
         XCTAssertEqual(view.vimController?.lastSnapshot?.mode, .normal)
         XCTAssertEqual(view.undoManager?.canUndo, true,
                        "dirty buffer undo history preserved across reset")
-        // Mark and closed fold survive the shipped reset raw feed: `'a`
-        // jumps to the marked hidden line and reveals the fold.
+        // Mark and closed fold survive the shipped reset: `'a` jumps
+        // to the marked hidden line and reveals the fold.
         XCTAssertTrue(view.foldMap.hasFolds)
         feed(view, "'a")
         XCTAssertFalse(view.foldMap.hasFolds,
@@ -1085,15 +1104,14 @@ final class FoldsTests: XCTestCase {
         // Shipped reset added no undo step: one undo restores pre-edit text.
         view.undoManager?.undo()
         XCTAssertEqual(view.text, javaSource)
-        // Main Normal parity: the raw setup ex actually applies the shipped
-        // highlightedyank opt-in.
+        // Shipped config enables highlightedyank natively.
         var yankEffects: [VimEffect] = []
         view.onVimEffects = { effects, _ in yankEffects.append(contentsOf: effects) }
         feed(view, "yiw")
         XCTAssertTrue(yankEffects.contains { effect in
             if case .yankHighlight = effect { return true }
             return false
-        }, "Normal shipped reset applies highlightedyank via the raw ex feed")
+        }, "shipped config enables highlightedyank natively")
     }
 
     func testPendingMarkLandingSurvivesMappingTimeoutPollFlush() throws {
