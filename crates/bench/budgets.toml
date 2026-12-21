@@ -1,9 +1,10 @@
-# Absolute per-benchmark budgets for the CI bench gate described in
-# ARCHITECTURE.md ("Benchmark gate in CI"). The gate itself is tracked in
-# the backlog; until it lands in CI, this file is the declarative record
-# of the cap each bench must stay under on GitHub-hosted runners. PRs
-# that add a hot-path bench add an entry here and quote measured numbers
-# in the PR.
+# Absolute per-benchmark budgets for the bench gate described in
+# ARCHITECTURE.md ("Benchmark gate in CI"). The gate has landed in
+# .github/workflows/bench.yml; CI is paused as of 2026-12-17 per
+# CONTRIBUTING.md and the local gate is active. This file is the
+# declarative record of the cap each bench must stay under on
+# GitHub-hosted runners. PRs that add a hot-path bench add an entry here
+# and quote measured numbers in the PR.
 #
 # max_ns_per_iter is wall time for one criterion iteration. For the
 # index benches one iteration is INDEX_CONVERSIONS (1M) conversions —
