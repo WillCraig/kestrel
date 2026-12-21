@@ -955,13 +955,14 @@ public final class MetalEditorView: UIView {
         applyFoldActionInView("toggle", line: headerLine)
     }
 
-    /// Reveals a hidden line's covering closed fold (core `zv`) before a
-    /// programmatic jump/find/reveal lands on it. Returns true when the
-    /// mapping changed.
+    /// Reveals closed folds covering `line` (core `zv` /
+    /// `reveal_line`, which encloses the fold's header line too)
+    /// before a programmatic jump/find/reveal lands on it. Returns
+    /// true when the mapping changed.
     @discardableResult
     func revealFoldForLine(_ line: Int) -> Bool {
         let oldMap = foldMap
-        guard oldMap.hasFolds, oldMap.isHidden(line),
+        guard oldMap.hasFolds, oldMap.closedHeader(covering: line) != nil,
               foldController.revealLine(line)
         else { return false }
         cachedContentText = nil
@@ -1525,7 +1526,11 @@ extension MetalEditorView {
             for range in ranges {
                 let (line, _) = builder.lineAndCharacterColumn(
                     forCharIndex: range.lowerBound, in: text)
-                _ = revealFoldForLine(line)
+                // Only hidden lines require opening here: editing a
+                // closed fold's visible header may keep it closed.
+                if foldMap.isHidden(line) {
+                    _ = revealFoldForLine(line)
+                }
             }
         }
         let oldText = text

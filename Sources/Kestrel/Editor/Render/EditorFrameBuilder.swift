@@ -955,6 +955,26 @@ public struct EditorFrameBuilder {
             inLogicalLine: lineIndex, displayColumn: displayColumn, lines: lines)
     }
 
+    /// Character index for a tap/jump at (`displayLine`, `characterColumn`)
+    /// where the column counts unexpanded `Character`s (the unit compiler
+    /// diagnostics, status bars, and `EditorRevealRequest` use). Tabs are
+    /// expanded to the equivalent display column before hit-testing.
+    public func charIndex(forLine displayLine: Int, characterColumn: Int,
+                          in text: String) -> Int {
+        let lines = splitLines(text)
+        let lineIndex = max(0, min(displayLine, lines.count - 1))
+        var displayColumn = 0
+        for ch in lines[lineIndex].text.prefix(max(0, characterColumn)) {
+            if ch == "\t" {
+                displayColumn += tabWidth - (displayColumn % tabWidth)
+            } else {
+                displayColumn += 1
+            }
+        }
+        return charIndex(
+            inLogicalLine: lineIndex, displayColumn: Double(displayColumn), lines: lines)
+    }
+
     /// Character index for a tap at (`displayRow`, `displayColumn`) in
     /// the fold-aware display space (issue #741 shell slice S). A
     /// display row resolves to its visible logical line through `foldMap`

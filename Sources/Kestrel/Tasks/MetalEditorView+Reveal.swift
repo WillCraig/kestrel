@@ -48,15 +48,25 @@ extension MetalEditorView {
         let targetLogicalLine = max(0, line - 1)
         if foldMap.hasFolds {
             _ = revealFoldForLine(targetLogicalLine)
-            if let selectionRange, selectionRange.lowerBound < text.count {
-                let (selLine, _) = builder.lineAndCharacterColumn(
-                    forCharIndex: selectionRange.lowerBound, in: text)
-                _ = revealFoldForLine(selLine)
+            if let selectionRange {
+                let count = text.count
+                let lower = max(0, min(selectionRange.lowerBound, count))
+                let upper = max(lower, min(selectionRange.upperBound, count))
+                if lower < count {
+                    let (selLine, _) = builder.lineAndCharacterColumn(
+                        forCharIndex: lower, in: text)
+                    _ = revealFoldForLine(selLine)
+                }
+                if upper > lower {
+                    let (selLine, _) = builder.lineAndCharacterColumn(
+                        forCharIndex: upper - 1, in: text)
+                    _ = revealFoldForLine(selLine)
+                }
             }
         }
         let target = builder.charIndex(
             forLine: targetLogicalLine,
-            displayColumn: Double(max(1, column) - 1),
+            characterColumn: max(0, max(1, column) - 1),
             in: text)
         if let selectionRange,
            selectionRange.lowerBound >= 0,

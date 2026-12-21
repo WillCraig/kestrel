@@ -178,7 +178,10 @@ extension MetalEditorView: UITextInput {
         let charIndex = charIndex(forUTF16Offset: pos.offset16)
         let targetChar: Int
         if direction == .up || direction == .down {
-            let (line, column) = builder.lineAndCharacterColumn(forCharIndex: charIndex, in: text)
+            // `charIndex(forDisplayRow:displayColumn:)` speaks
+            // tab-expanded display columns; keep the caret's visual
+            // column across vertical moves.
+            let (line, column) = builder.lineAndDisplayColumn(forCharIndex: charIndex, in: text)
             let map = foldMap
             let displayRow = map.displayRow(forLogicalLine: line) ?? line
             let targetRow = max(0, min(
