@@ -103,34 +103,21 @@ extension MetalEditorView {
     public func loadVimrc(_ text: String?) -> [VimDiagnostic] {
         installVimControllerIfNeeded()
         guard let controller = vimController else { return [] }
-        // Shipped-config reset raw-feeds `:set highlightedyank<CR>`
-        // after core `apply_config` (main behavior; pre-existing #131
-        // corruption is unchanged and not fixed by #130). Clear the
-        // shell pending-mark mirror unconditionally and also clear
-        // `revealNextLanding` (both are #130-only shell state, not
-        // core state).
-        //
-        // Core `pending_mark` is consumed by the raw leading `:` in
-        // Normal/Visual (state.rs:5512/6579), but it is NOT always None
-        // in Insert: Insert `<C-o>` + `'` sets pending_mark in the
-        // Normal transient and resumes Insert with it still Some
-        // (state.rs:4888-4898, 2609-2647; tail `busy` list omits
-        // pending_mark). Pinned status JSON exposes no pending_mark
-        // field, so the shell cannot resync authoritatively. We keep
-        // the unconditional clear (avoiding a stale mapping-timeout
-        // shell flag in Insert) and document the resulting #130-only
-        // limitation in issue #131: after a Ctrl-O pending-mark reset,
-        // the next real hidden-mark landing may snap to the fold header
-        // instead of revealing the fold. Main has no fold reveal and
-        // text/modified/undo/gv parity stay exact.
+        // Core's shipped config loads cleanly in every mode (the
+        // #131 raw-feed corruption is gone), and core's status JSON
+        // exposes `pending_mark` so the shell mirror resyncs from
+        // it after any config reload — including Insert `<C-o>'`,
+        // which resumes Insert with core's pending mark still set.
+        // `revealNextLanding` is #130-only shell state; clear it on
+        // a shipped reset.
         let diagnostics = text.map { controller.loadIdeavimrc($0) }
             ?? controller.loadShippedIdeavimrc()
-        if text == nil {
-            pendingMarkLanding = false
-            revealNextLanding = false
-        }
         if let snapshot = controller.refresh() {
+            pendingMarkLanding = snapshot.pendingMark != nil
             applyVimSnapshot(snapshot)
+        }
+        if text == nil {
+            revealNextLanding = false
         }
         // A config load re-syncs the engine shiftwidth from its
         // `shiftwidth` option and may reseed the bridge; re-push

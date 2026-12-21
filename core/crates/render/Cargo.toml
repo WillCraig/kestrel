@@ -1,0 +1,17 @@
+[package]
+name = "kestrel-render"
+description = "GPU-agnostic display list for Kestrel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+# the workspace builds on 1.83. Loosen once the toolchain floor rises.
+tear-pbt = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,339 @@
+[package]
+name = "kestrel-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+unicode-segmentation = "1"
+kestrel-text = { path = "../crates/text" }
+kestrel-render = { path = "../crates/render" }
+kestrel-remote-proto = { path = "../crates/remote-proto" }
+kestrel-buffer = { path = "../crates/buffer" }
+kestrel-theme = { path = "../crates/theme" }
+arbitrary = { version = "1", features = ["derive"] }
+kestrel-settings = { path = "../crates/settings" }
+kestrel-remote = { path = "../crates/remote" }
+kestrel-search = { path = "../crates/search" }
+kestrel-syntax = { path = "../crates/syntax" }
+kestrel-lsp = { path = "../crates/lsp" }
+serde_json = "1"
+kestrel-git = { path = "../crates/git" }
+kestrel-editor = { path = "../crates/editor" }
+kestrel-vim = { path = "../crates/vim" }
+kestrel-commands = { path = "../crates/commands" }
+kestrel-capi = { path = "../crates/capi" }
+kestrel-tasks = { path = "../crates/tasks" }
+kestrel-terminal = { path = "../crates/terminal" }
+serde = "1"
+
+# Standalone workspace so `cargo test --workspace` at the repo root ignores
+# the fuzz crate (cargo-fuzz builds it separately with a nightly toolchain).
+[workspace]
+
+[[bin]]
+name = "width"
+path = "fuzz_targets/width.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "wrap_text"
+path = "fuzz_targets/wrap_text.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "decode_frame"
+path = "fuzz_targets/decode_frame.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "decode_request"
+path = "fuzz_targets/decode_request.rs"
+
+[[bin]]
+name = "decode_response"
+path = "fuzz_targets/decode_response.rs"
+
+[[bin]]
+name = "load"
+path = "fuzz_targets/load.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "theme_json"
+path = "fuzz_targets/theme_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parse_hex"
+path = "fuzz_targets/parse_hex.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jsonc_parse"
+path = "fuzz_targets/jsonc_parse.rs"
+
+[[bin]]
+name = "settings_layers"
+path = "fuzz_targets/settings_layers.rs"
+
+[[bin]]
+name = "frame_stream"
+path = "fuzz_targets/frame_stream.rs"
+
+[[bin]]
+name = "host_info"
+path = "fuzz_targets/host_info.rs"
+
+[[bin]]
+name = "project_search"
+path = "fuzz_targets/project_search.rs"
+
+[[bin]]
+name = "replace_preview"
+path = "fuzz_targets/replace_preview.rs"
+
+[[bin]]
+name = "pty_output"
+path = "fuzz_targets/pty_output.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "finder"
+path = "fuzz_targets/finder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "syntax_parse_highlight"
+path = "fuzz_targets/syntax_parse_highlight.rs"
+
+[[bin]]
+name = "syntax_incremental"
+path = "fuzz_targets/syntax_incremental.rs"
+
+[[bin]]
+name = "syntax_blood"
+path = "fuzz_targets/syntax_blood.rs"
+
+[[bin]]
+name = "syntax_structure"
+path = "fuzz_targets/syntax_structure.rs"
+
+[[bin]]
+name = "lsp_framing"
+path = "fuzz_targets/lsp_framing.rs"
+
+[[bin]]
+name = "lsp_remote_mapping"
+path = "fuzz_targets/lsp_remote_mapping.rs"
+
+[[bin]]
+name = "snippet_parse"
+path = "fuzz_targets/snippet_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "diff_lines"
+path = "fuzz_targets/diff_lines.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "buffer_index"
+path = "fuzz_targets/buffer_index.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "editor_edits"
+path = "fuzz_targets/editor_edits.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "undo_tree"
+path = "fuzz_targets/undo_tree.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "movement"
+path = "fuzz_targets/movement.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "text_layout"
+path = "fuzz_targets/text_layout.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzzy_match"
+path = "fuzz_targets/fuzzy_match.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keystroke_parse"
+path = "fuzz_targets/keystroke_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "terminal_output"
+path = "fuzz_targets/terminal_output.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "task_substitute"
+path = "fuzz_targets/task_substitute.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "motion"
+path = "fuzz_targets/motion.rs"
+
+[[bin]]
+name = "vim_visual"
+path = "fuzz_targets/vim_visual.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "vim_state"
+path = "fuzz_targets/vim_state.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "keymap_json"
+path = "targets/keymap_json.rs"
+
+[[bin]]
+name = "capi_insert"
+path = "fuzz_targets/capi_insert.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "parse_tasks_file"
+path = "fuzz_targets/parse_tasks_file.rs"
+
+[[bin]]
+name = "terminal"
+path = "fuzz_targets/terminal.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "rope_edits"
+path = "fuzz_targets/rope_edits.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "lsp_decode"
+path = "fuzz_targets/lsp_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "remote_decode"
+path = "fuzz_targets/remote_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "status_open"
+path = "fuzz_targets/status_open.rs"
+
+[[bin]]
+name = "remote_output_decode"
+path = "fuzz_targets/remote_output_decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "vimrc_parse"
+path = "fuzz_targets/vimrc_parse.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "problem_match"
+path = "fuzz_targets/problem_match.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "junit_xml"
+path = "fuzz_targets/junit_xml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "find_query"
+path = "fuzz_targets/find_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frame_pipeline"
+path = "fuzz_targets/frame_pipeline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capi_vim"
+path = "fuzz_targets/capi_vim.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capi_editor_vim"
+path = "fuzz_targets/capi_editor_vim.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capi_remote"
+path = "fuzz_targets/capi_remote.rs"
+test = false
+doc = false
+bench = false

@@ -1,13 +1,16 @@
 # Contributing to Kestrel (app)
 
-Follow [kestrel-core's CONTRIBUTING.md](https://github.com/WillCraig/kestrel-core/blob/main/CONTRIBUTING.md):
-issue first, one branch per issue via `gh issue develop N --name <branch>`, `Closes #N` in the PR,
-small PRs, tests required, no Zed code.
+This is the Kestrel monorepo: the iPad app shell lives here at the repo root,
+and the Rust engine lives in [`core/`](core/README.md) (formerly
+`WillCraig/kestrel-core`). Follow [core/CONTRIBUTING.md](core/CONTRIBUTING.md)
+for engine work: issue first, one branch per issue via
+`gh issue develop N --name <branch>`, `Closes #N` in the PR, small PRs, tests
+required, no Zed code.
 
 App-specific:
 - Never commit the generated `Kestrel.xcodeproj`; edit `project.yml`.
 - UI work: attach simulator screenshots and add/extend XCUITests.
-- Engine logic belongs in kestrel-core, not Swift. Swift owns input, text-input protocols, Metal drawing and platform APIs.
+- Engine logic belongs in `core/`, not Swift. Swift owns input, text-input protocols, Metal drawing and platform APIs.
 
 ## Local gates and paused CI (Dec 17 2026)
 
