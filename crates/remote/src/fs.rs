@@ -1209,14 +1209,27 @@ impl DaemonFs {
                 format!("cannot watch {raw_path}: {error}"),
             )
         })?;
-        let watch_path = resolved.clone();
+        // Register with notify on the canonical path (macOS FSEvents
+        // reports canonical `/private/var/...` paths even when the
+        // client's root is the `/var/...` alias), while translating
+        // events back onto the client's lexical path (issue #858).
+        let canonical = resolved.canonicalize().map_err(|error| {
+            (
+                io_error_code(&error),
+                format!("cannot watch {raw_path}: {error}"),
+            )
+        })?;
+        let watch_paths = WatchPaths {
+            lexical: resolved,
+            canonical: canonical.clone(),
+        };
         let out = tx.clone();
         let mut watcher = notify::recommended_watcher(move |res| {
             // Watcher errors carry no path to report; the subscription
             // simply goes quiet until cancelled. (The recommended
             // backends surface per-path failures through watch() itself.)
             let Ok(event) = res else { return };
-            for response in translate_notify_event(&event, id, &watch_path, recursive) {
+            for response in translate_notify_event(&event, id, &watch_paths, recursive) {
                 if !send_response(&out, response) {
                     return;
                 }
@@ -1225,7 +1238,7 @@ impl DaemonFs {
         .map_err(|error| (ErrorCode::Io, format!("cannot create watcher: {error}")))?;
         watcher
             .watch(
-                &resolved,
+                &canonical,
                 if recursive {
                     RecursiveMode::Recursive
                 } else {
@@ -1780,19 +1793,57 @@ fn write_atomic(resolved: &Path, data: &[u8]) -> io::Result<()> {
     }
 }
 
-/// Whether `path` is inside the watched tree: the watched path itself,
-/// any descendant (recursive), or an immediate child (non-recursive).
-fn event_inside(path: &Path, watch_path: &Path, recursive: bool) -> bool {
-    if is_temp_name(path) {
-        return false;
+/// The two spellings a watch is known by: `lexical` is the path the
+/// client asked for (and the prefix every emitted event path must keep,
+/// so it round-trips through the client's lexical root check), while
+/// `canonical` is the fully resolved path notify is registered on and
+/// reports events under (on macOS `/var/...` arrives as
+/// `/private/var/...`).
+struct WatchPaths {
+    lexical: PathBuf,
+    canonical: PathBuf,
+}
+
+impl WatchPaths {
+    /// For a path with no alias/symlink components (and for pure
+    /// translation tests): the lexical and canonical spellings coincide.
+    #[cfg(test)]
+    fn same(path: &Path) -> Self {
+        WatchPaths {
+            lexical: path.to_path_buf(),
+            canonical: path.to_path_buf(),
+        }
     }
-    if path == watch_path {
-        return true;
+
+    /// Maps a notify-reported path onto the client's lexical spelling,
+    /// or `None` if it is outside the watched tree or one of the
+    /// daemon's atomic-save temp files. Matching accepts either the
+    /// lexical path notify was given or its canonical form, and maps
+    /// the canonical prefix back onto `lexical`.
+    fn map(&self, path: &Path) -> Option<PathBuf> {
+        if is_temp_name(path) {
+            return None;
+        }
+        if path.starts_with(&self.lexical) {
+            return Some(path.to_path_buf());
+        }
+        let relative = path.strip_prefix(&self.canonical).ok()?;
+        Some(self.lexical.join(relative))
     }
-    if recursive {
-        path.starts_with(watch_path)
-    } else {
-        path.parent() == Some(watch_path)
+
+    /// Whether `path` lies inside the watched tree — the watched path
+    /// itself, any descendant (recursive), or an immediate child
+    /// (non-recursive) — returning its client-visible lexical spelling.
+    fn event_path(&self, path: &Path, recursive: bool) -> Option<PathBuf> {
+        let mapped = self.map(path)?;
+        if recursive {
+            return Some(mapped);
+        }
+        if mapped == self.lexical || mapped.parent() == Some(self.lexical.as_path()) {
+            Some(mapped)
+        } else {
+            None
+        }
     }
 }
 
@@ -1806,40 +1857,42 @@ fn event_inside(path: &Path, watch_path: &Path, recursive: bool) -> bool {
 ///   inside it);
 /// * access events carry no edit information and are dropped;
 /// * the daemon's own atomic-save temp files are dropped, as are paths
-///   outside the watched tree.
+///   outside the watched tree;
+/// * event paths are mapped from notify's canonical prefix (if any)
+///   back onto the client's lexical watch path.
 fn translate_notify_event(
     event: &NotifyEvent,
     id: u64,
-    watch_path: &Path,
+    watch_paths: &WatchPaths,
     recursive: bool,
 ) -> Vec<Response> {
     let path_string = |path: &Path| path.to_string_lossy().into_owned();
-    let inside = |path: &Path| event_inside(path, watch_path, recursive);
+    let inside = |path: &Path| watch_paths.event_path(path, recursive);
 
     if let NotifyEventKind::Modify(ModifyKind::Name(RenameMode::Both)) = event.kind {
         if event.paths.len() >= 2 {
             let (from, to) = (&event.paths[0], &event.paths[1]);
             return match (inside(from), inside(to)) {
-                (true, true) => vec![Response::FsWatchEvent {
+                (Some(from), Some(to)) => vec![Response::FsWatchEvent {
                     id,
                     event: ProtoWatchEvent::Renamed {
-                        from: path_string(from),
-                        to: path_string(to),
+                        from: path_string(&from),
+                        to: path_string(&to),
                     },
                 }],
-                (true, false) => vec![Response::FsWatchEvent {
+                (Some(from), None) => vec![Response::FsWatchEvent {
                     id,
                     event: ProtoWatchEvent::Removed {
-                        path: path_string(from),
+                        path: path_string(&from),
                     },
                 }],
-                (false, true) => vec![Response::FsWatchEvent {
+                (None, Some(to)) => vec![Response::FsWatchEvent {
                     id,
                     event: ProtoWatchEvent::Created {
-                        path: path_string(to),
+                        path: path_string(&to),
                     },
                 }],
-                (false, false) => Vec::new(),
+                (None, None) => Vec::new(),
             };
         }
     }
@@ -1848,41 +1901,41 @@ fn translate_notify_event(
         NotifyEventKind::Create(_) => event
             .paths
             .iter()
-            .filter(|path| inside(path))
+            .filter_map(|path| inside(path))
             .map(|path| ProtoWatchEvent::Created {
-                path: path_string(path),
+                path: path_string(&path),
             })
             .collect(),
         NotifyEventKind::Remove(_) => event
             .paths
             .iter()
-            .filter(|path| inside(path))
+            .filter_map(|path| inside(path))
             .map(|path| ProtoWatchEvent::Removed {
-                path: path_string(path),
+                path: path_string(&path),
             })
             .collect(),
         NotifyEventKind::Modify(ModifyKind::Name(RenameMode::To)) => event
             .paths
             .iter()
-            .filter(|path| inside(path))
+            .filter_map(|path| inside(path))
             .map(|path| ProtoWatchEvent::Created {
-                path: path_string(path),
+                path: path_string(&path),
             })
             .collect(),
         NotifyEventKind::Modify(ModifyKind::Name(RenameMode::From)) => event
             .paths
             .iter()
-            .filter(|path| inside(path))
+            .filter_map(|path| inside(path))
             .map(|path| ProtoWatchEvent::Removed {
-                path: path_string(path),
+                path: path_string(&path),
             })
             .collect(),
         NotifyEventKind::Modify(_) | NotifyEventKind::Any => event
             .paths
             .iter()
-            .filter(|path| inside(path))
+            .filter_map(|path| inside(path))
             .map(|path| ProtoWatchEvent::Modified {
-                path: path_string(path),
+                path: path_string(&path),
             })
             .collect(),
         // Access (reads/opens without a change) and anything a future
@@ -3753,7 +3806,7 @@ mod tests {
 
     #[test]
     fn notify_translation_maps_kinds_and_filters_noise() {
-        let watch = Path::new("/work/src");
+        let watch = WatchPaths::same(Path::new("/work/src"));
         let created = |path: &str| Response::FsWatchEvent {
             id: 7,
             event: ProtoWatchEvent::Created {
@@ -3765,7 +3818,7 @@ mod tests {
             for path in paths {
                 event = event.add_path(PathBuf::from(path));
             }
-            translate_notify_event(&event, 7, watch, true)
+            translate_notify_event(&event, 7, &watch, true)
         };
 
         assert_eq!(
@@ -3846,9 +3899,232 @@ mod tests {
         let shallow = {
             let ev = NotifyEvent::new(NotifyEventKind::Create(CreateKind::File))
                 .add_path(PathBuf::from("/work/src/sub/deep.rs"));
-            translate_notify_event(&ev, 7, watch, false)
+            translate_notify_event(&ev, 7, &watch, false)
         };
         assert!(shallow.is_empty());
+    }
+
+    #[test]
+    fn notify_translation_maps_canonical_alias_paths_to_lexical_watch_path() {
+        // Issue #858: on macOS the client's `/var/...` watch path is an
+        // alias of `/private/var/...`, and notify reports events under
+        // the canonical form. Matching must accept both spellings and
+        // emit paths under the client's lexical path.
+        let watch = WatchPaths {
+            lexical: PathBuf::from("/var/folders/zz/T/proj"),
+            canonical: PathBuf::from("/private/var/folders/zz/T/proj"),
+        };
+        let event = |kind: NotifyEventKind, paths: &[&str], recursive: bool| {
+            let mut event = NotifyEvent::new(kind);
+            for path in paths {
+                event = event.add_path(PathBuf::from(path));
+            }
+            translate_notify_event(&event, 9, &watch, recursive)
+        };
+        let lexical = "/var/folders/zz/T/proj";
+
+        assert_eq!(
+            event(
+                NotifyEventKind::Create(CreateKind::File),
+                &["/private/var/folders/zz/T/proj/new.rs"],
+                true,
+            ),
+            [Response::FsWatchEvent {
+                id: 9,
+                event: ProtoWatchEvent::Created {
+                    path: format!("{lexical}/new.rs"),
+                },
+            }]
+        );
+        assert_eq!(
+            event(
+                NotifyEventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                &["/private/var/folders/zz/T/proj/sub/new.rs"],
+                true,
+            ),
+            [Response::FsWatchEvent {
+                id: 9,
+                event: ProtoWatchEvent::Modified {
+                    path: format!("{lexical}/sub/new.rs"),
+                },
+            }]
+        );
+        assert_eq!(
+            event(
+                NotifyEventKind::Remove(RemoveKind::File),
+                &["/private/var/folders/zz/T/proj/sub/new.rs"],
+                true,
+            ),
+            [Response::FsWatchEvent {
+                id: 9,
+                event: ProtoWatchEvent::Removed {
+                    path: format!("{lexical}/sub/new.rs"),
+                },
+            }]
+        );
+        assert_eq!(
+            event(
+                NotifyEventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                &[
+                    "/private/var/folders/zz/T/proj/a.rs",
+                    "/private/var/folders/zz/T/proj/b.rs",
+                ],
+                true,
+            ),
+            [Response::FsWatchEvent {
+                id: 9,
+                event: ProtoWatchEvent::Renamed {
+                    from: format!("{lexical}/a.rs"),
+                    to: format!("{lexical}/b.rs"),
+                },
+            }]
+        );
+        assert_eq!(
+            event(
+                NotifyEventKind::Modify(ModifyKind::Name(RenameMode::From)),
+                &["/private/var/folders/zz/T/proj/a.rs"],
+                true,
+            ),
+            [Response::FsWatchEvent {
+                id: 9,
+                event: ProtoWatchEvent::Removed {
+                    path: format!("{lexical}/a.rs"),
+                },
+            }]
+        );
+        assert_eq!(
+            event(
+                NotifyEventKind::Modify(ModifyKind::Name(RenameMode::To)),
+                &["/private/var/folders/zz/T/proj/b.rs"],
+                true,
+            ),
+            [Response::FsWatchEvent {
+                id: 9,
+                event: ProtoWatchEvent::Created {
+                    path: format!("{lexical}/b.rs"),
+                },
+            }]
+        );
+        // Rename crossing the tree edge degrades to the inside side.
+        assert_eq!(
+            event(
+                NotifyEventKind::Modify(ModifyKind::Name(RenameMode::Both)),
+                &[
+                    "/private/var/folders/zz/T/proj/a.rs",
+                    "/private/var/folders/zz/T/elsewhere/b.rs",
+                ],
+                true,
+            ),
+            [Response::FsWatchEvent {
+                id: 9,
+                event: ProtoWatchEvent::Removed {
+                    path: format!("{lexical}/a.rs"),
+                },
+            }]
+        );
+        // Events already in lexical form (Linux inotify) pass through.
+        assert_eq!(
+            event(
+                NotifyEventKind::Create(CreateKind::File),
+                &["/var/folders/zz/T/proj/new.rs"],
+                true,
+            ),
+            [Response::FsWatchEvent {
+                id: 9,
+                event: ProtoWatchEvent::Created {
+                    path: format!("{lexical}/new.rs"),
+                },
+            }]
+        );
+        // Own temp files and foreign canonical paths are dropped.
+        assert!(event(
+            NotifyEventKind::Create(CreateKind::File),
+            &["/private/var/folders/zz/T/proj/.kestrel-tmp-1-2-new.rs"],
+            true,
+        )
+        .is_empty());
+        assert!(event(
+            NotifyEventKind::Create(CreateKind::File),
+            &["/private/var/folders/zz/T/other/new.rs"],
+            true,
+        )
+        .is_empty());
+        // Non-recursive watches see immediate children only, in either
+        // spelling.
+        assert_eq!(
+            event(
+                NotifyEventKind::Create(CreateKind::File),
+                &["/private/var/folders/zz/T/proj/new.rs"],
+                false,
+            ),
+            [Response::FsWatchEvent {
+                id: 9,
+                event: ProtoWatchEvent::Created {
+                    path: format!("{lexical}/new.rs"),
+                },
+            }]
+        );
+        assert!(event(
+            NotifyEventKind::Create(CreateKind::File),
+            &["/private/var/folders/zz/T/proj/sub/deep.rs"],
+            false,
+        )
+        .is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_watch_through_symlinked_alias_emits_lexical_paths() {
+        use std::os::unix::fs::symlink;
+
+        // Issue #858: the watched path contains a symlink prefix that
+        // notify canonicalises on the wire (as macOS does for
+        // `/var` → `/private/var`). The subscription must still match
+        // events and report them under the lexical path the client
+        // passed.
+        let root = TempRoot::new();
+        std::fs::create_dir_all(root.0.join("real/proj")).unwrap();
+        symlink("real", root.0.join("alias")).unwrap();
+        let fs = daemon(&root);
+        let (tx, rx) = collector();
+
+        let lexical_watch = format!("{}/alias/proj", root.path_string());
+        assert!(fs.handle(
+            &Request::FsWatch {
+                id: 41,
+                path: lexical_watch.clone(),
+                recursive: true,
+            },
+            &tx
+        ));
+        let file = root.write("real/proj/watched.txt", b"hello\n");
+        let frames = until(&rx, 41, |frames| {
+            frames.iter().any(|r| matches!(
+                r,
+                Response::FsWatchEvent {
+                    event: ProtoWatchEvent::Created { path } | ProtoWatchEvent::Modified { path },
+                    ..
+                } if path == &format!("{lexical_watch}/watched.txt")
+            ))
+        });
+        assert!(frames.iter().any(|r| matches!(
+            r,
+            Response::FsWatchEvent {
+                event: ProtoWatchEvent::Created { path } | ProtoWatchEvent::Modified { path },
+                ..
+            } if path == &format!("{lexical_watch}/watched.txt")
+        )));
+        // The canonical path must never leak to the client.
+        assert!(!frames.iter().any(|r| matches!(
+            r,
+            Response::FsWatchEvent {
+                event: ProtoWatchEvent::Created { path } | ProtoWatchEvent::Modified { path },
+                ..
+            } if path.starts_with(&format!("{}/real/proj", root.path_string()))
+        )));
+        let _ = file;
+
+        assert!(!fs.handle(&Request::Cancel { id: 99, target: 41 }, &tx));
     }
 
     #[test]
