@@ -1,5 +1,11 @@
 # Contributing to kestrel-core
 
+> **Monorepo note:** the engine now lives in `core/` of the Kestrel monorepo
+> (WillCraig/kestrel), with full history preserved. Run the cargo commands
+> below from `core/` (or pass `--manifest-path core/Cargo.toml`). The workflows
+> under `core/.github/workflows/` are kept for reference only and do not run
+> from a subdirectory.
+
 Most work here is done by parallel coding agents. These rules keep 50 of them from colliding.
 
 ## The rules

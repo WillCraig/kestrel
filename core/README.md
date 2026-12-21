@@ -1,14 +1,17 @@
 # kestrel-core
 
-[![cargo-deny](https://github.com/WillCraig/kestrel-core/actions/workflows/deny.yml/badge.svg)](https://github.com/WillCraig/kestrel-core/actions/workflows/deny.yml)
-
 The engine for **Kestrel**, an MIT-licensed code editor for iPad built for speed:
 rope buffer, multi-cursor editing, tree-sitter syntax, LSP, git (gitoxide), fuzzy finder,
 project search, Vim mode, and remote build/run/terminal through the `kestrel-remote` daemon.
 Also: command palette and keymaps, settings, themes, tasks, terminal emulation, and the
 C ABI (`kestrel-capi`) the Swift shell links against.
 
-The iPad app shell lives in [WillCraig/kestrel](https://github.com/WillCraig/kestrel).
+> **Monorepo note:** this engine now lives in `core/` of the Kestrel monorepo
+> ([WillCraig/kestrel](https://github.com/WillCraig/kestrel)); the iPad app shell
+> lives at the repository root. History from `WillCraig/kestrel-core` is preserved.
+> Run the commands below from `core/` (or pass `--manifest-path core/Cargo.toml`).
+> The workflows under `core/.github/workflows/` are kept for reference only and do
+> not run from this subdirectory; CI remains paused (manual-only) per Will.
 
 Status: working engine, not scaffold — 19 crates under `crates/` (206,796 lines of Rust
 in `crates/`, tests included), and the full workspace test suite passes; run the local

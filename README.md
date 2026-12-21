@@ -4,12 +4,13 @@ Kestrel is an iPad code editor (iOS 17+, iPad only) for hardware-keyboard
 editing, touch and Pencil, and developing against a Mac or Linux host over
 SSH. MIT licensed. In active development (0.1.0).
 
-This repository is the **iPadOS app shell** (SwiftUI/UIKit, Metal). The
-engine — rope buffer, editing model, tree-sitter syntax, LSP plumbing,
-search, Vim, tasks and problem matching, the remote wire protocol, crash
-recovery, and the `kestrel-remote` daemon — lives in
-**[WillCraig/kestrel-core](https://github.com/WillCraig/kestrel-core)** and
-reaches the shell through a C ABI (`kestrel-capi`, linked as
+This repository is the **Kestrel monorepo**: the **iPadOS app shell**
+(SwiftUI/UIKit, Metal) lives at the repository root, and the **engine** —
+rope buffer, editing model, tree-sitter syntax, LSP plumbing, search, Vim,
+tasks and problem matching, the remote wire protocol, crash recovery, and
+the `kestrel-remote` daemon — lives in **[`core/`](core/README.md)**
+(formerly `WillCraig/kestrel-core`, merged with full history preserved).
+The shell reaches the engine through a C ABI (`kestrel-capi`, linked as
 `Frameworks/KestrelCore.xcframework`).
 
 On the iPad you edit, navigate and review; builds, tests and language
@@ -57,18 +58,23 @@ targets:
 
 ```sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
-scripts/build-core-xcframework.sh   # clones pinned kestrel-core into .build/, writes the XCFramework
+scripts/build-core-xcframework.sh   # builds the in-repo core/ into Frameworks/KestrelCore.xcframework
 xcodegen generate
 open Kestrel.xcodeproj
 ```
 
-`scripts/build-core-xcframework.sh` pins the kestrel-core revision it builds
-(`CORE_REF` in the script; currently core main `bafa63f`, the fold C ABI
-pin). Override
-with `KESTREL_CORE_REF=<tag-or-sha>` to try another revision, or
-`KESTREL_CORE_DIR=<checkout>` to build an existing kestrel-core clone as-is.
-The XCFramework is gitignored — regenerate it after cloning. Never commit
-the generated `Kestrel.xcodeproj`; edit `project.yml` instead.
+`scripts/build-core-xcframework.sh` builds the in-repo `core/` directory
+directly — no clone, network fetch, or pinned `CORE_REF`. The built core
+revision is simply the `core/` tree checked out in this repository; update
+`core/` and re-run the script to pick up engine changes. Set
+`KESTREL_CORE_DIR=<checkout>` to build a separate kestrel-core checkout or
+worktree instead. The XCFramework is gitignored — regenerate it after
+cloning or after pulling core changes. Never commit the generated
+`Kestrel.xcodeproj`; edit `project.yml` instead.
+
+The engine's own Rust gate runs from `core/` (`cargo test --workspace`,
+`cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all
+--check`); see [`core/CONTRIBUTING.md`](core/CONTRIBUTING.md).
 
 CI (`.github/workflows/ci.yml`, `macos-latest`) builds for the iOS Simulator
 with `CODE_SIGNING_ALLOWED=NO`, then runs the unit tests (`KestrelTests`) and
@@ -431,8 +437,10 @@ Sources/Kestrel/
   KestrelApp.swift / ContentView.swift   app + scene entry points
 Tests/KestrelTests/     unit tests (pure planners + bridge fakes)
 UITests/KestrelUITests/ UI smoke test (serial)
-scripts/                core XCFramework build, app icon generation
+scripts/                core XCFramework build (from core/), app icon generation
 docs/                   remote-security-design.md (SSH carrier + token floor)
+core/                   Rust engine (kestrel-core history): crates/, tests/, fuzz/,
+                        ARCHITECTURE.md, docs/, Cargo.toml, Cargo.lock
 project.yml             XcodeGen source of truth (never commit the .xcodeproj)
 ```
 
