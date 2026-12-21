@@ -407,6 +407,103 @@ final class FoldsTests: XCTestCase {
             "search landing sits on the match line, not the fold header")
     }
 
+    func testViewSearchAndProgrammaticRevealOnClosedFoldHeaderOpenIt() throws {
+        // Core `reveal_line` encloses the fold's header line too, so a
+        // class-B landing or programmatic jump onto a closed fold's
+        // header opens that fold.
+        let searchView = makeView(text: javaSource)
+        feed(searchView, "jzc")
+        XCTAssertTrue(searchView.foldMap.hasFolds)
+        feed(searchView, "/")
+        for character in "alpha" { _ = searchView.feedVimKey(.char(character)) }
+        _ = searchView.feedVimKey(.enter)
+        XCTAssertFalse(searchView.foldMap.hasFolds,
+                       "search landing on a closed fold header reveals it")
+        XCTAssertEqual(caretLine(in: searchView), 1)
+
+        let markView = makeView(text: javaSource)
+        feed(markView, "jma")
+        feed(markView, "zc")
+        XCTAssertTrue(markView.foldMap.hasFolds)
+        feed(markView, "gg")
+        feed(markView, "'a")
+        XCTAssertFalse(markView.foldMap.hasFolds,
+                       "mark landing on a closed fold header reveals it")
+        XCTAssertEqual(caretLine(in: markView), 1)
+
+        let revealView = makeView(text: javaSource)
+        feed(revealView, "jzc")
+        XCTAssertTrue(revealView.foldMap.hasFolds)
+        revealView.reveal(line: 2, column: 1)
+        XCTAssertFalse(revealView.foldMap.hasFolds,
+                       "programmatic jump to a closed fold header reveals it")
+    }
+
+    func testViewVerticalStepAcrossFoldPreservesGoalColumn() throws {
+        let source = """
+        class X {
+            void a() {
+                x
+                y
+            }
+            int after = 1234567890;
+        }
+
+        """
+        let view = makeView(text: source, filename: "X.java")
+        let builder = EditorFrameBuilder()
+        let lines = builder.splitLines(source)
+        let headerEnd = lines[1].startCharIndex + lines[1].text.count
+        view.applyCaretSelection(index: headerEnd, anchor: nil)
+        feed(view, "zc")
+        XCTAssertTrue(view.foldMap.hasFolds)
+        let before = builder.lineAndDisplayColumn(
+            forCharIndex: view.caretCharIndex, in: view.text)
+        XCTAssertEqual(before.line, 1)
+        feed(view, "j")
+        let after = builder.lineAndDisplayColumn(
+            forCharIndex: view.caretCharIndex, in: view.text)
+        XCTAssertEqual(after.line, 5, "j steps over the closed fold")
+        XCTAssertEqual(after.column, before.column,
+                       "j across a closed fold keeps the goal column, not the hidden line's clamp")
+    }
+
+    func testViewHeaderOnlyColumnEditKeepsClosedFold() throws {
+        let view = makeView(text: javaSource, vim: false)
+        let headerLine = 1
+        let headerStart = EditorFrameBuilder().splitLines(javaSource)[headerLine].startCharIndex
+        XCTAssertTrue(view.applyFoldActionInView("close", line: headerLine))
+        XCTAssertTrue(view.foldMap.hasFolds)
+        // A single-line column edit on the visible fold header must not
+        // open the fold (no hidden text is touched).
+        view.performColumnEdit(ranges: [headerStart..<(headerStart + 1)], insertions: ["X"])
+        XCTAssertTrue(view.foldMap.hasFolds,
+                      "editing only the visible fold header keeps it closed")
+        XCTAssertNotNil(view.foldMap.closedHeader(covering: headerLine))
+    }
+
+    func testViewRevealSelectionSpanningClosedFoldRevealsBothEndpoints() throws {
+        let view = makeView(text: javaSource, vim: false)
+        XCTAssertTrue(view.applyFoldActionInView("close", line: 1))
+        XCTAssertTrue(view.foldMap.hasFolds)
+        let lines = EditorFrameBuilder().splitLines(javaSource)
+        let hiddenEnd = lines[2].startCharIndex + lines[2].text.count
+        view.reveal(
+            line: 1, column: 1,
+            selectionRange: 0..<hiddenEnd)
+        XCTAssertFalse(view.foldMap.hasFolds,
+                       "a selection ending inside a closed fold reveals it")
+        XCTAssertEqual(view.selectedRange, 0..<hiddenEnd)
+    }
+
+    func testViewRevealColumnIsCharacterColumnOnTabbedLine() {
+        let view = makeView(text: "\tfoo\nbar", filename: "a.txt", vim: false)
+        view.reveal(line: 1, column: 2)
+        XCTAssertEqual(view.caretCharIndex, 1, "column 2 is after the leading tab")
+        view.reveal(line: 1, column: 5)
+        XCTAssertEqual(view.caretCharIndex, 4, "column 5 is the end of the line")
+    }
+
     func testViewTapOnFoldIndicatorOpensClosedFold() throws {
         let view = makeView(text: javaSource)
         feed(view, "jzc")

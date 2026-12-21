@@ -247,6 +247,17 @@ final class EditorTextInputTests: XCTestCase {
         XCTAssertEqual(view.text, "hello ")
     }
 
+    func testViewPositionDownWithTabsUsesDisplayColumn() throws {
+        let view = MetalEditorView(text: "\tfoo\nabcde")
+        placeCaret(in: view, charIndex: 4)
+        let start = EditorTextPosition(offset16: 4)
+        let down = try XCTUnwrap(
+            view.position(from: start, in: .down, offset: 1) as? EditorTextPosition)
+        XCTAssertEqual(
+            view.charIndex(forUTF16Offset: down.offset16), 10,
+            "down from tab-expanded column 7 lands at the end of abcde")
+    }
+
     func testViewDispatchPagesDownByViewport() {
         let text = (0..<31).map { "line\($0)" }.joined(separator: "\n")
         let view = MetalEditorView(text: text)

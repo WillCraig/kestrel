@@ -371,8 +371,8 @@ extension MetalEditorView {
         revealNextLanding = false
 
         _ = syncFoldsForCurrentText()
-        let oldLogicalLine = builder.lineAndCharacterColumn(
-            forCharIndex: caretCharIndex, in: text).line
+        let (oldLogicalLine, oldDisplayColumn) = builder.lineAndDisplayColumn(
+            forCharIndex: caretCharIndex, in: text)
 
         var appliedTextEdit = false
         if snapshot.text != text,
@@ -396,38 +396,48 @@ extension MetalEditorView {
             forScalarOffset: snapshot.cursor, in: snapshot.text)
         // Core cursor invariant (§3.4) + fold-aware landing semantics:
         // never rest on a hidden line. A class-B landing (search/mark/
-        // undo) reveals the covering fold; a vertical `j`/`k` step
-        // crosses the closed fold to the next visible display row; any
-        // other motion snaps to the closed fold's header line start.
+        // undo) reveals the covering closed fold (including a landing
+        // on its header line); a vertical `j`/`k` step crosses the
+        // closed fold to the next visible display row; any other
+        // motion snaps to the closed fold's header line start.
         let currentMap = foldMap
-        let (rawLogicalLine, rawColumn) = builder.lineAndDisplayColumn(
+        let (rawLogicalLine, _) = builder.lineAndDisplayColumn(
             forCharIndex: caret, in: snapshot.text)
-        if currentMap.hasFolds, currentMap.isHidden(rawLogicalLine) {
-            if revealLanding {
+        if currentMap.hasFolds {
+            if revealLanding, currentMap.closedHeader(covering: rawLogicalLine) != nil {
+                // Core's class-B reveal (`reveal_line`) opens every
+                // closed fold enclosing the target, including when
+                // the target is the fold's header line itself.
                 _ = revealFoldForLine(rawLogicalLine)
-            } else if let direction = stepDirection {
-                let rawDelta = rawLogicalLine - oldLogicalLine
-                let oldDisplayRow = currentMap.displayRow(
-                    forLogicalLine: oldLogicalLine) ?? oldLogicalLine
-                if rawDelta * direction > 0 {
-                    let targetRow = max(0, min(
-                        oldDisplayRow + rawDelta,
-                        max(0, currentMap.displayRowCount - 1)))
-                    if let targetLogical = currentMap.logicalLine(
-                        forDisplayRow: targetRow) {
-                        caret = builder.charIndex(
-                            forLine: targetLogical,
-                            displayColumn: Double(rawColumn), in: text)
+            } else if currentMap.isHidden(rawLogicalLine) {
+                if let direction = stepDirection {
+                    let rawDelta = rawLogicalLine - oldLogicalLine
+                    let oldDisplayRow = currentMap.displayRow(
+                        forLogicalLine: oldLogicalLine) ?? oldLogicalLine
+                    if rawDelta * direction > 0 {
+                        let targetRow = max(0, min(
+                            oldDisplayRow + rawDelta,
+                            max(0, currentMap.displayRowCount - 1)))
+                        if let targetLogical = currentMap.logicalLine(
+                            forDisplayRow: targetRow) {
+                            // Keep the pre-motion goal column: the
+                            // hidden line core landed on may be
+                            // shorter or tabbed differently than the
+                            // visible target row.
+                            caret = builder.charIndex(
+                                forLine: targetLogical,
+                                displayColumn: Double(oldDisplayColumn), in: text)
+                        }
+                    } else if let headerRow = currentMap.displayRow(
+                        forLogicalLine: rawLogicalLine),
+                        let header = currentMap.logicalLine(forDisplayRow: headerRow) {
+                        caret = builder.splitLines(text)[header].startCharIndex
                     }
                 } else if let headerRow = currentMap.displayRow(
                     forLogicalLine: rawLogicalLine),
                     let header = currentMap.logicalLine(forDisplayRow: headerRow) {
                     caret = builder.splitLines(text)[header].startCharIndex
                 }
-            } else if let headerRow = currentMap.displayRow(
-                forLogicalLine: rawLogicalLine),
-                let header = currentMap.logicalLine(forDisplayRow: headerRow) {
-                caret = builder.splitLines(text)[header].startCharIndex
             }
         }
 
