@@ -262,6 +262,36 @@ mod tests {
         assert_eq!(back, color);
         let err = serde_json::from_str::<Rgba>("\"red\"").unwrap_err();
         assert!(err.to_string().contains("invalid color"), "{err}");
+        assert!(
+            serde_json::from_str::<Rgba>("42").is_err(),
+            "non-string color"
+        );
+        assert_eq!(
+            serde_json::from_str::<Rgba>("\"#FF79C6\"").unwrap(),
+            Rgba::rgb(0xff, 0x79, 0xc6)
+        );
+    }
+
+    #[test]
+    fn luminance_uses_linear_segment_for_dark_channels() {
+        // Channel 10/255 = 0.0392 <= 0.03928 takes the linear (s/12.92)
+        // segment; with equal channels the weights sum to 1.
+        let expected = (10.0 / 255.0) / 12.92;
+        let actual = relative_luminance(Rgba::rgb(10, 10, 10));
+        assert!((actual - expected).abs() < 1e-12, "{actual} vs {expected}");
+        assert!((actual - 0.003_035_269_835_488_375).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rejects_unicode_and_trailing_junk_hex() {
+        for bad in ["#ééé", "#ff79c6 ", "#ff79c6\n", "#ﬀ79c6"] {
+            assert_eq!(parse_hex(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            parse_hex("#FF79C6FF"),
+            Some(Rgba(0xff, 0x79, 0xc6, 255)),
+            "uppercase translucent hex parses"
+        );
     }
 
     #[tear_pbt::test(runs = 256, failure_dir = "none")]

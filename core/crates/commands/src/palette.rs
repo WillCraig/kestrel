@@ -701,6 +701,216 @@ mod tests {
         assert_eq!(palette.import_history(&[]), 0);
     }
 
+    #[test]
+    fn palette_config_defaults_and_lookup_edges() {
+        let config = PaletteConfig::default();
+        assert_eq!(config.recency_boost, 24);
+        assert_eq!(config.recency_half_life_ms, 7 * 24 * 60 * 60 * 1000);
+        assert_eq!(config.frequency_per_use, 2);
+        assert_eq!(config.max_frequency_boost, 20);
+
+        let registry = CommandRegistry::with_defaults();
+        let palette = CommandPalette::from_registry(&registry, PaletteConfig::default());
+        let all = palette.query_at("", usize::MAX, 0);
+        assert_eq!(all.len(), registry.len());
+    }
+
+    #[test]
+    fn boost_disable_switches_and_zero_half_life() {
+        let mut registry = CommandRegistry::new();
+        registry
+            .register(Command::new("b.two", "Same", "editor"))
+            .unwrap();
+        let boost_of_b = |palette: &CommandPalette<'_>, now: u64| {
+            palette
+                .query_at("same", 1, now)
+                .into_iter()
+                .find(|h| h.command.id.as_str() == "b.two")
+                .unwrap()
+                .boost
+        };
+
+        // recency_boost = 0: only the frequency bonus remains.
+        let mut no_recency = CommandPalette::from_registry(
+            &registry,
+            PaletteConfig {
+                recency_boost: 0,
+                ..PaletteConfig::default()
+            },
+        );
+        no_recency.record_use_at(&CommandId::new("b.two"), 10_000);
+        assert_eq!(boost_of_b(&no_recency, 10_000), 2);
+
+        // frequency_per_use = 0: only the recency bonus remains.
+        let mut no_freq = CommandPalette::from_registry(
+            &registry,
+            PaletteConfig {
+                frequency_per_use: 0,
+                ..PaletteConfig::default()
+            },
+        );
+        no_freq.record_use_at(&CommandId::new("b.two"), 10_000);
+        assert_eq!(boost_of_b(&no_freq, 10_000), 24);
+
+        // max_frequency_boost = 0: frequency bonus disabled too.
+        let mut no_cap = CommandPalette::from_registry(
+            &registry,
+            PaletteConfig {
+                max_frequency_boost: 0,
+                ..PaletteConfig::default()
+            },
+        );
+        no_cap.record_use_at(&CommandId::new("b.two"), 10_000);
+        assert_eq!(boost_of_b(&no_cap, 10_000), 24);
+
+        // recency_half_life_ms = 0 is treated as 1ms: full bonus at the
+        // firing instant, half a millisecond later decayed by one half-life.
+        let mut instant_decay = CommandPalette::from_registry(
+            &registry,
+            PaletteConfig {
+                recency_half_life_ms: 0,
+                frequency_per_use: 0,
+                ..PaletteConfig::default()
+            },
+        );
+        instant_decay.record_use_at(&CommandId::new("b.two"), 10_000);
+        assert_eq!(boost_of_b(&instant_decay, 10_000), 24);
+        assert_eq!(boost_of_b(&instant_decay, 10_001), 12);
+        // Beyond 64 half-lives the recency bonus is gone entirely.
+        assert_eq!(boost_of_b(&instant_decay, 10_000 + 65), 0);
+    }
+
+    #[test]
+    fn ranking_tie_breaks_by_sequence_then_title_then_id() {
+        let mut registry = CommandRegistry::new();
+        // Same title and category; registration order is b before a.
+        registry
+            .register(Command::new("b.two", "Same", "editor"))
+            .unwrap();
+        registry
+            .register(Command::new("a.one", "Same", "editor"))
+            .unwrap();
+        let mut palette = CommandPalette::from_registry(&registry, PaletteConfig::default());
+
+        // Never used: title ties, so id ascending decides.
+        let hits = palette.query_at("", 2, 0);
+        assert_eq!(hits[0].command.id.as_str(), "a.one");
+        assert_eq!(hits[1].command.id.as_str(), "b.two");
+
+        // Same firing timestamp: the later use sequence (b) wins.
+        palette.record_use_at(&CommandId::new("a.one"), 5_000);
+        palette.record_use_at(&CommandId::new("b.two"), 5_000);
+        let hits = palette.query_at("", 2, 5_000);
+        assert_eq!(
+            hits[0].command.id.as_str(),
+            "b.two",
+            "equal last-used time falls through to use sequence"
+        );
+        assert_eq!(hits[0].boost, hits[1].boost);
+    }
+
+    #[test]
+    fn matched_field_is_category_or_id_when_only_they_match() {
+        let mut registry = CommandRegistry::new();
+        registry
+            .register(Command::new("x.zebra", "Zebra", "editor"))
+            .unwrap();
+        registry
+            .register(Command::new("editor.undo", "Zebra", "misc"))
+            .unwrap();
+        let palette = CommandPalette::from_registry(&registry, PaletteConfig::default());
+
+        let hits = palette.query_at("editor", 5, 0);
+        let category_hit = hits
+            .iter()
+            .find(|h| h.command.id.as_str() == "x.zebra")
+            .expect("category-only match is returned");
+        assert_eq!(category_hit.matched_field, MatchedField::Category);
+        assert_eq!(category_hit.indices.len(), "editor".len());
+
+        let hits = palette.query_at("editor.undo", 5, 0);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].matched_field, MatchedField::Id);
+        assert_eq!(hits[0].indices.len(), "editor.undo".len());
+    }
+
+    #[test]
+    fn record_use_and_query_use_the_real_clock() {
+        let registry = CommandRegistry::with_defaults();
+        let mut palette = CommandPalette::from_registry(&registry, PaletteConfig::default());
+        let before = now_ms();
+        assert!(palette.record_use(&CommandId::new("editor.undo")));
+        let after = now_ms();
+        let usage = palette.usage(&CommandId::new("editor.undo")).unwrap();
+        assert_eq!(usage.use_count(), 1);
+        let last = usage.last_used_ms().expect("real-clock record has a time");
+        assert!(
+            (before..=after).contains(&last),
+            "{last} outside [{before}, {after}]"
+        );
+        let hits = palette.query("undo", 5);
+        assert_eq!(hits[0].command.id.as_str(), "editor.undo");
+        assert_eq!(hits[0].use_count, 1);
+    }
+
+    #[test]
+    fn record_use_at_overwrites_timestamp_even_when_clock_goes_backwards() {
+        let registry = CommandRegistry::with_defaults();
+        let mut palette = CommandPalette::from_registry(&registry, PaletteConfig::default());
+        palette.record_use_at(&CommandId::new("editor.undo"), 10_000);
+        palette.record_use_at(&CommandId::new("editor.undo"), 5_000);
+        let usage = palette.usage(&CommandId::new("editor.undo")).unwrap();
+        assert_eq!(usage.use_count(), 2);
+        assert_eq!(usage.last_used_ms(), Some(5_000));
+    }
+
+    #[test]
+    fn import_history_replaces_existing_and_preserves_record_order() {
+        let registry = CommandRegistry::with_defaults();
+        let mut palette = CommandPalette::from_registry(&registry, PaletteConfig::default());
+        palette.record_use_at(&CommandId::new("editor.undo"), 999);
+        let records = vec![
+            UsageRecord {
+                id: "editor.undo".into(),
+                use_count: 2,
+                last_used_ms: Some(50),
+            },
+            UsageRecord {
+                id: "tasks.run".into(),
+                use_count: 3,
+                last_used_ms: Some(60),
+            },
+            UsageRecord {
+                id: "editor.undo".into(),
+                use_count: 7,
+                last_used_ms: Some(70),
+            },
+        ];
+        assert_eq!(palette.import_history(&records), 3);
+        assert_eq!(palette.history_len(), 2);
+        let usage = palette.usage(&CommandId::new("editor.undo")).unwrap();
+        assert_eq!(usage.use_count(), 7, "last record replaces, never adds");
+        assert_eq!(usage.last_used_ms(), Some(70));
+        let exported = palette.export_history();
+        let ids: Vec<&str> = exported.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["tasks.run", "editor.undo"]);
+    }
+
+    #[test]
+    fn usage_record_serde_spelling_includes_null_last_used() {
+        let record = UsageRecord {
+            id: "editor.undo".to_string(),
+            use_count: 3,
+            last_used_ms: None,
+        };
+        let text = serde_json::to_string(&record).unwrap();
+        assert_eq!(
+            text,
+            r#"{"id":"editor.undo","use_count":3,"last_used_ms":null}"#
+        );
+        assert_eq!(serde_json::from_str::<UsageRecord>(&text).unwrap(), record);
+    }
+
     // ---- property tests ----
 
     const POOL: [(&str, &str, &str); 6] = [

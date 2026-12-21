@@ -699,4 +699,100 @@ mod tests {
         assert_eq!(via_slice, via_iter);
         assert_eq!(via_slice.len(), r.len());
     }
+
+    #[test]
+    fn duplicate_registration_preserves_the_original_command() {
+        let mut r = CommandRegistry::new();
+        r.register(Command::new("editor.undo", "Undo", "editor"))
+            .unwrap();
+        let err = r.register(Command::new("editor.undo", "Hijacked", "other"));
+        assert_eq!(
+            err,
+            Err(RegisterError::DuplicateId(CommandId::new("editor.undo")))
+        );
+        let kept = r.get_by_str("editor.undo").unwrap();
+        assert_eq!(kept.title, "Undo");
+        assert_eq!(kept.category, Category::new("editor"));
+        assert_eq!(r.len(), 1);
+    }
+
+    #[test]
+    fn remove_then_reregister_appends_at_the_end() {
+        let mut r = CommandRegistry::new();
+        for id in ["a.one", "a.two", "a.three"] {
+            r.register(cmd(id)).unwrap();
+        }
+        assert!(r.remove(&CommandId::new("a.one")).is_some());
+        assert_eq!(r.get_by_str("a.one"), None);
+        r.register(cmd("a.one")).unwrap();
+        let ids: Vec<&str> = r.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["a.two", "a.three", "a.one"]);
+        assert_eq!(r.get(&CommandId::new("a.one")).unwrap().title, "a.one");
+
+        // Removing the last and the only remaining elements works too.
+        assert!(r.remove(&CommandId::new("a.one")).is_some());
+        assert!(r.remove(&CommandId::new("a.three")).is_some());
+        assert!(r.remove(&CommandId::new("a.two")).is_some());
+        assert!(r.is_empty());
+        assert_eq!(r.remove(&CommandId::new("a.two")), None);
+    }
+
+    #[test]
+    fn with_defaults_has_the_exact_wire_stable_id_list() {
+        // Command ids are wire-stable (see CommandId docs): pin the whole
+        // ordered list for with_defaults, plus spot metadata.
+        let r = CommandRegistry::with_defaults();
+        let ids: Vec<&str> = r.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "workbench.showCommands",
+                "finder.show",
+                "editor.find",
+                "editor.undo",
+                "editor.redo",
+                "editor.save",
+                "editor.openKeybindings",
+                "workbench.toggleTerminal",
+                "editor.findNext",
+                "editor.findPrevious",
+                "editor.replace",
+                "editor.goToLine",
+                "editor.selectAll",
+                "editor.addCursorBelow",
+                "editor.addCursorAbove",
+                "editor.selectAllOccurrences",
+                "editor.formatDocument",
+                "editor.toggleLineComment",
+                "editor.saveAll",
+                "file.new",
+                "workbench.closeTab",
+                "workbench.nextTab",
+                "workbench.previousTab",
+                "workbench.showSettings",
+                "workbench.toggleWordWrap",
+                "tasks.run",
+                "vim.toggleMode",
+                "vim.toNormalMode",
+            ]
+        );
+        let save = r.get_by_str("editor.save").unwrap();
+        assert_eq!(save.category, Category::new("file"));
+        assert_eq!(save.description, None);
+        assert_eq!(
+            r.get_by_str("workbench.showCommands")
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("Open the command palette")
+        );
+        assert_eq!(
+            r.get_by_str("tasks.run").unwrap().description.as_deref(),
+            Some("Build and run the current file's task")
+        );
+        assert_eq!(
+            r.get_by_str("editor.goToLine").unwrap().title,
+            "Go to Line…"
+        );
+    }
 }
