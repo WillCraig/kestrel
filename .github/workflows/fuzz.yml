@@ -1,8 +1,9 @@
 name: Fuzz
 
 # Weekly cargo-fuzz runs (issue #31). Scheduled workflows only run from the
-# default branch. Each target in fuzz/fuzz_targets/ runs for 5 minutes;
-# adding a target file is enough to include it in the rotation.
+# default branch. Targets are discovered from both fuzz/fuzz_targets/*.rs and
+# fuzz/targets/*.rs and split into a sharded matrix; adding a target file is
+# enough to include it in the rotation.
 
 # PAUSED (manual dispatch only) as of 2026-12-17 per Will.
 # GitHub-hosted runner problems (macOS/iOS queue times and pre-existing
@@ -26,10 +27,76 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare:
+    name: discover fuzz targets and shards
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.prepare.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Discover targets and build shard matrix
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          targets=()
+          for target_file in fuzz/fuzz_targets/*.rs fuzz/targets/*.rs; do
+            targets+=("$(basename "$target_file" .rs)")
+          done
+
+          if (( ${#targets[@]} == 0 )); then
+            echo "No fuzz targets found" >&2
+            exit 1
+          fi
+          mapfile -t targets < <(printf '%s\n' "${targets[@]}" | sort -u)
+          count="${#targets[@]}"
+
+          shard_count=8
+          if (( count < shard_count )); then
+            shard_count="$count"
+          fi
+          per_shard=$(( (count + shard_count - 1) / shard_count ))
+
+          json='{"include":['
+          shard=0
+          first_shard=1
+          for ((i = 0; i < count; i += per_shard)); do
+            chunk=("${targets[@]:i:per_shard}")
+            if (( ! first_shard )); then
+              json+=','
+            fi
+            first_shard=0
+            json+="{\"shard\":${shard},\"targets\":["
+            sep=''
+            for target in "${chunk[@]}"; do
+              json+="${sep}\"${target}\""
+              sep=','
+            done
+            json+=']}'
+            shard=$((shard + 1))
+          done
+          json+=']}'
+
+          echo "Discovered ${count} targets in ${shard} shards (max ${per_shard} per shard)"
+          echo "$json"
+          {
+            echo "matrix<<JSON_EOF"
+            echo "$json"
+            echo "JSON_EOF"
+          } >> "$GITHUB_OUTPUT"
+
   fuzz:
-    name: cargo-fuzz (5 min per target)
+    name: cargo-fuzz shard ${{ matrix.shard }}
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -55,15 +122,15 @@ jobs:
         if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-fuzz
 
-      - name: Fuzz every target for 5 minutes
+      - name: Fuzz shard targets for 5 minutes each
         env:
           CC: clang
           CXX: clang++
+          TARGETS: ${{ join(matrix.targets, ' ') }}
         run: |
+          set -u
           fail=0
-          shopt -s nullglob
-          for target_file in fuzz/fuzz_targets/*.rs; do
-            target="$(basename "$target_file" .rs)"
+          for target in $TARGETS; do
             echo "::group::fuzz $target (300s)"
             cargo fuzz run "$target" -- -max_total_time=300 -max_len=8192 || fail=1
             echo "::endgroup::"
@@ -74,6 +141,6 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: fuzz-crashes
+          name: fuzz-crashes-${{ matrix.shard }}
           path: fuzz/artifacts/
           if-no-files-found: ignore

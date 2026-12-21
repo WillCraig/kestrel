@@ -274,7 +274,7 @@ test = false
 doc = false
 
 [[bin]]
-name = "status-open"
+name = "status_open"
 path = "fuzz_targets/status_open.rs"
 
 [[bin]]
