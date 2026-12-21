@@ -34,7 +34,9 @@
 //! `push_diagnostic` (LSP publishes) and `push_problems` (task
 //! problem-matcher hits, issue #206), task output by
 //! `push_task_output` / `push_response` / `push_run_summary`, and git
-//! status by `push_git_status` once that layer lands. The queue
+//! status by `push_git_status` (crate-side helper; the git C ABI's
+//! `kestrel_git_status` returns status JSON directly, and the producer
+//! wiring into this queue is not yet connected). The queue
 //! is capped at [`MAX_PENDING_EVENTS`]; past the cap the oldest event is
 //! dropped so a shell that stops polling cannot grow memory without
 //! bound. Every event's `message` is core-owned (possibly empty) and
@@ -932,8 +934,10 @@ impl EditorState {
     }
 
     /// Queues one path's git status (`status` uses the
-    /// [`KestrelEventKind::GitStatus`] numbering).
-    #[allow(dead_code)] // producer wiring lands with the git capi layer
+    /// [`KestrelEventKind::GitStatus`] numbering). The git C ABI has
+    /// landed, but no production path calls this yet; tests cover the
+    /// queue event.
+    #[allow(dead_code)] // git C ABI exists; editor producer wiring not yet connected
     pub(crate) fn push_git_status(&mut self, status: u32, path: &str) {
         self.push_event(KestrelEvent {
             kind: KestrelEventKind::GitStatus,

@@ -10,9 +10,9 @@ C ABI (`kestrel-capi`) the Swift shell links against.
 
 The iPad app shell lives in [WillCraig/kestrel](https://github.com/WillCraig/kestrel).
 
-Status: working engine, not scaffold — 19 crates under `crates/` (~181k lines of Rust
-in `crates/`), and `cargo test --workspace` passes 2,461 tests (5 ignored). Work is
-tracked in issues, issue-first (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+Status: working engine, not scaffold — 19 crates under `crates/` (206,796 lines of Rust
+in `crates/`, tests included), and the full workspace test suite passes; run the local
+gate in [CONTRIBUTING.md](CONTRIBUTING.md). Work is tracked in issues, issue-first.
 
 Languages (`kestrel-syntax` registry): Swift, Rust, C++, C, Python, TypeScript, TSX
 (TypeScript with JSX), and Java have tree-sitter grammars wired up. Blood is reserved

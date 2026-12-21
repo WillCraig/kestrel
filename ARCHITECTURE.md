@@ -10,7 +10,10 @@ over a C ABI.
 1. **Speed first.** Every feature ships with a budget and a benchmark.
 2. **Real development on an iPad.** Edit locally; build, run, test and host language servers on a
    remote Mac or Linux box through `kestrel-remote`.
-3. **Seven languages at launch, plus Java:** Swift, Blood, Rust, C++, C, Python, TypeScript, and Java (added for Will's Gradle-based Advent of Code repo, issue #103).
+3. **Seven languages at launch, plus Java:** Swift, Rust, C++, C, Python, TypeScript, TSX
+   (TypeScript with JSX), and Java (added for Will's Gradle-based Advent of Code repo, issue
+   #103). Blood is reserved pending an upstream grammar, with fallback highlighting only
+   (`docs/blood.md`).
 4. **Git built in:** status, diff gutter, stage, commit, branch, push/pull (SSH and HTTPS).
 5. **Keyboard-first** with hardware keyboard support and an optional Vim mode; touch and Pencil friendly.
 6. **MIT, App Store-shippable.** See LICENSING.md.
@@ -54,8 +57,8 @@ something, that is a bug.
 
 ## Performance budgets
 
-Measured on an M-series iPad; the CI bench smoke only proves benches run. A perf harness issue
-tracks regression gating.
+Measured on an M-series iPad; the CI bench smoke only proves benches run. The benchmark
+gate below enforces regression gating.
 
 | Metric | Budget |
 |---|---|

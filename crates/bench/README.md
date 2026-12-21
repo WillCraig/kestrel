@@ -1,10 +1,12 @@
 # kestrel-bench — perf harness
 
-Criterion benchmarks and the deterministic fixtures behind them. Two bench
-targets: `core` (pre-existing micro-benches) and `workloads` (realistic
-editor sessions, below). CI's bench smoke (`cargo test -p kestrel-bench
---benches`) proves every bench compiles and runs once; running the full
-suite is a deliberate, slower act:
+Criterion benchmarks and the deterministic fixtures behind them. Seventeen bench
+targets cover the engine: `core` (pre-existing micro-benches), `workloads`
+(realistic editor sessions, below), `remote`, `remote_proto`, `remote_stream`,
+`wrap`, `movement`, `pty`, `find`, `diff`, `syntax_highlight`,
+`syntax_structure`, `fs`, `vim`, `problems`, `frame` and `e2e`. The bench smoke
+(`cargo test -p kestrel-bench --benches`) proves every bench compiles and runs
+once; running the full suite is a deliberate, slower act:
 
 ```sh
 cargo bench -p kestrel-bench --bench workloads                # all workloads
@@ -35,9 +37,9 @@ the timed region is the edit transaction itself.
 
 ## Budgets
 
-`budgets.toml` (consumed by the CI bench gate in #29) lists one
-`[[bench]]` table per benchmark, using the schema already established by
-the `index/*` and `buffer/*` entries:
+`budgets.toml` (consumed by the bench gate, issue #29; see ARCHITECTURE.md)
+lists one `[[bench]]` table per benchmark, using the schema already
+established by the `index/*` and `buffer/*` entries:
 
 ```toml
 [[bench]]
