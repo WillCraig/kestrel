@@ -3471,6 +3471,71 @@ mod tests {
         );
     }
 
+    /// Additional `./`-after-symlink edges not covered by #831/#569/#704
+    /// tests: plain `./` traversal through a directory link, client
+    /// writes through `./` spellings, escape refusal with `./`, and the
+    /// relative `./child` refusal through a file link.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_curdir_after_symlink_traversal_write_and_escape() {
+        use std::os::unix::fs::symlink;
+        let root = TempRoot::new();
+        root.write("secret.txt", b"ROOT-SECRET");
+        root.write("sub/secret.txt", b"SUB-SECRET");
+        root.write("outside/keep.txt", b"keep");
+        symlink(root.0.join("outside"), root.0.join("sub/dirlink")).unwrap();
+
+        let fs = daemon(&root);
+        let base = root.path_string();
+
+        // A plain `./` traversal through a directory link (no `..`) still
+        // resolves to the target's child.
+        let resolved = fs
+            .resolve(&format!("{base}/sub/dirlink/./keep.txt"))
+            .unwrap();
+        assert_eq!(std::fs::read(&resolved).unwrap(), b"keep");
+
+        // Client read + write through the `./..` spelling land on
+        // root/secret.txt and create root/new.txt (not sub/ decoys).
+        let remote_fs = remote(&root);
+        assert_eq!(
+            block_on(remote_fs.read(Path::new("sub/dirlink/./../secret.txt"))).unwrap(),
+            b"ROOT-SECRET"
+        );
+        block_on(remote_fs.write_atomic(Path::new("sub/dirlink/./../new.txt"), b"new")).unwrap();
+        assert_eq!(std::fs::read(root.0.join("new.txt")).unwrap(), b"new");
+        assert!(!root.0.join("sub/new.txt").exists());
+
+        // Escape variant with `./`: refuse rather than serving the
+        // lexical sub/secret.txt decoy.
+        let holder = TempRoot::new();
+        holder.write("inner/secret.txt", b"HOLDER-SECRET");
+        symlink(holder.0.join("inner"), root.0.join("sub/escapelink")).unwrap();
+        let (code, _) = fs
+            .resolve(&format!("{base}/sub/escapelink/./../secret.txt"))
+            .unwrap_err();
+        assert_eq!(code, ErrorCode::Forbidden);
+        assert!(block_on(remote_fs.read(Path::new("sub/escapelink/./../secret.txt"))).is_err());
+        assert_eq!(
+            std::fs::read(root.0.join("sub/secret.txt")).unwrap(),
+            b"SUB-SECRET"
+        );
+
+        // Relative `./child` and client write through a file link with `./`.
+        root.write("sub/real.txt", b"real");
+        symlink(root.0.join("sub/real.txt"), root.0.join("sub/link.txt")).unwrap();
+        let (code, _) = fs.resolve("sub/link.txt/./child.txt").unwrap_err();
+        assert_eq!(code, ErrorCode::NotFound);
+        assert_eq!(
+            block_on(remote_fs.write_atomic(Path::new("sub/link.txt/./../evil.txt"), b"pwned"))
+                .unwrap_err()
+                .kind(),
+            FsErrorKind::NotFound
+        );
+        assert!(!root.0.join("evil.txt").exists());
+        assert!(!root.0.join("sub/evil.txt").exists());
+    }
+
     /// Regression (issue #670; `LocalFs` parity with #587/#608):
     /// `..` (or any further component) after a *dangling* symlink
     /// must refuse NotFound

@@ -1080,6 +1080,137 @@ mod tests {
         assert_eq!(err.to_string(), "boom at line 1 column 1");
         assert!(std::error::Error::source(&err).is_none());
     }
+
+    #[test]
+    fn number_accessors_cover_integer_and_overflow_edges() {
+        let num = |src: &str| parse(src).unwrap().value.as_number().unwrap().clone();
+
+        let two = num("2.0");
+        assert_eq!(two.raw(), "2.0");
+        assert_eq!(two.to_string(), "2.0");
+        assert_eq!(two.as_i64(), Some(2), "2.0 counts as an integer");
+        assert_eq!(two.as_u32(), Some(2));
+        assert!(two.is_integer());
+
+        let exp = num("1E2");
+        assert_eq!(exp.as_i64(), Some(100));
+        assert_eq!(exp.as_f64(), 100.0);
+
+        assert_eq!(num("-0").as_i64(), Some(0));
+
+        let frac = num("2.5");
+        assert_eq!(frac.as_i64(), None);
+        assert_eq!(frac.as_u32(), None);
+        assert!(!frac.is_integer());
+        assert_eq!(frac.as_f64(), 2.5);
+
+        assert_eq!(num("-1").as_u32(), None, "negative does not fit u32");
+        let big = num("4294967296"); // 2^32
+        assert_eq!(big.as_i64(), Some(4_294_967_296));
+        assert_eq!(big.as_u32(), None, "2^32 does not fit u32");
+        assert_eq!(num("9223372036854775807").as_i64(), Some(i64::MAX));
+        assert_eq!(num("1e30").as_i64(), None, "integral but beyond i64");
+        assert_eq!(num("18446744073709551615").as_i64(), None);
+
+        let huge = num("1e400");
+        assert!(huge.as_f64().is_infinite(), "huge exponents saturate");
+        assert_eq!(huge.raw(), "1e400");
+    }
+
+    #[test]
+    fn converts_big_numbers_without_losing_u64_or_panicking_on_overflow() {
+        let u64_max = parse("18446744073709551615").unwrap().value;
+        assert_eq!(
+            u64_max.to_serde_value().as_u64(),
+            Some(u64::MAX),
+            "u64-range integers stay exact"
+        );
+
+        let over_u64 = parse("123456789012345678901234567890").unwrap().value;
+        let raw = over_u64.as_number().unwrap().clone();
+        let converted = over_u64.to_serde_value();
+        assert!(converted.is_number());
+        assert_eq!(converted.as_f64(), Some(raw.as_f64()));
+
+        let overflow = parse("1e400").unwrap().value;
+        assert_eq!(
+            overflow.to_serde_value(),
+            serde_json::Value::Null,
+            "a number with no finite f64 form degrades to null"
+        );
+    }
+
+    #[test]
+    fn remaining_parse_error_branches_are_reported() {
+        let err = parse("{\"a\" 1}").unwrap_err();
+        assert!(err.message().contains("expected ':'"), "{}", err.message());
+
+        let err = parse("{a: 1}").unwrap_err();
+        assert!(
+            err.message().contains("expected a string object key"),
+            "{}",
+            err.message()
+        );
+
+        let err = parse("[1 2]").unwrap_err();
+        assert!(
+            err.message().contains("expected ',' or ']'"),
+            "{}",
+            err.message()
+        );
+
+        // High surrogate followed by a \u escape that is not a low surrogate.
+        let err = parse(r#""\ud800\u0041""#).unwrap_err();
+        assert!(
+            err.message().contains("not followed by a low surrogate"),
+            "{}",
+            err.message()
+        );
+        // High surrogate followed by a different escape entirely.
+        let err = parse(r#""\ud800\n""#).unwrap_err();
+        assert!(
+            err.message().contains("lone high surrogate"),
+            "{}",
+            err.message()
+        );
+
+        let err = parse(r#""\u00zz""#).unwrap_err();
+        assert!(
+            err.message().contains("invalid hex digit"),
+            "{}",
+            err.message()
+        );
+
+        // Truncated \u escape and a trailing backslash at end of input.
+        assert!(parse(r#""\u00"#).is_err());
+        assert!(parse("\"abc\\").is_err());
+
+        // Duplicate detection runs on the decoded key, so the escaped
+        // spelling of an existing key is still a duplicate.
+        let err = parse("{\"a\": 1, \"\\u0061\": 2}").unwrap_err();
+        assert!(err.message().contains("duplicate key"), "{}", err.message());
+    }
+
+    #[test]
+    fn depth_boundary_is_exactly_max_depth() {
+        let at_max = format!("{}1{}", "[".repeat(MAX_DEPTH), "]".repeat(MAX_DEPTH));
+        let parsed = parse(&at_max).unwrap();
+        assert_eq!(parsed.value.kind_name(), "array");
+        let over_max = format!(
+            "{}1{}",
+            "[".repeat(MAX_DEPTH + 1),
+            "]".repeat(MAX_DEPTH + 1)
+        );
+        let err = parse(&over_max).unwrap_err();
+        assert!(err.message().contains("too deep"), "{}", err.message());
+    }
+
+    #[test]
+    fn lone_carriage_return_counts_as_newline() {
+        let src = "{\r\"a\": 1,\r\"b\": 2\r}";
+        let parsed = parse(src).unwrap();
+        assert_eq!(parsed.value.get("b").unwrap().span.start_line, 3);
+    }
 }
 
 #[cfg(test)]

@@ -1249,4 +1249,146 @@ mod tests {
             assert_eq!(name(*scope as u32), scope.capture_name());
         }
     }
+
+    #[test]
+    fn edit_on_fresh_highlighter_without_set_text() {
+        let hl = new_hl("rs");
+        let text = "fn a() {}\n";
+        assert_eq!(
+            unsafe { kestrel_highlighter_edit_utf16(hl, 0, 0, text.as_ptr(), text.len()) },
+            KestrelStatus::Ok
+        );
+        let incremental = all_spans(hl);
+        assert_well_formed(text, &incremental);
+        let fresh = new_hl("rs");
+        assert_eq!(set_text(fresh, text), KestrelStatus::Ok);
+        assert_eq!(incremental, all_spans(fresh));
+        free_hl(fresh);
+        free_hl(hl);
+    }
+
+    #[test]
+    fn set_text_replaces_previous_text() {
+        let hl = new_hl("rs");
+        assert_eq!(
+            set_text(hl, "fn a() { let x = \"longer text here\"; }\n"),
+            KestrelStatus::Ok
+        );
+        let text = "fn b() {}\n";
+        assert_eq!(set_text(hl, text), KestrelStatus::Ok);
+        let fresh = new_hl("rs");
+        assert_eq!(set_text(fresh, text), KestrelStatus::Ok);
+        assert_eq!(all_spans(hl), all_spans(fresh));
+        assert_eq!(unsafe { kestrel_highlighter_len_bytes(hl) }, text.len());
+        free_hl(fresh);
+        free_hl(hl);
+    }
+
+    #[test]
+    fn spans_free_is_idempotent_on_zeroed_and_empty_lists() {
+        let hl = new_hl("rs");
+        assert_eq!(set_text(hl, "fn a() {}\n"), KestrelStatus::Ok);
+        let mut out = KestrelSyntaxSpanList::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_highlighter_spans(hl, 0, 3, &mut out) },
+            KestrelStatus::Ok
+        );
+        assert_eq!(
+            unsafe { kestrel_syntax_spans_free(&mut out) },
+            KestrelStatus::Ok
+        );
+        assert!(out.ptr.is_null() && out.len == 0, "list zeroed by free");
+        // Freeing the zeroed variable again is a no-op.
+        assert_eq!(
+            unsafe { kestrel_syntax_spans_free(&mut out) },
+            KestrelStatus::Ok
+        );
+        assert_eq!(
+            unsafe { kestrel_syntax_spans_free(std::ptr::null_mut()) },
+            KestrelStatus::Ok
+        );
+        let mut empty = KestrelSyntaxSpanList::EMPTY;
+        assert_eq!(
+            unsafe { kestrel_syntax_spans_free(&mut empty) },
+            KestrelStatus::Ok
+        );
+        free_hl(hl);
+    }
+
+    /// Deterministic pseudo-random edit sequences (LCG): after each
+    /// sequence, incremental spans must equal a fresh parse of the
+    /// mirrored expected text, multibyte fragments included.
+    #[test]
+    fn random_utf16_edit_sequences_equal_fresh() {
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                self.0 >> 33
+            }
+            fn below(&mut self, bound: usize) -> usize {
+                (self.next() % bound.max(1) as u64) as usize
+            }
+        }
+        let fragments = [
+            "a", "fn ", "é", "日本", "😀", "\n", "//x\n", "\"s\"", "42", "let ", "} ",
+        ];
+        let mut rng = Lcg(0x8340_2026_1217);
+        for _sequence in 0..20 {
+            let mut expected = String::new();
+            for _ in 0..rng.below(10) {
+                expected.push_str(fragments[rng.below(fragments.len())]);
+            }
+            let hl = new_hl("rs");
+            assert_eq!(set_text(hl, &expected), KestrelStatus::Ok);
+            for _step in 0..10 {
+                // Char-boundary UTF-16 offsets of the expected text,
+                // computed with a plain per-char scan.
+                let mut boundaries = vec![0usize];
+                let mut units = 0usize;
+                for ch in expected.chars() {
+                    units += ch.len_utf16();
+                    boundaries.push(units);
+                }
+                let a = boundaries[rng.below(boundaries.len())];
+                let b = boundaries[rng.below(boundaries.len())];
+                let (start16, end16) = (a.min(b), a.max(b));
+                let inserted = if rng.below(3) == 0 {
+                    ""
+                } else {
+                    fragments[rng.below(fragments.len())]
+                };
+                assert_eq!(
+                    unsafe {
+                        kestrel_highlighter_edit_utf16(
+                            hl,
+                            start16,
+                            end16,
+                            inserted.as_ptr(),
+                            inserted.len(),
+                        )
+                    },
+                    KestrelStatus::Ok
+                );
+                let start_byte = byte_offset_of_utf16(&expected, start16);
+                let end_byte = byte_offset_of_utf16(&expected, end16);
+                expected.replace_range(start_byte..end_byte, inserted);
+                assert_eq!(unsafe { kestrel_highlighter_len_bytes(hl) }, expected.len());
+                assert_eq!(
+                    unsafe { kestrel_highlighter_len_utf16(hl) },
+                    expected.encode_utf16().count()
+                );
+            }
+            let incremental = all_spans(hl);
+            assert_well_formed(&expected, &incremental);
+            let fresh = new_hl("rs");
+            assert_eq!(set_text(fresh, &expected), KestrelStatus::Ok);
+            assert_eq!(incremental, all_spans(fresh));
+            free_hl(fresh);
+            free_hl(hl);
+        }
+    }
 }
