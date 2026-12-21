@@ -1,0 +1,869 @@
+# Absolute per-benchmark budgets for the bench gate described in
+# ARCHITECTURE.md ("Benchmark gate in CI"). The gate has landed in
+# .github/workflows/bench.yml; CI is paused as of 2026-12-17 per
+# CONTRIBUTING.md and the local gate is active. This file is the
+# declarative record of the cap each bench must stay under on
+# GitHub-hosted runners. PRs that add a hot-path bench add an entry here
+# and quote measured numbers in the PR.
+#
+# max_ns_per_iter is wall time for one criterion iteration. For the
+# index benches one iteration is INDEX_CONVERSIONS (1M) conversions —
+# see Throughput in benches/core.rs — and on a 100k-line buffer.
+#
+# Values are ~4x the numbers measured when the entries were added
+# (2026-12-15, criterion --quick on a cloud VM; see the PR that added
+# them), leaving headroom for slower/shared CI runners. Tighten as
+# runner numbers accumulate; overriding a budget needs a written
+# justification in the PR and Will's approval (ARCHITECTURE.md).
+#
+# The workloads/* entries (added by #30) follow the same schema; their
+# source of truth is the BenchBudget consts in src/workloads.rs, and a
+# unit test there fails if those consts and this file drift apart.
+# Their budgets are ~10-50x the measured means from the #30 PR, sized
+# as ceilings for shared GitHub-hosted runners.
+
+[[bench]]
+name = "index/char_to_point_1m"
+max_ns_per_iter = 1_400_000_000 # measured 346ms (~346ns/conversion) after the chunk-local conversion (was ~718ms); ~4x headroom
+
+[[bench]]
+name = "index/point_to_char_1m"
+max_ns_per_iter = 1_500_000_000 # measured 371ms (~371ns/conversion) after the chunk-local conversion (was ~767ms); ~4x headroom
+
+[[bench]]
+name = "index/byte_to_char_1m"
+max_ns_per_iter = 600_000_000 # measured 147ms (~147 ns/conversion)
+
+[[bench]]
+name = "index/utf16_to_char_1m"
+max_ns_per_iter = 1_000_000_000 # measured 239ms (~239 ns/conversion)
+
+[[bench]]
+name = "index/char_to_byte_1m"
+max_ns_per_iter = 700_000_000 # measured 159ms (~159 ns/conversion)
+
+# Theme benches (issue #24): style resolution is on the highlight path —
+# 1,000 lookups must stay well under one 120 Hz frame (8.3ms); the budget
+# leaves ~20x headroom over the locally measured ~0.46ms. Load (theme
+# switch) and the full WCAG audit are startup/dev-time costs.
+
+[[bench]]
+name = "theme/style_for_1k_scopes"
+max_ns_per_iter = 10_000_000 # 10ms; measured ~0.46ms per 1,000 lookups
+
+[[bench]]
+name = "theme/load_kestrel_night_json"
+max_ns_per_iter = 5_000_000 # 5ms; measured ~5us
+
+[[bench]]
+name = "theme/contrast_audit_high_contrast"
+max_ns_per_iter = 2_000_000 # 2ms; measured ~10us
+
+[[bench]]
+name = "buffer/anchor_resolve_10k_after_1k_edits"
+max_ns_per_iter = 100000000
+
+[[bench]]
+name = "buffer/anchor_resolve_batch_10k_after_1k_edits"
+max_ns_per_iter = 3100000 # measured ~0.78ms after batch sweep (issue #126; was ~11.7ms per-anchor); ~4x headroom
+
+[[bench]]
+name = "buffer/anchor_resolve_10k_no_edits"
+max_ns_per_iter = 5000000
+
+[[bench]]
+name = "workloads/typing_replay_1000_keystrokes"
+max_ns_per_iter = 5000000 # measured 107µs
+
+[[bench]]
+name = "workloads/scroll_sweep_100k_lines"
+max_ns_per_iter = 120000000 # measured ~12.6ms after streaming line API (issue #126; was ~52.3ms)
+
+[[bench]]
+name = "workloads/open_100mb_log_chunked"
+max_ns_per_iter = 1000000000 # measured 56.2ms
+
+[[bench]]
+name = "workloads/multi_cursor_edit_1000_cursors"
+max_ns_per_iter = 25000000 # measured 950µs
+
+[[bench]]
+name = "workloads/fuzzy_search_50k_paths"
+max_ns_per_iter = 100000000 # measured 9.37ms originally; ~22.9ms on the perf-hunt cloud VM after thread-local scratch reuse (was ~25.2ms)
+
+[[bench]]
+name = "workloads/log_search_10mb"
+max_ns_per_iter = 50000000 # measured 2.00ms
+
+[[bench]]
+name = "text/layout_viewport_60_cold"
+max_ns_per_iter = 250000 # measured ~33µs after the ASCII shaper fast path (was ~80µs); ~7x headroom
+
+[[bench]]
+name = "text/layout_viewport_60_warm"
+max_ns_per_iter = 250000
+
+[[bench]]
+name = "text/layout_viewport_60_cold_no_cache"
+max_ns_per_iter = 250000 # measured ~23µs after the ASCII shaper fast path (was ~62µs); ~10x headroom
+
+[[bench]]
+name = "text/column_mapping_ascii_line"
+max_ns_per_iter = 50000 # measured ~3.4µs after the ASCII column-mapping fast paths (was ~21.7µs)
+
+[[bench]]
+name = "text/hit_test_column_for_x"
+max_ns_per_iter = 50000
+
+[[bench]]
+name = "text/rewrap_100k_lines"
+max_ns_per_iter = 1000000000
+
+[[bench]]
+name = "text/incremental_edit_100k_lines"
+max_ns_per_iter = 100000000 # per iter is apply+revert (2 edits); measured ~0.56µs after the bench stopped timing map clone/drop (issue #121)
+
+[[bench]]
+name = "text/incremental_edit_same_rows_100k_lines"
+max_ns_per_iter = 50000 # measured ~0.49µs per apply+revert pair; ceiling leaves headroom for CI runners
+
+[[bench]]
+name = "text/incremental_edit_row_delta_100k_lines"
+max_ns_per_iter = 5000000 # measured ~284µs per apply+revert pair: suffix memmove + first_row adjustment, the known flat-Vec cost (issue #126)
+
+[[bench]]
+name = "movement/next_grapheme_line_sweep"
+max_ns_per_iter = 2_000 # measured 247 ns for a full 51-grapheme line sweep after ASCII fast paths (was 2.51 µs)
+
+[[bench]]
+name = "movement/prev_grapheme_line_sweep"
+max_ns_per_iter = 2_000 # measured 261 ns after ASCII fast paths (was 2.56 µs)
+
+[[bench]]
+name = "movement/next_word_start_subword_line"
+max_ns_per_iter = 10_000 # measured 1.54 µs for a full subword sweep of one line after ASCII fast paths (was 3.75 µs)
+
+[[bench]]
+name = "movement/smart_line_start_line"
+max_ns_per_iter = 500 # measured 81 ns for one smart-home call after ASCII fast paths (was 127 ns)
+
+[[bench]]
+name = "movement/move_down_10k_lines_mid"
+max_ns_per_iter = 100_000 # measured 5.7 µs after ASCII fast paths (was 157 µs, dominated by &str char<->byte conversion to the cursor)
+
+[[bench]]
+name = "movement/prev_grapheme_100k_doc_end"
+max_ns_per_iter = 2_000_000 # measured 127 µs after ASCII fast paths (was 3.05 ms); now bounded by one is_ascii scan of the document
+
+# Issue #741 slice 4: fold-closed Up/Down sweep over 5k closed folds on
+# the 10k-line fixture. Developer-machine mean (criterion, revised
+# Dec 17): 218 µs for one Down-across-fold + Up-back pair.
+[[bench]]
+name = "movement/fold_closed_down_up_sweep_10k"
+max_ns_per_iter = 3_000_000
+
+[[bench]]
+name = "render/encode_60_line_viewport"
+# Issue #25 acceptance: encode a 60-line viewport frame in < 0.5 ms.
+max_ns_per_iter = 500000
+
+[[bench]]
+name = "remote-proto/encode_exec"
+max_ns_per_iter = 5000
+
+[[bench]]
+name = "remote-proto/decode_exec"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "remote-proto/decode_hello"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "remote-proto/decode_stream_100_frames"
+max_ns_per_iter = 500000
+
+[[bench]]
+name = "remote-proto/encode_error"
+max_ns_per_iter = 2000
+
+[[bench]]
+name = "buffer/load_streaming_10mb"
+max_ns_per_iter = 60000000 # measured ~13.9ms after zero-copy decode + byte line counting (was ~20.7ms); ~4x headroom
+
+[[bench]]
+name = "buffer/load_streaming_100mb"
+max_ns_per_iter = 600000000 # measured ~146ms after zero-copy decode + byte line counting (was ~214ms); ~4x headroom
+
+[[bench]]
+name = "editor/type_char_1000_cursors_100k_lines"
+max_ns_per_iter = 4_000_000 # measured 763-886µs mean locally (issue #4 target: <1ms)
+
+[[bench]]
+name = "editor/undo_record_typing_100"
+max_ns_per_iter = 50000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "editor/undo_record_standalone_100"
+max_ns_per_iter = 200000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "editor/undo_undo_redo_burst_100"
+max_ns_per_iter = 50000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "editor/undo_jump_to_root_100_nodes"
+max_ns_per_iter = 200000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "editor/undo_record_with_pruning_200"
+max_ns_per_iter = 5000000 # restored from #65 (dropped in its merge-conflict resolution)
+
+[[bench]]
+name = "project/scan_100k_files"
+max_ns_per_iter = 2_000_000_000
+
+# Incremental rescan of one 100-file directory inside the same tree:
+# the work a filesystem event should cost, orders of magnitude below
+# a full scan. Measured locally at ~1.4ms when added.
+
+[[bench]]
+name = "project/rescan_one_dir_100_files"
+max_ns_per_iter = 100_000_000
+
+[[bench]]
+name = "settings/parse_jsonc"
+max_ns_per_iter = 500_000
+
+[[bench]]
+name = "settings/resolve_layers"
+max_ns_per_iter = 1_000_000
+
+[[bench]]
+name = "settings/json_schema"
+max_ns_per_iter = 500_000
+
+[[bench]]
+name = "buffer/insert_middle_100k_lines"
+max_ns_per_iter = 10_000 # measured ~137 ns
+
+[[bench]]
+name = "buffer/load_100k_lines"
+max_ns_per_iter = 50_000_000 # measured ~4.41 ms
+
+[[bench]]
+name = "buffer/to_bytes_utf16_1mb"
+max_ns_per_iter = 6_000_000 # measured ~1.17 ms after buffered encode (issue #454; was ~1.81 ms with one write_all per char on the same VM)
+
+[[bench]]
+name = "search/fuzzy_10k_paths"
+max_ns_per_iter = 10_000_000 # measured ~1.11 ms originally; ~1.33ms on the perf-hunt cloud VM after thread-local scratch reuse (was ~1.70ms)
+
+# Remote SSH client (issue #16), measured 2026-12-15, criterion
+# sample-size 30, linux x86_64 workstation.
+
+[[bench]]
+name = "remote/frame_decode_response"
+max_ns_per_iter = 10_000 # measured ~271 ns
+
+[[bench]]
+name = "remote/frame_decode_chunked"
+max_ns_per_iter = 10_000 # measured ~400 ns
+
+[[bench]]
+name = "remote/parse_uname_sm"
+max_ns_per_iter = 5_000 # measured ~28 ns
+
+[[bench]]
+name = "remote/shell_quote_path"
+max_ns_per_iter = 5_000 # measured ~62 ns
+
+[[bench]]
+name = "remote/backoff_delay"
+max_ns_per_iter = 5_000 # measured ~21 ns
+
+[[bench]]
+name = "remote/known_hosts_lookup_1k"
+max_ns_per_iter = 2_000_000 # measured ~73 µs (russh 0.66)
+
+[[bench]]
+name = "search/fuzzy_top_k_100k_k10"
+# Resized from observed GitHub-runner maxima (9.0 ms on a slow runner vs
+# 4.4 ms on a fast one): the old 16 ms budget was only 1.8x the worst
+# unchanged-code observation, so runner variance alone could trip it.
+max_ns_per_iter = 25_000_000
+
+[[bench]]
+name = "search/fuzzy_top_k_100k_k100"
+# Same story, worse: 17.9 ms observed on an unchanged-code CI run
+# (budget was 16 ms and tripped OVER BUDGET). 45 ms ~= 2.5x that maximum.
+max_ns_per_iter = 45_000_000
+
+[[bench]]
+name = "search/fuzzy_match_src/main.rs"
+max_ns_per_iter = 100_000
+
+[[bench]]
+name = "search/project_50k_files/literal/50000"
+max_ns_per_iter = 600_000_000 # measured ~121ms after parallel chunked collect (issue #126; was ~271ms sequential)
+
+[[bench]]
+name = "search/project_50k_files/regex/50000"
+max_ns_per_iter = 600_000_000 # measured ~115ms after parallel chunked collect (issue #126; was ~254ms sequential)
+
+[[bench]]
+name = "search/project_50k_files/streaming_parallel/50000"
+max_ns_per_iter = 900_000_000 # measured ~181ms after owned-match channel sink (issue #126; was ~199ms)
+
+# File finder (issue #56): per-keystroke query over 100k paths must stay
+# under the ARCHITECTURE.md budget of 16 ms; measured ~5.12 ms (empty
+# query ~1.14 ms) on a cloud VM, criterion sample-size 30. The update
+# bench (add+rename+remove) measured ~1.1 us.
+
+[[bench]]
+name = "search/finder_query_100k"
+max_ns_per_iter = 16_000_000
+
+[[bench]]
+name = "search/finder_query_empty_100k"
+max_ns_per_iter = 10_000_000
+
+[[bench]]
+name = "search/finder_update_100k"
+max_ns_per_iter = 1_000_000
+
+[[bench]]
+name = "remote/pty_utf8_decode_1mib"
+max_ns_per_iter = 2_000_000 # measured 378µs per 1 MiB in 8 KiB chunks (#48)
+
+[[bench]]
+name = "remote/pty_output_batch_1mib"
+max_ns_per_iter = 2_000_000 # measured 398µs per 1 MiB in 8 KiB chunks (#48)
+
+[[bench]]
+name = "syntax/parse_10k_lines"
+max_ns_per_iter = 1000000000
+
+[[bench]]
+name = "syntax/parse_highlight_10k_lines"
+max_ns_per_iter = 600000000 # measured ~106ms after event-sort overlap resolution (issue #126; was ~155ms)
+
+[[bench]]
+name = "syntax/highlight_viewport_50_lines"
+max_ns_per_iter = 2000000 # measured ~208µs after event-sort overlap resolution (issue #126; was ~283µs)
+
+# Issue #35: one-char edit in a 10k-line file, incremental reparse +
+# viewport rehighlight + commit. Measured ~8.15ms with criterion
+# --quick on a Xeon cloud VM (2026-12-15): tree-sitter's incremental
+# parse is O(top-level items) and dominates (~8ms of the iteration;
+# fresh parse of the same file is ~60ms, and a 1k-line file edits in
+# ~0.7ms here). The <1ms figure is the on-device target for typical
+# files and still needs an iPad measurement; this budget is the CI
+# ceiling (~4x the cloud-VM measurement, per file convention).
+
+[[bench]]
+name = "syntax/incremental_edit_10k_lines"
+max_ns_per_iter = 32000000
+
+[[bench]]
+name = "git/diff_texts_100k_lines_100_edits"
+max_ns_per_iter = 20_000_000 # measured ~4.3ms
+
+[[bench]]
+name = "git/diff_lines_100k_lines_100_edits"
+max_ns_per_iter = 5_000_000 # measured ~0.41ms
+
+[[bench]]
+name = "git/rediff_window_100k_lines_1_edit"
+max_ns_per_iter = 1_000_000 # measured ~0.75us
+
+[[bench]]
+name = "vim/word_forward_100k_lines"
+max_ns_per_iter = 10000
+
+[[bench]]
+name = "vim/word_forward_count10_100k_lines"
+max_ns_per_iter = 100000
+
+[[bench]]
+name = "vim/down_100k_lines"
+max_ns_per_iter = 10000
+
+[[bench]]
+name = "vim/find_char_100k_lines"
+max_ns_per_iter = 10000
+
+[[bench]]
+name = "vim/goto_last_line_100k_lines"
+max_ns_per_iter = 2000000
+
+[[bench]]
+name = "vim/percent_count_100k_lines"
+max_ns_per_iter = 25000000
+
+[[bench]]
+name = "find/find_all_literal_compute_10mb"
+max_ns_per_iter = 80_000_000
+
+[[bench]]
+name = "find/find_all_case_insensitive_10mb"
+max_ns_per_iter = 220_000_000
+
+[[bench]]
+name = "find/find_all_regex_10mb"
+max_ns_per_iter = 160_000_000
+
+[[bench]]
+name = "find/find_all_literal_compute_100mb"
+max_ns_per_iter = 800_000_000
+
+[[bench]]
+name = "find/replace_all_literal_compute_10mb"
+max_ns_per_iter = 1_000_000_000
+
+[[bench]]
+name = "syntax/rust/parse_highlight_5k_lines"
+max_ns_per_iter = 300000000 # measured 73ms
+
+[[bench]]
+name = "syntax/swift/parse_highlight_5k_lines"
+max_ns_per_iter = 400000000 # measured 100ms
+
+[[bench]]
+name = "syntax/c/parse_highlight_5k_lines"
+max_ns_per_iter = 200000000 # measured 46ms
+
+[[bench]]
+name = "syntax/cpp/parse_highlight_5k_lines"
+max_ns_per_iter = 200000000 # measured 49ms
+
+[[bench]]
+name = "syntax/python/parse_highlight_5k_lines"
+max_ns_per_iter = 110000000 # measured 27ms
+
+[[bench]]
+name = "syntax/typescript/parse_highlight_5k_lines"
+max_ns_per_iter = 125000000 # measured 30ms
+
+[[bench]]
+name = "syntax/tsx/parse_highlight_5k_lines"
+max_ns_per_iter = 200000000 # measured 49ms
+
+[[bench]]
+name = "syntax/java/parse_highlight_5k_lines"
+max_ns_per_iter = 110000000 # measured 27.4ms (--quick, cloud VM, issue #103); ~4x headroom
+
+[[bench]]
+name = "syntax/blood/fallback_highlight_5k_lines"
+max_ns_per_iter = 3000000 # measured 0.59ms (lexer, no tree-sitter parse)
+
+[[bench]]
+name = "editor/frame_keystroke_60line_100k"
+max_ns_per_iter = 2_000_000
+
+[[bench]]
+name = "editor/frame_keystroke_wrapped_60line_100k"
+max_ns_per_iter = 2_000_000
+
+[[bench]]
+name = "editor/frame_cold_60line_100k"
+max_ns_per_iter = 2_000_000
+
+# Issue #409: 60 rows of ~38 KiB lines at 900pt must encode
+# O(viewport) glyphs, not O(line length). Measured 1.83ms warm
+# after the clip (20.3ms / ~27MB blob before); ~4x headroom.
+[[bench]]
+name = "editor/frame_long_lines_60row_38kib"
+max_ns_per_iter = 8_000_000
+
+# Issue #741 slice 3: fold-closed frame/scroll/keystroke benches on the
+# 100k-line fixture with many closed folds (5k folds, 45k hidden lines).
+# Developer-machine means (criterion, revised Dec 17): closed frame
+# 142us, closed wrapped frame 103us, wrapped+folded keystroke 206us,
+# 20-frame scroll sweep 2.88ms, fold toggle 28us, edit+undo remap 83us.
+# Budgets leave ~5-15x headroom for shared CI runners.
+[[bench]]
+name = "editor/frame_fold_closed_60line_100k"
+max_ns_per_iter = 2_000_000
+
+[[bench]]
+name = "editor/frame_fold_closed_wrapped_60line_100k"
+max_ns_per_iter = 2_000_000
+
+[[bench]]
+name = "editor/frame_fold_keystroke_wrapped_60line_100k"
+max_ns_per_iter = 2_000_000
+
+[[bench]]
+name = "editor/frame_fold_scroll_60line_100k"
+max_ns_per_iter = 30_000_000
+
+[[bench]]
+name = "editor/fold_toggle_100k"
+max_ns_per_iter = 500_000
+
+[[bench]]
+name = "editor/fold_edit_remap_100k"
+max_ns_per_iter = 1_500_000
+
+[[bench]]
+name = "editor/undo_multi_cursor_100"
+max_ns_per_iter = 500_000
+
+# Syntax structure benches (issue #36): bracket index build + lookup,
+# newline indent suggestion and fold ranges over a ~1,000-line Rust
+# source. Values are generous ceilings for shared CI runners over
+# the numbers measured when added (see the PR).
+
+[[bench]]
+name = "syntax/brackets/build_1k_lines"
+max_ns_per_iter = 3_000_000 # measured 171µs
+
+[[bench]]
+name = "syntax/brackets/lookup_1k_lines"
+max_ns_per_iter = 1_000_000 # measured 51µs (all pairs in the sample)
+
+[[bench]]
+name = "syntax/indent/suggest_1k_lines"
+max_ns_per_iter = 3_000_000 # measured 139µs (one suggestion per line end)
+
+[[bench]]
+name = "syntax/fold/ranges_1k_lines"
+max_ns_per_iter = 100_000_000 # measured 6.2ms (fresh parse + fold query)
+
+# Completion (issue #38): local re-filter of 5,000 server items per
+# keystroke. Measured ~828us (criterion, sample-size 30, cloud VM);
+# the acceptance budget is < 2 ms, this entry leaves CI headroom.
+
+[[bench]]
+name = "lsp/completion_refilter_5k"
+max_ns_per_iter = 4_000_000 # measured ~828µs; acceptance < 2ms
+
+[[bench]]
+name = "lsp/snippet_expand"
+max_ns_per_iter = 50_000 # measured ~1.35µs
+
+[[bench]]
+name = "vim/operator_delete_word"
+max_ns_per_iter = 50000
+
+[[bench]]
+name = "vim/visual_block_delete"
+max_ns_per_iter = 100000
+
+[[bench]]
+name = "vim/keystroke_to_edit"
+max_ns_per_iter = 50000
+
+[[bench]]
+name = "commands/dispatch_bound"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "commands/dispatch_chord"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "commands/parse_sequence"
+max_ns_per_iter = 20000
+
+[[bench]]
+name = "commands/palette_query"
+max_ns_per_iter = 100000 # measured ~6.2µs locally (28 commands × 4 fields); ~16x headroom
+
+[[bench]]
+name = "capi/insert_1char_100k_lines"
+# Measured ~153 ns; the Swift shell crosses this per keystroke.
+max_ns_per_iter = 2_000
+
+[[bench]]
+name = "capi/len_chars_100k_lines"
+# Measured ~3 ns.
+max_ns_per_iter = 100
+
+[[bench]]
+name = "capi/text_out_100k_lines"
+# Measured ~17.9 ms (allocates + copies + frees ~4 MB).
+max_ns_per_iter = 100_000_000
+
+[[bench]]
+name = "tasks/parse_50_tasks"
+max_ns_per_iter = 1000000
+
+[[bench]]
+name = "tasks/expand_50_tasks"
+max_ns_per_iter = 500000
+
+[[bench]]
+name = "tasks/detect_10k_paths"
+max_ns_per_iter = 5000000
+
+[[bench]]
+name = "terminal/ingest_10mb_cargo_output"
+# One iteration ingests ~10 MB of cargo build output into the styled grid.
+# Measured 118ms (~81 MiB/s) on a linux x86_64 VM (see PR #86).
+max_ns_per_iter = 2_000_000_000
+
+[[bench]]
+name = "fs/fakefs_write_read_4k"
+max_ns_per_iter = 1000000
+
+[[bench]]
+name = "fs/fakefs_read_dir_1000"
+max_ns_per_iter = 10000000
+
+[[bench]]
+name = "fs/localfs_write_atomic_64k"
+max_ns_per_iter = 25000000
+
+[[bench]]
+name = "fs/localfs_read_64k"
+max_ns_per_iter = 5000000
+
+# Daemon path containment (issue #49): 1,000 resolves of an existing
+# in-root file; measured ~2.28ms locally (criterion, 2026-12-15), so
+# ~2.3us per Fs/Search request's root check. Budget leaves ~4x headroom.
+
+[[bench]]
+name = "remote/fs_resolve_1k"
+max_ns_per_iter = 10000000
+
+[[bench]]
+name = "text/column_mapping_mixed_line"
+max_ns_per_iter = 500000
+
+[[bench]]
+name = "text/display_columns_100k_mixed_lines"
+max_ns_per_iter = 500000000
+
+[[bench]]
+name = "render/decode_60_line_viewport"
+max_ns_per_iter = 500000
+frame_path = true
+
+# Streaming loads (WillCraig/kestrel-core#68, merged; values verbatim).
+# Whole-file loads are not frame-path work.
+
+[[bench]]
+name = "git/gutter_rediff_50k_lines_1_edit"
+max_ns_per_iter = 5_000_000 # <5ms budget (ARCHITECTURE.md gutter engine); bench smoke run in PR
+
+[[bench]]
+name = "git/status_10k_files"
+max_ns_per_iter = 600000000
+# Vim key-sequence engine (issues #51/#52): one iteration is a fresh
+# VimState over a small snippet plus a multi-key gesture. Measured
+# 2026-12-15 (criterion --quick): feed_dw ~1.6µs, feed_ciw_insert ~4.5µs,
+# feed_dot_repeat ~2.7µs, feed_macro_play ~3.0µs. The 50µs cap keeps every
+# gesture far under the <50µs-per-keystroke target (#96) with ~10x
+# headroom for shared CI runners.
+
+[[bench]]
+name = "vim/feed_dw"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_ciw_insert"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_dot_repeat"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_macro_play"
+max_ns_per_iter = 50000
+frame_path = true
+
+# Issue #96: ideavimrc-applied keystrokes. Measured 2026-12-15
+# (criterion --quick, cloud VM): vim/keystroke_to_edit ~24.3µs,
+# vim/feed_leader_ff ~18.1µs; both under the 50µs cap.
+
+[[bench]]
+name = "vim/feed_leader_ff"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_diq"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_dib"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_dia"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_gcc"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_ysiw"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "vim/feed_ds"
+max_ns_per_iter = 50000
+
+# Issue #473: easymotion label computation over a 100k-line buffer.
+# Measured 2026-12-15 (criterion --quick, cloud VM): ~9.5ms; the
+# 50ms cap leaves CI-runner headroom (whole-text char collect, the
+# same cost model as the sneak scan it mirrors).
+[[bench]]
+name = "vim/easymotion_labels_100k_lines"
+max_ns_per_iter = 50_000_000
+frame_path = true
+
+# Issue #466: 16 repeated incsearch preview polls with the same
+# pattern reuse the compiled-regex cache (no Regex::new per poll).
+# Measured 2026-12-15 (criterion --quick, cloud VM): ~10.7µs.
+
+[[bench]]
+name = "vim/search_preview_repeated"
+max_ns_per_iter = 50000
+frame_path = true
+
+[[bench]]
+name = "remote/stream_output_1mib"
+max_ns_per_iter = 6000000
+
+# Problem matchers (issue #50): parse/feed 256 KiB of recorded
+# cargo/rustc output. Measured ~2.3ms one-shot / ~2.0ms streaming
+# (criterion --quick, cloud VM); budgets leave ~4x headroom.
+[[bench]]
+name = "tasks/parse_problems_recorded_256kib"
+max_ns_per_iter = 10000000
+
+[[bench]]
+name = "tasks/feed_problems_streaming_256kib"
+max_ns_per_iter = 10000000
+
+# Test-result parsers (issue #316): 200-case JUnit XML (20 suites,
+# 20 failures with stack traces) and the matching Gradle console
+# events. Measured ~92µs / ~51µs (criterion --quick, cloud VM);
+# budgets leave ~10x headroom for shared CI runners.
+[[bench]]
+name = "tasks/parse_junit_xml_200_cases"
+max_ns_per_iter = 1000000
+
+[[bench]]
+name = "tasks/parse_gradle_console_200_cases"
+max_ns_per_iter = 500000
+[[bench]]
+name = "vim/feed_dia"
+max_ns_per_iter = 50000
+frame_path = true
+
+# End-to-end keystroke-to-frame through the C API on a 10k-line Java
+# file (issue #317; criterion --quick, cloud VM, 2026-12-15). The
+# thread bar is < 4ms keystroke-to-frame. The Vim insert leg was
+# tightened to 4ms by #326 (measured ~116us after the bridge
+# version fast-path + byte diff and in-place insert edits; was
+# ~1.59ms). The dw leg was tightened to 4ms by #339 (measured
+# ~199us after byte-spliced operator application replaced the
+# whole-document Vec<char> rebuilds; was ~1.26ms).
+
+[[bench]]
+name = "e2e/capi_type_to_frame_java10k"
+max_ns_per_iter = 4_000_000 # measured ~64µs; thread bar <4ms
+frame_path = true
+
+[[bench]]
+name = "e2e/capi_vim_insert_to_frame_java10k"
+max_ns_per_iter = 4_000_000 # measured ~116µs after #326 (was ~1.59ms)
+frame_path = true
+
+[[bench]]
+name = "e2e/capi_vim_dw_to_frame_java10k"
+max_ns_per_iter = 4_000_000 # measured ~199µs after #339 (was ~1.26ms); thread bar <4ms
+frame_path = true
+
+[[bench]]
+name = "e2e/editor_highlight_frame_java10k"
+max_ns_per_iter = 4_000_000 # measured ~0.30ms; thread bar <4ms
+frame_path = true
+
+# Movement + auto-indented newline keystroke-to-frame legs (#328;
+# criterion --quick, cloud VM, fresh-pattern newline bench):
+# move 103us -> ~59us (version-cached text), newline 506us -> ~138us
+# (windowed indent hook; suggest_indent itself ~114ns either way).
+[[bench]]
+name = "e2e/capi_move_to_frame_java10k"
+max_ns_per_iter = 4_000_000
+frame_path = true
+
+[[bench]]
+name = "e2e/editor_newline_indent_java10k"
+max_ns_per_iter = 4_000_000
+frame_path = true
+
+# Highlighted editing at 5 MB (#407; criterion --quick, cloud VM,
+# 160k-line Java fixture): install + first frame pays the one full
+# parse (~528 ms measured; ~1.6 s extrapolated pre-fix), a
+# highlighted keystroke paid one incremental reparse + viewport-only
+# highlight synchronously (~144 ms measured; ~1.25 s extrapolated
+# pre-fix). Since #411 the reparse runs on a background job behind
+# the frame poll: the highlighted insert + frame above measures
+# ~1.9 ms (frame-path cost only; the reparse lands a few frames
+# later). Budgets are regression gates at ~4x measured.
+[[bench]]
+name = "e2e/capi_highlight_first_frame_5mb/install_and_frame"
+max_ns_per_iter = 2_500_000_000
+frame_path = true
+
+[[bench]]
+name = "e2e/capi_highlighted_insert_frame_5mb"
+max_ns_per_iter = 8_000_000 # measured ~1.9ms after #411 (was ~144ms synchronous in #407, ~820ms whole-document pre-#407); ~4x headroom
+frame_path = true
+
+# Vim search at 100k lines (~3.8 MB sample_text) and through the C API
+# on a ~5 MB Java file (issue #408; criterion --quick, cloud VM,
+# 2026-12-15). Before #408 every search rebuilt a whole-text
+# Vec<char> + byte-offset index: SearchState::next rare-from-0 was
+# ~8.6ms at 3.3MB and the C-API /pattern feed ~151ms (incsearch per
+# keystroke). Budgets are ~5x the measured means.
+[[bench]]
+name = "vim/search_next_near_end_100k_lines"
+max_ns_per_iter = 2_000_000 # measured ~0.39ms
+
+[[bench]]
+name = "vim/search_prev_near_end_100k_lines"
+max_ns_per_iter = 15_000_000 # measured ~3.0ms (scan of every match)
+
+[[bench]]
+name = "vim/incsearch_near_end_100k_lines"
+max_ns_per_iter = 2_000_000 # measured ~0.40ms
+
+[[bench]]
+name = "vim/word_at_100k_lines"
+max_ns_per_iter = 8_000_000 # measured ~1.3ms (cursor char located by nth scan)
+
+[[bench]]
+name = "e2e/capi_vim_search_5mb"
+max_ns_per_iter = 20_000_000 # measured ~4.5ms alternating gg / /compute_<last><CR> + frame
+frame_path = true
+
+# Issue #410: motion-only Vim feeds (alternating G/gg) + frame on a
+# ~5MB fixture must not copy the document. Measured 1.23ms after
+# the fix (feed was 2.27ms, feed_at 6.78ms, before); the remainder
+# is motion computation + frame. Thread bar <4ms.
+[[bench]]
+name = "e2e/capi_vim_motion_5mb"
+max_ns_per_iter = 4_000_000
+frame_path = true
+
+[[bench]]
+name = "e2e/capi_vim_motion_at_5mb"
+max_ns_per_iter = 4_000_000
+frame_path = true

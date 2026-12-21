@@ -1,0 +1,27 @@
+[package]
+name = "kestrel-search"
+description = "Fuzzy file finding and project search for Kestrel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# File finder (issue #56) builds directly on the worktree scanner (#17):
+# `FinderIndex::from_file_tree` / `sync_with_file_tree` consume its
+# `FileTree`. Own crate, MIT.
+kestrel-project = { path = "../project" }
+globset = { workspace = true }
+grep-matcher = { workspace = true }
+grep-regex = { workspace = true }
+grep-searcher = { workspace = true }
+ignore = { workspace = true }
+
+# Property tests for the matcher's invariants (MIT / Apache-2.0, tests
+# only; shared workspace dependency). No runtime dependencies.
+[dev-dependencies]
+tear-pbt = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,62 @@
+name: cargo-deny
+
+# Enforces the MIT-compatible dependency policy in deny.toml (see
+# LICENSING.md): advisories, bans (including duplicate versions), licences
+# and sources.
+#
+# Runs on every pull request (so a new dependency is reviewed against the
+# policy before it merges), on pushes to main, and weekly on a schedule --
+# the weekly run exists because new RustSec advisories can affect an
+# unchanged Cargo.lock; nothing needs to land for the graph to become
+# vulnerable or unmaintained.
+
+# PAUSED (manual dispatch only) as of 2026-12-17 per Will.
+# GitHub-hosted runner problems (macOS/iOS queue times and pre-existing
+# reds) were burning time; local gates on Delvargo are the gate while
+# paused (see CONTRIBUTING.md "CI paused" note). To re-enable automatic
+# checks, uncomment the original triggers under `on:` below (this also
+# restores the weekly RustSec schedule). Speed fixes from #856 are
+# included for when runners return; their cache-hit behavior is UNPROVEN
+# until CI actually runs again.
+# Known-reds: #858 (macOS daemon-watch flake), #859 (bench gate).
+
+on:
+  # Original automatic triggers (paused 2026-12-17; uncomment to re-enable):
+  # pull_request:
+  # push:
+  #   branches: [main]
+  # schedule:
+  #   # Mondays 06:23 UTC.
+  #   - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deny-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  deny:
+    name: advisories, bans, licenses, sources
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Official cargo-deny action. @v2 is a floating major tag, not a SHA
+      # pin: its Dockerfile pins deny_version per release (0.22.2 at time of
+      # writing, Dec 2026), matching the deny.toml schema.
+      # `arguments` are top-level cargo-deny flags, which the action places
+      # BEFORE `command` -- effective argv:
+      #   cargo-deny --log-level warn --manifest-path ./Cargo.toml --all-features --locked check
+      # Do not "fix" this by moving flags after `check` or into
+      # `command-arguments`; cargo-deny rejects top-level flags there.
+      # --locked: audit exactly the committed Cargo.lock, never a lockfile
+      # silently rewritten during the check.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: "--all-features --locked"

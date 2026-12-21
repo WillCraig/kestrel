@@ -1,0 +1,35 @@
+[package]
+name = "kestrel-tasks"
+description = "Run and build tasks for Kestrel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+kestrel-remote-proto = { path = "../remote-proto" }
+kestrel-terminal = { path = "../terminal" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Display widths for the gcc/clang column conversion (#683): gcc prints
+# display columns, so mapping one back to a char column needs wcwidth.
+unicode-width = { workspace = true }
+
+[dev-dependencies]
+tear-pbt = { workspace = true }
+# AoC end-to-end journey (`tests/aoc_e2e.rs`): drive the neighbouring
+# public crate APIs exactly as the shell composes them. None of these
+# crates depend on kestrel-tasks, so there is no cycle.
+kestrel-buffer = { path = "../buffer" }
+kestrel-capi = { path = "../capi" }
+kestrel-editor = { path = "../editor" }
+kestrel-lsp = { path = "../lsp" }
+kestrel-project = { path = "../project" }
+kestrel-render = { path = "../render" }
+kestrel-search = { path = "../search" }
+kestrel-vim = { path = "../vim" }
+lsp-types = { workspace = true }
+
+[lints]
+workspace = true
