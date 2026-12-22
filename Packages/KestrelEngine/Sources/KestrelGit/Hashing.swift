@@ -56,13 +56,15 @@ public enum GitHash {
     }
 
     public static func hexToBytes(_ hex: String) -> [UInt8]? {
-        guard hex.count == 40 else { return nil }
-        let chars = Array(hex.utf8)
+        let bytes = Array(hex.utf8)
+        guard bytes.count == 40 else { return nil }
         var out = [UInt8]()
         out.reserveCapacity(20)
         var i = 0
         while i < 40 {
-            guard let hi = hexNibble(chars[i]), let lo = hexNibble(chars[i + 1]) else { return nil }
+            guard let hi = hexNibble(bytes[i]), let lo = hexNibble(bytes[i + 1]) else {
+                return nil
+            }
             out.append((hi << 4) | lo)
             i += 2
         }
