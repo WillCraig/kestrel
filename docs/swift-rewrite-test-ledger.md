@@ -18,7 +18,7 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelProject | project | 79 | 37 | amber | FakeFs/LocalFs containment+atomic save+watch, RecoveryStore v1-v3 header digest/seq/prune races, FileTree scan/ignore/rescan green; remaining corpus edge tests flagged |
 | KestrelSearch | search | 93 | 65 | amber | fuzzy DP, FinderIndex (MRU/recency/open/subtrees/events/FileTree), project search streaming/cancel/globs/preview green; some edge/property tests flagged |
 | KestrelRegex | (regex subset) | — | 40 | green | linear-time PikeVM compiled bytecode, Rust dialect subset, Unicode classes/scripts/case folding, replacement templates, fuzz/non-backtracking sweeps |
-| KestrelEditor | editor | 240 | 121 | green | selections, multi-cursor transactions, branching undo tree, folds, movement, dirty tracking, find/replace, Editor command surface, composed display map, KDL1 frame builder with wraps/folds/highlights, syntax auto-indent + theme-resolved syntax highlights; #149 CoreText direct frames, fallback spans, tab/advance wrap invalidation; remaining property/fold integration tests and CoreText-aware display/hit-test work flagged |
+| KestrelEditor | editor | 240 | 145 | green | selections, multi-cursor transactions, branching undo tree, folds, movement, dirty tracking, find/replace, Editor command surface, composed display map, KDL1 frame builder with wraps/folds/highlights, syntax auto-indent + theme-resolved syntax highlights; #149 CoreText direct frames/fallback spans/tab/advance invalidation; #150 optional saved-baseline absence, async-save capture race handling, IME preview/cancel/one-undo commit, fold restore and flush paths; remaining property/fold integration tests, guarded fold/buffer access, monotonic foldVersion, CoreText-aware display/hit-test work flagged |
 | KestrelSyntax | syntax | 124 | 129 | green | vendored tree-sitter 0.25.10 + 8 MIT grammars (PROVENANCE/licenses), queries byte-identical, registry/scopes/highlighter/folds/indent/brackets/outline/edit config/Blood fallback/incremental scheduler/viewport cache |
 | KestrelVim | vim | 616 | 289 (+599 corpus) | amber | full key/mode/motion/operator/visual/text-object/search/ex/register/options/keymap/plugins/easymotion/sneak/surround/commentary/which-key/ideavimrc/state port; 599/599 corpus replay green. Flagged gaps: surround tags, fold-hidden motion/remap bridge, advanced :s/:g/:normal/echo, marks edit-adjust, smart indent, editor transaction bridge, remaining Rust integration/property tests |
 | KestrelLsp | lsp | 108 (137 src tests) | 137 | green | transport/client lifecycle, diagnostics anchor/version/pull resultIds, completion/filter/snippets, navigation normalization, registry launch plans, remote plumbing; 2 external java_jdtls integration journeys deferred |
@@ -40,8 +40,10 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   19 targets (KestrelText 98, KestrelEditor 121), plus the Vim corpus.
 - #146 full engine gate on reviewed head `6de9076`: **1,900 XCTest methods passed, 0 failures**
   across 19 targets (KestrelGit 247), plus the Vim corpus.
-- Combined integration gate on `50a1918` (all merged slices): **1,921 XCTest methods passed,
-  0 failures** across 19 targets, plus the Vim corpus.
+- #150 clean full engine gate on reviewed head `a5824a4`: **1,889 XCTest methods passed,
+  0 failures** across 19 targets (KestrelEditor 145), plus the Vim corpus.
+- Combined integration gate on `50a1918` (all merged slices before #150): **1,921 XCTest methods
+  passed, 0 failures** across 19 targets, plus the Vim corpus.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 daemon binary stdio integration tests pass.
 - App simulator unit tests (`KestrelTests`): **836 tests passed, 1 existing skip, 0 failures**;
   serial `KestrelUITests`: **3/3 passed** (Folds, Smoke, Scratchpad journey). Device build
@@ -134,6 +136,13 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   validation, symlink-safe and transactional ref updates, redirect/body hardening and real fixture
   coverage. Full reviewed-head engine gate: 1,900 XCTests (KestrelGit 247). Pull/push/SSH/local/auth,
   reflog/FETCH_HEAD parity, streaming HTTP bodies, openat/crash journaling and shell wiring remain.
+- **U0 document baseline + IME seams (#150)**: added optional saved-baseline absence with exact
+  no-baseline dirty/external semantics, recovered-readable-disk baseline support, async-save
+  capture/re-baseline race handling (#642/#723), and IME marked-text preview/cancel/single-undo
+  commit. Fold state is snapshotted/restored on cancel; fold/save/find/hunk entry points commit
+  active composition first. Clean full gate: 1,889 XCTest methods (KestrelEditor 145). Cutover
+  follow-ups: guarded mutable fold/buffer access, monotonic foldVersion across cancel, non-committing
+  syntax-fold refresh during composition, save flush of pending typing groups, facade adoption.
 - **Pending next slices**: S4 native Metal editor surface + UIKit shell host cutover and
   CoreExternalClassifier cleanup, S9 git pull/push/SSH/local transport and shell Source Control
   parity, S8 SSH algorithm/e2e polish, S10 benchmark report + Swift 6 strict mode flip, S11

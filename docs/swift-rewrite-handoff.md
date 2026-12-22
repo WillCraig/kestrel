@@ -37,6 +37,12 @@ Integration increments:
   hardening and focused real-fixture tests. Pull, push, SSH/local remotes, HTTP auth, reflog/
   FETCH_HEAD parity, streaming body limits, openat/crash-journal hardening and shell Source Control
   wiring remain open; `Repository.open` still defaults to `UnavailableRemoteTransport`.
+- [#150](https://github.com/WillCraig/kestrel/pull/150) added U0 document-state seams: optional
+  saved-baseline absence with no-baseline external verdicts, async-save capture/re-baseline race
+  handling, and IME marked-text preview/cancel/one-undo commit with fold-state restore and
+  composition flushing on folds/save/find/hunks. Remaining cutover follow-ups: facade adoption;
+  guarded access to mutable fold/buffer state; monotonic fold-version handling on cancel;
+  avoid committing composition on unchanged syntax-fold refresh; save flush of pending typing groups.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
@@ -125,6 +131,8 @@ Latest recorded results:
   targets (KestrelGit 247), plus the Vim corpus.
 - Combined integration engine gate on `50a1918` (with #145/#147/#148/#149/#146 merged):
   **1,921 XCTest methods passed, 0 failures** across 19 targets, plus the Vim corpus.
+- #150 clean full engine gate at reviewed head: **1,889 XCTest methods passed, 0 failures** across
+  19 targets (KestrelEditor 145); combined integration gate follows merge.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 binary stdio integration tests pass
   (CLI/startup errors, token gate, session journey, capability/protocol gates, EOF shutdown).
 - App simulator `KestrelTests`: **836 passed, 1 existing skip, 0 failures**.
@@ -163,7 +171,9 @@ Rebuilding from `core/` takes ~1.5–2 minutes after clean; always delete `core/
 ### 1. S4 — native Metal editor surface + UIKit shell cutover (largest remaining slice)
 
 The bridge layer is done; the production surface still follows the old shell. Use the staged
-U0–U6 ownership and gate plan in `docs/swift-rewrite-uikit-cutover-plan.md` (#148).
+U0–U6 ownership and gate plan in `docs/swift-rewrite-uikit-cutover-plan.md` (#148). The baseline/IME
+seams are in place (#150); next engine work is the layout/hit-test/document-line facade, fallback
+face identity, overlay/frame-theme contract, and guarded facade adoption (`NativeEditorDocument`).
 
 - New `MetalEditorView` (`UIView` + `CAMetalLayer`) backed directly by `KestrelEditor.Editor`.
   Implement `UITextInput`/`UIKeyInput`/`UITextInputTraits` over the cached UTF-16↔char bridge,

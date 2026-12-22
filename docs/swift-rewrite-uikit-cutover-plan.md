@@ -6,8 +6,9 @@ Worktree base: `710618d` (`main`, merged PR #144).
 
 Target integration branch: `rewrite/swift-core-next` (currently `d93e767`). PR #147 native oracle
 migration, PR #145 direct-frame renderer (head `60c7935`), and PR #149 CoreText frame source (head
-`ffa44f6`) and PR #146 smart-HTTP Git fetch (head `6de9076`) are merged. U0-DocState
-(document baseline + IME seams) is the active next engine slice.
+`ffa44f6`), PR #146 smart-HTTP Git fetch (head `6de9076`), and PR #150 U0-DocState baseline/IME
+seams (head `a5824a4`) are merged. Remaining engine work is the layout/hit-test facade, fallback
+face identity, overlay/theme contract, and NativeEditorDocument adoption.
 
 Contract: [`swift-rewrite-architecture.md`](swift-rewrite-architecture.md) §4.2, §4.4, §6.1–§6.7,
 §7.3, §9, §12; [`swift-rewrite-handoff.md`](swift-rewrite-handoff.md);
@@ -746,22 +747,21 @@ Host responsibilities:
 These are the concrete gaps between the ported engine and the shell; each needs an owner and tests
 before the dependent app PR:
 
-1. **Saved-baseline absence** (`EditorDocument.savedText == nil`): `KestrelEditor.Editor.init` always
-   seeds `savedFingerprint` from the current buffer and `markSaved()` captures current; no way to
-   represent a dirty imported/restored carried-text buffer until first save. Add a small engine API
-   (e.g. `clearSavedBaseline()` / optional baseline state) or keep a facade-level `savedBaselinePresent`
-   that forces `isDirty == true` when no baseline exists and passes the external classification truth
-   table; do not break `mark_saved`/`reseed`/large-file dirty semantics. Exact requirements:
-   `savedText == nil` external verdicts: identical buffer/disk → `.unchanged`, differing disk →
-   `.conflict`, missing disk → `.deleted`; `reseed` baseline clearing/re-establishment rules per §2.3
-   (clean reload and recovered-with-readable-disk establish baseline; imported/restored carried text
-   and recovered-missing/unreadable-disk clear it after reseed); large-file version-only dirty tests
-   preserved. Port `UnsavedChangesTests` truth table plus added cases.
-2. **IME composition transaction**: need a supported way to replace a range with marked text without
-   recording undo per composition step, then commit one undo step (and cancel restores replaced
-   text). Existing `MarkedTextState` is pure; `Editor.applyReplaceRange` always records undo. Add
-   explicit editor transaction/preview+commit API or implement facade staging with identical undo
-   tree observables; test with `EditorTextInputTests` composition tests.
+1. **Saved-baseline absence** (`EditorDocument.savedText == nil`): PR #150 merged the engine seam
+   (`clearSavedBaseline()`, `savedBaselinePresent`, `savedBaselineFingerprint`, no-baseline dirty/
+   external truth table, async-save capture/`markSaved` race handling). Facade adoption must use
+   `savedBaselineFingerprint`, discard/refresh stale pending captures before synchronous saves, and
+   preserve recovered-with-readable-disk baseline while clearing carried-text/ missing-disk baselines
+   after reseed. Cutover follow-ups: make fully guarded fold/buffer access, ensure foldVersion stays
+   monotonic if externally observed, avoid committing composition on unchanged syntax-fold refresh,
+   and decide whether save flushes a pending typing group. Large-file version-only dirty tests are
+   preserved.
+2. **IME composition transaction**: PR #150 merged the engine seam
+   (`updateMarkedComposition`, `commitMarkedComposition`, `cancelMarkedComposition`, UTF-16
+   overload, fold snapshot/restore, and flush-on-conflict/save/fold/find/hunk rules). Facade
+   adoption still needs to map `MarkedTextState` lifecycle and delegate notifications through this
+   API and decide/document grapheme snapping at layout-cluster boundaries; the engine overload snaps
+   only scalar/surrogate boundaries.
 3. **CoreText glyph IDs / face identity in direct frames (U0-CoreText PR #149 merged at `ffa44f6`;
    per-face atlas and layout seam remain):** `KestrelEditor.Editor` currently uses concrete `MonospaceShaper` (`Editor.swift:57`)
    whose glyph IDs are Unicode scalar values, while Metal atlas needs real `CGGlyph` for the active
