@@ -26,7 +26,7 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelSSH | (russh usage) | — | 59 | green | pure CryptoKit/Security SSH-2: X25519 KEX, Ed25519/ECDSA host keys + RSA verify, AES-GCM, Ed25519/ECDSA auth, OpenSSH identity import, known_hosts plain/hashed/learn(0600), channels/exec/stream/stderr tail/timeouts; ChaCha20-Poly1305/classic DH/encrypted keys/RSA user auth/rekey flagged |
 | KestrelRemote | remote | 228 | 148 | green | pure port plus stateful daemon managers (Exec/PTY/LSP/Fs+watch/Search/v2 mutations, 11 tests) and SSH integration (SshClientConnection, DaemonChannel framed I/O, bootstrap/upload/version pairing, verifier bridge, backoff retries, 23 tests); scripted session/channel fakes stand in for the in-process russh fake server; SSH algorithm gaps (ChaCha20-Poly1305/classic DH/encrypted keys/RSA user auth/rekey/keepalives) flagged |
 | KestrelTasks | tasks | 144 | 143 | green | spec/defaults/run plans/AoC helpers, TaskRunner pure state machine, problem matcher chunk-split invariance + toolchain matchers, JUnit XML/Gradle results, run-on-save; 2 cross-module AoC e2e slices deferred |
-| KestrelGit | git | 183 | 191 | green | loose+packed delta object store, index v2/v3/v4, diff/gutter, ignore, status/stage/commit/amend/branch/log; local integration fixtures (loose/packed) green; remote transport seam pure planning only (I/O deferred S9) |
+| KestrelGit | git | 183 | 247 | green | loose+packed delta object store, index v2/v3/v4, diff/gutter, ignore, status/stage/commit/amend/branch/log, local fixtures; #146 bounded smart-HTTP fetch, pack/delta ingest with thin-base/alternates limits, strict OID/commit/tag validation, transactional ref locks/CAS/rollback and redirect/body hardening. Pull/push/SSH/local/HTTP auth, reflog/FETCH_HEAD parity, streaming HTTP body limits, openat/crash-journal hardening and shell wiring remain open; default transport stays unavailable |
 | KestrelTerminal | terminal | 30 | 48 | green | VT parser/SGR/cursor/scroll/alt screen, styled grid/scrollback/reflow/links, lossy UTF-8 + output batching (incl. 15 daemon decoder/batcher tests) |
 | KestrelRemoteDaemon | remote binary | (included above) | 4 | green | macOS-only package builds; CLI --version/--help/--stdio/--root/--require-token, frame loop, token/roots/capability/protocol gates, stateful Exec/PTY/LSP/Fs+watch/Search managers, v2 mutations, Cancel and EOF bounded shutdown; 4 binary stdio integration tests (CLI/token/root/session journeys) |
 | App shell (`Tests/KestrelTests`) | capi + shell | 247 + 836 Swift | 836 existing | green (main) | full C ABI migration/cutover lands with S4 (Metal/UIKit shell) and S11 removal; app target links local KestrelBuffer/Project/Editor/Syntax/Theme/Tasks/Vim/RemoteProto/Remote/SSH products. Swift-engine paths: CoreRecoveryStore, CoreFindEngine, CoreExternalClassifier, CoreTaskProblems, SyntaxHighlighter, EditorFoldController, VimBridge, CoreTaskRunner, CoreRemoteWorkspace, live SSH daemon carrier, KestrelCore. #147 ported the four oracle suites to Swift APIs (82/82 focused simulator tests green); KestrelEditorHandle has no callers, but its file still houses the native CoreExternalClassifier used by EditorWindowModel and must be split before deletion. #145 adds the unwired direct Metal renderer foundation (17 renderer tests; 853 integration app tests green, 1 skip). Shell still uses SwiftUI + MetalEditorRepresentable |
@@ -38,6 +38,8 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   replayed inside `KestrelVimTests`.
 - #149 combined integration gate on `d93e767`: **1,865 XCTest methods passed, 0 failures** across
   19 targets (KestrelText 98, KestrelEditor 121), plus the Vim corpus.
+- #146 full engine gate on reviewed head `6de9076`: **1,900 XCTest methods passed, 0 failures**
+  across 19 targets (KestrelGit 247), plus the Vim corpus.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 daemon binary stdio integration tests pass.
 - App simulator unit tests (`KestrelTests`): **836 tests passed, 1 existing skip, 0 failures**;
   serial `KestrelUITests`: **3/3 passed** (Folds, Smoke, Scratchpad journey). Device build
@@ -125,7 +127,12 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   remain byte-identical and KDL1/fold/wrap/highlight ordering green. Combined integration gate:
   1,865 engine XCTests. Per-face atlas rendering, CoreText-aware display/hit-test/gutter helpers,
   variation/matrix identity, and allocation benchmarks remain follow-ups.
+- **S9 smart-HTTP Git fetch foundation (#146)**: added bounded pkt-line/advertisement/sideband
+  parsing, pack v2/v3 OFS/REF/thin-delta ingestion with memory/depth limits, strict OID/commit/tag
+  validation, symlink-safe and transactional ref updates, redirect/body hardening and real fixture
+  coverage. Full reviewed-head engine gate: 1,900 XCTests (KestrelGit 247). Pull/push/SSH/local/auth,
+  reflog/FETCH_HEAD parity, streaming HTTP bodies, openat/crash journaling and shell wiring remain.
 - **Pending next slices**: S4 native Metal editor surface + UIKit shell host cutover and
-  CoreExternalClassifier cleanup, S9 git remote fetch/pull/push over SSH/HTTPS, S8 SSH
-  algorithm/e2e polish, S10 benchmark report + Swift 6 strict mode flip, S11 Rust/XCFramework/C ABI
-  removal with Will's approval.
+  CoreExternalClassifier cleanup, S9 git pull/push/SSH/local transport and shell Source Control
+  parity, S8 SSH algorithm/e2e polish, S10 benchmark report + Swift 6 strict mode flip, S11
+  Rust/XCFramework/C ABI removal with Will's approval.

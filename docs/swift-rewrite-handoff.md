@@ -30,6 +30,13 @@ Integration increments:
   maps, control-glyph filtering, and explicit unsupported-fallback spans. Fallback faces are withheld
   rather than rendered with the wrong font; per-face atlas rendering and CoreText-aware display/
   hit-test helpers remain cutover work.
+- [#146](https://github.com/WillCraig/kestrel/pull/146) added the pure-Swift smart-HTTP Git fetch
+  foundation: pkt-line/ref advertisement and sideband parsing with bounded retained metadata,
+  pack v2/v3 and OFS/REF/thin-delta ingestion with memory/depth caps, validated OIDs/commit/tag
+  metadata, symlink-safe ref path checks, transactional ref locks/CAS/rollback, redirect/body
+  hardening and focused real-fixture tests. Pull, push, SSH/local remotes, HTTP auth, reflog/
+  FETCH_HEAD parity, streaming body limits, openat/crash-journal hardening and shell Source Control
+  wiring remain open; `Repository.open` still defaults to `UnavailableRemoteTransport`.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
@@ -114,6 +121,8 @@ Latest recorded results:
   **599/599** Vim corpus replay cases.
 - #149 combined integration engine gate: **1,865 XCTest methods passed, 0 failures** across 19
   targets (KestrelText 98, KestrelEditor 121), plus the Vim corpus.
+- #146 full engine gate at reviewed head: **1,900 XCTest methods passed, 0 failures** across 19
+  targets (KestrelGit 247), plus the Vim corpus. Combined integration gate follows this merge.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 binary stdio integration tests pass
   (CLI/startup errors, token gate, session journey, capability/protocol gates, EOF shutdown).
 - App simulator `KestrelTests`: **836 passed, 1 existing skip, 0 failures**.
@@ -177,14 +186,13 @@ U0–U6 ownership and gate plan in `docs/swift-rewrite-uikit-cutover-plan.md` (#
 
 ### 2. S9 — git remote transport + Shell Source Control parity (D5 gate before S11)
 
-- `KestrelGit` currently has the pure planning/pack-build/ref-parse parts in
-  `Packages/KestrelEngine/Sources/KestrelGit/Transport.swift`; remote fetch/pull/push I/O is not
-  ported yet and `UnavailableRemoteTransport` reports an honest unavailable error.
-- Complete fetch/pull/push over the Swift SSH and HTTPS transports behind `GitRemoteTransport`:
-  smart-protocol handshake/ref advertisement, pack receive/parse (including deltas) and store,
-  pack build/upload, push report parsing, pull fast-forward only + symlink guard, progress/cancel,
-  and transport integration fixtures. Port the remaining Rust `core/crates/git/src/transport.rs`
-  behavior without spawning processes on iOS.
+- `KestrelGit` now has bounded smart-HTTP fetch, pack/delta ingestion and transactional ref updates
+  (#146). `SmartHTTPRemoteTransport` is opt-in; `Repository.open` defaults to
+  `UnavailableRemoteTransport`, and the shell does not yet wire the transport.
+- Complete remote Git I/O: SSH and local transports, HTTP authentication, push/pull/worktree update,
+  pack build/upload, push report parsing, pull fast-forward/worktree rules, progress/cancel,
+  reflog/FETCH_HEAD/remote-HEAD parity and streaming HTTP body limits. Port the remaining Rust
+  `core/crates/git/src/transport.rs` behavior without spawning processes on iOS.
 - Wire `KestrelGit` into `Sources/Kestrel/SourceControl/`, replacing the shell mirror repository
   types and `UnavailableRemoteTransport`; port the remaining shell source-control tests/fixtures.
 - Terminal shell integration, remaining scratchpad/scenes/accessibility parity, and migrating

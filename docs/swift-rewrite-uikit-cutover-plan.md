@@ -6,7 +6,8 @@ Worktree base: `710618d` (`main`, merged PR #144).
 
 Target integration branch: `rewrite/swift-core-next` (currently `d93e767`). PR #147 native oracle
 migration, PR #145 direct-frame renderer (head `60c7935`), and PR #149 CoreText frame source (head
-`ffa44f6`) are merged. PR #146 Git fetch hardening (head `6de9076`) is under review.
+`ffa44f6`) and PR #146 smart-HTTP Git fetch (head `6de9076`) are merged. U0-DocState
+(document baseline + IME seams) is the active next engine slice.
 
 Contract: [`swift-rewrite-architecture.md`](swift-rewrite-architecture.md) §4.2, §4.4, §6.1–§6.7,
 §7.3, §9, §12; [`swift-rewrite-handoff.md`](swift-rewrite-handoff.md);
@@ -297,9 +298,9 @@ App unit at base (`Tests/KestrelTests`, 836 tests, 1 existing skip): `Accessibil
 `SyntaxHighlightRenderTests`), `TaskRunnerTests` (45), `ThemeFontSettingsTests` (34),
 `TouchSelectionTests` (36), `UnsavedChangesTests` (12), `VimUITests` (79), `WorkspaceTests` (16).
 **Merged PR #145** adds `MetalEditorDirectRendererTests` with **17 app tests** at head `60c7935`
-(not in the base 836; merged after independent re-review and simulator gate). **In-flight PR #146**
-adds **45 engine tests** (not in the base 1,844; its PR reports `KestrelGitTests` 236 total =
-191 existing + 45 new). **Merged PR #149** adds 21 engine tests and the combined integration gate passes **1,865** full-engine
+(not in the base 836; merged after independent re-review and simulator gate). **Merged PR #146**
+adds **56 engine tests** (`KestrelGitTests` 247 total = 191 existing + 56 new; reviewed-head full
+engine gate 1,900 XCTests). **Merged PR #149** adds 21 engine tests and the combined integration gate passes **1,865** full-engine
 XCTests (KestrelText 98, KestrelEditor 121).
 
 UI (`UITests/KestrelUITests`, 3 serial tests): `KestrelSmokeTests.testSmokeLaunchOpenEditSavePaletteRunPanelScratchpad`
@@ -309,8 +310,8 @@ Scratchpad screen), `FoldsUITests.testFoldCloseNavigateOpenAndSearchReveal`,
 
 Package gates at base (reference counts): `swift test --package-path Packages/KestrelEngine` →
 1,844 XCTest methods + 599 Vim corpus cases; `swift test --package-path
-Packages/KestrelRemoteDaemon` → 4 tests. #146’s earlier full engine gate was 1,895 XCTests green at
-`70f1171`; its current head/gate remains in-flight. #149’s combined integration gate is 1,865 green.
+Packages/KestrelRemoteDaemon` → 4 tests. #146’s reviewed-head full gate is **1,900 XCTests green**
+(247 Git tests); #149’s combined gate was 1,865. A combined #146+integration gate follows.
 
 **C-ABI oracle migration is already complete (PR #147, merged into `rewrite/swift-core-next` at
 `6522db2`).** `FindReplaceTests`, `KestrelCoreTests`, `SyntaxHighlightTests`, and
@@ -650,7 +651,7 @@ Integration contract / what remains after #145:
   explicitly untouched by #145 and still need U1/U2 integration. The coordinator must run
   `xcodegen generate` so the existing path sources discover the `.metal` and test files; no per-file
   `project.yml` entries are required.
-- **U0-CoreText blocker remains real (workstream active, not complete):** `KestrelEditor.Editor`
+- **U0-CoreText blocker remains real (PR #149 merged, per-face/layout seam not complete):** `KestrelEditor.Editor`
   currently uses `MonospaceShaper` scalar glyph IDs, not CoreText `CGGlyph`s; production frames need
   `CoreTextMonospaceShaper` with a `CTFont` matching the renderer. Moreover `EncodedGlyph` only
   carries `glyphID/dx/dy` — no font/face identity per run/glyph. `CoreTextMonospaceShaper` resolves
@@ -836,8 +837,8 @@ before the dependent app PR:
 - **Tests:**
   `swift test --package-path Packages/KestrelEngine --filter KestrelEditorTests` (and
   `KestrelTextTests`, `KestrelRenderTests`, `KestrelVimTests` if touched), then full
-  `swift test --package-path Packages/KestrelEngine` (base 1,844 + 599 corpus; #146’s +45 in-flight
-  tests are not a landed baseline).
+  `swift test --package-path Packages/KestrelEngine` (base 1,844 + 599 corpus; merged #149 brings
+  1,865 and merged #146 1,900 at their reviewed heads; combined gate is recorded in the ledger).
 - **Exit:** package suite green (1,844 + 599 corpus baseline plus new tests); layout/CoreText
   contract tests cover tabs, CRLF, folds, wrap, gutter, fallback fonts, non-ASCII clusters and
   surrogate boundaries; app still builds unchanged on `rewrite/swift-core-next`. Do not mark
@@ -1399,14 +1400,13 @@ device slice and remove temp backup. **Base `710618d` counts:** engine package 1
 `KestrelUITests` 3/3; device build succeeds. **In-flight/merged deltas (not base baselines):** PR
 #147 merged at `6522db2` (oracle suites migrated; focused four-class simulator count 82; no new test
 methods, intentional native differences per §1.6); PR #145 adds 17 app tests
-(`MetalEditorDirectRendererTests`, head `60c7935`, merged after independent re-review and simulator gate); PR #146 adds 45 engine tests (`KestrelGitTests` 236 in its
-report). Record combined counts only after integration.
+(`MetalEditorDirectRendererTests`, head `60c7935`, merged after independent re-review and simulator gate); PR #146 adds 56 engine tests (`KestrelGitTests` 247 total, reviewed-head engine gate 1,900). Record combined counts only after integration.
 
 ### 5.2 Per-stage suite matrix
 
 | Stage | Focused app suites (base counts; PR #145 `MetalEditorDirectRendererTests` 17 merged at `60c7935`) | Package/UI/device gates |
 |---|---|---|
-| U0 | (none app; build unchanged) | `KestrelEditorTests`, `KestrelTextTests`, `KestrelRenderTests`, `KestrelBufferTests`, `KestrelSyntaxTests`, `KestrelVimTests` if touched; full `KestrelEngine` package (base 1,844 + 599; #146 +45 in-flight not base) |
+| U0 | (none app; build unchanged) | `KestrelEditorTests`, `KestrelTextTests`, `KestrelRenderTests`, `KestrelBufferTests`, `KestrelSyntaxTests`, `KestrelVimTests` if touched; full `KestrelEngine` package (base 1,844 + 599; merged #149/#146 elevate the reviewed baselines per ledger) |
 | U1 authority/input | `EditorTextInputTests` 22, `FoldsTests` 37, `FindReplaceTests` 35, `SyntaxHighlightTests` 28 (+1 render), `VimUITests` 79, `UnsavedChangesTests` 12, `LargeFileTests` 24, `SceneLogicTests` 17, `EditorPolishTests` 27, `FileBrowserTests` 32, `WorkspaceTests` 16, `LaunchPerformanceTests` 19, `RenderLogicTests` 23, `KestrelCoreTests` 7 | engine package full; app device build; serial `KestrelUITests` all 3 |
 | U2 renderer (integrate #145 + U0-CoreText) | `MetalEditorDirectRendererTests` 17 (merged #145 head `60c7935`), `MetalEditorRenderTests` 5, `RenderLogicTests` 23, `DisplayListCodecTests` 7, `ThemeFontSettingsTests` 34, `SyntaxHighlightTests` 28 (+1 render) | package `KestrelRenderTests`/`KestrelEditorTests`/`KestrelTextTests`; `xcodegen generate` for #145 files; device build; simulator Metal gate when slice available; `KestrelSmokeTests` visual smoke |
 | U3 touch/a11y/fallback | `TouchSelectionTests` 36, `PointerSupportTests` 28, `AccessibilityTests` 36, `LargeFileTests` 24, `ThemeFontSettingsTests` 34, `EditorPolishTests` 27, `EditorTextInputTests` 22, `FoldsTests` 37 | serial `KestrelUITests` all 3 (strict audit); device build |
@@ -1431,7 +1431,7 @@ have a single primary owner until their stage lands.
 | **Document authority owner** (U1) | `Sources/Kestrel/Editor/Native/**` (new), `Sources/Kestrel/Scenes/EditorWindowModel.swift`, `Sources/Kestrel/Editor/Render/MetalEditorRepresentable.swift`, `Sources/Kestrel/Search/FindReplaceViewModel.swift`, `Sources/Kestrel/Bridge/CoreFindEngine.swift` callers, `Sources/Kestrel/Scenes/EditorWindowView.swift` model wiring only, tests `SceneLogicTests`/`UnsavedChangesTests`/`LargeFileTests`/`FileBrowserTests`/`WorkspaceTests`/`EditorPolishTests` model sections | `MetalEditorView` renderer internals, feature chrome views (until U4), engine package (U0 owners); coordinator moves `CoreExternalClassifier` out of `KestrelEditorHandle.swift` before retirement |
 | **Editor surface/input owner** (U1/U3) | `Sources/Kestrel/Editor/Render/MetalEditorView.swift`, `MetalEditorTextInput.swift`, `Editor/Input/**`, `Editor/Folds/**`, `Editor/Vim/**`, `Editor/Touch/**`, `Editor/Pointer/**`, `Editor/LargeFile/**`, `Editor/SmoothScroll.swift`, `Accessibility/**`, tests `EditorTextInputTests`/`FoldsTests`/`TouchSelectionTests`/`PointerSupportTests`/`AccessibilityTests`/`VimUITests`/`FindReplaceTests` view portions | Renderer files (U2/#145 owner), `EditorWindowModel.swift` (authority owner), chrome panels |
 | **Renderer owner** (U2, merged PR #145) | PR #145 files: `Sources/Kestrel/Editor/Render/MetalEditorRenderer.swift`, `MetalEditorGlyphAtlas.swift`, `MetalEditorShaders.metal`, `Tests/KestrelTests/MetalEditorDirectRendererTests.swift`; legacy `MetalDisplayListRenderer.swift`, `GlyphAtlas.swift`, renderer portions of `MetalEditorView` frame loop (coordinate with surface owner), tests `MetalEditorRenderTests`, `RenderLogicTests`, `DisplayListCodecTests` | Engine package / CoreText seam (U0-CoreText owner), `NativeEditorDocument`, input/touch/accessibility files, chrome, generated project |
-| **Git transport owner** (in-flight PR #146, S9) | `Packages/KestrelEngine/Sources/KestrelGit/{Protocol,PackIngest,HTTPRemoteTransport,ObjectStore,Repository,Branch,Transport,RefTransaction}.swift` and `Packages/KestrelEngine/Tests/KestrelGitTests/{HTTPFetchTransportTests,PackIngestTests,RemoteProtocolFoundationTests,RefPathTraversalTests,FetchHardeningTests,TestHTTPServer}.swift` | App shell chrome (`SourceControl/*` view/controllers owned by chrome/feature owners; S9 shell wiring coordinates through models); no `project.yml`/generated files |
+| **Git transport owner** (PR #146 merged, S9) | `Packages/KestrelEngine/Sources/KestrelGit/{Protocol,PackIngest,HTTPRemoteTransport,ObjectStore,Repository,Branch,Transport,RefTransaction}.swift` and `Packages/KestrelEngine/Tests/KestrelGitTests/{HTTPFetchTransportTests,PackIngestTests,RemoteProtocolFoundationTests,RefPathTraversalTests,FetchHardeningTests,TestHTTPServer}.swift` | App shell chrome (`SourceControl/*` view/controllers owned by chrome/feature owners; S9 shell wiring coordinates through models); no `project.yml`/generated files |
 | **UIKit window/chrome owner(s)** (U4/U5) | New controllers under `Sources/Kestrel/Scenes/` (except `EditorWindowModel`), `Sources/Kestrel/Search/*ViewController*`, `Workspace/*ViewController*`, `Tasks/*ViewController*`, `SourceControl/*ViewController*`, `Remote/*ViewController*`, `Settings/*ViewController*`, `Commands/*ViewController*`, `Editor/Vim/Vim*View*Controller*`, `Scenes/ExternalDisplay*`; plus the corresponding SwiftUI views only when deleting them. U4pane pre-extraction of `EditorWindowView.swift` has one owner before U4a–d split | `NativeEditorDocument`, engine package, renderer files, `MetalEditorView` input/touch internals; coordinator flips root only after U4 sub-PRs; U4a–d must not concurrently edit monolithic `EditorWindowView.swift` |
 | **Feature logic agents** (search/tasks/source-control/remote/workspace/scratchpad) | Their feature folders (`Search/FindReplaceEngine`, `ProjectSearch`, `Tasks`, `SourceControl`, `Remote`, `Workspace`, `Scratchpad`, `Commands`, `Settings` logic not views) | View files owned by chrome owner while UI migration is in flight; coordinate via existing model APIs/tests |
 | **Coordinator / integration** | `project.yml`, generated `Kestrel.xcodeproj`/`Info.plist` (never commit generated files), `docs/swift-rewrite-test-ledger.md`, `docs/swift-rewrite-handoff.md`, merge conflict resolution, full gate | Individual feature implementations; S11 deletions require Will’s approval |
