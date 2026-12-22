@@ -20,7 +20,16 @@ let package = Package(
                 .product(name: "KestrelRemote", package: "KestrelEngine"),
             ],
             path: "Sources/kestrel-remote"
-        )
+        ),
+        .testTarget(
+            name: "KestrelRemoteDaemonTests",
+            dependencies: [
+                "kestrel-remote",
+                .product(name: "KestrelRemoteProto", package: "KestrelEngine"),
+                .product(name: "KestrelRemote", package: "KestrelEngine"),
+            ],
+            path: "Tests/KestrelRemoteDaemonTests"
+        ),
     ],
     swiftLanguageModes: [.v5]
 )

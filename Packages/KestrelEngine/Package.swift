@@ -67,7 +67,7 @@ let package = Package(
         .target(name: "KestrelVim", dependencies: ["KestrelEditor", "KestrelCommands", "KestrelSearch"], path: "Sources/KestrelVim", resources: [.copy("Resources")], swiftSettings: swiftSettings),
         .target(name: "KestrelLsp", dependencies: ["KestrelBuffer", "KestrelRemoteProto", "KestrelSettings", "KestrelSearch"], path: "Sources/KestrelLsp", swiftSettings: swiftSettings),
         .target(name: "KestrelSSH", dependencies: ["KestrelRemoteProto"], path: "Sources/KestrelSSH", swiftSettings: swiftSettings),
-        .target(name: "KestrelRemote", dependencies: ["KestrelRemoteProto", "KestrelSSH", "KestrelProject"], path: "Sources/KestrelRemote", swiftSettings: swiftSettings),
+        .target(name: "KestrelRemote", dependencies: ["KestrelRemoteProto", "KestrelSSH", "KestrelProject", "KestrelSearch"], path: "Sources/KestrelRemote", swiftSettings: swiftSettings),
         .target(name: "KestrelTasks", dependencies: ["KestrelRemoteProto", "KestrelRegex", "KestrelProject"], path: "Sources/KestrelTasks", swiftSettings: swiftSettings),
         .target(name: "KestrelGit", dependencies: ["KestrelProject", "KestrelRegex"], path: "Sources/KestrelGit", swiftSettings: swiftSettings),
         .target(name: "KestrelTerminal", path: "Sources/KestrelTerminal", swiftSettings: swiftSettings),
