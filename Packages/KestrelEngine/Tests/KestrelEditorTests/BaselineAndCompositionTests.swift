@@ -318,6 +318,73 @@ final class SavedBaselineTests: XCTestCase {
         XCTAssertEqual(editor.buffer.text, "carried!")
         XCTAssertFalse(editor.isDirty)
     }
+
+    // Save paths are explicit non-IME commands: captureSaveBytes and
+    // markSaved commit an active composition (keeping marked text) before
+    // capturing/baselining bytes, so a later cancel cannot revert saved text.
+    func testCaptureSaveBytesAndMarkSavedDuringPreviewCommitComposition() throws {
+        let editor = Editor.fromText("saved")
+        try cursor(editor, 5)
+        _ = try editor.updateMarkedComposition(
+            replacing: 5..<5, with: "に",
+            selectedRange16: NSRange(location: 1, length: 0))
+        XCTAssertTrue(editor.isComposingMarkedText)
+        XCTAssertTrue(editor.isDirty)
+
+        XCTAssertEqual(editor.captureSaveBytes(), Array("savedに".utf8))
+        XCTAssertFalse(
+            editor.isComposingMarkedText,
+            "captureSaveBytes commits active composition first")
+        XCTAssertEqual(editor.buffer.text, "savedに")
+        XCTAssertTrue(editor.hasPendingSaveCapture)
+        XCTAssertEqual(editor.undoTree.transactionCount, 1)
+        XCTAssertTrue(editor.canUndo)
+
+        // Composition was already committed, so cancel is a no-op and cannot
+        // revert content that was serialized.
+        let cancel = editor.cancelMarkedComposition()
+        XCTAssertNil(cancel.transaction)
+        XCTAssertFalse(cancel.bufferChanged)
+        XCTAssertEqual(editor.buffer.text, "savedに")
+        XCTAssertFalse(editor.isComposingMarkedText)
+
+        editor.markSaved()
+        XCTAssertFalse(editor.hasPendingSaveCapture)
+        XCTAssertFalse(editor.isDirty)
+        XCTAssertNotNil(editor.savedBaselineFingerprint)
+
+        _ = try editor.handle(.undo)
+        XCTAssertEqual(editor.buffer.text, "saved")
+        XCTAssertTrue(editor.isDirty, "undo leaves pre-save content dirty")
+        _ = try editor.handle(.redo)
+        XCTAssertEqual(editor.buffer.text, "savedに")
+        XCTAssertFalse(editor.isDirty, "redo matches the saved baseline bytes")
+    }
+
+    func testMarkSavedDuringPreviewCommitsCompositionFirst() throws {
+        let editor = Editor.fromText("saved")
+        try cursor(editor, 5)
+        _ = try editor.updateMarkedComposition(
+            replacing: 5..<5, with: "に",
+            selectedRange16: NSRange(location: 1, length: 0))
+        XCTAssertTrue(editor.isComposingMarkedText)
+        XCTAssertEqual(editor.undoTree.transactionCount, 0)
+
+        editor.markSaved()
+        XCTAssertFalse(
+            editor.isComposingMarkedText,
+            "markSaved commits active composition first")
+        XCTAssertEqual(editor.buffer.text, "savedに")
+        XCTAssertEqual(editor.undoTree.transactionCount, 1)
+        XCTAssertFalse(editor.isDirty)
+
+        _ = try editor.handle(.undo)
+        XCTAssertEqual(editor.buffer.text, "saved")
+        XCTAssertTrue(editor.isDirty)
+        _ = try editor.handle(.redo)
+        XCTAssertEqual(editor.buffer.text, "savedに")
+        XCTAssertFalse(editor.isDirty)
+    }
 }
 
 /// IME marked-text preview/cancel/one-undo commit seam (cutover plan
@@ -725,5 +792,311 @@ final class MarkedCompositionTests: XCTestCase {
         _ = try editor.handle(.redo)
         XCTAssertEqual(editor.buffer.text, "savedに")
         XCTAssertTrue(editor.isDirty)
+    }
+
+    private func foldRange(_ editor: Editor, startRow: Int, endRow: Int) -> FoldRange {
+        let b = editor.buffer
+        let startChar = b.lineStartChar(startRow)
+        let nextStart = endRow + 1 < b.lineCount ? b.lineStartChar(endRow + 1) : b.lenChars
+        let endChar = nextStart > startChar && b.slice((nextStart - 1)..<nextStart) == "\n"
+            ? nextStart - 1 : nextStart
+        return FoldRange(
+            startByte: b.charToByte(startChar), endByte: b.charToByte(endChar),
+            startRow: startRow, endRow: endRow)
+    }
+
+    private func installClosedFold(_ editor: Editor, startRow: Int, endRow: Int) {
+        editor.setFoldRanges([foldRange(editor, startRow: startRow, endRow: endRow)])
+        editor.applyFoldAction(.close, line: startRow)
+    }
+
+    private func assertFoldMutationCommitsComposition(
+        _ label: String,
+        setup: ((Editor) -> Void)? = nil,
+        mutate: (Editor) -> Void,
+        verify: (Editor) -> Void = { _ in }
+    ) throws {
+        let editor = Editor.fromText("l0\nl1\nl2\nl3\nl4\n")
+        setup?(editor)
+        try cursor(editor, 2)
+        _ = try editor.updateMarkedComposition(
+            replacing: 2..<2, with: "X",
+            selectedRange16: NSRange(location: 1, length: 0))
+        XCTAssertTrue(editor.isComposingMarkedText, "\(label): composition must start")
+        XCTAssertEqual(editor.undoTree.transactionCount, 0, "\(label): preview records no undo")
+
+        mutate(editor)
+        XCTAssertFalse(
+            editor.isComposingMarkedText, "\(label): must commit composition first")
+        XCTAssertEqual(
+            editor.buffer.text, "l0X\nl1\nl2\nl3\nl4\n", "\(label): keeps marked text")
+        XCTAssertEqual(
+            editor.undoTree.transactionCount, 1, "\(label): composition is one undo step")
+        XCTAssertEqual(editor.undoTree.pendingEditCount, 0)
+        let tx = editor.undoTree.transaction(editor.undoTree.currentNode)?.edits.first
+        XCTAssertEqual(
+            tx?.edits, [Edit(range: 2..<2, text: "X")],
+            "\(label): committed composition transaction")
+        verify(editor)
+    }
+
+    // Every public fold mutation is an explicit non-IME command: it commits
+    // an active composition (keeping marked text) before mutating folds or
+    // snapping selections.
+    func testFoldMutationCommandsCommitActiveCompositionFirst() throws {
+        let closedFold: (Editor) -> Void = { editor in
+            self.installClosedFold(editor, startRow: 1, endRow: 3)
+        }
+        try assertFoldMutationCommitsComposition(
+            "setFoldRanges",
+            mutate: { $0.setFoldRanges([self.foldRange($0, startRow: 1, endRow: 3)]) },
+            verify: { XCTAssertEqual($0.foldState.ranges.count, 1) })
+        try assertFoldMutationCommitsComposition(
+            "applyFoldAction",
+            setup: { $0.setFoldRanges([self.foldRange($0, startRow: 1, endRow: 3)]) },
+            mutate: { $0.applyFoldAction(.close, line: 1) },
+            verify: { XCTAssertEqual($0.foldState.hiddenLines, [2..<4]) })
+        try assertFoldMutationCommitsComposition(
+            "revealLine",
+            setup: closedFold,
+            mutate: { $0.revealLine(2) },
+            verify: { XCTAssertTrue($0.foldState.hiddenLines.isEmpty) })
+        try assertFoldMutationCommitsComposition(
+            "clearFoldRanges",
+            setup: closedFold,
+            mutate: { $0.clearFoldRanges() },
+            verify: { XCTAssertTrue($0.foldState.ranges.isEmpty) })
+        try assertFoldMutationCommitsComposition(
+            "setFoldEnabled",
+            setup: closedFold,
+            mutate: { $0.setFoldEnabled(false) },
+            verify: {
+                XCTAssertFalse($0.foldState.enabled)
+                XCTAssertTrue($0.foldState.hiddenLines.isEmpty)
+            })
+        try assertFoldMutationCommitsComposition(
+            "setFoldlevel",
+            setup: closedFold,
+            mutate: { $0.setFoldlevel(0) },
+            verify: {
+                XCTAssertEqual($0.foldState.foldlevel, 0)
+                XCTAssertEqual($0.foldState.hiddenLines, [2..<4])
+            })
+        try assertFoldMutationCommitsComposition(
+            "adoptFoldClosedState",
+            setup: closedFold,
+            mutate: { $0.adoptFoldClosedState(manual: [:], foldlevel: 0, enabled: true) },
+            verify: {
+                XCTAssertEqual($0.foldState.foldlevel, 0)
+                XCTAssertTrue($0.foldState.manual.isEmpty)
+                XCTAssertEqual($0.foldState.hiddenLines, [2..<4])
+            })
+        try assertFoldMutationCommitsComposition(
+            "openFoldsForEditRanges",
+            setup: closedFold,
+            mutate: { editor in
+                let start = editor.buffer.lineStartChar(2)
+                let end = editor.buffer.lineStartChar(3)
+                editor.openFoldsForEditRanges([start..<end])
+            },
+            verify: { XCTAssertTrue($0.foldState.hiddenLines.isEmpty) })
+    }
+
+    // A net-zero cancel restores the pre-composition fold snapshot, even
+    // though preview edits temporarily reveal/remap folds.
+    func testCompositionInsideFoldCancelRestoresFolds() throws {
+        let editor = Editor.fromText("l0\nl1\nl2\nl3\nl4\n")
+        installClosedFold(editor, startRow: 1, endRow: 3)
+        XCTAssertEqual(editor.foldState.hiddenLines, [2..<4])
+        try cursor(editor, 4)
+        let foldsBefore = editor.foldState
+        let selectionsBefore = editor.selections
+
+        _ = try editor.updateMarkedComposition(
+            replacing: 6..<8, with: "Z",
+            selectedRange16: NSRange(location: 1, length: 0))
+        XCTAssertTrue(
+            editor.isComposingMarkedText, "preview fold reveal must not auto-commit")
+        XCTAssertEqual(editor.buffer.text, "l0\nl1\nZ\nl3\nl4\n")
+        XCTAssertTrue(editor.foldState.hiddenLines.isEmpty, "preview reveals fold for edit")
+        XCTAssertNotEqual(editor.foldState, foldsBefore)
+        XCTAssertEqual(editor.undoTree.transactionCount, 0)
+
+        // Repeated preview keeps the original fold snapshot for cancel.
+        _ = try editor.updateMarkedComposition(
+            replacing: 6..<7, with: "ZZ",
+            selectedRange16: NSRange(location: 2, length: 0))
+        XCTAssertTrue(editor.isComposingMarkedText)
+        XCTAssertEqual(editor.buffer.text, "l0\nl1\nZZ\nl3\nl4\n")
+        XCTAssertTrue(editor.foldState.hiddenLines.isEmpty)
+
+        let cancel = editor.cancelMarkedComposition()
+        XCTAssertNil(cancel.transaction)
+        XCTAssertEqual(editor.buffer.text, "l0\nl1\nl2\nl3\nl4\n")
+        XCTAssertFalse(editor.isComposingMarkedText)
+        XCTAssertEqual(editor.foldState, foldsBefore, "net-zero cancel restores fold snapshot")
+        XCTAssertEqual(editor.foldState.hiddenLines, [2..<4])
+        XCTAssertEqual(editor.selections, selectionsBefore)
+        XCTAssertEqual(editor.undoTree.transactionCount, 0)
+        XCTAssertFalse(editor.canUndo)
+        XCTAssertFalse(editor.isDirty)
+    }
+
+    // A composition spanning across a closed fold (changing line count)
+    // also restores the exact pre-composition fold snapshot on cancel.
+    func testCompositionSpanningFoldCancelRestoresFolds() throws {
+        let editor = Editor.fromText("l0\nl1\nl2\nl3\nl4\n")
+        installClosedFold(editor, startRow: 1, endRow: 3)
+        try cursor(editor, 1)
+        let foldsBefore = editor.foldState
+
+        _ = try editor.updateMarkedComposition(
+            replacing: 2..<9, with: "!",
+            selectedRange16: NSRange(location: 1, length: 0))
+        XCTAssertTrue(editor.isComposingMarkedText)
+        XCTAssertEqual(editor.buffer.text, "l0!l3\nl4\n")
+        XCTAssertTrue(editor.foldState.hiddenLines.isEmpty)
+        XCTAssertNotEqual(editor.foldState, foldsBefore)
+
+        let cancel = editor.cancelMarkedComposition()
+        XCTAssertNil(cancel.transaction)
+        XCTAssertEqual(editor.buffer.text, "l0\nl1\nl2\nl3\nl4\n")
+        XCTAssertFalse(editor.isComposingMarkedText)
+        XCTAssertEqual(editor.foldState, foldsBefore)
+        XCTAssertEqual(editor.foldState.hiddenLines, [2..<4])
+        XCTAssertEqual(editor.selections, SelectionSet([.cursor(1)]))
+        XCTAssertFalse(editor.isDirty)
+        XCTAssertEqual(editor.undoTree.transactionCount, 0)
+    }
+
+    // Commit keeps the folds revealed/remapped by preview coherent with the
+    // committed text and with undo/redo round-trips.
+    func testCompositionInsideFoldCommitKeepsFoldAndUndoCoherent() throws {
+        let editor = Editor.fromText("l0\nl1\nl2\nl3\nl4\n")
+        installClosedFold(editor, startRow: 1, endRow: 3)
+        try cursor(editor, 4)
+        let foldsBefore = editor.foldState
+
+        _ = try editor.updateMarkedComposition(
+            replacing: 6..<8, with: "ZZZ",
+            selectedRange16: NSRange(location: 3, length: 0))
+        XCTAssertTrue(editor.isComposingMarkedText)
+        XCTAssertEqual(editor.buffer.text, "l0\nl1\nZZZ\nl3\nl4\n")
+        XCTAssertTrue(editor.foldState.hiddenLines.isEmpty)
+        XCTAssertEqual(editor.undoTree.transactionCount, 0)
+
+        let commit = editor.commitMarkedComposition()
+        XCTAssertNotNil(commit.transaction)
+        XCTAssertFalse(commit.bufferChanged)
+        XCTAssertFalse(editor.isComposingMarkedText)
+        XCTAssertEqual(editor.undoTree.transactionCount, 1)
+        XCTAssertEqual(editor.buffer.text, "l0\nl1\nZZZ\nl3\nl4\n")
+        XCTAssertNotEqual(editor.foldState, foldsBefore)
+        XCTAssertTrue(editor.foldState.hiddenLines.isEmpty, "commit keeps revealed fold coherent")
+        let committedFold = try XCTUnwrap(editor.foldState.ranges.first)
+        XCTAssertEqual(committedFold.startRow, 1)
+        XCTAssertEqual(committedFold.endRow, 3)
+        XCTAssertEqual(committedFold.key, FoldKey(startByte: 3, endByte: 12))
+        XCTAssertNil(editor.foldState.isClosedHeader(1))
+
+        _ = try editor.handle(.undo)
+        XCTAssertEqual(editor.buffer.text, "l0\nl1\nl2\nl3\nl4\n")
+        XCTAssertEqual(
+            try XCTUnwrap(editor.foldState.ranges.first).key,
+            FoldKey(startByte: 3, endByte: 11))
+        XCTAssertTrue(editor.foldState.hiddenLines.isEmpty)
+        _ = try editor.handle(.redo)
+        XCTAssertEqual(editor.buffer.text, "l0\nl1\nZZZ\nl3\nl4\n")
+        XCTAssertEqual(
+            try XCTUnwrap(editor.foldState.ranges.first).key,
+            FoldKey(startByte: 3, endByte: 12))
+        XCTAssertTrue(editor.foldState.hiddenLines.isEmpty)
+    }
+
+    func testApplyReplaceHunksCommitsCompositionFirst() throws {
+        let editor = Editor.fromText("abc")
+        try cursor(editor, 3)
+        _ = try editor.updateMarkedComposition(
+            replacing: 3..<3, with: "に",
+            selectedRange16: NSRange(location: 1, length: 0))
+        XCTAssertTrue(editor.isComposingMarkedText)
+
+        let outcome = try editor.applyReplaceHunks(
+            [Edit(range: 0..<1, text: "A")],
+            selectionsAfter: SelectionSet([.cursor(1)]),
+            groupableTyping: false)
+        XCTAssertTrue(outcome.bufferChanged)
+        XCTAssertFalse(editor.isComposingMarkedText)
+        XCTAssertEqual(editor.buffer.text, "Abcに")
+        XCTAssertEqual(editor.undoTree.transactionCount, 2)
+        XCTAssertEqual(editor.undoTree.pendingEditCount, 0)
+        let tx = try XCTUnwrap(currentTransaction(editor))
+        XCTAssertEqual(tx.edits, [Edit(range: 0..<1, text: "A")])
+
+        _ = try editor.handle(.undo)
+        XCTAssertEqual(editor.buffer.text, "abcに")
+        XCTAssertEqual(editor.selections, SelectionSet([.cursor(4)]))
+        _ = try editor.handle(.undo)
+        XCTAssertEqual(editor.buffer.text, "abc")
+        XCTAssertEqual(editor.selections, SelectionSet([.cursor(3)]))
+    }
+
+    func testFindAndReplaceCommandsCommitCompositionFirst() throws {
+        let findNext = Editor.fromText("one two")
+        try cursor(findNext, 3)
+        _ = try findNext.updateMarkedComposition(
+            replacing: 3..<3, with: "!",
+            selectedRange16: NSRange(location: 1, length: 0))
+        XCTAssertTrue(findNext.isComposingMarkedText)
+        let next = try findNext.findNextMatch("two", wrap: false)
+        XCTAssertEqual(next?.range, 5..<8)
+        XCTAssertFalse(findNext.isComposingMarkedText)
+        XCTAssertEqual(findNext.buffer.text, "one! two")
+        XCTAssertEqual(findNext.undoTree.transactionCount, 1)
+        XCTAssertEqual(
+            findNext.selections, SelectionSet([Selection(anchor: 5, head: 8)]))
+
+        let findPrev = Editor.fromText("one two")
+        try cursor(findPrev, 7)
+        _ = try findPrev.updateMarkedComposition(
+            replacing: 7..<7, with: "!",
+            selectedRange16: NSRange(location: 1, length: 0))
+        XCTAssertTrue(findPrev.isComposingMarkedText)
+        let prev = try findPrev.findPrevMatch("one", wrap: false)
+        XCTAssertEqual(prev?.range, 0..<3)
+        XCTAssertFalse(findPrev.isComposingMarkedText)
+        XCTAssertEqual(findPrev.buffer.text, "one two!")
+        XCTAssertEqual(findPrev.undoTree.transactionCount, 1)
+
+        let replaceNext = Editor.fromText("foo hello")
+        try cursor(replaceNext, 3)
+        _ = try replaceNext.updateMarkedComposition(
+            replacing: 3..<3, with: "!",
+            selectedRange16: NSRange(location: 1, length: 0))
+        XCTAssertTrue(replaceNext.isComposingMarkedText)
+        XCTAssertEqual(
+            try replaceNext.replaceNextMatch("hello", .default, "hi", wrap: false), 1)
+        XCTAssertFalse(replaceNext.isComposingMarkedText)
+        XCTAssertEqual(replaceNext.buffer.text, "foo! hi")
+        XCTAssertEqual(replaceNext.undoTree.transactionCount, 2)
+        _ = try replaceNext.handle(.undo)
+        XCTAssertEqual(replaceNext.buffer.text, "foo! hello")
+        _ = try replaceNext.handle(.undo)
+        XCTAssertEqual(replaceNext.buffer.text, "foo hello")
+
+        let replaceAll = Editor.fromText("k1 k2")
+        try cursor(replaceAll, 5)
+        _ = try replaceAll.updateMarkedComposition(
+            replacing: 5..<5, with: "!",
+            selectedRange16: NSRange(location: 1, length: 0))
+        XCTAssertTrue(replaceAll.isComposingMarkedText)
+        XCTAssertEqual(try replaceAll.replaceAllMatches("k", .default, "x"), 2)
+        XCTAssertFalse(replaceAll.isComposingMarkedText)
+        XCTAssertEqual(replaceAll.buffer.text, "x1 x2!")
+        XCTAssertEqual(replaceAll.undoTree.transactionCount, 2)
+        _ = try replaceAll.handle(.undo)
+        XCTAssertEqual(replaceAll.buffer.text, "k1 k2!")
+        _ = try replaceAll.handle(.undo)
+        XCTAssertEqual(replaceAll.buffer.text, "k1 k2")
     }
 }

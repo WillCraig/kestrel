@@ -67,7 +67,11 @@ public final class Editor {
     private var wrapTabWidth: Int?
     public private(set) var wrapGeneration: UInt64 = 0
     var storedHighlights: [HighlightSpan] = []
-    public private(set) var savedFingerprint: SavedFingerprint
+    /// Backing storage for the active saved baseline. Facade code must
+    /// read `savedBaselineFingerprint` instead: this raw value is retained
+    /// as stale storage when `clearSavedBaseline()` requests absence.
+    /// Internal so external callers cannot bypass the optional baseline.
+    private(set) var savedFingerprint: SavedFingerprint
     /// Whether `savedFingerprint` is an active saved baseline. Cleared
     /// for carried-text documents with no saved state (`EditorDocument
     /// .savedText == nil`) and re-established by `markSaved()` or
@@ -77,7 +81,12 @@ public final class Editor {
     /// Pending async-save capture (issues #642/#723): `captureSaveBytes()`
     /// records what was serialized, and `markSaved()` adopts it only when
     /// the live buffer still matches. Retained across reseed so a stale
-    /// mark after reseed+edit cannot falsely clean the buffer.
+    /// mark after reseed+edit cannot falsely clean the buffer. A stale
+    /// pending capture (for example after an interleaved edit, or on a
+    /// synchronous save path that wrote the live buffer without calling
+    /// `captureSaveBytes()`) blocks `markSaved()` from establishing a
+    /// baseline until the caller calls `discardPendingSave()` or takes a
+    /// fresh `captureSaveBytes()`.
     private var pendingSaveFingerprint: SavedFingerprint?
     private var currentFingerprintCache: SavedFingerprint?
     /// Active IME marked-text preview (nil when not composing). Preview
@@ -127,6 +136,7 @@ public final class Editor {
     public var foldRanges: [InstalledFold] { foldState.ranges }
 
     public func applyFoldAction(_ action: FoldAction, line: Int, count: Int? = nil) {
+        commitMarkedCompositionIfNeeded()
         let l = min(max(0, line), max(0, buffer.lineCount - 1))
         let target = hiddenHeaderForLine(l) ?? l
         foldState.apply(action, line: target, count: count)
@@ -134,6 +144,7 @@ public final class Editor {
     }
 
     public func setFoldRanges(_ ranges: [FoldRange]) {
+        commitMarkedCompositionIfNeeded()
         let normalized: [FoldRange] = ranges.map { r in
             let startChar = buffer.byteToChar(r.startByte)
             let endChar = buffer.byteToChar(r.endByte)
@@ -147,27 +158,32 @@ public final class Editor {
     }
 
     public func clearFoldRanges() {
+        commitMarkedCompositionIfNeeded()
         foldState.clearRanges()
         snapSelections()
     }
 
     public func setFoldEnabled(_ enabled: Bool) {
+        commitMarkedCompositionIfNeeded()
         foldState.setEnabled(enabled)
         snapSelections()
     }
 
     public func setFoldlevel(_ level: Int32) {
+        commitMarkedCompositionIfNeeded()
         foldState.setFoldlevelClearManual(level)
         snapSelections()
     }
 
     public func revealLine(_ line: Int) {
+        commitMarkedCompositionIfNeeded()
         let l = min(max(0, line), max(0, buffer.lineCount - 1))
         foldState.revealLine(l)
         snapSelections()
     }
 
     public func adoptFoldClosedState(manual: [FoldKey: Bool], foldlevel: Int32, enabled: Bool) {
+        commitMarkedCompositionIfNeeded()
         foldState.adoptFoldClosedState(manual: manual, foldlevel: foldlevel, enabled: enabled)
         snapSelections()
     }
@@ -217,34 +233,48 @@ public final class Editor {
     }
 
     /// The active saved baseline fingerprint, or nil when baseline
-    /// absence was requested with `clearSavedBaseline()`.
+    /// absence was requested with `clearSavedBaseline()`. Facade code
+    /// must use this optional value instead of raw `savedFingerprint`,
+    /// which keeps stale backing storage while baseline absence holds.
     public var savedBaselineFingerprint: SavedFingerprint? {
         savedBaselinePresent ? savedFingerprint : nil
     }
 
     /// Serializes the live buffer and captures a pending save identity
-    /// (issues #642/#723). The shell writes the returned bytes and calls
+    /// (issues #642/#723). An active IME composition is committed first
+    /// (keeping its marked text), consistent with explicit non-IME
+    /// commands, so serialized bytes cannot be reverted by a later
+    /// composition cancel. The shell writes the returned bytes and calls
     /// `markSaved()` after the write completes; an edit interleaved
     /// between capture and mark keeps the editor dirty instead of
     /// adopting content the disk does not hold.
     @discardableResult
     public func captureSaveBytes() -> [UInt8] {
+        commitMarkedCompositionIfNeeded()
         pendingSaveFingerprint = currentFingerprint()
         return buffer.toBytes()
     }
 
-    /// Drops a pending async-save capture (e.g. a synchronous save path
-    /// that writes the live buffer and marks it saved directly).
+    /// Drops a pending async-save capture. Synchronous save paths that
+    /// write the live buffer directly must call this (or take a fresh
+    /// `captureSaveBytes()`) before `markSaved()`: a stale pending capture
+    /// makes `markSaved()` refuse to adopt the live buffer, leaving the
+    /// editor dirty with the capture still pending.
     public func discardPendingSave() {
         pendingSaveFingerprint = nil
     }
 
     public var hasPendingSaveCapture: Bool { pendingSaveFingerprint != nil }
 
+    /// Marks the live content as saved. An active IME composition is
+    /// committed first (keeping its marked text), consistent with
+    /// explicit non-IME commands. A pending `captureSaveBytes()` is
+    /// adopted only if the live buffer still matches it; a mismatch
+    /// (including a stale capture that a synchronous save path failed to
+    /// discard or refresh) keeps the editor dirty and leaves the capture
+    /// pending until a fresh capture or `discardPendingSave()`. Issue #642.
     public func markSaved() {
-        // Issue #642: adopt a pending capture only if the live buffer
-        // still matches it. A mismatch keeps the editor dirty and leaves
-        // the capture pending until the shell recaptures (or discards it).
+        commitMarkedCompositionIfNeeded()
         if let pending = pendingSaveFingerprint {
             if !currentFingerprint().matchesContent(pending) { return }
             pendingSaveFingerprint = nil
@@ -569,10 +599,20 @@ public final class Editor {
     }
 
     private func openFoldsForEdits(_ edits: [Edit]) {
-        openFoldsForEditRanges(edits.map { $0.range })
+        revealFoldsForRanges(edits.map { $0.range })
     }
 
+    /// Explicit fold-edit API: commits any active composition first, then
+    /// reveals folds intersecting the edit ranges.
     public func openFoldsForEditRanges(_ ranges: [Range<Int>]) {
+        commitMarkedCompositionIfNeeded()
+        revealFoldsForRanges(ranges)
+    }
+
+    /// Internal fold reveal used by preview/edit bookkeeping and
+    /// `openFoldsForEditRanges`; never commits an active composition
+    /// (preview edits must stay preview until explicit commit/cancel).
+    private func revealFoldsForRanges(_ ranges: [Range<Int>]) {
         if foldState.hiddenLines.isEmpty || ranges.isEmpty { return }
         let len = buffer.lenChars
         var targets: [Int] = []
@@ -836,6 +876,7 @@ extension Editor {
                 originalRange: active.originalRange,
                 replacedText: active.replacedText,
                 selectionsBefore: active.selectionsBefore,
+                foldStateBefore: active.foldStateBefore,
                 currentRange: editRange.lowerBound..<newUpper,
                 currentText: text)
             return HandleOutcome(
@@ -843,6 +884,7 @@ extension Editor {
         }
         try validateCompositionRange(range)
         let before = selections
+        let foldsBefore = foldState
         let replaced = buffer.slice(range)
         let changed = try applyCompositionPreview(
             replacing: range, with: text, selectionsAfter: selectionsAfter)
@@ -851,6 +893,7 @@ extension Editor {
             originalRange: range,
             replacedText: replaced,
             selectionsBefore: before,
+            foldStateBefore: foldsBefore,
             currentRange: range.lowerBound..<newUpper,
             currentText: text)
         return HandleOutcome(
@@ -881,8 +924,10 @@ extension Editor {
     /// transaction covering the whole composition. `selectionsBefore`
     /// is the pre-composition selection and `selectionsAfter` is the
     /// live composition selection; no preview step enters the undo tree.
-    /// No-op when not composing, and an empty composition (no chars
-    /// replaced or inserted) records no branch.
+    /// Fold state revealed or remapped by preview stays coherent with
+    /// the committed text (unlike cancel, commit keeps it). No-op when
+    /// not composing, and an empty composition (no chars replaced or
+    /// inserted) records no branch.
     @discardableResult
     public func commitMarkedComposition() -> HandleOutcome {
         guard let active = activeComposition else {
@@ -929,8 +974,9 @@ extension Editor {
     }
 
     /// Cancels an active composition: removes the marked span, restores
-    /// replaced text and the pre-composition selection, and records no
-    /// undo branch or preview transaction. No-op when not composing.
+    /// replaced text, the pre-composition selection, and the fold state
+    /// snapshot taken when composition began, and records no undo branch
+    /// or preview transaction. No-op when not composing.
     @discardableResult
     public func cancelMarkedComposition() -> HandleOutcome {
         guard let active = activeComposition else {
@@ -946,6 +992,9 @@ extension Editor {
         } catch {
             assertionFailure("composition cancel edit must stay in bounds: \(error)")
         }
+        // Preview edits may have revealed or remapped folds; a net-zero
+        // cancel restores the pre-composition fold snapshot atomically.
+        foldState = active.foldStateBefore
         selections = clamped(active.selectionsBefore)
         return HandleOutcome(
             selections: selections, transaction: nil, bufferChanged: changed)

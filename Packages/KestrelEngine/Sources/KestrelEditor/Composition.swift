@@ -3,7 +3,7 @@ import Foundation
 /// State carried across preview edits of one IME marked-text
 /// composition. Preview steps mutate the live buffer without touching
 /// the undo tree; commit folds the whole span into one transaction and
-/// cancel restores the pre-composition content and selection.
+/// cancel restores the pre-composition content, selection, and folds.
 struct ActiveComposition {
     /// Range in the pre-composition buffer that the composition replaced.
     var originalRange: Range<Int>
@@ -11,6 +11,10 @@ struct ActiveComposition {
     var replacedText: String
     /// Selection immediately before the composition began.
     var selectionsBefore: SelectionSet
+    /// Fold state immediately before the composition began. Preview edits
+    /// may open or remap folds; cancel restores this snapshot so a
+    /// net-zero cancel leaves presentation state unchanged.
+    var foldStateBefore: FoldState
     /// Current span of the marked text in the live buffer.
     var currentRange: Range<Int>
     /// Current marked text (mirrors `buffer.slice(currentRange)`).
