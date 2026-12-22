@@ -1,4 +1,5 @@
 // Ported from core/crates/editor/src/frame.rs
+import CoreText
 import Foundation
 import KestrelBuffer
 import KestrelRender
@@ -48,6 +49,36 @@ public struct FrameTheme: Equatable, Sendable {
         background: 0x282A36FF, gutterBackground: 0x21222CFF, currentLine: 0x44475AFF,
         selection: 0xBD93F966, foreground: 0xF8F8F2FF, gutterForeground: 0x6272A4FF,
         caret: 0xF8F8F2FF, foldBackground: 0x44475AFF, foldPlaceholder: 0x6272A4FF)
+}
+
+/// A viewport-visible document range whose cluster shaped through a
+/// fallback CoreText face instead of the primary `CTFont`. Direct frame
+/// output omits those glyphs so the primary-font atlas never rasterizes a
+/// fallback font's glyph id; the app must render them through a per-face
+/// atlas (production cutover follow-up).
+public struct FrameFallbackSpan: Equatable, Sendable {
+    public var range: Range<Int>
+    public var glyphIDs: [UInt32]
+
+    public init(range: Range<Int>, glyphIDs: [UInt32]) {
+        self.range = range
+        self.glyphIDs = glyphIDs
+    }
+}
+
+/// Result of the direct CoreText frame path: an encodable primary-font
+/// `EncodedFrame` plus any viewport-visible fallback-face spans that were
+/// withheld rather than painted through the wrong font.
+public struct CoreTextFrameResult: Equatable {
+    public var frame: EncodedFrame
+    public var unsupportedFallbackSpans: [FrameFallbackSpan]
+
+    public init(frame: EncodedFrame, unsupportedFallbackSpans: [FrameFallbackSpan]) {
+        self.frame = frame
+        self.unsupportedFallbackSpans = unsupportedFallbackSpans
+    }
+
+    public var hasUnsupportedFallback: Bool { !unsupportedFallbackSpans.isEmpty }
 }
 
 private struct HighlightSweep {
@@ -145,6 +176,71 @@ private func clipToPrefix(_ line: String, _ maxChars: Int) -> String {
     return String(String.UnicodeScalarView(scalars[0..<maxChars]))
 }
 
+/// Concrete per-frame line source (architecture §4.4/§6.2). The frame
+/// builder is generic over this closed pair, so the default scalar-id
+/// MonospaceShaper path and the direct CGGlyph CoreText path both dispatch
+/// statically with no `any Shaper` existential in the per-row loop.
+private protocol FrameLineSource {
+    var charAdvance: Float { get }
+    func metrics() -> FontMetrics
+    func layout(_ line: String) -> LaidOutLine
+}
+
+private struct MonospaceFrameSource: FrameLineSource {
+    let shaper: MonospaceShaper
+    let cache: LayoutCache
+    let font: FontKey
+    let fontSize: Float
+    let charAdvance: Float
+
+    init(shaper: MonospaceShaper, cache: LayoutCache, fontSize: Float) {
+        self.shaper = shaper
+        self.cache = cache
+        self.font = FontKey.monospace()
+        self.fontSize = fontSize
+        self.charAdvance = shaper.charAdvance(size: fontSize)
+    }
+
+    func metrics() -> FontMetrics {
+        shaper.fontMetrics(font, size: fontSize)
+    }
+
+    func layout(_ line: String) -> LaidOutLine {
+        cache.layout(line, font: font, size: fontSize, shaper: shaper)
+    }
+}
+
+struct CoreTextFontCacheEntry {
+    let font: CTFont
+    let advance: Float
+    let fontMetrics: FontMetrics
+    let fontSize: Float
+}
+
+private struct CoreTextFrameSource: FrameLineSource {
+    let shaper: CoreTextMonospaceShaper
+    let font: CTFont
+    let fontKey: FontKey
+    let fontSize: Float
+    let charAdvance: Float
+    let metricsValue: FontMetrics
+    let cache: LayoutCache
+
+    func metrics() -> FontMetrics {
+        metricsValue
+    }
+
+    func layout(_ line: String) -> LaidOutLine {
+        cache.layoutCoreText(
+            line,
+            font: fontKey,
+            size: fontSize,
+            shaper: shaper,
+            ctFont: font,
+            advancePerColumn: charAdvance)
+    }
+}
+
 extension Editor {
     public var highlights: [HighlightSpan] {
         get { storedHighlights }
@@ -162,7 +258,14 @@ extension Editor {
 
     public func clearHighlights() { storedHighlights.removeAll() }
 
+    /// Default Monospace advance. Production cutover follow-up: display/
+    /// hit-test helpers and this public gutter width still use the default
+    /// shaper's metric; CoreText frames use the supplied CTFont advance.
     public var gutterWidth: Float {
+        gutterWidth(charAdvance: charAdvance)
+    }
+
+    private func gutterWidth(charAdvance: Float) -> Float {
         if !config.showGutter { return 0 }
         var digits = 1
         var n = buffer.lineCount
@@ -181,26 +284,93 @@ extension Editor {
     }
 
     public func frameWithTheme(_ viewport: Viewport, theme: FrameTheme) -> EncodedFrame {
-        let font = FontKey.monospace()
-        let fontSize = self.fontSize
-        let metrics = shaper.fontMetrics(font, size: fontSize)
+        let source = MonospaceFrameSource(
+            shaper: shaper, cache: cache, fontSize: fontSize)
+        return buildFrame(viewport, theme: theme, source: source).frame
+    }
+
+    /// Direct CoreText frame path for architecture §4.4/§6.1–6.2. The
+    /// supplied CTFont is authoritative for glyph ids, advances, and
+    /// metrics; `fontKey` only identifies the face for layout cache keys.
+    /// Fallback-face glyphs are withheld and reported via
+    /// `frameWithCoreTextResult` so they are never rendered through the
+    /// primary font's atlas.
+    public func frameWithCoreText(
+        _ viewport: Viewport,
+        font: CTFont,
+        theme: FrameTheme = .default,
+        fontKey: FontKey = .monospace()
+    ) -> EncodedFrame {
+        frameWithCoreTextResult(
+            viewport, font: font, theme: theme, fontKey: fontKey
+        ).frame
+    }
+
+    public func frameWithCoreTextResult(
+        _ viewport: Viewport,
+        font: CTFont,
+        theme: FrameTheme = .default,
+        fontKey: FontKey = .monospace()
+    ) -> CoreTextFrameResult {
+        let shaper = ensureCoreTextShaper()
+        let fontInfo = coreTextFontEntry(for: font, shaper: shaper)
+        let source = CoreTextFrameSource(
+            shaper: shaper,
+            font: font,
+            fontKey: fontKey,
+            fontSize: fontInfo.fontSize,
+            charAdvance: fontInfo.advance,
+            metricsValue: fontInfo.fontMetrics,
+            cache: cache)
+        let built = buildFrame(viewport, theme: theme, source: source)
+        return CoreTextFrameResult(
+            frame: built.frame, unsupportedFallbackSpans: built.fallbackSpans)
+    }
+
+    /// Convenience resolving `fontKey` at `editor.fontSize` through the
+    /// concrete CoreText shaper before using the direct frame path.
+    public func frameWithCoreText(
+        _ viewport: Viewport,
+        fontKey: FontKey,
+        theme: FrameTheme = .default
+    ) -> EncodedFrame {
+        let shaper = ensureCoreTextShaper()
+        let font = shaper.resolvedFont(fontKey, size: fontSize)
+        return frameWithCoreText(viewport, font: font, theme: theme, fontKey: fontKey)
+    }
+
+    /// Production cutover follow-up: this still allocates row/primitive
+    /// arrays per frame; benchmark and device profile before claiming
+    /// zero-allocation or frame-budget numbers.
+    private func buildFrame<S: FrameLineSource>(
+        _ viewport: Viewport,
+        theme: FrameTheme,
+        source: S
+    ) -> (frame: EncodedFrame, fallbackSpans: [FrameFallbackSpan]) {
+        let sanitized = Viewport(
+            firstRow: max(0, viewport.firstRow),
+            rowCount: max(0, viewport.rowCount),
+            widthPoints: sanitizeWidth(viewport.widthPoints))
+        let metrics = source.metrics()
         let lineHeight = metrics.lineHeight
-        let width = sanitizeWidth(viewport.widthPoints)
-        let gutterW = gutterWidth
+        let advance = source.charAdvance
+        let width = sanitized.widthPoints
+        let gutterW = gutterWidth(charAdvance: advance)
         let textWidth = max(0, width - gutterW)
-        ensureWrapMap(textWidth: textWidth)
-        let prefixChars = shapePrefixChars(textWidth, charAdvance)
+        ensureWrapMap(textWidth: textWidth, charAdvance: advance)
+        let prefixChars = shapePrefixChars(textWidth, advance)
         refreshDisplayCache()
-        let rows = visibleRows(viewport, font: font, fontSize: fontSize, prefixChars: prefixChars)
+        let rows = visibleRows(sanitized, source: source, prefixChars: prefixChars)
         let cursorLine = self.currentCursorLine()
-        let info = buildFrameInfo(viewport, rows)
+        let info = buildFrameInfo(sanitized, rows)
         let currentFoldVersion = foldState.version
         display.lastFrameAnchorLine = info.firstLogicalLine
         display.lastFrameFoldVersion = currentFoldVersion
         display.lastFrameInfo = info
 
-        let rowCount = viewport.rowCount
+        let rowCount = sanitized.rowCount
         let frameHeight = Float(rowCount) * lineHeight
+        var fallbackSpans: [FrameFallbackSpan] = []
         var primitives: [EncodedPrimitive] = []
         primitives.append(.rect(x: 0, y: 0, w: width, h: frameHeight, rgba: theme.background))
         if gutterW > 0 {
@@ -241,26 +411,32 @@ extension Editor {
         let frameStart = rows.first?.lineStartChar ?? 0
         let frameEnd = rows.last.map { $0.lineStartChar + $0.laid.sourceCharCount } ?? 0
         var sweep = HighlightSweep(spans: storedHighlights, frameStart: frameStart, frameEnd: frameEnd)
-        let clipX = textWidth + charAdvance
+        let clipX = textWidth + advance
         let gutterCursorLine = primarySelection.map { buffer.lineOfChar(min($0.head, buffer.lenChars)) }
         let cursorVisibleIndex = gutterCursorLine.map { visibleLogicalIndex($0) }
         for (slot, row) in rows.enumerated() {
             let y = Float(slot) * lineHeight
             pushTextRuns(&primitives, row: row, sweep: &sweep,
-                         gutterW: gutterW, clipX: clipX, baselineY: y + metrics.ascent, theme: theme)
+                         gutterW: gutterW, clipX: clipX, baselineY: y + metrics.ascent,
+                         fallbackSpans: &fallbackSpans, theme: theme)
             if row.fold != nil && row.isLineEnd {
                 pushFoldSuffix(&primitives, row: row, gutterW: gutterW, textWidth: textWidth,
-                               clipX: clipX, baselineY: y + metrics.ascent, font: font,
-                               fontSize: fontSize, theme: theme)
+                               clipX: clipX, baselineY: y + metrics.ascent, source: source,
+                               theme: theme)
             }
             if gutterW > 0 && row.isLineStart {
                 pushLineNumber(&primitives, row: row, cursorVisibleIndex: cursorVisibleIndex,
-                               gutterW: gutterW, baselineY: y + metrics.ascent, theme: theme)
+                               gutterW: gutterW, baselineY: y + metrics.ascent, source: source,
+                               theme: theme)
             }
         }
         primitives.append(contentsOf: caretPrimitives(rows, gutterW: gutterW, lineHeight: lineHeight, rgba: theme.caret))
-        return EncodedFrame(damage: [DamageRect(x: 0, y: 0, w: width, h: frameHeight)],
-                            primitives: primitives)
+        return (
+            EncodedFrame(
+                damage: [DamageRect(x: 0, y: 0, w: width, h: frameHeight)],
+                primitives: primitives),
+            fallbackSpans
+        )
     }
 
     private func selectionCoversHidden(_ sel: Selection, _ row: VisibleRow) -> Bool {
@@ -309,7 +485,11 @@ extension Editor {
         return info
     }
 
-    private func visibleRows(_ viewport: Viewport, font: FontKey, fontSize: Float, prefixChars: Int) -> [VisibleRow] {
+    private func visibleRows<S: FrameLineSource>(
+        _ viewport: Viewport,
+        source: S,
+        prefixChars: Int
+    ) -> [VisibleRow] {
         let first = viewport.firstRow
         let want = viewport.rowCount
         if want <= 0 { return [] }
@@ -387,7 +567,7 @@ extension Editor {
             } else {
                 shapeText = clipToPrefix(stripped, prefixChars)
             }
-            let laid = cache.layout(shapeText, font: font, size: fontSize, shaper: shaper)
+            let laid = source.layout(shapeText)
             rows.append(VisibleRow(row: spec.row, logicalLine: spec.line, segment: spec.segment,
                                    laid: laid, lineStartChar: buffer.lineStartChar(spec.line),
                                    lineCharCount: stripped.unicodeScalars.count,
@@ -396,22 +576,41 @@ extension Editor {
         return rows
     }
 
-    private func pushTextRuns(_ primitives: inout [EncodedPrimitive], row: VisibleRow,
-                              sweep: inout HighlightSweep, gutterW: Float, clipX: Float,
-                              baselineY: Float, theme: FrameTheme) {
+    private func pushTextRuns(
+        _ primitives: inout [EncodedPrimitive],
+        row: VisibleRow,
+        sweep: inout HighlightSweep,
+        gutterW: Float,
+        clipX: Float,
+        baselineY: Float,
+        fallbackSpans: inout [FrameFallbackSpan],
+        theme: FrameTheme
+    ) {
         let segChars = row.charRange()
         let originX = row.segmentOriginX()
         let indent = row.indentX()
         var runs: [(rgba: UInt32, origin: Float, glyphs: [EncodedGlyph])] = []
         for glyph in row.laid.glyphs {
             let dxAbs = indent + (glyph.x - originX)
-            if dxAbs >= clipX { break }
+            if dxAbs >= clipX { continue }
             let ci = Int(glyph.clusterIndex)
             guard ci < row.laid.clusters.count else { continue }
             let cluster = row.laid.clusters[ci]
             if cluster.charRange.upperBound <= segChars.lowerBound || cluster.charRange.lowerBound >= segChars.upperBound {
                 continue
             }
+            if glyph.face != .primary {
+                let globalRange = (row.lineStartChar + cluster.charRange.lowerBound)..<(row.lineStartChar + cluster.charRange.upperBound)
+                if var last = fallbackSpans.last, last.range == globalRange {
+                    last.glyphIDs.append(glyph.glyphId)
+                    fallbackSpans[fallbackSpans.count - 1] = last
+                } else {
+                    fallbackSpans.append(
+                        FrameFallbackSpan(range: globalRange, glyphIDs: [glyph.glyphId]))
+                }
+                continue
+            }
+            if glyph.glyphId == 0 || glyph.glyphId == 0xFFFF { continue }
             let global = row.lineStartChar + cluster.charRange.lowerBound
             let rgba = sweep.colorAt(global) ?? theme.foreground
             if var last = runs.last, last.rgba == rgba {
@@ -427,17 +626,26 @@ extension Editor {
         }
     }
 
-    private func pushFoldSuffix(_ primitives: inout [EncodedPrimitive], row: VisibleRow,
-                                gutterW: Float, textWidth: Float, clipX: Float, baselineY: Float,
-                                font: FontKey, fontSize: Float, theme: FrameTheme) {
+    private func pushFoldSuffix<S: FrameLineSource>(
+        _ primitives: inout [EncodedPrimitive],
+        row: VisibleRow,
+        gutterW: Float,
+        textWidth: Float,
+        clipX: Float,
+        baselineY: Float,
+        source: S,
+        theme: FrameTheme
+    ) {
         guard let fold = row.fold else { return }
         if textWidth <= 0 && clipX <= 0 { return }
         let suffix = "  ... \(fold.hiddenLines) line\(fold.hiddenLines == 1 ? "" : "s")"
-        let laid = cache.layout(suffix, font: font, size: fontSize, shaper: shaper)
+        let laid = source.layout(suffix)
         let textEndX = row.indentX() + (row.laid.width - row.segmentOriginX())
-        let glyphs = laid.glyphs.prefix { textEndX + $0.x < clipX }.map {
-            EncodedGlyph(glyphID: $0.glyphId, dx: $0.x, dy: 0)
-        }
+        let glyphs = laid.glyphs.prefix { textEndX + $0.x < clipX }
+            .filter { $0.face == .primary && $0.glyphId != 0 && $0.glyphId != 0xFFFF }
+            .map {
+                EncodedGlyph(glyphID: $0.glyphId, dx: $0.x, dy: 0)
+            }
         if !glyphs.isEmpty {
             primitives.append(.glyphRun(x: gutterW + textEndX, y: baselineY,
                                         rgba: theme.foldPlaceholder, glyphs: Array(glyphs)))
@@ -454,15 +662,22 @@ extension Editor {
         return String(abs(visibleIndex - cv))
     }
 
-    private func pushLineNumber(_ primitives: inout [EncodedPrimitive], row: VisibleRow,
-                                cursorVisibleIndex: Int?, gutterW: Float, baselineY: Float,
-                                theme: FrameTheme) {
-        let font = FontKey.monospace()
+    private func pushLineNumber<S: FrameLineSource>(
+        _ primitives: inout [EncodedPrimitive],
+        row: VisibleRow,
+        cursorVisibleIndex: Int?,
+        gutterW: Float,
+        baselineY: Float,
+        source: S,
+        theme: FrameTheme
+    ) {
         let number = gutterNumberText(row.logicalLine, row.visibleIndex, cursorVisibleIndex)
-        let laid = cache.layout(number, font: font, size: fontSize, shaper: shaper)
-        let pad = charAdvance * 0.5
+        let laid = source.layout(number)
+        let pad = source.charAdvance * 0.5
         let x = max(0, gutterW - pad - laid.width)
-        let glyphs = laid.glyphs.map { EncodedGlyph(glyphID: $0.glyphId, dx: $0.x, dy: 0) }
+        let glyphs = laid.glyphs
+            .filter { $0.face == .primary && $0.glyphId != 0 && $0.glyphId != 0xFFFF }
+            .map { EncodedGlyph(glyphID: $0.glyphId, dx: $0.x, dy: 0) }
         if !glyphs.isEmpty {
             primitives.append(.glyphRun(x: x, y: baselineY, rgba: theme.gutterForeground, glyphs: glyphs))
         }
