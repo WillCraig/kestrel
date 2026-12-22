@@ -351,7 +351,7 @@ public final class GitObjectStore: @unchecked Sendable {
         let deltaBytes = [UInt8](delta)
         var position = 0
         func readVarint() throws -> Int {
-            var value = 0
+            var value: UInt64 = 0
             var shift = 0
             while true {
                 guard position < deltaBytes.count else {
@@ -359,17 +359,30 @@ public final class GitObjectStore: @unchecked Sendable {
                 }
                 let byte = deltaBytes[position]
                 position += 1
-                value |= Int(byte & 0x7F) << shift
-                shift += 7
+                let payload = UInt64(byte & 0x7F)
+                guard shift < 64, payload <= (UInt64.max >> shift) else {
+                    throw GitError.object("delta varint overflow")
+                }
+                value |= payload << shift
                 if byte & 0x80 == 0 { break }
-                if shift > 62 { throw GitError.object("delta varint overflow") }
+                guard shift <= 56 else {
+                    throw GitError.object("delta varint overflow")
+                }
+                shift += 7
             }
-            return value
+            guard value <= UInt64(Int.max) else {
+                throw GitError.object("delta varint overflow")
+            }
+            return Int(value)
         }
         let sourceSize = try readVarint()
         let targetSize = try readVarint()
         guard sourceSize == baseBytes.count else {
             throw GitError.object("delta base is \(baseBytes.count) bytes, delta expects \(sourceSize)")
+        }
+        guard targetSize <= packMaxObjectSize else {
+            throw GitError.object(
+                "delta target size \(targetSize) exceeds the supported limit of \(packMaxObjectSize) bytes")
         }
         var out = [UInt8]()
         out.reserveCapacity(targetSize)
@@ -395,14 +408,24 @@ public final class GitObjectStore: @unchecked Sendable {
                 }
                 if copySize == 0 { copySize = 0x10000 }
                 guard copyOffset >= 0, copySize >= 0,
-                      copyOffset + copySize <= baseBytes.count else {
+                      copyOffset <= baseBytes.count,
+                      copySize <= baseBytes.count - copyOffset else {
                     throw GitError.object("delta copy out of bounds")
+                }
+                guard out.count <= targetSize, copySize <= targetSize - out.count else {
+                    throw GitError.object(
+                        "delta copy exceeds declared target size \(targetSize) at output \(out.count)")
                 }
                 out.append(contentsOf: baseBytes[copyOffset..<(copyOffset + copySize)])
             } else if command != 0 {
                 let count = Int(command)
-                guard position + count <= deltaBytes.count else {
+                guard position <= deltaBytes.count,
+                      count <= deltaBytes.count - position else {
                     throw GitError.object("truncated delta insert")
+                }
+                guard out.count <= targetSize, count <= targetSize - out.count else {
+                    throw GitError.object(
+                        "delta insert exceeds declared target size \(targetSize) at output \(out.count)")
                 }
                 out.append(contentsOf: deltaBytes[position..<(position + count)])
                 position += count

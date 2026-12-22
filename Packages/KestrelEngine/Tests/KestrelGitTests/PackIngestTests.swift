@@ -296,4 +296,120 @@ final class PackIngestTests: XCTestCase {
             XCTAssertEqual(error as? GitError, .cancelled)
         }
     }
+
+    // core/crates/git/src/transport.rs (adversarial delta output bounds)
+    func testApplyDeltaRejectsOversizedTargetBeforeReserve() throws {
+        let base = Array("abc".utf8)
+        let oversizedTarget = (1 << 30) + 1
+        let delta = deltaVarint(base.count) + deltaVarint(oversizedTarget)
+        XCTAssertThrowsError(try GitObjectStore.applyDelta(base: Data(base), delta: Data(delta))) {
+            error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("exceeds"), message)
+            XCTAssertTrue(message.contains("limit"), message)
+        }
+
+        // Overflowing header varints must fail cleanly rather than trap or wrap.
+        let overflowing = [UInt8](repeating: 0xff, count: 10) + [0x00]
+        XCTAssertThrowsError(
+            try GitObjectStore.applyDelta(base: Data(base), delta: Data(overflowing)))
+    }
+
+    func testApplyDeltaRejectsRepeatedCopyOrInsertBeyondDeclaredTarget() throws {
+        let base = Array("0123456789".utf8)
+        // Target says 8 bytes, but two 5-byte copies would produce 10.
+        let copyDelta: [UInt8] = deltaVarint(base.count) + deltaVarint(8) + [
+            0x80 | 0x10, 5,
+            0x80 | 0x10, 5,
+        ]
+        XCTAssertThrowsError(
+            try GitObjectStore.applyDelta(base: Data(base), delta: Data(copyDelta))
+        ) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("target"), message)
+        }
+
+        // Insert command would append past the declared target size.
+        let insertOverTarget: [UInt8] = deltaVarint(3) + deltaVarint(2) + [3, 0x61, 0x62, 0x63]
+        XCTAssertThrowsError(
+            try GitObjectStore.applyDelta(
+                base: Data(Array("abc".utf8)), delta: Data(insertOverTarget))
+        ) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("target"), message)
+        }
+    }
+
+    func testApplyDeltaRejectsTruncatedCommandsAndHeaders() throws {
+        let base = Data(Array("hello".utf8))
+        let truncatedHeader: [UInt8] = [0x80]
+        XCTAssertThrowsError(try GitObjectStore.applyDelta(base: base, delta: Data(truncatedHeader))) {
+            error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("truncated"), message)
+        }
+
+        let truncatedCopy: [UInt8] = deltaVarint(5) + deltaVarint(5) + [0x80 | 0x10]
+        XCTAssertThrowsError(try GitObjectStore.applyDelta(base: base, delta: Data(truncatedCopy))) {
+            error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("truncated"), message)
+        }
+
+        let truncatedInsert: [UInt8] = deltaVarint(3) + deltaVarint(3) + [5, 0x61, 0x62]
+        XCTAssertThrowsError(
+            try GitObjectStore.applyDelta(
+                base: Data(Array("abc".utf8)), delta: Data(truncatedInsert))
+        ) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("truncated"), message)
+        }
+
+        // Well-formed header whose commands end before reaching target size.
+        let shortDelta: [UInt8] = deltaVarint(5) + deltaVarint(5)
+        XCTAssertThrowsError(try GitObjectStore.applyDelta(base: base, delta: Data(shortDelta)))
+    }
+
+    func testApplyDeltaAcceptsValidExactBoundaryOutputs() throws {
+        let baseBytes = Array("hello".utf8)
+        let exactCopy = deltaVarint(baseBytes.count) + deltaVarint(baseBytes.count) + [
+            0x80 | 0x10, UInt8(baseBytes.count),
+        ]
+        XCTAssertEqual(
+            Array(try GitObjectStore.applyDelta(base: Data(baseBytes), delta: Data(exactCopy))),
+            baseBytes)
+
+        let inserted = insertDelta(baseSize: 3, target: Array("xyz".utf8))
+        XCTAssertEqual(
+            Array(try GitObjectStore.applyDelta(
+                base: Data(Array("abc".utf8)), delta: Data(inserted))),
+            Array("xyz".utf8))
+
+        // Copy then insert exactly fills the declared target.
+        let copyThenInsert: [UInt8] = deltaVarint(baseBytes.count) + deltaVarint(8) + [
+            0x80 | 0x10, 5,
+            3, 0x21, 0x21, 0x21,
+        ]
+        XCTAssertEqual(
+            Array(try GitObjectStore.applyDelta(
+                base: Data(baseBytes), delta: Data(copyThenInsert))),
+            Array("hello!!!".utf8))
+
+        // Empty base -> empty target is a valid boundary.
+        let empty = deltaVarint(0) + deltaVarint(0)
+        XCTAssertEqual(
+            Array(try GitObjectStore.applyDelta(base: Data(), delta: Data(empty))), [])
+    }
 }

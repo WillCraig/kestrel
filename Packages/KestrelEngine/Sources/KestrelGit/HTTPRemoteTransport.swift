@@ -23,17 +23,24 @@ func parseFetchRefspecs(_ refspecs: [String]) throws -> [FetchRefspec] {
         let force = raw.hasPrefix("+")
         let spec = force ? String(raw.dropFirst()) : raw
         guard let colon = spec.firstIndex(of: ":") else {
-            throw GitError.object("invalid refspec \"\(raw)\"")
+            throw GitError.invalidRefName("invalid refspec \"\(raw)\"")
         }
         let source = String(spec[..<colon])
         let destination = String(spec[spec.index(after: colon)...])
         guard !source.isEmpty, !destination.isEmpty else {
-            throw GitError.object("invalid refspec \"\(raw)\"")
+            throw GitError.invalidRefName("invalid refspec \"\(raw)\"")
         }
         let sourceStars = source.filter { $0 == "*" }.count
         let destinationStars = destination.filter { $0 == "*" }.count
-        if sourceStars > 1 || destinationStars > 1 || (sourceStars == 1) != (destinationStars == 1) {
-            throw GitError.object("invalid wildcard refspec \"\(raw)\"")
+        guard sourceStars <= 1, destinationStars <= 1,
+              (sourceStars == 1) == (destinationStars == 1)
+        else {
+            throw GitError.invalidRefName("invalid wildcard refspec \"\(raw)\"")
+        }
+        guard Repository.isValidRefspecPattern(source),
+              Repository.isValidRefspecPattern(destination)
+        else {
+            throw GitError.invalidRefName("invalid refspec \"\(raw)\"")
         }
         out.append(FetchRefspec(force: force, source: source, destination: destination))
     }
@@ -41,6 +48,12 @@ func parseFetchRefspecs(_ refspecs: [String]) throws -> [FetchRefspec] {
 }
 
 func mapFetchRefspec(_ spec: FetchRefspec, remoteRef: String) -> String? {
+    guard Repository.isValidRefFullName(remoteRef),
+          Repository.isValidRefspecPattern(spec.source),
+          Repository.isValidRefspecPattern(spec.destination)
+    else {
+        return nil
+    }
     guard let star = spec.source.firstIndex(of: "*") else {
         return remoteRef == spec.source ? spec.destination : nil
     }
@@ -55,8 +68,9 @@ func mapFetchRefspec(_ spec: FetchRefspec, remoteRef: String) -> String? {
     let end = remoteRef.index(remoteRef.endIndex, offsetBy: -suffix.count)
     let captured = String(remoteRef[start..<end])
     guard let destinationStar = spec.destination.firstIndex(of: "*") else { return nil }
-    return String(spec.destination[..<destinationStar]) + captured
+    let mapped = String(spec.destination[..<destinationStar]) + captured
         + String(spec.destination[spec.destination.index(after: destinationStar)...])
+    return Repository.isValidRefFullName(mapped) ? mapped : nil
 }
 
 // MARK: - Remote resolution
@@ -75,15 +89,19 @@ private func resolveFetchRemote(repository: Repository, remote: RemoteRef) throw
         guard let url = values["remote.\(name).url"], !url.isEmpty else {
             throw GitError.object("remote \"\(name)\" has no URL configured")
         }
+        let refspecStrings: [String]
         if let configured = values["remote.\(name).fetch"], !configured.isEmpty {
-            return ResolvedFetchRemote(url: url, refspecStrings: [configured])
-        }
-        return ResolvedFetchRemote(
-            url: url,
-            refspecStrings: [
+            refspecStrings = [configured]
+        } else {
+            refspecStrings = [
                 "+refs/heads/*:refs/remotes/\(name)/*",
                 "+refs/tags/*:refs/tags/*",
-            ])
+            ]
+        }
+        // Validate remote-name-derived defaults (and configured fetch
+        // refspecs) before any network request or pack operation.
+        _ = try parseFetchRefspecs(refspecStrings)
+        return ResolvedFetchRemote(url: url, refspecStrings: refspecStrings)
     }
 }
 
@@ -126,6 +144,10 @@ private final class HTTPResultBox: @unchecked Sendable {
     }
 }
 
+// NOTE: Foundation's `URLSession.dataTask` completion API buffers the entire
+// HTTP response body before the advertisement/pack parsers and object-size
+// caps run. Response limits are enforced after receipt, not as streaming
+// backpressure; incremental size-limited streaming remains a follow-up.
 private final class SmartHTTPClient {
     let timeout: TimeInterval
 
@@ -262,9 +284,17 @@ private func planFetchUpdates(
 ) throws -> FetchPlan {
     var byLocalRef: [String: PlannedFetchUpdate] = [:]
     for remoteRef in advertisement.refs.keys.sorted() {
+        guard Repository.isValidRefFullName(remoteRef) else {
+            throw GitError.invalidRefName(
+                "refusing to use invalid advertised ref name \"\(remoteRef)\"")
+        }
         guard let newOid = advertisement.refs[remoteRef] else { continue }
         for spec in refspecs {
             guard let localRef = mapFetchRefspec(spec, remoteRef: remoteRef) else { continue }
+            guard Repository.isValidRefFullName(localRef) else {
+                throw GitError.invalidRefName(
+                    "refspec mapping for \"\(remoteRef)\" produced invalid local ref \"\(localRef)\"")
+            }
             let oldOid = repository.resolveRef(localRef)
             if oldOid == newOid { continue }
             byLocalRef[localRef] = PlannedFetchUpdate(
@@ -304,6 +334,10 @@ private func applyFetchUpdates(
 ) throws -> [FetchedRefUpdate] {
     for update in planned {
         try cancel.check()
+        guard Repository.isValidRefFullName(update.localRef) else {
+            throw GitError.invalidRefName(
+                "refusing to update invalid local ref \"\(update.localRef)\"")
+        }
         guard repository.objectStore.hasObject(update.newOid) else {
             throw GitError.object(
                 "fetch did not receive object \(update.newOid) for \(update.localRef)")

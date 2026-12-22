@@ -616,7 +616,16 @@ public final class Repository: @unchecked Sendable {
     // MARK: - Refs writing
 
     func writeRefFile(_ fullName: String, hex: String) throws {
+        guard Self.isValidRefFullName(fullName) else {
+            throw GitError.invalidRefName("refusing to write invalid ref \"\(fullName)\"")
+        }
         let url = commonDir.appendingPathComponent(fullName)
+        let root = commonDir.standardizedFileURL.path
+        let rootPrefix = root.hasSuffix("/") ? root : root + "/"
+        guard url.standardizedFileURL.path.hasPrefix(rootPrefix) else {
+            throw GitError.invalidRefName(
+                "refusing to write ref \"\(fullName)\" outside the git directory")
+        }
         do {
             let parent = url.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)

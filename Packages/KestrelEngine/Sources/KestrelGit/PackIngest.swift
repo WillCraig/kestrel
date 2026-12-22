@@ -21,7 +21,7 @@ public struct PackIngestSummary: Equatable, Sendable {
     }
 }
 
-private let packMaxObjectSize = 1 << 30
+let packMaxObjectSize = 1 << 30
 
 private enum PackEntryKind {
     case base(type: String)

@@ -509,7 +509,7 @@ public func parseAdvertisedRefs(_ refLines: [String]) -> [String: String] {
         }
         if name == "HEAD" { continue }
         name = name.trimmingCharacters(in: .whitespaces)
-        if name.hasPrefix("refs/") {
+        if name.hasPrefix("refs/"), Repository.isValidRefFullName(name) {
             out[name] = oid
         }
     }

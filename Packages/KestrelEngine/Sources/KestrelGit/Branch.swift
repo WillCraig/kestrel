@@ -28,7 +28,11 @@ extension Repository {
         return true
     }
 
-    private static func validateRefFullName(_ full: String) -> Bool {
+    /// Git check-ref-format-equivalent validation for a full ref name
+    /// (`refs/...`). Rejects empty/dot components, `.lock` suffixes,
+    /// controls, spaces and forbidden punctuation. Wildcards are rejected;
+    /// use `isValidRefspecPattern` for refspec sides.
+    public static func isValidRefFullName(_ full: String) -> Bool {
         if !full.hasPrefix("refs/") { return false }
         if full.hasSuffix("/") || full.hasSuffix(".") || full.contains("..")
             || full.contains("@{") || full.contains("//") || full.contains(" ") {
@@ -45,6 +49,17 @@ extension Repository {
             }
         }
         return true
+    }
+
+    /// Validates one side of a refspec: a concrete full ref name or a full
+    /// ref pattern containing at most one `*` in a valid position.
+    static func isValidRefspecPattern(_ pattern: String) -> Bool {
+        let starCount = pattern.filter { $0 == "*" }.count
+        guard starCount <= 1 else { return false }
+        let concrete = starCount == 1
+            ? pattern.replacingOccurrences(of: "*", with: "x")
+            : pattern
+        return isValidRefFullName(concrete)
     }
 
     private func refExists(_ fullName: String) -> Bool {
@@ -125,7 +140,7 @@ extension Repository {
     // MARK: - Create / delete
 
     public func createBranch(_ name: String, at rev: String? = nil) throws -> BranchInfo {
-        guard Self.isValidBranchName(name), Self.validateRefFullName("refs/heads/\(name)") else {
+        guard Self.isValidBranchName(name), Self.isValidRefFullName("refs/heads/\(name)") else {
             throw GitError.invalidRefName("\"\(name)\" is not a valid branch name")
         }
         let fullName = "refs/heads/\(name)"
@@ -158,7 +173,7 @@ extension Repository {
     }
 
     public func deleteBranch(_ name: String, force: Bool) throws {
-        guard Self.isValidBranchName(name), Self.validateRefFullName("refs/heads/\(name)") else {
+        guard Self.isValidBranchName(name), Self.isValidRefFullName("refs/heads/\(name)") else {
             throw GitError.invalidRefName("\"\(name)\" is not a valid branch name")
         }
         let fullName = "refs/heads/\(name)"
@@ -258,7 +273,7 @@ extension Repository {
     // MARK: - Checkout
 
     public func checkoutBranch(_ name: String) throws {
-        guard Self.isValidBranchName(name), Self.validateRefFullName("refs/heads/\(name)") else {
+        guard Self.isValidBranchName(name), Self.isValidRefFullName("refs/heads/\(name)") else {
             throw GitError.invalidRefName("\"\(name)\" is not a valid branch name")
         }
         let fullName = "refs/heads/\(name)"

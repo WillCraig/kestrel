@@ -171,11 +171,16 @@ private func parseAdvertisementLine(
                 result.capabilities.insert(text)
                 if text.hasPrefix("symref=") {
                     let mapping = String(text.dropFirst("symref=".count))
-                    if let colon = mapping.firstIndex(of: ":") {
-                        let from = String(mapping[..<colon])
-                        let to = String(mapping[mapping.index(after: colon)...])
-                        result.symrefs[from] = to
+                    guard let colon = mapping.firstIndex(of: ":") else {
+                        throw GitError.invalidRefName("malformed symref capability \"\(text)\"")
                     }
+                    let from = String(mapping[..<colon])
+                    let to = String(mapping[mapping.index(after: colon)...])
+                    guard (from == "HEAD" || Repository.isValidRefFullName(from)),
+                          Repository.isValidRefFullName(to) else {
+                        throw GitError.invalidRefName("invalid symref capability \"\(text)\"")
+                    }
+                    result.symrefs[from] = to
                 }
             }
         }
@@ -195,6 +200,9 @@ private func parseAdvertisementLine(
     }
     if name.hasSuffix("^{}") {
         let peeled = String(name.dropLast(3))
+        guard Repository.isValidRefFullName(peeled) else {
+            throw GitError.invalidRefName("invalid advertised ref name \"\(peeled)\"")
+        }
         result.peeledRefs[peeled] = oid
         return
     }
@@ -203,6 +211,9 @@ private func parseAdvertisementLine(
         return
     }
     if name.hasPrefix("refs/") {
+        guard Repository.isValidRefFullName(name) else {
+            throw GitError.invalidRefName("invalid advertised ref name \"\(name)\"")
+        }
         result.refs[name] = oid
     }
 }
