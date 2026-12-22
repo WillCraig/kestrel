@@ -1,0 +1,750 @@
+// Repository access: opening/discovering, refs, config, trees, blob
+// reads, index read/write, ahead/behind and the remote transport seam.
+// Ported from core/crates/git/src/repo.rs (and shared helpers used by
+// the other modules).
+import Foundation
+import Darwin
+
+public final class Repository: @unchecked Sendable {
+    public let gitDir: URL
+    public let commonDir: URL
+    public let workDirURL: URL?
+    public let isBare: Bool
+    public let objectStore: GitObjectStore
+    public let remoteTransport: GitRemoteTransport
+
+    public var path: String { gitDir.path }
+    public var workDir: String? { workDirURL?.path }
+    public var worktreeRoot: URL { workDirURL ?? gitDir }
+
+    private init(
+        gitDir: URL,
+        commonDir: URL,
+        workDir: URL?,
+        isBare: Bool,
+        remoteTransport: GitRemoteTransport
+    ) {
+        self.gitDir = gitDir
+        self.commonDir = commonDir
+        self.workDirURL = workDir
+        self.isBare = isBare
+        self.objectStore = GitObjectStore(objectsDir: commonDir.appendingPathComponent("objects", isDirectory: true))
+        self.remoteTransport = remoteTransport
+    }
+
+    // MARK: - Opening / discovery
+
+    public static func open(_ path: String) throws -> Repository {
+        try open(path, remoteTransport: UnavailableRemoteTransport())
+    }
+
+    public static func open(_ path: String, remoteTransport: GitRemoteTransport) throws -> Repository {
+        let url = URL(fileURLWithPath: path).standardizedFileURL
+        if let resolved = try resolveAt(url) {
+            return Repository(
+                gitDir: resolved.gitDir,
+                commonDir: resolved.commonDir,
+                workDir: resolved.workDir,
+                isBare: resolved.isBare,
+                remoteTransport: remoteTransport)
+        }
+        throw GitError.open("\(path) is not a git repository")
+    }
+
+    public static func discover(_ path: String) throws -> Repository {
+        try discover(path, remoteTransport: UnavailableRemoteTransport())
+    }
+
+    public static func discover(_ path: String, remoteTransport: GitRemoteTransport) throws -> Repository {
+        var directory = URL(fileURLWithPath: path).standardizedFileURL
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDir), !isDir.boolValue {
+            directory = directory.deletingLastPathComponent()
+        }
+        while true {
+            if let resolved = try resolveAt(directory) {
+                return Repository(
+                    gitDir: resolved.gitDir,
+                    commonDir: resolved.commonDir,
+                    workDir: resolved.workDir,
+                    isBare: resolved.isBare,
+                    remoteTransport: remoteTransport)
+            }
+            let parent = directory.deletingLastPathComponent()
+            if parent.path == directory.path { break }
+            directory = parent
+        }
+        throw GitError.discover("could not discover a repository from \(path)")
+    }
+
+    private struct ResolvedLocation {
+        var gitDir: URL
+        var commonDir: URL
+        var workDir: URL?
+        var isBare: Bool
+    }
+
+    private static func resolveAt(_ directory: URL) throws -> ResolvedLocation? {
+        let candidate = directory.appendingPathComponent(".git")
+        var info = stat()
+        if lstat(candidate.path, &info) == 0 {
+            let kind = UInt32(info.st_mode) & 0o170000
+            if kind == 0o040000 {
+                let gitDir = candidate
+                let commonDir = resolveCommonDir(gitDir)
+                return ResolvedLocation(
+                    gitDir: gitDir, commonDir: commonDir,
+                    workDir: directory, isBare: false)
+            }
+            if kind == 0o100000 {
+                guard let text = try? String(contentsOf: candidate, encoding: .utf8),
+                      text.hasPrefix("gitdir:") else {
+                    throw GitError.open("\(candidate.path) is not a valid gitdir file")
+                }
+                let raw = String(text.dropFirst("gitdir:".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let linked = resolveRelative(raw, base: directory)
+                let common = resolveCommonDir(linked)
+                return ResolvedLocation(
+                    gitDir: linked, commonDir: common,
+                    workDir: directory, isBare: false)
+            }
+        }
+        // Maybe `directory` itself is a git directory (bare repo or `.git`).
+        let headPath = directory.appendingPathComponent("HEAD").path
+        let objectsPath = directory.appendingPathComponent("objects").path
+        if FileManager.default.fileExists(atPath: headPath),
+           FileManager.default.fileExists(atPath: objectsPath),
+           lstatIsDirectory(objectsPath) {
+            let commonDir = resolveCommonDir(directory)
+            let configValues = configAt(commonDir: commonDir, gitDir: directory)
+            let configBare = configValues["core.bare"] == "true"
+            if configBare {
+                return ResolvedLocation(
+                    gitDir: directory, commonDir: commonDir,
+                    workDir: nil, isBare: true)
+            }
+            if directory.lastPathComponent == ".git" {
+                return ResolvedLocation(
+                    gitDir: directory, commonDir: commonDir,
+                    workDir: directory.deletingLastPathComponent(), isBare: false)
+            }
+            // A non-bare git dir opened directly still exposes the
+            // directory as its worktree in gix; keep a usable workdir.
+            return ResolvedLocation(
+                gitDir: directory, commonDir: commonDir,
+                workDir: directory, isBare: false)
+        }
+        return nil
+    }
+
+    private static func resolveRelative(_ raw: String, base: URL) -> URL {
+        if raw.hasPrefix("/") {
+            return URL(fileURLWithPath: raw).standardizedFileURL
+        }
+        return base.appendingPathComponent(raw).standardizedFileURL
+    }
+
+    private static func resolveCommonDir(_ gitDir: URL) -> URL {
+        let commondirFile = gitDir.appendingPathComponent("commondir")
+        if let text = try? String(contentsOf: commondirFile, encoding: .utf8) {
+            let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !raw.isEmpty {
+                return resolveRelative(raw, base: gitDir)
+            }
+        }
+        return gitDir
+    }
+
+    // MARK: - Config
+
+    public func configValues() -> [String: String] {
+        Self.configAt(commonDir: commonDir, gitDir: gitDir)
+    }
+
+    public func config() -> [String: String] { configValues() }
+
+    private static func configAt(commonDir: URL, gitDir: URL) -> [String: String] {
+        var values: [String: String] = [:]
+        let configURL = commonDir.appendingPathComponent("config")
+        if let text = try? String(contentsOf: configURL, encoding: .utf8) {
+            for (key, value) in parseConfig(text) { values[key] = value }
+        }
+        let worktreeURL = gitDir.appendingPathComponent("config.worktree")
+        if let text = try? String(contentsOf: worktreeURL, encoding: .utf8) {
+            for (key, value) in parseConfig(text) { values[key] = value }
+        }
+        if let inclusive = values["include.path"] {
+            let expanded = (inclusive as NSString).expandingTildeInPath
+            let url = expanded.hasPrefix("/")
+                ? URL(fileURLWithPath: expanded)
+                : configURL.deletingLastPathComponent().appendingPathComponent(expanded)
+            if let text = try? String(contentsOf: url, encoding: .utf8) {
+                for (key, value) in parseConfig(text) { values[key] = value }
+            }
+        }
+        return values
+    }
+
+    public static func parseConfig(_ text: String) -> [String: String] {
+        var values: [String: String] = [:]
+        var section: String?
+        for rawLine in text.components(separatedBy: "\n") {
+            let line = rawLine.hasSuffix("\r") ? String(rawLine.dropLast()) : rawLine
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") { continue }
+            if trimmed.hasPrefix("[") {
+                guard let close = trimmed.firstIndex(of: "]") else { continue }
+                let inside = String(trimmed[trimmed.index(after: trimmed.startIndex)..<close])
+                if let quote = inside.firstIndex(of: "\"") {
+                    let name = String(inside[..<quote])
+                        .trimmingCharacters(in: .whitespaces).lowercased()
+                    var subsection = ""
+                    var escaped = false
+                    var idx = inside.index(after: quote)
+                    while idx < inside.endIndex {
+                        let ch = inside[idx]
+                        if escaped {
+                            switch ch {
+                            case "n": subsection += "\n"
+                            case "t": subsection += "\t"
+                            case "b": subsection += "\u{08}"
+                            default: subsection.append(ch)
+                            }
+                            escaped = false
+                        } else if ch == "\\" {
+                            escaped = true
+                        } else if ch == "\"" {
+                            break
+                        } else {
+                            subsection.append(ch)
+                        }
+                        idx = inside.index(after: idx)
+                    }
+                    section = "\(name).\(subsection)"
+                } else {
+                    section = inside.lowercased()
+                }
+                continue
+            }
+            guard let section else { continue }
+            let keyRaw: String
+            let valueRaw: String?
+            if let equal = trimmed.firstIndex(of: "=") {
+                keyRaw = String(trimmed[..<equal]).trimmingCharacters(in: .whitespaces)
+                valueRaw = String(trimmed[trimmed.index(after: equal)...])
+            } else {
+                keyRaw = trimmed
+                valueRaw = nil
+            }
+            guard !keyRaw.isEmpty else { continue }
+            let key = "\(section).\(keyRaw.lowercased())"
+            if let valueRaw {
+                values[key] = parseConfigValue(valueRaw)
+            } else {
+                values[key] = "true"
+            }
+        }
+        return values
+    }
+
+    private static func parseConfigValue(_ raw: String) -> String {
+        var out = ""
+        var inQuotes = false
+        var pendingSpace = ""
+        var index = raw.startIndex
+        while index < raw.endIndex {
+            let ch = raw[index]
+            if ch == "\\" {
+                let next = raw.index(after: index)
+                if next < raw.endIndex {
+                    let esc = raw[next]
+                    if !inQuotes && (esc == "\n") {
+                        index = raw.index(after: next)
+                        continue
+                    }
+                    if !out.isEmpty || inQuotes { out += pendingSpace; pendingSpace = "" }
+                    switch esc {
+                    case "n": out += "\n"
+                    case "t": out += "\t"
+                    case "b": out += "\u{08}"
+                    case "\"": out += "\""
+                    case "\\": out += "\\"
+                    default: out.append(esc)
+                    }
+                    index = raw.index(after: next)
+                    continue
+                }
+            }
+            if ch == "\"" {
+                if !out.isEmpty || inQuotes { out += pendingSpace; pendingSpace = "" }
+                inQuotes.toggle()
+                index = raw.index(after: index)
+                continue
+            }
+            if !inQuotes && (ch == " " || ch == "\t") {
+                pendingSpace.append(ch)
+                index = raw.index(after: index)
+                continue
+            }
+            if !inQuotes && (ch == "#" || ch == ";") {
+                if out.isEmpty || pendingSpace.isEmpty {
+                    break
+                }
+                break
+            }
+            if !pendingSpace.isEmpty && (!out.isEmpty || inQuotes) {
+                out += pendingSpace
+            }
+            pendingSpace = ""
+            out.append(ch)
+            index = raw.index(after: index)
+        }
+        return out
+    }
+
+    func expandTilde(_ path: String) -> String {
+        (path as NSString).expandingTildeInPath
+    }
+
+    public func identity() -> Identity? {
+        let values = configValues()
+        guard let name = values["user.name"], !name.isEmpty,
+              let email = values["user.email"], !email.isEmpty else { return nil }
+        return Identity(name: name, email: email)
+    }
+
+    // MARK: - HEAD and refs
+
+    /// Full ref name HEAD points at (`refs/heads/main`), or nil detached.
+    func headSymbolicRefName() -> String? {
+        let headURL = gitDir.appendingPathComponent("HEAD")
+        guard let text = try? String(contentsOf: headURL, encoding: .utf8) else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("ref:") {
+            return String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+        }
+        return nil
+    }
+
+    public var branchName: String? {
+        guard let target = headSymbolicRefName() else { return nil }
+        if target.hasPrefix("refs/heads/") {
+            return String(target.dropFirst("refs/heads/".count))
+        }
+        return target
+    }
+
+    public var headOid: String? {
+        guard let raw = resolveRef("HEAD") else { return nil }
+        return (try? peelToCommit(raw)) ?? raw
+    }
+
+    func headCommitOid() throws -> String? {
+        if headSymbolicRefName() != nil {
+            guard let raw = resolveRef("HEAD") else { return nil }
+            return try peelToCommit(raw)
+        }
+        guard let raw = resolveRef("HEAD") else { return nil }
+        return try peelToCommit(raw)
+    }
+
+    func headTreeOidIfBorn() throws -> String? {
+        guard let head = try headCommitOid() else { return nil }
+        return try commitInfo(head).treeOid
+    }
+
+    /// Resolves a full ref name to a hex object id, following symbolic
+    /// refs, then `packed-refs`. Nil when unborn/missing.
+    public func resolveRef(_ fullName: String) -> String? {
+        resolveRefInner(fullName, depth: 0)
+    }
+
+    private func resolveRefInner(_ fullName: String, depth: Int) -> String? {
+        guard depth < 8 else { return nil }
+        var seen: Set<String> = []
+        for dir in [gitDir, commonDir] where !seen.contains(dir.path) {
+            seen.insert(dir.path)
+            let url = dir.appendingPathComponent(fullName)
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("ref:") {
+                let target = String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                if let resolved = resolveRefInner(target, depth: depth + 1) { return resolved }
+                return nil
+            }
+            if trimmed.count == 40, GitHash.isHexOid(trimmed) {
+                return trimmed.lowercased()
+            }
+            return nil
+        }
+        return packedRefs()[fullName]
+    }
+
+    /// Direct (non-symbolic) target for a ref, or nil for symbolic refs.
+    func directRefTarget(_ fullName: String) -> String? {
+        var seen: Set<String> = []
+        for dir in [gitDir, commonDir] where !seen.contains(dir.path) {
+            seen.insert(dir.path)
+            let url = dir.appendingPathComponent(fullName)
+            if let text = try? String(contentsOf: url, encoding: .utf8) {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("ref:") { return nil }
+                return trimmed.count == 40 && GitHash.isHexOid(trimmed) ? trimmed.lowercased() : nil
+            }
+        }
+        return packedRefs()[fullName]
+    }
+
+    public func packedRefs() -> [String: String] {
+        var result: [String: String] = [:]
+        var seen: Set<String> = []
+        for dir in [commonDir, gitDir] where !seen.contains(dir.path) {
+            seen.insert(dir.path)
+            let url = dir.appendingPathComponent("packed-refs")
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+                if line.hasPrefix("#") || line.hasPrefix("^") { continue }
+                let parts = line.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
+                if parts.count == 2 {
+                    result[String(parts[1])] = String(parts[0]).lowercased()
+                }
+            }
+        }
+        return result
+    }
+
+    public func allRefNames(prefix: String) -> [String] {
+        var names = Set<String>()
+        var seen: Set<String> = []
+        for dir in [gitDir, commonDir] where !seen.contains(dir.path) {
+            seen.insert(dir.path)
+            collectLooseRefs(
+                directory: dir.appendingPathComponent(prefix, isDirectory: true),
+                prefix: prefix, into: &names)
+        }
+        for name in packedRefs().keys where name.hasPrefix(prefix + "/") {
+            names.insert(name)
+        }
+        return names.sorted { lexicographicallyPrecedesBytes(Array($0.utf8), Array($1.utf8)) }
+    }
+
+    private func collectLooseRefs(directory: URL, prefix: String, into names: inout Set<String>) {
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else {
+            return
+        }
+        for name in entries {
+            if name.hasSuffix(".lock") { continue }
+            let fullPath = directory.appendingPathComponent(name)
+            let fullName = prefix + "/" + name
+            if lstatIsDirectory(fullPath.path) {
+                collectLooseRefs(directory: fullPath, prefix: fullName, into: &names)
+            } else if lstatExists(fullPath.path) {
+                names.insert(fullName)
+            }
+        }
+    }
+
+    // MARK: - Objects / trees / commits
+
+    func peelToCommit(_ oid: String) throws -> String {
+        var current = oid
+        for _ in 0..<8 {
+            let object: GitObject
+            do {
+                object = try objectStore.readObject(current)
+            } catch {
+                throw GitError.object("\(error)")
+            }
+            if object.type == "commit" { return current }
+            if object.type == "tag" {
+                let text = String(decoding: object.data, as: UTF8.self)
+                guard let line = text.components(separatedBy: "\n").first(where: { $0.hasPrefix("object ") }) else {
+                    throw GitError.object("tag \(current) has no object line")
+                }
+                current = String(line.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+                continue
+            }
+            throw GitError.object("object \(current) is a \(object.type), not a commit")
+        }
+        throw GitError.object("tag chain too deep at \(oid)")
+    }
+
+    func peelToTree(_ oid: String) throws -> String {
+        var current = oid
+        for _ in 0..<8 {
+            let object: GitObject
+            do {
+                object = try objectStore.readObject(current)
+            } catch {
+                throw GitError.object("\(error)")
+            }
+            if object.type == "tree" { return current }
+            if object.type == "commit" {
+                return try decodeCommit(oid: current, data: object.data).treeOid
+            }
+            if object.type == "tag" {
+                let text = String(decoding: object.data, as: UTF8.self)
+                guard let line = text.components(separatedBy: "\n").first(where: { $0.hasPrefix("object ") }) else {
+                    throw GitError.object("tag \(current) has no object line")
+                }
+                current = String(line.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+                continue
+            }
+            throw GitError.object("object \(current) is a \(object.type), not a tree")
+        }
+        throw GitError.object("peel chain too deep at \(oid)")
+    }
+
+    func readBlobData(_ oid: String) throws -> Data {
+        do {
+            return try objectStore.readBlob(oid)
+        } catch {
+            throw GitError.object("\(error)")
+        }
+    }
+
+    func writeBlob(_ bytes: [UInt8]) throws -> String {
+        do {
+            return try objectStore.writeBlob(bytes)
+        } catch {
+            throw GitError.object("writing blob: \(error)")
+        }
+    }
+
+    func treeEntryMap(_ treeOid: String) throws -> [String: (oid: String, mode: UInt32)] {
+        var result: [String: (oid: String, mode: UInt32)] = [:]
+        try flattenTreeEntries(treeOid, prefix: "", into: &result)
+        return result
+    }
+
+    private func flattenTreeEntries(
+        _ treeOid: String,
+        prefix: String,
+        into result: inout [String: (oid: String, mode: UInt32)]
+    ) throws {
+        let entries: [GitTreeEntry]
+        do {
+            entries = try objectStore.readTree(treeOid)
+        } catch {
+            throw GitError.object("tree \(treeOid): \(error)")
+        }
+        for entry in entries {
+            let path = prefix.isEmpty ? entry.name : prefix + "/" + entry.name
+            let kind = entry.mode & 0o170000
+            if kind == 0o040000 {
+                try flattenTreeEntries(entry.oidHex, prefix: path, into: &result)
+            } else if kind == 0o160000 {
+                // gitlink: skipped in tree_entry_map / tree_entries.
+                continue
+            } else {
+                result[path] = (entry.oidHex, entry.mode)
+            }
+        }
+    }
+
+    func headEntry(_ rel: String) throws -> (oid: String, mode: UInt32)? {
+        guard let treeOid = try headTreeOidIfBorn() else { return nil }
+        var currentTree = treeOid
+        let parts = rel.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !parts.isEmpty else { return nil }
+        for (index, part) in parts.enumerated() {
+            let entries: [GitTreeEntry]
+            do {
+                entries = try objectStore.readTree(currentTree)
+            } catch {
+                throw GitError.object("tree \(currentTree): \(error)")
+            }
+            let partBytes = Array(part.utf8)
+            guard let entry = entries.first(where: { $0.nameBytes == partBytes }) else {
+                return nil
+            }
+            if index == parts.count - 1 {
+                return (entry.oidHex, entry.mode)
+            }
+            if (entry.mode & 0o170000) != 0o040000 { return nil }
+            currentTree = entry.oidHex
+        }
+        return nil
+    }
+
+    // MARK: - Index persistence
+
+    func loadIndexState() throws -> GitIndex {
+        let indexURL = gitDir.appendingPathComponent("index")
+        if !FileManager.default.fileExists(atPath: indexURL.path) {
+            return GitIndex()
+        }
+        do {
+            let data = try Data(contentsOf: indexURL)
+            return try GitIndex.parse(data)
+        } catch let error as GitError {
+            throw error
+        } catch {
+            throw GitError.index("\(error)")
+        }
+    }
+
+    func writeIndexState(_ index: GitIndex) throws {
+        let bytes = [UInt8](index.serialized())
+        let indexPath = gitDir.appendingPathComponent("index").path
+        let lockPath = indexPath + ".lock"
+        let fd = Darwin.open(lockPath, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o666))
+        guard fd >= 0 else {
+            throw GitError.indexWrite("cannot lock index: \(errnoString())")
+        }
+        do {
+            try writeAll(fd: fd, bytes: bytes, path: lockPath)
+            if fsync(fd) != 0 {
+                throw IOFailure("fsync \(lockPath): \(errnoString())")
+            }
+            close(fd)
+            if rename(lockPath, indexPath) != 0 {
+                throw IOFailure("rename \(lockPath): \(errnoString())")
+            }
+        } catch {
+            _ = Darwin.unlink(lockPath)
+            throw GitError.indexWrite("\(error)")
+        }
+        let dirFD = Darwin.open(gitDir.path, O_RDONLY)
+        if dirFD >= 0 {
+            _ = fsync(dirFD)
+            close(dirFD)
+        }
+    }
+
+    // MARK: - Refs writing
+
+    func writeRefFile(_ fullName: String, hex: String) throws {
+        let url = commonDir.appendingPathComponent(fullName)
+        do {
+            let parent = url.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            try writeAtomic(url.path, bytes: Array("\(hex)\n".utf8))
+        } catch {
+            throw GitError.io("Couldn't update \(fullName): \(error)")
+        }
+    }
+
+    func updateHeadRef(to hex: String, reflogMessage: String) throws {
+        if let symbolic = headSymbolicRefName() {
+            let old = resolveRef(symbolic) ?? GitHash.zeroOid()
+            try writeRefFile(symbolic, hex: hex)
+            appendReflogIfExists(ref: symbolic, old: old, new: hex, message: reflogMessage)
+            appendReflogIfExists(ref: "HEAD", old: old, new: hex, message: reflogMessage)
+        } else {
+            let old = resolveRef("HEAD") ?? GitHash.zeroOid()
+            do {
+                try writeAtomic(gitDir.appendingPathComponent("HEAD").path, bytes: Array("\(hex)\n".utf8))
+            } catch {
+                throw GitError.object("moving HEAD: \(error)")
+            }
+            appendReflogIfExists(ref: "HEAD", old: old, new: hex, message: reflogMessage)
+        }
+    }
+
+    func appendReflogIfExists(ref: String, old: String, new: String, message: String) {
+        let base = ref == "HEAD" ? gitDir : commonDir
+        let logURL = base.appendingPathComponent("logs").appendingPathComponent(ref)
+        guard FileManager.default.fileExists(atPath: logURL.path) else { return }
+        let values = configValues()
+        let name = values["user.name"] ?? "Kestrel"
+        let email = values["user.email"] ?? "kestrel@localhost"
+        let line = "\(old) \(new) \(name) <\(email)> \(nowGitTimestamp())\t\(message)\n"
+        let fd = Darwin.open(logURL.path, O_WRONLY | O_APPEND)
+        if fd >= 0 {
+            _ = try? writeAll(fd: fd, bytes: Array(line.utf8), path: logURL.path)
+            close(fd)
+        }
+    }
+
+    // MARK: - Commit graph walks / ahead-behind
+
+    func ancestorSet(_ tip: String, cancel: CancelToken? = nil) throws -> Set<String> {
+        var visited: Set<String> = []
+        var stack: [String] = [tip]
+        while let current = stack.popLast() {
+            try cancel?.check()
+            if visited.contains(current) { continue }
+            visited.insert(current)
+            let details: CommitDetails
+            do {
+                details = try commitInfo(current)
+            } catch {
+                throw GitError.walk("\(error)")
+            }
+            for parent in details.parents where !visited.contains(parent) {
+                stack.append(parent)
+            }
+        }
+        return visited
+    }
+
+    func branchTrackingRefName(_ branchFullName: String) -> String? {
+        let short = branchFullName.hasPrefix("refs/heads/")
+            ? String(branchFullName.dropFirst("refs/heads/".count))
+            : branchFullName
+        let values = configValues()
+        guard let remote = values["branch.\(short).remote"],
+              let merge = values["branch.\(short).merge"] else { return nil }
+        if remote == "." {
+            return merge
+        }
+        let branchPart = merge.hasPrefix("refs/heads/")
+            ? String(merge.dropFirst("refs/heads/".count))
+            : merge
+        return "refs/remotes/\(remote)/\(branchPart)"
+    }
+
+    func branchRemoteName(_ branchFullName: String) -> String? {
+        let short = branchFullName.hasPrefix("refs/heads/")
+            ? String(branchFullName.dropFirst("refs/heads/".count))
+            : branchFullName
+        return configValues()["branch.\(short).remote"]
+    }
+
+    func aheadBehindCounts(local: String, upstream: String, cancel: CancelToken? = nil) throws -> AheadBehind {
+        let localSet = try ancestorSet(local, cancel: cancel)
+        let upstreamSet = try ancestorSet(upstream, cancel: cancel)
+        return AheadBehind(
+            ahead: UInt64(localSet.subtracting(upstreamSet).count),
+            behind: UInt64(upstreamSet.subtracting(localSet).count))
+    }
+
+    public func aheadBehind() throws -> AheadBehind? {
+        try aheadBehind(cancellable: CancelToken())
+    }
+
+    public func aheadBehind(cancellable cancel: CancelToken) throws -> AheadBehind? {
+        try cancel.check()
+        guard let headName = headSymbolicRefName() else { return nil }
+        guard let tracking = branchTrackingRefName(headName) else { return nil }
+        guard let upstream = resolveRef(tracking) else { return nil }
+        guard let head = try headCommitOid() else { return nil }
+        if head == upstream { return AheadBehind(ahead: 0, behind: 0) }
+        try cancel.check()
+        let counts = try aheadBehindCounts(local: head, upstream: upstream, cancel: cancel)
+        try cancel.check()
+        return counts
+    }
+
+    // MARK: - Remote transport seam
+
+    public func fetch(remote: RemoteRef, options: RemoteOptions) throws -> FetchOutcome {
+        try options.cancel.check()
+        options.emit("fetch")
+        return try remoteTransport.fetch(repository: self, remote: remote, options: options)
+    }
+
+    public func pull(remote: RemoteRef, options: RemoteOptions) throws -> PullOutcome {
+        try options.cancel.check()
+        options.emit("pull: fetch")
+        return try remoteTransport.pull(repository: self, remote: remote, options: options)
+    }
+
+    public func push(remote: RemoteRef, refspecs: [String], options: RemoteOptions) throws -> PushOutcome {
+        try options.cancel.check()
+        options.emit("push")
+        return try remoteTransport.push(repository: self, remote: remote, refspecs: refspecs, options: options)
+    }
+}
