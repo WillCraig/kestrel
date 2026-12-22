@@ -1,0 +1,201 @@
+import XCTest
+import Foundation
+@testable import KestrelGit
+
+/// Pure smart-protocol/pkt-line foundation tests.
+/// Ports the handshake and pack-receive contract that Rust delegated to
+/// gix in core/crates/git/src/transport.rs (fetch handshake, ref
+/// advertisement, sideband pack receipt) and core/crates/git/tests/transport.rs.
+final class RemoteProtocolFoundationTests: XCTestCase {
+    // core/crates/git/src/transport.rs (smart-protocol handshake/pack-receive)
+    func testPktLineRoundTripAndSpecialPackets() throws {
+        let dataLine = try encodePktLine("want abc\n")
+        XCTAssertEqual(String(decoding: dataLine, as: UTF8.self), "000dwant abc\n")
+
+        var parser = PktLineParser(dataLine + flushPktLine + delimPktLine + responseEndPktLine)
+        XCTAssertEqual(try parser.next(), .data(Array("want abc\n".utf8)))
+        XCTAssertEqual(try parser.next(), .flush)
+        XCTAssertEqual(try parser.next(), .delim)
+        XCTAssertEqual(try parser.next(), .responseEnd)
+        XCTAssertNil(try parser.next())
+        XCTAssertTrue(parser.remainingBytes.isEmpty)
+    }
+
+    func testPktLineParserHandlesIncrementalAppendAndTrailingRawBytes() throws {
+        let first = try encodePktLine("ACK abc\n")
+        let second = try encodePktLine("NAK\n")
+        let rawPack = Array("PACK".utf8)
+        var parser = PktLineParser()
+        parser.append(Array(first.prefix(3)))
+        XCTAssertNil(try parser.next())
+        parser.append(Array(first.dropFirst(3)) + Array(second.prefix(2)))
+        XCTAssertEqual(try parser.next(), .data(Array("ACK abc\n".utf8)))
+        XCTAssertNil(try parser.next())
+        parser.append(Array(second.dropFirst(2)) + rawPack)
+        XCTAssertEqual(try parser.next(), .data(Array("NAK\n".utf8)))
+        XCTAssertEqual(parser.remainingBytes, rawPack)
+    }
+
+    func testPktLineRejectsMalformedLengthsAndOversizePayload() throws {
+        for bytes in [Array("zzzz".utf8), Array("0003".utf8)] {
+            var parser = PktLineParser(bytes)
+            XCTAssertThrowsError(try parser.next(), "expected malformed pkt-line error for \(bytes)")
+        }
+        XCTAssertThrowsError(try encodePktLine([UInt8](repeating: 0x61, count: 65_517)))
+        var truncated = PktLineParser(Array("0005".utf8))
+        XCTAssertNil(try truncated.next())
+        var parser = PktLineParser(Array("0004".utf8))
+        XCTAssertEqual(try parser.next(), .data([]))
+    }
+
+    // core/crates/git/src/transport.rs (gix protocol::handshake ref advertisement)
+    func testParseSmartHTTPAdvertisementWithServiceHeaderCapabilitiesAndPeeledTags() throws {
+        let body =
+            try encodePktLine("# service=git-upload-pack\n")
+            + flushPktLine
+            + encodePktLine(
+                "2dd7061abb741054a95af65aa5c92202001c455e HEAD\0multi_ack thin-pack side-band side-band-64k ofs-delta symref=HEAD:refs/heads/main object-format=sha1\n")
+            + encodePktLine("2dd7061abb741054a95af65aa5c92202001c455e refs/heads/main\n")
+            + encodePktLine("63ee45a4c99e7c510b41e495c7234abef538d106 refs/tags/v1\n")
+            + encodePktLine("1111111111111111111111111111111111111111 refs/tags/v1^{}\n")
+            + flushPktLine
+        let ad = try parseSmartHTTPAdvertisement(body, expectedService: "git-upload-pack")
+        XCTAssertEqual(ad.service, "git-upload-pack")
+        XCTAssertEqual(ad.headOid, "2dd7061abb741054a95af65aa5c92202001c455e")
+        XCTAssertEqual(ad.refs["refs/heads/main"], "2dd7061abb741054a95af65aa5c92202001c455e")
+        XCTAssertEqual(ad.refs["refs/tags/v1"], "63ee45a4c99e7c510b41e495c7234abef538d106")
+        XCTAssertNil(ad.refs["HEAD"])
+        XCTAssertNil(ad.refs["refs/tags/v1^{}"])
+        XCTAssertEqual(ad.peeledRefs["refs/tags/v1"], "1111111111111111111111111111111111111111")
+        XCTAssertTrue(ad.capabilities.contains("side-band-64k"))
+        XCTAssertTrue(ad.capabilities.contains("ofs-delta"))
+        XCTAssertEqual(ad.symrefs["HEAD"], "refs/heads/main")
+    }
+
+    func testParseSmartHTTPAdvertisementEmptyRepositoryCapabilitiesLine() throws {
+        let body =
+            try encodePktLine("# service=git-upload-pack\n")
+            + flushPktLine
+            + encodePktLine(
+                "0000000000000000000000000000000000000000 capabilities^{}\0side-band-64k ofs-delta\n")
+            + flushPktLine
+        let ad = try parseSmartHTTPAdvertisement(body, expectedService: "git-upload-pack")
+        XCTAssertTrue(ad.refs.isEmpty)
+        XCTAssertNil(ad.headOid)
+        XCTAssertTrue(ad.capabilities.contains("side-band-64k"))
+    }
+
+    func testParseSmartHTTPAdvertisementRejectsWrongServiceAndMalformedRefs() throws {
+        let wrongService = try encodePktLine("# service=git-receive-pack\n") + flushPktLine + flushPktLine
+        XCTAssertThrowsError(try parseSmartHTTPAdvertisement(wrongService, expectedService: "git-upload-pack"))
+        let malformed = try encodePktLine("not-an-oid refs/heads/main\n") + flushPktLine
+        XCTAssertThrowsError(try parseSmartHTTPAdvertisement(malformed, expectedService: "git-upload-pack"))
+        let missingFlush = try encodePktLine("2dd7061abb741054a95af65aa5c92202001c455e refs/heads/main\n")
+        XCTAssertThrowsError(try parseRefAdvertisement(missingFlush))
+    }
+
+    // core/crates/git/src/transport.rs (fetch negotiation request)
+    func testBuildUploadPackRequestNegotiatesCapabilitiesHavesAndDone() throws {
+        let oidA = "2dd7061abb741054a95af65aa5c92202001c455e"
+        let oidB = "63ee45a4c99e7c510b41e495c7234abef538d106"
+        let have = "1111111111111111111111111111111111111111"
+        let body = try buildUploadPackRequest(
+            wants: [oidA, oidB],
+            haves: [have],
+            advertisedCapabilities: ["multi_ack", "thin-pack", "side-band-64k", "ofs-delta", "no-progress"])
+        var parser = PktLineParser(body)
+        var lines: [String] = []
+        while let pkt = try parser.next() {
+            switch pkt {
+            case .data(let bytes):
+                lines.append(String(decoding: bytes, as: UTF8.self))
+            case .flush:
+                lines.append("<flush>")
+            case .delim:
+                lines.append("<delim>")
+            case .responseEnd:
+                lines.append("<response-end>")
+            }
+        }
+        XCTAssertEqual(lines, [
+            "want \(oidA) side-band-64k thin-pack ofs-delta\n",
+            "want \(oidB)\n",
+            "<flush>",
+            "have \(have)\n",
+            "done\n",
+        ])
+        let noProgress = try buildUploadPackRequest(
+            wants: [oidA],
+            advertisedCapabilities: ["side-band", "no-progress"],
+            includeProgress: false)
+        XCTAssertTrue(String(decoding: noProgress, as: UTF8.self).contains("want \(oidA) side-band no-progress\n"))
+        XCTAssertThrowsError(try buildUploadPackRequest(wants: [], advertisedCapabilities: []))
+        XCTAssertThrowsError(try buildUploadPackRequest(wants: ["bad"], advertisedCapabilities: []))
+    }
+
+    // core/crates/git/src/transport.rs (gix receive of pack + sideband progress)
+    func testParseUploadPackResponseDemuxesSidebandPackProgressAndAcks() throws {
+        let pack = Array("PACK-fake-pack-bytes".utf8)
+        let body =
+            try encodePktLine("ACK 1111111111111111111111111111111111111111 common\n")
+            + encodePktLine("NAK\n")
+            + encodePktLine([2] + Array("Enumerating objects: 3, done.\n".utf8))
+            + encodePktLine([2] + Array("Counting objects: 100% (3/3)\r".utf8))
+            + encodePktLine([1] + Array(pack.prefix(5)))
+            + encodePktLine([1] + Array(pack.dropFirst(5)))
+            + flushPktLine
+        var progress: [String] = []
+        let response = try parseUploadPackResponse(body) { progress.append($0) }
+        XCTAssertEqual(response.pack, pack)
+        XCTAssertEqual(response.acknowledgements, [
+            "ACK 1111111111111111111111111111111111111111 common", "NAK",
+        ])
+        XCTAssertEqual(progress, [
+            "Enumerating objects: 3, done.", "Counting objects: 100% (3/3)",
+        ])
+        XCTAssertEqual(response.progress, progress)
+    }
+
+    func testParseUploadPackResponseSupportsRawPackFallbackAndRemoteErrors() throws {
+        let pack = Array("PACKraw".utf8)
+        let raw = try encodePktLine("NAK\n") + pack
+        let parsed = try parseUploadPackResponse(raw)
+        XCTAssertEqual(parsed.pack, pack)
+        XCTAssertEqual(parsed.acknowledgements, ["NAK"])
+
+        let direct = try parseUploadPackResponse(pack)
+        XCTAssertEqual(direct.pack, pack)
+
+        let sidebandError = try encodePktLine([3] + Array("fatal: bad object\n".utf8)) + flushPktLine
+        XCTAssertThrowsError(try parseUploadPackResponse(sidebandError)) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("fatal: bad object"))
+        }
+        let errLine = try encodePktLine("ERR upload-pack: not our ref\n")
+        XCTAssertThrowsError(try parseUploadPackResponse(errLine))
+    }
+
+    func testParseUploadPackResponseHonoursCancellation() throws {
+        let cancel = CancelToken()
+        cancel.cancel()
+        let body = try encodePktLine([1] + Array("PACK".utf8)) + flushPktLine
+        XCTAssertThrowsError(try parseUploadPackResponse(body, cancel: cancel)) { error in
+            XCTAssertEqual(error as? GitError, .cancelled)
+        }
+
+        let progressCancel = CancelToken()
+        let progressBody =
+            try encodePktLine([2] + Array("Counting objects: 1%\r".utf8))
+            + encodePktLine([1] + Array("PACK".utf8))
+            + flushPktLine
+        XCTAssertThrowsError(
+            try parseUploadPackResponse(progressBody, cancel: progressCancel) { _ in
+                progressCancel.cancel()
+            }
+        ) { error in
+            XCTAssertEqual(error as? GitError, .cancelled)
+        }
+    }
+}
