@@ -333,6 +333,39 @@ final class CoreTextFrameTests: XCTestCase {
         XCTAssertNoThrow(try encode(frame))
     }
 
+    // architecture §4.4 / §6.2: the editor's per-font cache keys advances,
+    // metrics, and layout lines by the selected CTFont, so switching fonts
+    // (or switching back) cannot reuse stale metrics or glyph positions.
+    func testCoreTextFrameSwitchesFontWithoutStaleMetricsOrCache() throws {
+        let editor = Editor.fromText("abc")
+        let shaper = CoreTextMonospaceShaper()
+        let font14 = monoFont(14)
+        let font20 = monoFont(20)
+        let frame14 = editor.frameWithCoreText(Viewport(0, 1, 400), font: font14)
+        let frame20 = editor.frameWithCoreText(Viewport(0, 1, 400), font: font20)
+        XCTAssertNotEqual(frame14, frame20)
+
+        let metrics14 = shaper.fontMetrics(font14)
+        let metrics20 = shaper.fontMetrics(font20)
+        XCTAssertEqual(
+            try XCTUnwrap(frame14.damage.first).h,
+            metrics14.lineHeight, accuracy: 1e-3)
+        XCTAssertEqual(
+            try XCTUnwrap(frame20.damage.first).h,
+            metrics20.lineHeight, accuracy: 1e-3)
+        let advance20 = shaper.charAdvance(for: font20)
+        let runs20 = glyphRuns(frame20, rgba: FrameTheme.default.foreground)
+        XCTAssertEqual(runs20.count, 1)
+        XCTAssertEqual(runs20[0].glyphs.map { $0.glyphID }, cgGlyphs("abc", font: font20))
+        for (index, glyph) in runs20[0].glyphs.enumerated() {
+            XCTAssertEqual(glyph.dx, Float(index) * advance20, accuracy: 1e-3)
+        }
+
+        let frame14Again = editor.frameWithCoreText(Viewport(0, 1, 400), font: font14)
+        XCTAssertEqual(frame14Again, frame14)
+        XCTAssertNoThrow(try encode(frame20))
+    }
+
     // architecture §6.2: direct frames shape only visible rows and reuse the cache.
     func testCoreTextFrameShapesOnlyVisibleRowsAndCachesHits() {
         var text = ""

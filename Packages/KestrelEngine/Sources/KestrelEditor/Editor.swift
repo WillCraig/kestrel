@@ -61,7 +61,7 @@ public final class Editor {
     /// Lazily created only when the additive CoreText frame path is used;
     /// the default MonospaceShaper path never touches these fields.
     var coreTextShaper: CoreTextMonospaceShaper?
-    var coreTextFontTokenCache: (font: CTFont, token: UInt64)?
+    var coreTextFontCache: CoreTextFontCacheEntry?
     private var wrapTextWidth: Float = 0
     private var wrapCharAdvanceBits: UInt32?
     public private(set) var wrapGeneration: UInt64 = 0
@@ -688,13 +688,21 @@ public final class Editor {
         return created
     }
 
-    func coreTextFontIdentity(for font: CTFont) -> UInt64 {
-        if let cached = coreTextFontTokenCache, CFEqual(cached.font, font) {
-            return cached.token
+    func coreTextFontEntry(
+        for font: CTFont,
+        shaper: CoreTextMonospaceShaper
+    ) -> CoreTextFontCacheEntry {
+        if let cached = coreTextFontCache, CFEqual(cached.font, font) {
+            return cached
         }
-        let token = CoreTextMonospaceShaper.fontIdentity(for: font)
-        coreTextFontTokenCache = (font, token)
-        return token
+        let entry = CoreTextFontCacheEntry(
+            font: font,
+            token: CoreTextMonospaceShaper.fontIdentity(for: font),
+            advance: shaper.charAdvance(for: font),
+            fontMetrics: shaper.fontMetrics(font),
+            fontSize: sanitizeFontSize(Float(CTFontGetSize(font))))
+        coreTextFontCache = entry
+        return entry
     }
 
     private func resyncWrap(firstLinePre: Int, removedLinesPre: Int, postEndChar: Int) {

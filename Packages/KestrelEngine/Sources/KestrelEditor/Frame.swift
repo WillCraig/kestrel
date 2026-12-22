@@ -180,17 +180,26 @@ private struct MonospaceFrameSource: FrameLineSource {
     }
 }
 
+struct CoreTextFontCacheEntry {
+    let font: CTFont
+    let token: UInt64
+    let advance: Float
+    let fontMetrics: FontMetrics
+    let fontSize: Float
+}
+
 private struct CoreTextFrameSource: FrameLineSource {
     let shaper: CoreTextMonospaceShaper
     let font: CTFont
     let fontKey: FontKey
     let fontSize: Float
     let charAdvance: Float
+    let metricsValue: FontMetrics
     let shaperKey: UInt64
     let cache: LayoutCache
 
     func metrics() -> FontMetrics {
-        shaper.fontMetrics(font)
+        metricsValue
     }
 
     func layout(_ line: String) -> LaidOutLine {
@@ -260,14 +269,15 @@ extension Editor {
         fontKey: FontKey = .monospace()
     ) -> EncodedFrame {
         let shaper = ensureCoreTextShaper()
-        let advance = shaper.charAdvance(for: font)
+        let fontInfo = coreTextFontEntry(for: font, shaper: shaper)
         let source = CoreTextFrameSource(
             shaper: shaper,
             font: font,
             fontKey: fontKey,
-            fontSize: sanitizeFontSize(Float(CTFontGetSize(font))),
-            charAdvance: advance,
-            shaperKey: coreTextFontIdentity(for: font),
+            fontSize: fontInfo.fontSize,
+            charAdvance: fontInfo.advance,
+            metricsValue: fontInfo.fontMetrics,
+            shaperKey: fontInfo.token,
             cache: cache)
         return buildFrame(viewport, theme: theme, source: source)
     }
