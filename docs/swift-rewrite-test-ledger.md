@@ -25,7 +25,7 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelRemoteProto | remote-proto | 25 | 0 | pending | |
 | KestrelSSH | (russh usage) | — | 0 | pending | |
 | KestrelRemote | remote | 228 | 0 | pending | |
-| KestrelTasks | tasks | 144 | 0 | pending | |
+| KestrelTasks | tasks | 144 | 142 | green | spec/defaults/run plans/AoC helpers, TaskRunner pure state machine, problem matcher chunk-split invariance + toolchain matchers, JUnit XML/Gradle results, run-on-save; 2 cross-module AoC e2e slices deferred (flagged) |
 | KestrelGit | git | 183 | 0 | pending | |
 | KestrelTerminal | terminal | 30 | 48 | green | VT parser/SGR/cursor/scroll/alt screen, styled grid/scrollback/reflow/links, lossy UTF-8 + output batching (incl. 15 daemon decoder/batcher tests) |
 | KestrelRemoteDaemon | remote binary | (included above) | 0 | pending | macOS-only package scaffold |
