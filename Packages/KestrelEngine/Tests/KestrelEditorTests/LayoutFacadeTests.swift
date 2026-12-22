@@ -347,6 +347,9 @@ final class LayoutFacadeTests: XCTestCase {
         XCTAssertEqual(editor.logicalLineForDisplayRow(2, widthPoints: width), 2)
         XCTAssertEqual(editor.displayRowForLogicalLine(2, widthPoints: width), 2)
         XCTAssertEqual(editor.displayRowForLogicalLine(1, widthPoints: width), 0)
+        XCTAssertEqual(
+            editor.logicalLines(inDisplayRows: 0..<3, widthPoints: width),
+            [0, 0, 2])
 
         // Caret at segment boundary (scalar 8) belongs to the continuation row.
         let boundary = editor.caretRect(forCharIndex: 8, widthPoints: width)
@@ -440,6 +443,15 @@ final class LayoutFacadeTests: XCTestCase {
         XCTAssertEqual(core14.textWidth, viewport.widthPoints - editor.gutterWidth, accuracy: 1e-5)
         let activeFont = try XCTUnwrap(editor.activeLayoutFont)
         XCTAssertTrue(CFEqual(activeFont, font14))
+        let frameCaret = editor.caretRect(
+            forCharIndex: 0, widthPoints: viewport.widthPoints, options: .frame)
+        XCTAssertEqual(
+            frameCaret.minX, CGFloat(editor.gutterWidth), accuracy: 0.001)
+        XCTAssertEqual(frameCaret.minY, 0, accuracy: 0.001)
+        let viewportLines = editor.viewportLogicalLines(
+            Viewport(0, editor.lastFrameInfo?.totalDisplayRows ?? 0, viewport.widthPoints))
+        XCTAssertEqual(viewportLines.lowerBound, 0)
+        XCTAssertEqual(viewportLines.upperBound, editor.buffer.lineCount)
 
         // Display queries use the CoreText advance and the already-built wrap
         // map: no rebuild/thrash on the same viewport width.

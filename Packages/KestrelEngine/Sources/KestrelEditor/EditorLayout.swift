@@ -320,6 +320,34 @@ private func layoutCharOffsetInLine(
     let end = max(start, min(endScalar ?? total, total))
     var scalar = 0
     var column = 0.0
+    // ASCII fast path: scalar offsets equal byte offsets, no per-character
+    // String allocation (control chars are zero-width per the width model).
+    if text.utf8.allSatisfy({ $0 < 0x80 }) {
+        for byte in text.utf8 {
+            let width: Double
+            if byte == 0x09 {
+                width = Double(tabWidth - (Int(column) % tabWidth))
+            } else if byte <= 0x1F || byte == 0x7F {
+                width = 0
+            } else {
+                width = 1
+            }
+            let nextScalar = scalar + 1
+            if nextScalar <= start {
+                scalar = nextScalar
+                column += width
+                continue
+            }
+            if scalar >= end { break }
+            if targetColumn < column + width / 2 {
+                return max(start, min(scalar, end))
+            }
+            column += width
+            scalar = nextScalar
+            if scalar >= end { return end }
+        }
+        return max(start, min(scalar, end))
+    }
     for character in text {
         let cluster = String(character)
         let clusterScalars = cluster.unicodeScalars.count
