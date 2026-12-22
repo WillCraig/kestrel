@@ -32,7 +32,7 @@ public enum LineEnding: Sendable, Hashable {
     }
 }
 
-public struct LineEndingCounts: Sendable, Hashable, DefaultInitializable {
+public struct LineEndingCounts: Sendable, Hashable {
     public var lf: UInt64 = 0
     public var crlf: UInt64 = 0
     public var cr: UInt64 = 0
@@ -50,7 +50,6 @@ public struct LineEndingCounts: Sendable, Hashable, DefaultInitializable {
     }
 }
 
-public protocol DefaultInitializable { init() }
 
 public func detectLineEndings(_ text: String) -> LineEnding {
     countLineEndings(text).classify
