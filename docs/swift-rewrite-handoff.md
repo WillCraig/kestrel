@@ -25,6 +25,11 @@ Integration increments:
   ring, retained damage/blit recovery, glyph atlas, and 17 focused renderer tests. Production view/
   document wiring, CoreText frame integration, atlas/rasterizer allocation and synchronization work,
   and the full UIKit cutover remain open.
+- [#149](https://github.com/WillCraig/kestrel/pull/149) added the CoreText direct frame source:
+  real `CGGlyph` IDs and metrics, complete multi-glyph clusters, tab/advance-aware caches and wrap
+  maps, control-glyph filtering, and explicit unsupported-fallback spans. Fallback faces are withheld
+  rather than rendered with the wrong font; per-face atlas rendering and CoreText-aware display/
+  hit-test helpers remain cutover work.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
@@ -105,8 +110,10 @@ xcodebuild test ... -only-testing:KestrelUITests
 ```
 
 Latest recorded results:
-- `swift test --package-path Packages/KestrelEngine`: **1,844 XCTest methods passed, 0 failures**
-  across 19 test targets, plus **599/599** Vim corpus replay cases.
+- Base engine gate: **1,844 XCTest methods passed, 0 failures** across 19 test targets, plus
+  **599/599** Vim corpus replay cases.
+- #149 combined integration engine gate: **1,865 XCTest methods passed, 0 failures** across 19
+  targets (KestrelText 98, KestrelEditor 121), plus the Vim corpus.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 binary stdio integration tests pass
   (CLI/startup errors, token gate, session journey, capability/protocol gates, EOF shutdown).
 - App simulator `KestrelTests`: **836 passed, 1 existing skip, 0 failures**.

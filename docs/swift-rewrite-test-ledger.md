@@ -12,13 +12,13 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelBuffer | buffer | 89 | 69 | green | index/anchor/load/encoding/save + randomized property sweeps; chunk-directory COW storage (persistent B+ tree optimization tracked) |
 | KestrelTheme | theme | 62 | 64 | green | color/model/defaults/builtins/core suites; JSON loader/validator/cascade/contrast audit; resources byte-identical |
 | KestrelSettings | settings | 84 | 84 | green | JSONC span parser/edits, layers/null-clear, validation, schema |
-| KestrelText | text | 87 | 91 | green | width model, greedy wrap + incremental WrapMap splice, layout/cache/shaper invariants, CoreTextMonospaceShaper |
+| KestrelText | text | 87 | 98 | green | width model, greedy wrap + incremental WrapMap splice, layout/cache/shaper invariants; #149 resolved-font CoreText shaping, complete multi-glyph clusters/faces, tab/advance cache keys, controls and fallback identity |
 | KestrelRender | render | 10 | 9 | green | DisplayList + KDL1 v1 codec canonical/damage/malformed/mutation property tests |
 | KestrelCommands | commands | 103 | 103 | green | keystroke grammar, registry, JSON keymaps/default/vim no-conflict, palette ranking, discoverability; resources byte-identical |
 | KestrelProject | project | 79 | 37 | amber | FakeFs/LocalFs containment+atomic save+watch, RecoveryStore v1-v3 header digest/seq/prune races, FileTree scan/ignore/rescan green; remaining corpus edge tests flagged |
 | KestrelSearch | search | 93 | 65 | amber | fuzzy DP, FinderIndex (MRU/recency/open/subtrees/events/FileTree), project search streaming/cancel/globs/preview green; some edge/property tests flagged |
 | KestrelRegex | (regex subset) | — | 40 | green | linear-time PikeVM compiled bytecode, Rust dialect subset, Unicode classes/scripts/case folding, replacement templates, fuzz/non-backtracking sweeps |
-| KestrelEditor | editor | 240 | 107 | green | selections, multi-cursor transactions, branching undo tree, folds, movement, dirty tracking, find/replace, Editor command surface, composed display map, KDL1 frame builder with wraps/folds/highlights, syntax auto-indent + theme-resolved syntax highlights; remaining property/fold integration tests flagged |
+| KestrelEditor | editor | 240 | 121 | green | selections, multi-cursor transactions, branching undo tree, folds, movement, dirty tracking, find/replace, Editor command surface, composed display map, KDL1 frame builder with wraps/folds/highlights, syntax auto-indent + theme-resolved syntax highlights; #149 CoreText direct frames, fallback spans, tab/advance wrap invalidation; remaining property/fold integration tests and CoreText-aware display/hit-test work flagged |
 | KestrelSyntax | syntax | 124 | 129 | green | vendored tree-sitter 0.25.10 + 8 MIT grammars (PROVENANCE/licenses), queries byte-identical, registry/scopes/highlighter/folds/indent/brackets/outline/edit config/Blood fallback/incremental scheduler/viewport cache |
 | KestrelVim | vim | 616 | 289 (+599 corpus) | amber | full key/mode/motion/operator/visual/text-object/search/ex/register/options/keymap/plugins/easymotion/sneak/surround/commentary/which-key/ideavimrc/state port; 599/599 corpus replay green. Flagged gaps: surround tags, fold-hidden motion/remap bridge, advanced :s/:g/:normal/echo, marks edit-adjust, smart indent, editor transaction bridge, remaining Rust integration/property tests |
 | KestrelLsp | lsp | 108 (137 src tests) | 137 | green | transport/client lifecycle, diagnostics anchor/version/pull resultIds, completion/filter/snippets, navigation normalization, registry launch plans, remote plumbing; 2 external java_jdtls integration journeys deferred |
@@ -36,6 +36,8 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 - `swift test --package-path Packages/KestrelEngine` on `ad8eef3` (+ LocalFs root regression):
   **1,844 XCTest methods passed, 0 failures** across 19 test targets, plus 599 Vim corpus cases
   replayed inside `KestrelVimTests`.
+- #149 combined integration gate on `d93e767`: **1,865 XCTest methods passed, 0 failures** across
+  19 targets (KestrelText 98, KestrelEditor 121), plus the Vim corpus.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 daemon binary stdio integration tests pass.
 - App simulator unit tests (`KestrelTests`): **836 tests passed, 1 existing skip, 0 failures**;
   serial `KestrelUITests`: **3/3 passed** (Folds, Smoke, Scratchpad journey). Device build
@@ -117,6 +119,12 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 - **S4 UIKit cutover map (#148)**: added `docs/swift-rewrite-uikit-cutover-plan.md`, a staged
   U0–U6 implementation map covering document authority, CoreText/layout seams, renderer integration,
   UIKit chrome/scenes, persistence/accessibility/performance gates, and ownership boundaries.
+- **U0 CoreText direct frame source (#149)**: added resolved-font CoreText frames with real
+  `CGGlyph` IDs/advances/metrics, complete CTRun multi-glyph clusters, tab/advance-aware cache and
+  wrap keys, control filtering, and explicit unsupported-fallback spans. Default Monospace frames
+  remain byte-identical and KDL1/fold/wrap/highlight ordering green. Combined integration gate:
+  1,865 engine XCTests. Per-face atlas rendering, CoreText-aware display/hit-test/gutter helpers,
+  variation/matrix identity, and allocation benchmarks remain follow-ups.
 - **Pending next slices**: S4 native Metal editor surface + UIKit shell host cutover and
   CoreExternalClassifier cleanup, S9 git remote fetch/pull/push over SSH/HTTPS, S8 SSH
   algorithm/e2e polish, S10 benchmark report + Swift 6 strict mode flip, S11 Rust/XCFramework/C ABI
