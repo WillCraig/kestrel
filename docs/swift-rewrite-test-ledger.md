@@ -114,6 +114,9 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   skip), serial UI 3/3, and generic iOS device build. Production view/document wiring, CoreText
   frames, atlas GPU synchronization/reset behavior, reusable rasterization, broader font identity,
   and remaining per-frame encoder/closure allocations are explicit cutover follow-ups.
+- **S4 UIKit cutover map (#148)**: added `docs/swift-rewrite-uikit-cutover-plan.md`, a staged
+  U0–U6 implementation map covering document authority, CoreText/layout seams, renderer integration,
+  UIKit chrome/scenes, persistence/accessibility/performance gates, and ownership boundaries.
 - **Pending next slices**: S4 native Metal editor surface + UIKit shell host cutover and
   CoreExternalClassifier cleanup, S9 git remote fetch/pull/push over SSH/HTTPS, S8 SSH
   algorithm/e2e polish, S10 benchmark report + Swift 6 strict mode flip, S11 Rust/XCFramework/C ABI

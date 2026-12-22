@@ -2,7 +2,9 @@
 
 Fresh starter brief for the next execution thread. The architecture contract is
 [`swift-rewrite-architecture.md`](swift-rewrite-architecture.md); per-module status and known
-gaps are in [`swift-rewrite-test-ledger.md`](swift-rewrite-test-ledger.md).
+gaps are in [`swift-rewrite-test-ledger.md`](swift-rewrite-test-ledger.md). The staged UIKit/document/
+renderer dispatch map is [`swift-rewrite-uikit-cutover-plan.md`](swift-rewrite-uikit-cutover-plan.md)
+(#148).
 
 ## Where main stands
 
@@ -142,7 +144,8 @@ Rebuilding from `core/` takes ~1.5–2 minutes after clean; always delete `core/
 
 ### 1. S4 — native Metal editor surface + UIKit shell cutover (largest remaining slice)
 
-The bridge layer is done; the production surface still follows the old shell.
+The bridge layer is done; the production surface still follows the old shell. Use the staged
+U0–U6 ownership and gate plan in `docs/swift-rewrite-uikit-cutover-plan.md` (#148).
 
 - New `MetalEditorView` (`UIView` + `CAMetalLayer`) backed directly by `KestrelEditor.Editor`.
   Implement `UITextInput`/`UIKeyInput`/`UITextInputTraits` over the cached UTF-16↔char bridge,
