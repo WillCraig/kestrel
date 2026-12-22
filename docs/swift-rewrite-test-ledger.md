@@ -13,7 +13,7 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelTheme | theme | 62 | 64 | green | color/model/defaults/builtins/core suites; JSON loader/validator/cascade/contrast audit; resources byte-identical |
 | KestrelText | text | 87 | 0 | in progress | width/wrap/layout/CoreText shaper porting |
 | KestrelRender | render | 10 | 9 | green | DisplayList + KDL1 v1 codec canonical/damage/malformed/mutation property tests |
-| KestrelEditor | editor | 240 | 52 | amber | selections, multi-cursor transactions, branching undo tree, folds, movement, dirty tracking ported; view/frame/find/display pending |
+| KestrelEditor | editor | 240 | 73 | amber | selections, multi-cursor transactions, branching undo tree, folds, movement, dirty tracking, windowed find/replace + regex expansion ported; view/frame/display pending |
 | KestrelSyntax | syntax | 124 | 0 | pending | tree-sitter vendoring not started |
 | KestrelCommands | commands | 103 | 0 | in progress | keymap resources copied |
 | KestrelSettings | settings | 84 | 84 | green | JSONC span parser/edits, layers/null-clear, validation, schema; all Rust tests ported |
@@ -27,7 +27,7 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelRemote | remote | 228 | 0 | pending | |
 | KestrelTasks | tasks | 144 | 0 | pending | |
 | KestrelGit | git | 183 | 0 | pending | |
-| KestrelTerminal | terminal | 30 | 0 | in progress | VT/grid port in progress |
+| KestrelTerminal | terminal | 30 | 48 | green | VT parser/SGR/cursor/scroll/alt screen, styled grid/scrollback/reflow/links, lossy UTF-8 + output batching (incl. 15 daemon decoder/batcher tests) |
 | KestrelRemoteDaemon | remote binary | (included above) | 0 | pending | macOS-only package scaffold |
 | App shell (`Tests/KestrelTests`) | capi + shell | 247 + 836 Swift | 836 existing | green (main) | C ABI migration lands with each module cutover |
 
