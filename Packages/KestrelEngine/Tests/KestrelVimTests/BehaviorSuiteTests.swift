@@ -842,11 +842,13 @@ final class ExModuleTests: XCTestCase {
         s.feed("`")
         XCTAssertEqual(s.pendingMarkValue(), "`")
         let s2 = VimState("a b c")
-        s2.feed("2d")
+        s2.feed("2")
         XCTAssertEqual(s2.typedCount(), 2)
+        s2.feed("d")
+        XCTAssertNil(s2.typedCount(), "pre-operator count moved into the op context")
         XCTAssertEqual(s2.pendingOperatorValue(), .delete)
         s2.feed("<Esc>")
-        XCTAssertNil(s2.typedCount())
+        XCTAssertNil(s2.pendingOperatorValue())
     }
 
     func testBufferDeleteParse() {
