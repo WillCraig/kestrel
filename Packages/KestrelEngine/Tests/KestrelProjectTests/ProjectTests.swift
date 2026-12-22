@@ -93,6 +93,18 @@ final class ProjectFsTests: XCTestCase {
         XCTAssertTrue(fs.exists("src/main.rs"))
     }
 
+    // LocalFs rooted at "/" serves absolute paths (recovery C ABI parity).
+    func testLocalFsRootSlashServesAbsolutePaths() throws {
+        let temp = NSTemporaryDirectory() + "kestrel-rootfs-test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: temp) }
+        let fs = try LocalFs(root: "/")
+        let file = temp + "/nested/notes.txt"
+        try fs.createDirAll(temp + "/nested")
+        try fs.writeAtomic(file, Array("hello".utf8))
+        XCTAssertEqual(try fs.readString(file), "hello")
+        XCTAssertEqual(try fs.readDir(temp + "/nested").map(\.name), ["notes.txt"])
+    }
+
     func testLineEndingHelpers() {
         XCTAssertEqual(detectLineEnding([]), FsLineEnding.none)
         XCTAssertEqual(detectLineEnding(Array("a\nb".utf8)), .lf)

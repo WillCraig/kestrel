@@ -394,7 +394,7 @@ public func remoteWirePath(root: String, path: String) throws -> String {
 /// Scans UTF-8 bytes, returning the prefix length of valid text and either
 /// the length of the invalid sequence at that point or `nil` when the input
 /// ends inside a still-valid multi-byte prefix.
-private func scanUTF8Prefix(_ bytes: [UInt8]) -> (validUpTo: Int, errorLen: Int?) {
+func scanUTF8Prefix(_ bytes: [UInt8]) -> (validUpTo: Int, errorLen: Int?) {
     var i = 0
     let n = bytes.count
     while i < n {
