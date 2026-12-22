@@ -1,5 +1,4 @@
 import Foundation
-import KestrelCore
 import KestrelRemoteProto
 import KestrelTasks
 
@@ -231,22 +230,6 @@ final class CoreTaskRunner {
             hasLast: runner.lastSummary != nil,
             problemCount: runner.problems.count,
             queuedEvents: pendingEvents.count)
-    }
-
-    // MARK: - KestrelString plumbing
-
-    /// Copies a core-owned string's bytes and frees it exactly once.
-    static func takeData(_ string: inout KestrelString) -> Data {
-        var owned = string
-        defer { _ = kestrel_string_free(&owned) }
-        let source = string
-        guard let ptr = source.ptr, source.len > 0 else { return Data() }
-        return Data(bytes: ptr, count: source.len)
-    }
-
-    static func takeString(_ string: inout KestrelString) -> String {
-        let data = takeData(&string)
-        return String(decoding: data, as: UTF8.self)
     }
 
     // MARK: - JSON helpers

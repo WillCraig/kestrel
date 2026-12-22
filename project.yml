@@ -82,6 +82,8 @@ targets:
       # Native Swift engine modules adopted slice by slice (S4 onward);
       # the legacy C ABI stays linked until S11 removes Rust.
       - package: KestrelEngine
+        product: KestrelBuffer
+      - package: KestrelEngine
         product: KestrelProject
       - package: KestrelEngine
         product: KestrelEditor

@@ -102,6 +102,20 @@ final class KestrelEditorHandle {
         _ = kestrel_editor_close(handle)
     }
 
+    /// Copies a core-owned string's bytes and frees it exactly once.
+    private static func takeData(_ string: inout KestrelString) -> Data {
+        var owned = string
+        defer { _ = kestrel_string_free(&owned) }
+        let source = string
+        guard let ptr = source.ptr, source.len > 0 else { return Data() }
+        return Data(bytes: ptr, count: source.len)
+    }
+
+    private static func takeString(_ string: inout KestrelString) -> String {
+        let data = takeData(&string)
+        return String(decoding: data, as: UTF8.self)
+    }
+
     /// The document text currently in the editor, or nil when the
     /// handle is inert or core reports an error.
     var text: String? {
@@ -111,7 +125,7 @@ final class KestrelEditorHandle {
             _ = kestrel_string_free(&out)
             return nil
         }
-        return CoreTaskRunner.takeString(&out)
+        return Self.takeString(&out)
     }
 
     /// Installs tree-sitter syntax highlighting for this document
@@ -330,7 +344,7 @@ final class KestrelEditorHandle {
             _ = kestrel_string_free(&out)
             return nil
         }
-        let data = CoreTaskRunner.takeData(&out)
+        let data = Self.takeData(&out)
         return [UInt8](data)
     }
 
@@ -354,7 +368,7 @@ final class KestrelEditorHandle {
             _ = kestrel_string_free(&out)
             return nil
         }
-        return CoreTaskRunner.takeString(&out)
+        return Self.takeString(&out)
     }
 
     /// Whole-buffer composed display-row count at `widthPoints`
@@ -439,7 +453,7 @@ final class KestrelEditorHandle {
             _ = kestrel_string_free(&out)
             return nil
         }
-        return [UInt8](CoreTaskRunner.takeData(&out))
+        return [UInt8](Self.takeData(&out))
     }
 
     /// Reseeds the buffer from raw file `bytes`
