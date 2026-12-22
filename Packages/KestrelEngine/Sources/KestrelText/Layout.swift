@@ -149,7 +149,17 @@ public struct FontMetrics: Equatable {
     public var lineHeight: Float { ascent + descent }
 }
 
-/// One shaped glyph. Glyphs are stored in visual (increasing-x) order.
+/// Which face produced a shaped glyph. The direct-frame renderer/atlas is
+/// keyed by one primary `CTFont`; fallback-face glyphs must never be painted
+/// through that primary font (production cutover follow-up: per-face runs).
+public enum GlyphFace: Equatable, Sendable {
+    case primary
+    case fallback
+}
+
+/// One shaped glyph. Glyphs are stored in CoreText visual order (a cluster
+/// may emit multiple glyphs whose x offsets/advances are not monotonic, e.g.
+/// negative combining advances).
 public struct Glyph: Equatable {
     /// Index into `LaidOutLine.clusters` of the cluster this glyph belongs to.
     public var clusterIndex: UInt32
@@ -159,12 +169,22 @@ public struct Glyph: Equatable {
     public var x: Float
     /// Horizontal advance of this glyph, in points.
     public var advance: Float
+    /// Face that shaped this glyph (`fallback` glyphs are excluded from the
+    /// primary-font frame path and reported as unsupported spans).
+    public var face: GlyphFace
 
-    public init(clusterIndex: UInt32, glyphId: UInt32, x: Float, advance: Float) {
+    public init(
+        clusterIndex: UInt32,
+        glyphId: UInt32,
+        x: Float,
+        advance: Float,
+        face: GlyphFace = .primary
+    ) {
         self.clusterIndex = clusterIndex
         self.glyphId = glyphId
         self.x = x
         self.advance = advance
+        self.face = face
     }
 }
 
@@ -456,17 +476,18 @@ public struct MonospaceShaper: Shaper, Equatable {
                 i += 1
                 continue
             }
-            // Remaining ASCII controls (including DEL) are zero-width and fold into
-            // the previous cluster, exactly like the generic path.
+            // Remaining ASCII controls (including DEL) are zero-width: fold into the
+            // previous cluster, or keep a leading zero-width cluster without a glyph
+            // so NUL/control never emits glyph 0 (`.notdef`) to the renderer.
             if !clusters.isEmpty {
                 let last = clusters.count - 1
                 clusters[last].charRange = clusters[last].charRange.lowerBound..<(i + 1)
                 clusters[last].byteRange = clusters[last].byteRange.lowerBound..<(i + 1)
             } else {
-                pushCluster(
-                    &clusters, &glyphs,
+                pushEmptyCluster(
+                    &clusters,
                     charRange: i..<(i + 1), byteRange: i..<(i + 1),
-                    x: x, advance: 0.0, glyphId: UInt32(b)
+                    x: x, advance: 0.0
                 )
             }
             i += 1
@@ -524,11 +545,21 @@ public struct MonospaceShaper: Shaper, Equatable {
             } else {
                 let widthCols = graphemeWidth(grapheme.text)
                 if widthCols == 0 {
+                    let isControl = grapheme.text.unicodeScalars.allSatisfy {
+                        $0.properties.generalCategory == .control
+                    }
                     if !clusters.isEmpty {
                         let last = clusters.count - 1
                         clusters[last].charRange = clusters[last].charRange.lowerBound..<charEnd
                         clusters[last].byteRange =
                             clusters[last].byteRange.lowerBound..<grapheme.byteEnd
+                    } else if isControl {
+                        pushEmptyCluster(
+                            &clusters,
+                            charRange: charIdx..<charEnd,
+                            byteRange: grapheme.byteStart..<grapheme.byteEnd,
+                            x: x, advance: 0.0
+                        )
                     } else {
                         pushCluster(
                             &clusters, &glyphs,
@@ -588,6 +619,18 @@ func pushCluster(
     )
 }
 
+func pushEmptyCluster(
+    _ clusters: inout [Cluster],
+    charRange: Range<Int>,
+    byteRange: Range<Int>,
+    x: Float,
+    advance: Float
+) {
+    clusters.append(
+        Cluster(charRange: charRange, byteRange: byteRange, x: x, advance: advance)
+    )
+}
+
 /// Lifetime counters for a `LayoutCache`.
 public struct CacheStats: Equatable {
     public var hits: UInt64
@@ -618,6 +661,10 @@ struct CacheKey: Hashable {
     /// 0 for the default deterministic MonospaceShaper; non-zero identity
     /// for a resolved CoreText font so the two glyph-id spaces never mix.
     let shaperKey: UInt64
+    /// CoreText shaper tab stop width; 0 for the default path.
+    let shaperTabWidth: UInt32
+    /// Effective CoreText column advance bits; 0 for the default path.
+    let advanceBits: UInt32
 }
 
 private final class CacheEntry {
@@ -720,7 +767,9 @@ public final class LayoutCache {
             contentHash: hashContent(line),
             fontHash: font.hash64(),
             sizeBits: size.bitPattern,
-            shaperKey: 0
+            shaperKey: 0,
+            shaperTabWidth: 0,
+            advanceBits: 0
         )
         if let hit = lookup(key, line: line, font: font, coreTextFont: nil) {
             return hit
@@ -736,33 +785,55 @@ public final class LayoutCache {
     /// Concrete CoreText line layout for architecture §4.4/§6.2: no
     /// `any Shaper` existential is created on the line-shaping path, and the
     /// supplied CTFont is used directly (glyph ids and advances belong to it).
+    /// The key includes the shaper's tab width and effective column advance so
+    /// tab-width/advance changes never reuse stale shaped lines.
     public func layoutCoreText(
         _ line: String,
         font: FontKey,
         size: Float,
         shaper: CoreTextMonospaceShaper,
         ctFont: CTFont,
-        advancePerColumn: Float? = nil,
-        shaperKey: UInt64? = nil
+        advancePerColumn: Float
     ) -> LaidOutLine {
         let size = sanitizeFontSize(size)
-        let resolvedKey = shaperKey ?? CoreTextMonospaceShaper.fontIdentity(for: ctFont)
+        let effectiveAdvance: Float
+        if advancePerColumn.isFinite, advancePerColumn > 0 {
+            effectiveAdvance = advancePerColumn
+        } else {
+            effectiveAdvance = shaper.charAdvance(for: ctFont)
+        }
         let key = CacheKey(
             contentHash: hashContent(line),
             fontHash: font.hash64(),
             sizeBits: size.bitPattern,
-            shaperKey: resolvedKey
+            shaperKey: CoreTextMonospaceShaper.fontIdentity(for: ctFont),
+            shaperTabWidth: UInt32(max(1, shaper.tabWidth)),
+            advanceBits: effectiveAdvance.bitPattern
         )
         if let hit = lookup(key, line: line, font: font, coreTextFont: ctFont) {
             return hit
         }
         stats.misses += 1
         let shaped = shaper.shape(
-            line, resolvedFont: ctFont, advancePerColumn: advancePerColumn)
+            line, resolvedFont: ctFont, advancePerColumn: effectiveAdvance)
         if capacity > 0 {
             insert(key, font: font, line: shaped, coreTextFont: ctFont)
         }
         return shaped
+    }
+
+    /// Convenience overload resolving the column advance from the supplied
+    /// CTFont. Non-optional and included in the cache key.
+    public func layoutCoreText(
+        _ line: String,
+        font: FontKey,
+        size: Float,
+        shaper: CoreTextMonospaceShaper,
+        ctFont: CTFont
+    ) -> LaidOutLine {
+        layoutCoreText(
+            line, font: font, size: size, shaper: shaper, ctFont: ctFont,
+            advancePerColumn: shaper.charAdvance(for: ctFont))
     }
 
     /// Looks up a cache hit, dropping a stale/colliding slot as a miss.

@@ -7,14 +7,28 @@ import Foundation
 /// A concrete `Shaper` using CoreText for glyph IDs and metrics.
 ///
 /// Cluster boundaries, advance widths, column snapping, and tab expansion follow the same
-/// ported width model as `MonospaceShaper`, while glyph identifiers and vertical metrics come
-/// from the resolved CoreText font (including fallback fonts for non-ASCII clusters).
+/// ported width model as `MonospaceShaper`, while glyph identifiers, per-glyph CoreText
+/// positions/advances, fallback-face metadata, and vertical metrics come from the resolved
+/// CoreText font. Non-ASCII clusters emit every CTRun glyph (some clusters expand to multiple
+/// glyphs); clusters containing fallback-face glyphs are marked `.fallback` so the direct
+/// primary-font frame path reports them instead of painting them through the wrong CTFont.
 public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
     public let tabWidth: Int
 
+    private struct ShapedClusterGlyph {
+        var glyphId: UInt32
+        var x: Float
+        var advance: Float
+        var face: GlyphFace
+    }
+
     /// Stable non-zero identity for a resolved CoreText font, used to keep
     /// its cached laid-out lines separate from the scalar-id MonospaceShaper
-    /// (and other CTFonts) inside a shared `LayoutCache`.
+    /// (and other CTFonts) inside a shared `LayoutCache`. `LayoutCache`
+    /// validates CTFont identity with CFEqual on a hit; font variations and
+    /// text matrices that compare equal intentionally share entries.
+    /// Production cutover follow-up: explicit face identity if the app lets
+    /// users select multiple variation/matrix faces with equal descriptors.
     public static func fontIdentity(for font: CTFont) -> UInt64 {
         let hash = UInt64(CFHash(font))
         return hash == 0 ? 1 : hash
@@ -99,34 +113,97 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
         return sanitizeFontSize(size) * DEFAULT_CHAR_WIDTH_RATIO
     }
 
-    /// CoreText glyph id for one non-ASCII cluster, using fallback shaping where needed.
-    private func glyphId(for cluster: String, font: CTFont) -> UInt32 {
-        let scalars = cluster.unicodeScalars
-        if scalars.count == 1, let scalar = scalars.first, scalar.value <= 0xFFFF {
-            var ch = UniChar(scalar.value)
-            var glyph: CGGlyph = 0
-            if CTFontGetGlyphsForCharacters(font, &ch, &glyph, 1), glyph != 0 {
-                return UInt32(glyph)
-            }
-        }
+    /// Shapes one non-ASCII cluster through CoreText and returns every
+    /// glyph in CTRun visual order with its line-relative x offset, advance,
+    /// and primary/fallback face metadata. Glyph 0 (`.notdef`) is never
+    /// emitted.
+    private func shapedGlyphs(for cluster: String, font: CTFont) -> [ShapedClusterGlyph] {
         let attributes = [kCTFontAttributeName as String: font] as CFDictionary
         guard
             let attributed = CFAttributedStringCreate(nil, cluster as CFString, attributes)
         else {
-            return 0
+            return []
         }
         let line = CTLineCreateWithAttributedString(attributed)
-        let runCount = CFArrayGetCount(CTLineGetGlyphRuns(line))
-        for index in 0..<runCount {
-            let rawRun = CFArrayGetValueAtIndex(CTLineGetGlyphRuns(line), index)
+        let rawRuns = CTLineGetGlyphRuns(line)
+        let runCount = CFArrayGetCount(rawRuns)
+        var out: [ShapedClusterGlyph] = []
+        for runIndex in 0..<runCount {
+            let rawRun = CFArrayGetValueAtIndex(rawRuns, runIndex)
             let run = unsafeBitCast(rawRun, to: CTRun.self)
-            if CTRunGetGlyphCount(run) > 0 {
-                var glyph: CGGlyph = 0
-                CTRunGetGlyphs(run, CFRange(location: 0, length: 1), &glyph)
-                if glyph != 0 { return UInt32(glyph) }
+            let count = CTRunGetGlyphCount(run)
+            guard count > 0 else { continue }
+            let range = CFRange(location: 0, length: count)
+            var ctGlyphs = [CGGlyph](repeating: 0, count: count)
+            var positions = [CGPoint](repeating: .zero, count: count)
+            var advances = [CGSize](repeating: .zero, count: count)
+            CTRunGetGlyphs(run, range, &ctGlyphs)
+            CTRunGetPositions(run, range, &positions)
+            CTRunGetAdvances(run, range, &advances)
+            let runAttributes = CTRunGetAttributes(run) as NSDictionary
+            let runFont = runAttributes[kCTFontAttributeName as String] as! CTFont
+            let face: GlyphFace = CFEqual(runFont, font) ? .primary : .fallback
+            // Zero-advance (and negative-advance) glyphs are retained in
+            // visual order; only .notdef/control placeholder ids are skipped.
+            for index in 0..<count {
+                let glyphId = UInt32(ctGlyphs[index])
+                if glyphId == 0 || glyphId == 0xFFFF { continue }
+                let rawX = Float(positions[index].x)
+                let rawAdvance = Float(advances[index].width)
+                out.append(
+                    ShapedClusterGlyph(
+                        glyphId: glyphId,
+                        x: rawX.isFinite ? rawX : 0,
+                        advance: rawAdvance.isFinite ? rawAdvance : 0,
+                        face: face))
             }
         }
-        return 0
+        return out
+    }
+
+    private func appendPrimaryCluster(
+        _ clusters: inout [Cluster],
+        _ glyphs: inout [Glyph],
+        charRange: Range<Int>,
+        byteRange: Range<Int>,
+        x: Float,
+        advance: Float,
+        glyphId: UInt32
+    ) {
+        let clusterIndex = UInt32(clusters.count)
+        clusters.append(
+            Cluster(charRange: charRange, byteRange: byteRange, x: x, advance: advance))
+        if glyphId != 0 && glyphId != 0xFFFF {
+            glyphs.append(
+                Glyph(
+                    clusterIndex: clusterIndex, glyphId: glyphId, x: x, advance: advance,
+                    face: .primary))
+        }
+    }
+
+    private func appendShapedCluster(
+        _ clusters: inout [Cluster],
+        _ glyphs: inout [Glyph],
+        text: String,
+        charRange: Range<Int>,
+        byteRange: Range<Int>,
+        x: Float,
+        advance: Float,
+        font: CTFont
+    ) {
+        let clusterIndex = UInt32(clusters.count)
+        clusters.append(
+            Cluster(charRange: charRange, byteRange: byteRange, x: x, advance: advance))
+        for shaped in shapedGlyphs(for: text, font: font) {
+            glyphs.append(
+                Glyph(
+                    clusterIndex: clusterIndex, glyphId: shaped.glyphId,
+                    x: x + shaped.x, advance: shaped.advance, face: shaped.face))
+        }
+    }
+
+    private func isControlGrapheme(_ text: String) -> Bool {
+        text.unicodeScalars.allSatisfy { $0.properties.generalCategory == .control }
     }
 
     /// Resolves `fontKey` at sanitized `size` to the concrete CoreText font
@@ -157,18 +234,20 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
     /// Shapes a line with an explicit resolved CTFont. The font's own glyph
     /// ids, column advance, and metrics are used; no font key lookup occurs.
     public func shape(_ line: String, resolvedFont font: CTFont) -> LaidOutLine {
-        shape(line, resolvedFont: font, advancePerColumn: nil)
+        shape(line, resolvedFont: font, advancePerColumn: columnAdvance(for: font))
     }
 
-    /// Shapes a line with an explicit resolved CTFont and a precomputed
-    /// column advance (avoids re-reading the space glyph advance per row).
-    public func shape(
+    /// Shapes a line with an explicit resolved CTFont and a column advance.
+    /// The effective advance is validated here and included in the layout
+    /// cache key by `LayoutCache.layoutCoreText`; kept internal so callers
+    /// cannot bypass the cache-key/advance pairing.
+    func shape(
         _ line: String,
         resolvedFont font: CTFont,
-        advancePerColumn: Float?
+        advancePerColumn: Float
     ) -> LaidOutLine {
         let advance: Float
-        if let advancePerColumn, advancePerColumn.isFinite, advancePerColumn > 0 {
+        if advancePerColumn.isFinite, advancePerColumn > 0 {
             advance = advancePerColumn
         } else {
             advance = columnAdvance(for: font)
@@ -215,7 +294,7 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
             if b == 0x09 {
                 let tabCols = tabWidth - columns % tabWidth
                 let advance = Float(tabCols) * advancePerColumn
-                pushCluster(
+                appendPrimaryCluster(
                     &clusters, &glyphs,
                     charRange: i..<(i + 1), byteRange: i..<(i + 1),
                     x: x, advance: advance, glyphId: glyphId
@@ -226,7 +305,7 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
                 continue
             }
             if b >= 0x20 && b <= 0x7E {
-                pushCluster(
+                appendPrimaryCluster(
                     &clusters, &glyphs,
                     charRange: i..<(i + 1), byteRange: i..<(i + 1),
                     x: x, advance: advancePerColumn, glyphId: glyphId
@@ -236,16 +315,18 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
                 i += 1
                 continue
             }
-            // Remaining ASCII controls (including DEL) fold into the previous cluster.
+            // Remaining ASCII controls (including DEL) are zero-width: fold into
+            // the previous cluster, or keep a leading zero-width cluster with no
+            // glyph so NUL/control never emits glyph 0 (`.notdef`).
             if !clusters.isEmpty {
                 let last = clusters.count - 1
                 clusters[last].charRange = clusters[last].charRange.lowerBound..<(i + 1)
                 clusters[last].byteRange = clusters[last].byteRange.lowerBound..<(i + 1)
             } else {
-                pushCluster(
-                    &clusters, &glyphs,
+                pushEmptyCluster(
+                    &clusters,
                     charRange: i..<(i + 1), byteRange: i..<(i + 1),
-                    x: x, advance: 0.0, glyphId: glyphId
+                    x: x, advance: 0.0
                 )
             }
             i += 1
@@ -270,7 +351,7 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
 
     public func shape(_ line: String, font fontKey: FontKey, size: Float) -> LaidOutLine {
         let font = makeFont(fontKey, size: size)
-        return shape(line, resolvedFont: font, advancePerColumn: nil)
+        return shape(line, resolvedFont: font)
     }
 
     private func shapeNonASCII(
@@ -292,41 +373,58 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
                 charIdx = charEnd
                 continue
             }
-            let glyphId = glyphId(for: grapheme.text, font: font)
             if grapheme.text == "\t" {
                 let tabCols = tabWidth - columns % tabWidth
                 let advance = Float(tabCols) * advancePerColumn
-                pushCluster(
+                appendShapedCluster(
                     &clusters, &glyphs,
+                    text: grapheme.text,
                     charRange: charIdx..<charEnd,
                     byteRange: grapheme.byteStart..<grapheme.byteEnd,
-                    x: x, advance: advance, glyphId: glyphId
+                    x: x, advance: advance, font: font
                 )
                 x += advance
                 columns += tabCols
             } else {
                 let widthCols = graphemeWidth(grapheme.text)
                 if widthCols == 0 {
-                    if !clusters.isEmpty {
+                    if isControlGrapheme(grapheme.text) {
+                        if !clusters.isEmpty {
+                            let last = clusters.count - 1
+                            clusters[last].charRange =
+                                clusters[last].charRange.lowerBound..<charEnd
+                            clusters[last].byteRange =
+                                clusters[last].byteRange.lowerBound..<grapheme.byteEnd
+                        } else {
+                            pushEmptyCluster(
+                                &clusters,
+                                charRange: charIdx..<charEnd,
+                                byteRange: grapheme.byteStart..<grapheme.byteEnd,
+                                x: x, advance: 0.0
+                            )
+                        }
+                    } else if !clusters.isEmpty {
                         let last = clusters.count - 1
                         clusters[last].charRange = clusters[last].charRange.lowerBound..<charEnd
                         clusters[last].byteRange =
                             clusters[last].byteRange.lowerBound..<grapheme.byteEnd
                     } else {
-                        pushCluster(
+                        appendShapedCluster(
                             &clusters, &glyphs,
+                            text: grapheme.text,
                             charRange: charIdx..<charEnd,
                             byteRange: grapheme.byteStart..<grapheme.byteEnd,
-                            x: x, advance: 0.0, glyphId: glyphId
+                            x: x, advance: 0.0, font: font
                         )
                     }
                 } else {
                     let advance = Float(widthCols) * advancePerColumn
-                    pushCluster(
+                    appendShapedCluster(
                         &clusters, &glyphs,
+                        text: grapheme.text,
                         charRange: charIdx..<charEnd,
                         byteRange: grapheme.byteStart..<grapheme.byteEnd,
-                        x: x, advance: advance, glyphId: glyphId
+                        x: x, advance: advance, font: font
                     )
                     x += advance
                     columns += widthCols

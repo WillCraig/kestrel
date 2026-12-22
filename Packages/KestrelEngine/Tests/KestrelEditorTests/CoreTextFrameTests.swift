@@ -37,6 +37,49 @@ final class CoreTextFrameTests: XCTestCase {
         return glyphs.map { UInt32($0) }
     }
 
+    private struct CTLineGlyphSample {
+        var glyph: UInt32
+        var x: Float
+        var advance: Float
+        var fontName: String
+    }
+
+    private func ctLineSamples(_ string: String, font: CTFont) -> [CTLineGlyphSample] {
+        let attributes = [kCTFontAttributeName as String: font] as CFDictionary
+        guard
+            let attributed = CFAttributedStringCreate(
+                nil, string as CFString, attributes)
+        else { return [] }
+        let line = CTLineCreateWithAttributedString(attributed)
+        let rawRuns = CTLineGetGlyphRuns(line)
+        var out: [CTLineGlyphSample] = []
+        for runIndex in 0..<CFArrayGetCount(rawRuns) {
+            let rawRun = CFArrayGetValueAtIndex(rawRuns, runIndex)
+            let run = unsafeBitCast(rawRun, to: CTRun.self)
+            let count = CTRunGetGlyphCount(run)
+            if count <= 0 { continue }
+            var glyphs = [CGGlyph](repeating: 0, count: count)
+            var positions = [CGPoint](repeating: .zero, count: count)
+            var advances = [CGSize](repeating: .zero, count: count)
+            let range = CFRange(location: 0, length: count)
+            CTRunGetGlyphs(run, range, &glyphs)
+            CTRunGetPositions(run, range, &positions)
+            CTRunGetAdvances(run, range, &advances)
+            let attrs = CTRunGetAttributes(run) as NSDictionary
+            let runFont = attrs[kCTFontAttributeName as String] as! CTFont
+            let name = CTFontCopyPostScriptName(runFont) as String
+            for i in 0..<count where glyphs[i] != 0 && glyphs[i] != 0xFFFF {
+                out.append(
+                    CTLineGlyphSample(
+                        glyph: UInt32(glyphs[i]),
+                        x: Float(positions[i].x),
+                        advance: Float(advances[i].width),
+                        fontName: name))
+            }
+        }
+        return out
+    }
+
     private func glyphRuns(
         _ frame: EncodedFrame,
         rgba: UInt32? = nil
@@ -48,6 +91,29 @@ final class CoreTextFrameTests: XCTestCase {
             if let rgba, runRGBA != rgba { return nil }
             return GlyphRun(x: x, y: y, rgba: runRGBA, glyphs: glyphs)
         }
+    }
+
+    private func ctLineGlyphIDs(_ string: String, font: CTFont) -> [UInt32] {
+        let attributes = [kCTFontAttributeName as String: font] as CFDictionary
+        guard
+            let attributed = CFAttributedStringCreate(
+                nil, string as CFString, attributes)
+        else { return [] }
+        let line = CTLineCreateWithAttributedString(attributed)
+        let rawRuns = CTLineGetGlyphRuns(line)
+        var out: [UInt32] = []
+        for runIndex in 0..<CFArrayGetCount(rawRuns) {
+            let rawRun = CFArrayGetValueAtIndex(rawRuns, runIndex)
+            let run = unsafeBitCast(rawRun, to: CTRun.self)
+            let count = CTRunGetGlyphCount(run)
+            if count <= 0 { continue }
+            var glyphs = [CGGlyph](repeating: 0, count: count)
+            CTRunGetGlyphs(run, CFRange(location: 0, length: count), &glyphs)
+            for glyph in glyphs where glyph != 0 && glyph != 0xFFFF {
+                out.append(UInt32(glyph))
+            }
+        }
+        return out
     }
 
     // architecture §4.4 / §6.1: frame glyph ids are real CGGlyphs for the selected
@@ -94,9 +160,9 @@ final class CoreTextFrameTests: XCTestCase {
                 "glyph \(glyph.glyphID) for \(scalars[index]) must exist in selected CTFont")
         }
 
-        // The theme-labelled overload is the same direct path.
+        // The public alias was removed; the direct frame path is the only API.
         XCTAssertEqual(
-            editor.frameWithTheme(Viewport(0, 2, 400), theme: .default, font: font),
+            editor.frameWithCoreText(Viewport(0, 2, 400), font: font, theme: .default),
             frame)
         // KDL1 remains lossless for direct CoreText frames.
         let blob = try encode(frame)
@@ -128,7 +194,7 @@ final class CoreTextFrameTests: XCTestCase {
         XCTAssertNoThrow(try encode(frame))
     }
 
-    func testCoreTextFrameFontKeyOverloadUsesEditorFontSize() {
+    func testCoreTextFrameFontKeyOverloadUsesEditorFontSize() throws {
         let editor = Editor.fromText("font key path")
         editor.setFontSize(16)
         let shaper = CoreTextMonospaceShaper()
@@ -137,6 +203,15 @@ final class CoreTextFrameTests: XCTestCase {
         let byFont = editor.frameWithCoreText(
             Viewport(0, 1, 400), font: resolved, fontKey: .monospace())
         XCTAssertEqual(byKey, byFont)
+        XCTAssertFalse(byKey.primitives.isEmpty)
+        let runs = glyphRuns(byKey, rgba: FrameTheme.default.foreground)
+        XCTAssertEqual(runs.count, 1)
+        XCTAssertEqual(
+            runs[0].glyphs.map { $0.glyphID },
+            cgGlyphs("font key path", font: resolved))
+        XCTAssertNotEqual(
+            runs[0].glyphs.map { $0.glyphID },
+            "font key path".unicodeScalars.map { $0.value })
         XCTAssertNoThrow(try encode(byKey))
     }
 
@@ -423,5 +498,175 @@ final class CoreTextFrameTests: XCTestCase {
         XCTAssertEqual(editor.fontSize, DEFAULT_FONT_SIZE)
         let negativeSize = editor.frameWithCoreText(Viewport(0, 2, 200), fontKey: .monospace())
         XCTAssertNoThrow(try encode(negativeSize))
+    }
+
+    // architecture §6.2: viewport inputs sanitize without traps; negative
+    // rowCount produces an empty encodable frame, negative firstRow clamps to
+    // 0, and NaN width behaves like zero width.
+    func testCoreTextFrameNegativeViewportFieldsContract() throws {
+        let editor = Editor.fromText("abc\ndef")
+        let font = monoFont(editor.fontSize)
+
+        let base = editor.frameWithCoreText(Viewport(0, 2, 400), font: font)
+        let negativeFirst = editor.frameWithCoreText(Viewport(-5, 2, 400), font: font)
+        XCTAssertEqual(negativeFirst, base)
+        XCTAssertEqual(editor.lastFrameInfo?.firstRow, 0)
+        XCTAssertEqual(editor.lastFrameInfo?.rowCount, 2)
+
+        let negativeRows = editor.frameWithCoreText(Viewport(0, -2, 400), font: font)
+        XCTAssertTrue(glyphRuns(negativeRows).isEmpty)
+        XCTAssertEqual(editor.lastFrameInfo?.rowCount, 0)
+        XCTAssertEqual(editor.lastFrameInfo?.rows, [])
+        XCTAssertEqual(editor.lastFrameInfo?.totalDisplayRows, 2)
+        XCTAssertEqual(try XCTUnwrap(negativeRows.damage.first).h, 0)
+        XCTAssertNoThrow(try encode(negativeRows))
+
+        let nanWidth = editor.frameWithCoreText(Viewport(0, 2, .nan), font: font)
+        let negativeWidth = editor.frameWithCoreText(Viewport(0, 2, -10), font: font)
+        XCTAssertEqual(nanWidth, negativeWidth)
+        XCTAssertEqual(try XCTUnwrap(nanWidth.damage.first).w, 0)
+        XCTAssertNoThrow(try encode(nanWidth))
+        for primitive in nanWidth.primitives {
+            switch primitive {
+            case .rect(let x, let y, let w, let h, _):
+                XCTAssertTrue(
+                    x.isFinite && y.isFinite && w.isFinite && h.isFinite && w >= 0 && h >= 0)
+            case .glyphRun(let x, let y, _, let glyphs):
+                XCTAssertTrue(x.isFinite && y.isFinite)
+                XCTAssertTrue(glyphs.allSatisfy { $0.dx.isFinite && $0.dy.isFinite })
+            case .caret(let x, let y, let h, _):
+                XCTAssertTrue(x.isFinite && y.isFinite && h.isFinite && h >= 0)
+            }
+        }
+    }
+
+    // architecture §4.4: multi-glyph non-ASCII clusters emit every CoreText
+    // glyph; fallback-face glyphs are withheld from the primary-font frame
+    // and reported via the explicit result API instead of being painted as Menlo.
+    func testCoreTextFrameMultiGlyphAndFallbackBoundary() throws {
+        let editor = Editor.fromText("a\u{0323}\u{0301}")
+        let font = monoFont(editor.fontSize)
+        let expectedCombining = ctLineGlyphIDs("a\u{0323}\u{0301}", font: font)
+        XCTAssertEqual(expectedCombining.count, 2)
+        let combining = editor.frameWithCoreTextResult(
+            Viewport(0, 1, 400), font: font)
+        XCTAssertFalse(combining.hasUnsupportedFallback)
+        XCTAssertTrue(combining.unsupportedFallbackSpans.isEmpty)
+        let combiningRuns = glyphRuns(
+            combining.frame, rgba: FrameTheme.default.foreground)
+        XCTAssertEqual(combiningRuns.count, 1)
+        XCTAssertEqual(combiningRuns[0].glyphs.map { $0.glyphID }, expectedCombining)
+        XCTAssertNoThrow(try encode(combining.frame))
+
+        let mixed = Editor.fromText("a中b")
+        let expectedFallback = ctLineGlyphIDs("中", font: font)
+        XCTAssertEqual(expectedFallback.count, 1)
+        XCTAssertEqual(expectedFallback[0], UInt32(183))
+        let result = mixed.frameWithCoreTextResult(Viewport(0, 1, 400), font: font)
+        XCTAssertTrue(result.hasUnsupportedFallback)
+        XCTAssertEqual(result.unsupportedFallbackSpans.count, 1)
+        XCTAssertEqual(result.unsupportedFallbackSpans[0].range, 1..<2)
+        XCTAssertEqual(result.unsupportedFallbackSpans[0].glyphIDs, expectedFallback)
+        let primaryRuns = glyphRuns(result.frame, rgba: FrameTheme.default.foreground)
+        XCTAssertEqual(
+            primaryRuns.flatMap { $0.glyphs.map { $0.glyphID } },
+            cgGlyphs("a", font: font) + cgGlyphs("b", font: font))
+        XCTAssertFalse(
+            primaryRuns.flatMap { $0.glyphs.map { $0.glyphID } }
+                .contains(expectedFallback[0]))
+        XCTAssertEqual(mixed.frameWithCoreText(Viewport(0, 1, 400), font: font), result.frame)
+        XCTAssertNoThrow(try encode(result.frame))
+
+        let control = Editor.fromText("\u{07}a\u{1B}\u{7F}")
+        let controlFrame = control.frameWithCoreText(Viewport(0, 1, 400), font: font)
+        let controlGlyphs = glyphRuns(
+            controlFrame, rgba: FrameTheme.default.foreground
+        ).flatMap { $0.glyphs.map { $0.glyphID } }
+        XCTAssertEqual(controlGlyphs, cgGlyphs("a", font: font))
+        XCTAssertFalse(controlGlyphs.contains(0))
+        XCTAssertFalse(controlGlyphs.contains(0xFFFF))
+        XCTAssertNoThrow(try encode(controlFrame))
+    }
+
+    // architecture §6.2: tab width changes invalidate cached lines and the
+    // wrap map for the same font/content, and switching back restores the frame.
+    func testCoreTextFrameTabWidthChangesCacheAndWrap() throws {
+        let config = EditorConfig(wrapEnabled: true, fontSize: 14, showGutter: false)
+        let editor = Editor.withConfig(Buffer.fromText("a\tb"), config)
+        let font = monoFont(14)
+        let advance = CoreTextMonospaceShaper().charAdvance(for: font)
+        let viewport = Viewport(0, 2, 6.5 * advance)
+
+        let tab4 = editor.frameWithCoreText(viewport, font: font)
+        XCTAssertEqual(editor.lastFrameInfo?.rows.map { $0.logicalLine }, [0])
+        XCTAssertEqual(editor.lastFrameInfo?.totalDisplayRows, 1)
+        let tab4Runs = glyphRuns(tab4, rgba: FrameTheme.default.foreground)
+        XCTAssertEqual(tab4Runs.count, 1)
+        XCTAssertEqual(tab4Runs[0].glyphs.last?.dx ?? .nan, 4 * advance, accuracy: 1e-3)
+
+        let missesAfterTab4 = editor.layoutCacheStats.misses
+        let tab4Again = editor.frameWithCoreText(viewport, font: font)
+        XCTAssertEqual(tab4Again, tab4)
+        XCTAssertEqual(editor.layoutCacheStats.misses, missesAfterTab4)
+
+        // Unwrapped viewport isolates shaping from wrap segments to pin the
+        // tab-stop position change for the same text/font.
+        let wide = Viewport(0, 1, 1000)
+        let wide4 = editor.frameWithCoreText(wide, font: font)
+        let wide4Runs = glyphRuns(wide4, rgba: FrameTheme.default.foreground)
+        XCTAssertEqual(wide4Runs[0].glyphs.last?.dx ?? .nan, 4 * advance, accuracy: 1e-3)
+        let missesBeforeChange = editor.layoutCacheStats.misses
+
+        editor.config.tabWidth = 8
+        let wide8 = editor.frameWithCoreText(wide, font: font)
+        XCTAssertNotEqual(wide8, wide4)
+        XCTAssertGreaterThan(editor.layoutCacheStats.misses, missesBeforeChange)
+        let wide8Runs = glyphRuns(wide8, rgba: FrameTheme.default.foreground)
+        XCTAssertEqual(wide8Runs[0].glyphs.last?.glyphID, cgGlyphs("b", font: font)[0])
+        XCTAssertEqual(wide8Runs[0].glyphs.last?.dx ?? .nan, 8 * advance, accuracy: 1e-3)
+
+        let tab8 = editor.frameWithCoreText(viewport, font: font)
+        XCTAssertNotEqual(tab8, tab4)
+        XCTAssertEqual(editor.lastFrameInfo?.rows.map { $0.logicalLine }, [0, 0])
+        XCTAssertEqual(editor.lastFrameInfo?.totalDisplayRows, 2)
+        let tab8Runs = glyphRuns(tab8, rgba: FrameTheme.default.foreground)
+        XCTAssertGreaterThanOrEqual(tab8Runs.count, 1)
+        XCTAssertEqual(
+            tab8Runs.flatMap { $0.glyphs }.map { $0.glyphID }.last,
+            cgGlyphs("b", font: font)[0])
+        XCTAssertNoThrow(try encode(tab8))
+
+        editor.config.tabWidth = 4
+        XCTAssertEqual(editor.frameWithCoreText(viewport, font: font), tab4)
+    }
+
+    // architecture §6.2: wrap-enabled frame switch between two CTFonts uses
+    // each font's advance for wrap width and glyph positions, and restores the
+    // original frame/cache entry when switching back.
+    func testCoreTextFrameWrapEnabledFontAdvanceSwitch() throws {
+        let config = EditorConfig(wrapEnabled: true, fontSize: 14, showGutter: false)
+        let editor = Editor.withConfig(Buffer.fromText("aaa bbb ccc"), config)
+        let font14 = monoFont(14)
+        let font20 = monoFont(20)
+        let advance14 = CoreTextMonospaceShaper().charAdvance(for: font14)
+        let advance20 = CoreTextMonospaceShaper().charAdvance(for: font20)
+        let viewport = Viewport(0, 3, 8.5 * advance14)
+
+        let frame14 = editor.frameWithCoreText(viewport, font: font14)
+        XCTAssertEqual(editor.lastFrameInfo?.rows.map { $0.logicalLine }, [0, 0])
+        let misses14 = editor.layoutCacheStats.misses
+        let runs14 = glyphRuns(frame14, rgba: FrameTheme.default.foreground)
+        XCTAssertEqual(runs14[0].glyphs[1].dx, advance14, accuracy: 1e-3)
+
+        let frame20 = editor.frameWithCoreText(viewport, font: font20)
+        XCTAssertNotEqual(frame20, frame14)
+        let rows20 = editor.lastFrameInfo?.rows.map { $0.logicalLine } ?? []
+        XCTAssertEqual(rows20, [0, 0, 0])
+        XCTAssertGreaterThan(editor.layoutCacheStats.misses, misses14)
+        let runs20 = glyphRuns(frame20, rgba: FrameTheme.default.foreground)
+        XCTAssertEqual(runs20[0].glyphs[1].dx, advance20, accuracy: 1e-3)
+        XCTAssertNoThrow(try encode(frame20))
+
+        XCTAssertEqual(editor.frameWithCoreText(viewport, font: font14), frame14)
     }
 }

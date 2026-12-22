@@ -230,8 +230,8 @@ extension Editor {
         ensureDisplayAt(viewport.widthPoints)
         let map = displayMap()
         let total = map.totalDisplayRows()
-        let first = min(viewport.firstRow, total)
-        let produced = min(viewport.rowCount, max(0, total - first))
+        let first = min(max(0, viewport.firstRow), total)
+        let produced = min(max(0, viewport.rowCount), max(0, total - first))
         if produced == 0 { return 0..<0 }
         guard let firstLine = map.logicalLineForDisplayRow(first),
               let lastLine = map.logicalLineForDisplayRow(first + produced - 1) else { return 0..<0 }

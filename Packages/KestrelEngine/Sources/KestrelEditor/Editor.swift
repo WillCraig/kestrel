@@ -64,6 +64,7 @@ public final class Editor {
     var coreTextFontCache: CoreTextFontCacheEntry?
     private var wrapTextWidth: Float = 0
     private var wrapCharAdvanceBits: UInt32?
+    private var wrapTabWidth: Int?
     public private(set) var wrapGeneration: UInt64 = 0
     var storedHighlights: [HighlightSpan] = []
     public private(set) var savedFingerprint: SavedFingerprint
@@ -658,23 +659,28 @@ public final class Editor {
     }
 
     /// Shared wrap-map builder for the default and direct CoreText frame
-    /// paths. The map records the column advance it was built with so a
-    /// CoreText font's advance (or a shaper change) cannot reuse a stale
-    /// wrap segmentation.
+    /// paths. The map records the column advance and tab width it was built
+    /// with so a CoreText font's advance, a shaper change, or a tab-width
+    /// change cannot reuse a stale wrap segmentation.
+    /// Production cutover follow-up: display/hit-test helpers still call
+    /// the default-advance overload and need CoreText-aware variants.
     func ensureWrapMap(textWidth: Float, charAdvance: Float) {
         if !config.wrapEnabled {
             if wrapMap != nil { wrapMap = nil; wrapGeneration &+= 1 }
             return
         }
         let advance: Float = charAdvance.isFinite && charAdvance > 0 ? charAdvance : 0
+        let tabWidth = max(1, config.tabWidth)
         if let map = wrapMap, wrapTextWidth.bitPattern == textWidth.bitPattern,
            wrapCharAdvanceBits == advance.bitPattern,
+           wrapTabWidth == tabWidth,
            map.lineCount == buffer.lineCount { return }
-        let provider = MonospaceWidth(Double(advance), Double(Float(config.tabWidth) * advance))
+        let provider = MonospaceWidth(Double(advance), Double(Float(tabWidth) * advance))
         let lines = collectLines(0, buffer.lineCount)
         wrapMap = WrapMap(config: WrapConfig(width: Double(max(0, textWidth)), provider: provider), lines: lines)
         wrapTextWidth = textWidth
         wrapCharAdvanceBits = advance.bitPattern
+        wrapTabWidth = tabWidth
         wrapGeneration &+= 1
     }
 
@@ -697,7 +703,6 @@ public final class Editor {
         }
         let entry = CoreTextFontCacheEntry(
             font: font,
-            token: CoreTextMonospaceShaper.fontIdentity(for: font),
             advance: shaper.charAdvance(for: font),
             fontMetrics: shaper.fontMetrics(font),
             fontSize: sanitizeFontSize(Float(CTFontGetSize(font))))
