@@ -165,58 +165,116 @@ func resolveCommitMessage(_ options: CommitOptions, fallback: String?) throws ->
 
 func decodeCommit(oid: String, data: Data) throws -> DecodedCommit {
     let text = String(decoding: data, as: UTF8.self)
-    let headerText: String
-    let message: String
-    if let separator = text.range(of: "\n\n") {
-        headerText = String(text[..<separator.lowerBound])
-        message = String(text[separator.upperBound...])
-    } else {
-        headerText = text
-        message = ""
+    guard let separator = text.range(of: "\n\n") else {
+        throw GitError.object("commit \(oid) has malformed header: missing blank line")
     }
-    var treeOid = ""
+    let headerText = String(text[..<separator.lowerBound])
+    let message = String(text[separator.upperBound...])
+    guard !headerText.isEmpty else {
+        throw GitError.object("commit \(oid) has an empty header")
+    }
+    let lines = headerText.components(separatedBy: "\n")
+    guard let firstLine = lines.first, firstLine.hasPrefix("tree ") else {
+        throw GitError.object("commit \(oid) has malformed header: first line must be a tree header")
+    }
+
+    var treeOid: String?
     var parents: [String] = []
-    var author = Identity(name: "", email: "")
-    var authorTime = ""
-    var committer = Identity(name: "", email: "")
-    var committerTime = ""
+    var author: (identity: Identity, time: String)?
+    var committer: (identity: Identity, time: String)?
+    var previousKey: String?
 
     func parseSignature(_ value: String) -> (Identity, String)? {
         guard let open = value.firstIndex(of: "<"),
-              let close = value.firstIndex(of: ">"),
-              open < close else { return nil }
+              let close = value[value.index(after: open)...].firstIndex(of: ">")
+        else { return nil }
         let name = trimEndWhitespace(String(value[..<open]))
         let email = String(value[value.index(after: open)..<close])
         let rest = String(value[value.index(after: close)...])
             .trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty, !email.isEmpty, !rest.isEmpty else { return nil }
+        let timeParts = rest.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        guard let first = timeParts.first,
+              !first.isEmpty,
+              first.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
         return (Identity(name: name, email: email), rest)
     }
 
-    for rawLine in headerText.components(separatedBy: "\n") {
-        if rawLine.hasPrefix(" ") { continue }
-        if rawLine.hasPrefix("tree ") {
-            treeOid = String(rawLine.dropFirst(5))
-        } else if rawLine.hasPrefix("parent ") {
-            parents.append(String(rawLine.dropFirst(7)))
-        } else if rawLine.hasPrefix("author ") {
-            if let (identity, time) = parseSignature(String(rawLine.dropFirst(7))) {
-                author = identity
-                authorTime = time
+    for (index, rawLine) in lines.enumerated() {
+        if rawLine.hasPrefix(" ") {
+            guard index > 0, let previousKey else {
+                throw GitError.object("commit \(oid) has a continuation line without a header")
             }
-        } else if rawLine.hasPrefix("committer ") {
-            if let (identity, time) = parseSignature(String(rawLine.dropFirst(10))) {
-                committer = identity
-                committerTime = time
+            guard !["tree", "parent", "author", "committer", "encoding"].contains(previousKey) else {
+                throw GitError.object(
+                    "commit \(oid) has an unexpected continuation line after \(previousKey)")
             }
+            continue
+        }
+        guard let space = rawLine.firstIndex(of: " "), space > rawLine.startIndex else {
+            throw GitError.object("commit \(oid) has a malformed header line")
+        }
+        let key = String(rawLine[..<space])
+        let value = String(rawLine[rawLine.index(after: space)...])
+        guard key.unicodeScalars.allSatisfy({
+            $0.isASCII && (
+                ($0.value >= 48 && $0.value <= 57)
+                    || ($0.value >= 65 && $0.value <= 90)
+                    || ($0.value >= 97 && $0.value <= 122)
+                    || $0 == "-")
+        }), !value.isEmpty else {
+            throw GitError.object("commit \(oid) has a malformed header field \(key)")
+        }
+        previousKey = key
+        switch key {
+        case "tree":
+            guard treeOid == nil else {
+                throw GitError.object("commit \(oid) has duplicate tree headers")
+            }
+            guard GitHash.isHexOid(value), !GitHash.isZeroId(value) else {
+                throw GitError.object("commit \(oid) has an invalid tree object id \"\(value)\"")
+            }
+            treeOid = value.lowercased()
+        case "parent":
+            guard GitHash.isHexOid(value), !GitHash.isZeroId(value) else {
+                throw GitError.object("commit \(oid) has an invalid parent object id \"\(value)\"")
+            }
+            parents.append(value.lowercased())
+        case "author":
+            guard author == nil else {
+                throw GitError.object("commit \(oid) has duplicate author headers")
+            }
+            guard let parsed = parseSignature(value) else {
+                throw GitError.object("commit \(oid) has a malformed author identity")
+            }
+            author = parsed
+        case "committer":
+            guard committer == nil else {
+                throw GitError.object("commit \(oid) has duplicate committer headers")
+            }
+            guard let parsed = parseSignature(value) else {
+                throw GitError.object("commit \(oid) has a malformed committer identity")
+            }
+            committer = parsed
+        default:
+            // Preserve valid optional headers (encoding, gpgsig, mergetag,
+            // and any syntactically valid extension headers).
+            break
         }
     }
-    guard !treeOid.isEmpty else {
+    guard let treeOid else {
         throw GitError.object("commit \(oid) has no tree")
+    }
+    guard let author else {
+        throw GitError.object("commit \(oid) is missing an author identity")
+    }
+    guard let committer else {
+        throw GitError.object("commit \(oid) is missing a committer identity")
     }
     return DecodedCommit(
         oid: oid, treeOid: treeOid, parents: parents,
-        author: author, authorTime: authorTime,
-        committer: committer, committerTime: committerTime,
+        author: author.identity, authorTime: author.time,
+        committer: committer.identity, committerTime: committer.time,
         message: message)
 }
 

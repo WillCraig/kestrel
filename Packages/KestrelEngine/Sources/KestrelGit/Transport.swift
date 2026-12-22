@@ -345,11 +345,10 @@ func peelToCommitId(repo: Repository, _ id: String) -> String? {
         guard let object = try? repo.objectStore.readObject(current) else { return nil }
         if object.type == "commit" { return current }
         if object.type == "tag" {
-            let text = String(decoding: object.data, as: UTF8.self)
-            guard let line = text.components(separatedBy: "\n").first(where: { $0.hasPrefix("object ") }) else {
+            guard let next = try? parseTagTargetOid(tagOid: current, data: object.data) else {
                 return nil
             }
-            current = String(line.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+            current = next
             continue
         }
         return nil
@@ -430,11 +429,7 @@ func collectTagChain(repo: Repository, id: String, ordered: inout [String]) thro
         if object.type != "tag" { return }
         if ordered.contains(current) { return }
         ordered.append(current)
-        let text = String(decoding: object.data, as: UTF8.self)
-        guard let line = text.components(separatedBy: "\n").first(where: { $0.hasPrefix("object ") }) else {
-            throw GitError.object("tag \(current) has no object line")
-        }
-        current = String(line.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+        current = try parseTagTargetOid(tagOid: current, data: object.data)
     }
 }
 

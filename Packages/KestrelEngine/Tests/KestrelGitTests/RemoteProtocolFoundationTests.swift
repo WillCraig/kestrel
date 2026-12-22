@@ -207,6 +207,101 @@ final class RemoteProtocolFoundationTests: XCTestCase {
         )
     }
 
+    func testParseUploadPackResponseEnforcesRetainedLineCapsAndBoundedCallbacks() throws {
+        // More ack lines than the retained cap.
+        var ackBody: [UInt8] = []
+        for _ in 0..<5000 {
+            ackBody.append(contentsOf: try encodePktLine("NAK\n"))
+        }
+        ackBody.append(contentsOf: try encodePktLine([1] + Array("PACK".utf8)))
+        ackBody.append(contentsOf: flushPktLine)
+        XCTAssertThrowsError(try parseUploadPackResponse(ackBody)) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(
+                message.contains("acknowledg") || message.contains("limit"), message)
+        }
+
+        // More one-line progress entries than the count cap, and callbacks
+        // must not run without bound.
+        var progressCountBody: [UInt8] = []
+        for _ in 0..<5000 {
+            progressCountBody.append(contentsOf: try encodePktLine([2] + Array("x\n".utf8)))
+        }
+        progressCountBody.append(contentsOf: try encodePktLine([1] + Array("PACK".utf8)))
+        progressCountBody.append(contentsOf: flushPktLine)
+        var callbacks = 0
+        XCTAssertThrowsError(
+            try parseUploadPackResponse(progressCountBody) { _ in callbacks += 1 }
+        ) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("progress") || message.contains("limit"), message)
+        }
+        XCTAssertLessThanOrEqual(callbacks, 4096)
+
+        // Fewer lines but too many retained bytes.
+        let longLine = String(repeating: "y", count: 1024) + "\n"
+        var progressBytesBody: [UInt8] = []
+        for _ in 0..<1200 {
+            progressBytesBody.append(contentsOf: try encodePktLine([2] + Array(longLine.utf8)))
+        }
+        progressBytesBody.append(contentsOf: try encodePktLine([1] + Array("PACK".utf8)))
+        progressBytesBody.append(contentsOf: flushPktLine)
+        XCTAssertThrowsError(try parseUploadPackResponse(progressBytesBody)) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(
+                message.contains("byte") || message.contains("limit"), message)
+        }
+    }
+
+    func testAdvertisementCapsRefCountDerivedBytesAndLowercasesOids() throws {
+        let upper = "2DD7061ABB741054A95AF65AA5C92202001C455E"
+        let lower = upper.lowercased()
+        let normalizedBody = try encodePktLine("# service=git-upload-pack\n") + flushPktLine
+            + encodePktLine("\(upper) refs/heads/main\n") + flushPktLine
+        let normalized = try parseSmartHTTPAdvertisement(
+            normalizedBody, expectedService: "git-upload-pack")
+        XCTAssertEqual(normalized.refs["refs/heads/main"], lower)
+        XCTAssertEqual(normalized.headOid, nil)
+
+        let tooManyRefs = try encodePktLine("# service=git-upload-pack\n") + flushPktLine
+            + encodePktLine("\(lower) refs/heads/a\n")
+            + encodePktLine("\(lower) refs/heads/b\n")
+            + encodePktLine("\(lower) refs/heads/c\n")
+            + flushPktLine
+        let refLimits = AdvertisementLimits(
+            maxRefs: 2, maxDerivedBytes: 4096, maxCapabilities: 8, maxSymrefs: 8)
+        XCTAssertThrowsError(
+            try parseSmartHTTPAdvertisement(
+                tooManyRefs, expectedService: "git-upload-pack", limits: refLimits)
+        ) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("refs") || message.contains("limit"), message)
+        }
+
+        let oneRef = try encodePktLine("# service=git-upload-pack\n") + flushPktLine
+            + encodePktLine("\(lower) refs/heads/main\n") + flushPktLine
+        let byteLimits = AdvertisementLimits(
+            maxRefs: 100, maxDerivedBytes: 16, maxCapabilities: 8, maxSymrefs: 8)
+        XCTAssertThrowsError(
+            try parseSmartHTTPAdvertisement(
+                oneRef, expectedService: "git-upload-pack", limits: byteLimits)
+        ) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(
+                message.contains("byte") || message.contains("limit"), message)
+        }
+    }
+
     func testParseUploadPackResponseHonoursCancellation() throws {
         let cancel = CancelToken()
         cancel.cancel()

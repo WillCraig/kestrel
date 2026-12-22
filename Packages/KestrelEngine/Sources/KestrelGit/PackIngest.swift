@@ -33,7 +33,9 @@ private let inflateChunkSize = 64 << 10
 
 /// Configurable resource bounds for pack ingestion. Defaults match the
 /// fetch transport limits (object/entry/total caps, delta depth/expansion,
-/// pack size and object count).
+/// pack size and object count). `maxDeltaExpansion` is intentionally
+/// configurable: the default 128x heuristic may reject unusually amplified
+/// but legitimate deltas, a documented compatibility follow-up.
 public struct PackIngestLimits: Equatable, Sendable {
     public var maxPackBytes: Int
     public var maxObjectSize: Int
@@ -332,8 +334,18 @@ public func ingestPack(
     var resolvedByOid: [String: GitObject] = [:]
     var depthByIndex = [Int](repeating: 0, count: entries.count)
     var depthByOid: [String: Int] = [:]
+    var externalBasesByOid: [String: GitObject] = [:]
     var deltaCount = 0
     var resolvedCount = 0
+    // Accounting policy:
+    // - maxTotalEntryBytes bounds raw inflated pack-entry payloads.
+    // - maxTotalResolvedBytes bounds materialized object payloads (in-pack
+    //   bases, delta outputs, and thin-pack external bases loaded from the
+    //   local store). External bases are cached and charged once per OID so
+    //   repeated deltas against the same base are not double-counted.
+    // - In-pack bases are intentionally charged to both budgets even though
+    //   Data is copy-on-write shared; each budget independently bounds its
+    //   respective retained view.
     var totalResolvedBytes = 0
 
     for (index, entry) in entries.enumerated() {
@@ -383,12 +395,39 @@ public func ingestPack(
                     if let candidate = resolvedByOid[baseOid] {
                         base = candidate
                         baseDepth = depthByOid[baseOid] ?? 0
+                    } else if let cached = externalBasesByOid[baseOid] {
+                        base = cached
+                        baseDepth = 0
                     } else if store.hasObject(baseOid) {
+                        let baseSize: Int
                         do {
-                            base = try store.readObject(baseOid)
+                            baseSize = try store.objectSize(baseOid)
+                        } catch {
+                            throw GitError.object(
+                                "ref-delta external base \(baseOid) size check failed: \(error)")
+                        }
+                        guard baseSize <= limits.maxObjectSize else {
+                            throw GitError.object(
+                                "ref-delta external base \(baseOid) size \(baseSize) exceeds the supported object limit of \(limits.maxObjectSize) bytes")
+                        }
+                        guard totalResolvedBytes <= limits.maxTotalResolvedBytes,
+                              baseSize <= limits.maxTotalResolvedBytes - totalResolvedBytes else {
+                            throw GitError.object(
+                                "packfile total resolved object size including external base \(baseOid) exceeds the supported limit of \(limits.maxTotalResolvedBytes) bytes")
+                        }
+                        let loaded: GitObject
+                        do {
+                            loaded = try store.readObject(baseOid)
                         } catch {
                             throw GitError.object("ref-delta base \(baseOid) unreadable: \(error)")
                         }
+                        guard loaded.data.count == baseSize else {
+                            throw GitError.object(
+                                "ref-delta external base \(baseOid) size mismatch (header \(baseSize), loaded \(loaded.data.count))")
+                        }
+                        totalResolvedBytes += baseSize
+                        externalBasesByOid[baseOid] = loaded
+                        base = loaded
                         baseDepth = 0
                     } else {
                         continue
@@ -399,15 +438,21 @@ public func ingestPack(
                     throw GitError.object(
                         "delta at offset \(entry.offset) exceeds the maximum depth of \(limits.maxDeltaDepth)")
                 }
+                let remainingResolvedBudget = limits.maxTotalResolvedBytes - totalResolvedBytes
+                let outputCap = min(limits.maxObjectSize, remainingResolvedBudget)
                 let deltaData: Data
                 do {
                     deltaData = try GitObjectStore.applyDelta(
                         base: base.data,
                         delta: entry.data,
-                        maxTargetSize: limits.maxObjectSize,
+                        maxTargetSize: outputCap,
                         maxExpansion: limits.maxDeltaExpansion,
                         cancel: cancel)
                 } catch {
+                    if remainingResolvedBudget < limits.maxObjectSize {
+                        throw GitError.object(
+                            "packfile total resolved object size exceeds the supported limit of \(limits.maxTotalResolvedBytes) bytes: delta at offset \(entry.offset): \(error)")
+                    }
                     throw GitError.object("delta at offset \(entry.offset): \(error)")
                 }
                 guard totalResolvedBytes <= limits.maxTotalResolvedBytes,

@@ -569,4 +569,96 @@ final class PackIngestTests: XCTestCase {
             XCTAssertTrue(message.contains("packfile") || message.contains("exceeds"), message)
         }
     }
+
+    func testThinRefDeltaExternalBaseRespectsLimitsAndBudgets() throws {
+        // Tiny delta whose thin REF_DELTA base is a large local object.
+        let oversizedBase = [UInt8](repeating: 0x61, count: 256)
+        let oversizedBaseOid = GitHash.objectID(type: "blob", bytes: oversizedBase)
+        let tinyDelta = copyPrefixDelta(baseSize: oversizedBase.count, size: 4)
+        let targetOid = GitHash.objectID(type: "blob", bytes: Array(oversizedBase.prefix(4)))
+        let oversizedBuilder = TestPackBuilder()
+        oversizedBuilder.addRefDelta(baseOid: oversizedBaseOid, delta: tinyDelta)
+        let oversizedPack = oversizedBuilder.finish()
+
+        let objectLimit = PackIngestLimits(
+            maxPackBytes: 10_000,
+            maxObjectSize: 100,
+            maxTotalEntryBytes: 1_000,
+            maxTotalResolvedBytes: 1_000,
+            maxObjectCount: 10,
+            maxDeltaDepth: 10,
+            maxDeltaExpansion: 128)
+        let (objectStore, objectDir) = makeStore("thin-oversized-object")
+        defer { try? FileManager.default.removeItem(atPath: objectDir) }
+        _ = try objectStore.writeBlob(oversizedBase)
+        XCTAssertThrowsError(
+            try ingestPack(oversizedPack, into: objectStore, limits: objectLimit)
+        ) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("base"), message)
+            XCTAssertTrue(message.contains("exceed") || message.contains("limit"), message)
+        }
+        XCTAssertFalse(objectStore.hasObject(targetOid))
+
+        let totalLimit = PackIngestLimits(
+            maxPackBytes: 10_000,
+            maxObjectSize: 1_000,
+            maxTotalEntryBytes: 1_000,
+            maxTotalResolvedBytes: 100,
+            maxObjectCount: 10,
+            maxDeltaDepth: 10,
+            maxDeltaExpansion: 128)
+        let (totalStore, totalDir) = makeStore("thin-oversized-total")
+        defer { try? FileManager.default.removeItem(atPath: totalDir) }
+        _ = try totalStore.writeBlob(oversizedBase)
+        XCTAssertThrowsError(
+            try ingestPack(oversizedPack, into: totalStore, limits: totalLimit)
+        ) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(
+                message.contains("base") || message.contains("total"), message)
+        }
+        XCTAssertFalse(totalStore.hasObject(targetOid))
+
+        // Valid below-cap thin external base: 60-byte base + 20-byte delta output.
+        let base60 = [UInt8](repeating: 0x62, count: 60)
+        let base60Oid = GitHash.objectID(type: "blob", bytes: base60)
+        let target20 = Array("12345678901234567890".utf8)
+        let target20Oid = GitHash.objectID(type: "blob", bytes: target20)
+        let validBuilder = TestPackBuilder()
+        validBuilder.addRefDelta(
+            baseOid: base60Oid, delta: insertDelta(baseSize: 60, target: target20))
+        let validPack = validBuilder.finish()
+        let validLimits = PackIngestLimits(
+            maxPackBytes: 10_000,
+            maxObjectSize: 100,
+            maxTotalEntryBytes: 1_000,
+            maxTotalResolvedBytes: 100,
+            maxObjectCount: 10,
+            maxDeltaDepth: 10,
+            maxDeltaExpansion: 128)
+        let (validStore, validDir) = makeStore("thin-valid")
+        defer { try? FileManager.default.removeItem(atPath: validDir) }
+        _ = try validStore.writeBlob(base60)
+        let summary = try ingestPack(validPack, into: validStore, limits: validLimits)
+        XCTAssertEqual(summary.deltaCount, 1)
+        XCTAssertEqual(Array(try validStore.readObject(target20Oid).data), target20)
+
+        // base60 + target60 exceeds the 100-byte total resolved budget.
+        let target60 = [UInt8](repeating: 0x63, count: 60)
+        let overBuilder = TestPackBuilder()
+        overBuilder.addRefDelta(
+            baseOid: base60Oid, delta: insertDelta(baseSize: 60, target: target60))
+        let overPack = overBuilder.finish()
+        let (overStore, overDir) = makeStore("thin-over-total")
+        defer { try? FileManager.default.removeItem(atPath: overDir) }
+        _ = try overStore.writeBlob(base60)
+        XCTAssertThrowsError(
+            try ingestPack(overPack, into: overStore, limits: validLimits)
+        )
+    }
 }

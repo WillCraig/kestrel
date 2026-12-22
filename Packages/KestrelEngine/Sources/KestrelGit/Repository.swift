@@ -458,11 +458,7 @@ public final class Repository: @unchecked Sendable {
             }
             if object.type == "commit" { return current }
             if object.type == "tag" {
-                let text = String(decoding: object.data, as: UTF8.self)
-                guard let line = text.components(separatedBy: "\n").first(where: { $0.hasPrefix("object ") }) else {
-                    throw GitError.object("tag \(current) has no object line")
-                }
-                current = String(line.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+                current = try parseTagTargetOid(tagOid: current, data: object.data)
                 continue
             }
             throw GitError.object("object \(current) is a \(object.type), not a commit")
@@ -484,11 +480,7 @@ public final class Repository: @unchecked Sendable {
                 return try decodeCommit(oid: current, data: object.data).treeOid
             }
             if object.type == "tag" {
-                let text = String(decoding: object.data, as: UTF8.self)
-                guard let line = text.components(separatedBy: "\n").first(where: { $0.hasPrefix("object ") }) else {
-                    throw GitError.object("tag \(current) has no object line")
-                }
-                current = String(line.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+                current = try parseTagTargetOid(tagOid: current, data: object.data)
                 continue
             }
             throw GitError.object("object \(current) is a \(object.type), not a tree")
@@ -765,4 +757,70 @@ public final class Repository: @unchecked Sendable {
         options.emit("push")
         return try remoteTransport.push(repository: self, remote: remote, refspecs: refspecs, options: options)
     }
+}
+
+/// Validates a tag object's header structure and returns its lowercased
+/// target object id. Tag headers must be a non-empty `object <40-hex>`
+/// first line, a `type <commit|tree|blob|tag>` line, a `tag <name>` line,
+/// single-line optional headers (e.g. tagger), and a blank line before the
+/// message body.
+func parseTagTargetOid(tagOid: String, data: Data) throws -> String {
+    let text = String(decoding: data, as: UTF8.self)
+    guard let separator = text.range(of: "\n\n") else {
+        throw GitError.object("tag \(tagOid) has malformed header: missing blank line")
+    }
+    let headerText = String(text[..<separator.lowerBound])
+    guard !headerText.isEmpty else {
+        throw GitError.object("tag \(tagOid) has an empty header")
+    }
+    let lines = headerText.components(separatedBy: "\n")
+    guard let first = lines.first, first.hasPrefix("object ") else {
+        throw GitError.object("tag \(tagOid) has no object header")
+    }
+    let target = String(first.dropFirst("object ".count))
+    guard target.count == 40, GitHash.isHexOid(target), !GitHash.isZeroId(target) else {
+        throw GitError.object(
+            "tag \(tagOid) has an invalid object id \"\(target)\"")
+    }
+    var sawType = false
+    var sawTag = false
+    for line in lines.dropFirst() {
+        if line.hasPrefix(" ") || line.hasPrefix("\t") {
+            throw GitError.object("tag \(tagOid) has an unexpected continuation header")
+        }
+        guard let space = line.firstIndex(of: " "), space > line.startIndex else {
+            throw GitError.object("tag \(tagOid) has a malformed header line")
+        }
+        let key = String(line[..<space])
+        let value = String(line[line.index(after: space)...])
+        guard !value.isEmpty else {
+            throw GitError.object("tag \(tagOid) has an empty \(key) header value")
+        }
+        switch key {
+        case "object":
+            throw GitError.object("tag \(tagOid) has duplicate object headers")
+        case "type":
+            guard !sawType else {
+                throw GitError.object("tag \(tagOid) has duplicate type headers")
+            }
+            guard ["commit", "tree", "blob", "tag"].contains(value) else {
+                throw GitError.object("tag \(tagOid) has invalid type \"\(value)\"")
+            }
+            sawType = true
+        case "tag":
+            guard !sawTag else {
+                throw GitError.object("tag \(tagOid) has duplicate tag headers")
+            }
+            sawTag = true
+        default:
+            break
+        }
+    }
+    guard sawType else {
+        throw GitError.object("tag \(tagOid) is missing a type header")
+    }
+    guard sawTag else {
+        throw GitError.object("tag \(tagOid) is missing a tag header")
+    }
+    return target.lowercased()
 }

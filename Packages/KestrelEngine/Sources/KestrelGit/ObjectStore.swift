@@ -3,6 +3,7 @@
 // contract used by core/crates/git (gix ODB semantics).
 import Foundation
 import Compression
+import zlib
 
 public struct GitObject: Equatable, Sendable {
     public var type: String
@@ -74,19 +75,37 @@ public final class GitObjectStore: @unchecked Sendable {
 
     public func hasObject(_ hex: String) -> Bool {
         let key = hex.lowercased()
+        guard GitHash.isHexOid(key) else { return false }
         if loosePath(for: key) != nil { return true }
         return packs.contains { $0.offset(forHex: key) != nil }
     }
 
     public func readObject(_ hex: String) throws -> GitObject {
         let key = hex.lowercased()
-        guard key.count == 40 else { throw GitError.objectNotFoundLike(key) }
+        guard GitHash.isHexOid(key) else { throw GitError.objectNotFoundLike(key) }
         if let loose = loosePath(for: key) {
             return try readLoose(path: loose, expectedHex: key)
         }
         for pack in packs {
             if let offset = pack.offset(forHex: key) {
                 return try readPacked(pack, offset: offset, depth: 0)
+            }
+        }
+        throw GitError.object("object not found: \(hex)")
+    }
+
+    /// Reads only the object header/declared size without hydrating the
+    /// object payload. Used to enforce pack-ingest limits before loading a
+    /// thin-pack external base from the local object store.
+    public func objectSize(_ hex: String) throws -> Int {
+        let key = hex.lowercased()
+        guard GitHash.isHexOid(key) else { throw GitError.objectNotFoundLike(key) }
+        if let loose = loosePath(for: key) {
+            return try readLooseHeader(path: loose, expectedHex: key).size
+        }
+        for pack in packs {
+            if let offset = pack.offset(forHex: key) {
+                return try readPackedHeaderSize(pack, offset: offset)
             }
         }
         throw GitError.object("object not found: \(hex)")
@@ -153,13 +172,165 @@ public final class GitObjectStore: @unchecked Sendable {
     // MARK: - Loose objects
 
     private func loosePath(for hex: String) -> URL? {
-        guard hex.count == 40 else { return nil }
+        let key = hex.lowercased()
+        guard GitHash.isHexOid(key) else { return nil }
         for dir in objectDirs {
-            let url = dir.appendingPathComponent(String(hex.prefix(2)))
-                .appendingPathComponent(String(hex.dropFirst(2)))
+            let url = dir.appendingPathComponent(String(key.prefix(2)))
+                .appendingPathComponent(String(key.dropFirst(2)))
             if FileManager.default.fileExists(atPath: url.path) { return url }
         }
         return nil
+    }
+
+    private func readLooseHeader(
+        path: URL,
+        expectedHex: String
+    ) throws -> (type: String, size: Int) {
+        let data: Data
+        do {
+            data = try Data(contentsOf: path, options: .mappedIfSafe)
+        } catch {
+            throw GitError.io("read loose object \(expectedHex): \(error.localizedDescription)")
+        }
+        guard !data.isEmpty, data.count <= Int(UInt32.max) else {
+            throw GitError.object("loose object \(expectedHex) has an invalid compressed size")
+        }
+        var stream = z_stream()
+        let initStatus = inflateInit_(&stream, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
+        guard initStatus == Z_OK else {
+            throw GitError.object("zlib init failed (\(initStatus))")
+        }
+        defer { inflateEnd(&stream) }
+        let headerCapacity = 64
+        var output = [UInt8](repeating: 0, count: headerCapacity)
+        let status: Int32 = data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
+                return Int32(Z_DATA_ERROR)
+            }
+            stream.next_in = UnsafeMutablePointer<Bytef>(mutating: base)
+            stream.avail_in = uInt(data.count)
+            return output.withUnsafeMutableBufferPointer { out in
+                stream.next_out = out.baseAddress!
+                stream.avail_out = uInt(headerCapacity)
+                return inflate(&stream, Z_NO_FLUSH)
+            }
+        }
+        guard status == Z_OK || status == Z_STREAM_END else {
+            throw GitError.object("loose object \(expectedHex) has a malformed header")
+        }
+        let written = headerCapacity - Int(stream.avail_out)
+        guard written > 0 else {
+            throw GitError.object("loose object \(expectedHex) has an empty header")
+        }
+        guard let separator = output[0..<written].firstIndex(of: 0) else {
+            throw GitError.object("loose object \(expectedHex) header is malformed or too long")
+        }
+        let headerBytes = Array(output[0..<separator])
+        guard let header = String(bytes: headerBytes, encoding: .ascii) else {
+            throw GitError.object("loose object \(expectedHex) has a non-ASCII header")
+        }
+        let parts = header.split(separator: " ", omittingEmptySubsequences: false)
+        guard parts.count == 2 else {
+            throw GitError.object("loose object \(expectedHex) has a malformed header")
+        }
+        let type = String(parts[0])
+        let sizeText = String(parts[1])
+        guard ["blob", "tree", "commit", "tag"].contains(type),
+              !sizeText.isEmpty,
+              sizeText.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let size = Int(sizeText), size >= 0 else {
+            throw GitError.object("loose object \(expectedHex) has a malformed header")
+        }
+        return (type, size)
+    }
+
+    private func readPackedHeaderSize(_ pack: PackIndex, offset: UInt64) throws -> Int {
+        let bytes = try pack.readBytes(at: offset, count: 64)
+        guard !bytes.isEmpty else {
+            throw GitError.object("truncated pack entry at \(offset)")
+        }
+        var position = 0
+        var byte = bytes[position]
+        let typeCode = Int((byte >> 4) & 0x07)
+        var size = Int(byte & 0x0F)
+        var shift = 4
+        while byte & 0x80 != 0 {
+            position += 1
+            guard position < bytes.count else {
+                throw GitError.object("truncated pack entry header at \(offset)")
+            }
+            byte = bytes[position]
+            guard shift <= 56 else {
+                throw GitError.object("pack entry size overflow at \(offset)")
+            }
+            size |= Int(byte & 0x7F) << shift
+            shift += 7
+        }
+        position += 1
+        switch typeCode {
+        case 1, 2, 3, 4:
+            return size
+        case 6:
+            guard position < bytes.count else {
+                throw GitError.object("truncated ofs-delta at \(offset)")
+            }
+            var baseByte = bytes[position]
+            while baseByte & 0x80 != 0 {
+                position += 1
+                guard position < bytes.count else {
+                    throw GitError.object("truncated ofs-delta at \(offset)")
+                }
+                baseByte = bytes[position]
+            }
+            let delta = try inflatePackEntry(
+                pack: pack,
+                dataStart: offset + UInt64(position + 1),
+                expectedSize: size)
+            return try Self.deltaTargetSize(delta)
+        case 7:
+            guard position + 20 <= bytes.count else {
+                throw GitError.object("truncated ref-delta at \(offset)")
+            }
+            let delta = try inflatePackEntry(
+                pack: pack,
+                dataStart: offset + UInt64(position + 20),
+                expectedSize: size)
+            return try Self.deltaTargetSize(delta)
+        default:
+            throw GitError.object("pack entry at \(offset) has unknown type \(typeCode)")
+        }
+    }
+
+    private static func deltaTargetSize(_ delta: Data) throws -> Int {
+        let bytes = [UInt8](delta)
+        var position = 0
+        func readVarint() throws -> Int {
+            var value: UInt64 = 0
+            var shift = 0
+            while true {
+                guard position < bytes.count else {
+                    throw GitError.object("truncated delta header")
+                }
+                let byte = bytes[position]
+                position += 1
+                let payload = UInt64(byte & 0x7F)
+                guard shift < 64, payload <= (UInt64.max >> shift) else {
+                    throw GitError.object("delta varint overflow")
+                }
+                value |= payload << shift
+                if byte & 0x80 == 0 { break }
+                guard shift <= 56 else {
+                    throw GitError.object("delta varint overflow")
+                }
+                shift += 7
+            }
+            guard value <= UInt64(Int.max) else {
+                throw GitError.object("delta varint overflow")
+            }
+            return Int(value)
+        }
+        _ = try readVarint()
+        return try readVarint()
     }
 
     private func readLoose(path: URL, expectedHex: String) throws -> GitObject {
@@ -363,104 +534,111 @@ public final class GitObjectStore: @unchecked Sendable {
         cancel: CancelToken? = nil
     ) throws -> Data {
         try cancel?.check()
-        let baseBytes = [UInt8](base)
-        let deltaBytes = [UInt8](delta)
-        var position = 0
-        func readVarint() throws -> Int {
-            var value: UInt64 = 0
-            var shift = 0
-            while true {
-                guard position < deltaBytes.count else {
-                    throw GitError.object("truncated delta header")
-                }
-                let byte = deltaBytes[position]
-                position += 1
-                let payload = UInt64(byte & 0x7F)
-                guard shift < 64, payload <= (UInt64.max >> shift) else {
-                    throw GitError.object("delta varint overflow")
-                }
-                value |= payload << shift
-                if byte & 0x80 == 0 { break }
-                guard shift <= 56 else {
-                    throw GitError.object("delta varint overflow")
-                }
-                shift += 7
-            }
-            guard value <= UInt64(Int.max) else {
-                throw GitError.object("delta varint overflow")
-            }
-            return Int(value)
-        }
-        let sourceSize = try readVarint()
-        let targetSize = try readVarint()
-        guard sourceSize == baseBytes.count else {
-            throw GitError.object("delta base is \(baseBytes.count) bytes, delta expects \(sourceSize)")
-        }
-        guard targetSize <= maxTargetSize else {
-            throw GitError.object(
-                "delta target size \(targetSize) exceeds the supported limit of \(maxTargetSize) bytes")
-        }
-        let expansionFactor = UInt64(max(maxExpansion, 1))
-        let unit = UInt64(baseBytes.count) &+ UInt64(deltaBytes.count)
-        let (budget, overflow) = unit.multipliedReportingOverflow(by: expansionFactor)
-        if overflow || UInt64(targetSize) > budget {
-            throw GitError.object(
-                "delta target size \(targetSize) exceeds the allowed expansion limit (\(maxExpansion)x of base plus delta bytes)")
-        }
-        var out = [UInt8]()
-        out.reserveCapacity(targetSize)
-        while position < deltaBytes.count {
-            try cancel?.check()
-            let command = deltaBytes[position]
-            position += 1
-            if command & 0x80 != 0 {
-                var copyOffset = 0
-                var copySize = 0
-                for bit in 0..<4 where command & UInt8(1 << bit) != 0 {
-                    guard position < deltaBytes.count else {
-                        throw GitError.object("truncated delta copy")
+        let baseCount = base.count
+        let deltaCount = delta.count
+        var out = Data()
+        try base.withUnsafeBytes { baseRaw in
+            try delta.withUnsafeBytes { deltaRaw in
+                let basePtr = baseRaw.bindMemory(to: UInt8.self)
+                let deltaPtr = deltaRaw.bindMemory(to: UInt8.self)
+                var position = 0
+                func readVarint() throws -> Int {
+                    var value: UInt64 = 0
+                    var shift = 0
+                    while true {
+                        guard position < deltaCount else {
+                            throw GitError.object("truncated delta header")
+                        }
+                        let byte = deltaPtr[position]
+                        position += 1
+                        let payload = UInt64(byte & 0x7F)
+                        guard shift < 64, payload <= (UInt64.max >> shift) else {
+                            throw GitError.object("delta varint overflow")
+                        }
+                        value |= payload << shift
+                        if byte & 0x80 == 0 { break }
+                        guard shift <= 56 else {
+                            throw GitError.object("delta varint overflow")
+                        }
+                        shift += 7
                     }
-                    copyOffset |= Int(deltaBytes[position]) << (bit * 8)
-                    position += 1
-                }
-                for bit in 0..<3 where command & UInt8(1 << (4 + bit)) != 0 {
-                    guard position < deltaBytes.count else {
-                        throw GitError.object("truncated delta copy")
+                    guard value <= UInt64(Int.max) else {
+                        throw GitError.object("delta varint overflow")
                     }
-                    copySize |= Int(deltaBytes[position]) << (bit * 8)
+                    return Int(value)
+                }
+                let sourceSize = try readVarint()
+                let targetSize = try readVarint()
+                guard sourceSize == baseCount else {
+                    throw GitError.object(
+                        "delta base is \(baseCount) bytes, delta expects \(sourceSize)")
+                }
+                guard targetSize <= maxTargetSize else {
+                    throw GitError.object(
+                        "delta target size \(targetSize) exceeds the supported limit of \(maxTargetSize) bytes")
+                }
+                let expansionFactor = UInt64(max(maxExpansion, 1))
+                let unit = UInt64(baseCount) &+ UInt64(deltaCount)
+                let (budget, overflow) = unit.multipliedReportingOverflow(by: expansionFactor)
+                if overflow || UInt64(targetSize) > budget {
+                    throw GitError.object(
+                        "delta target size \(targetSize) exceeds the allowed expansion limit (\(maxExpansion)x of base plus delta bytes)")
+                }
+                out.reserveCapacity(targetSize)
+                while position < deltaCount {
+                    try cancel?.check()
+                    let command = deltaPtr[position]
                     position += 1
+                    if command & 0x80 != 0 {
+                        var copyOffset = 0
+                        var copySize = 0
+                        for bit in 0..<4 where command & UInt8(1 << bit) != 0 {
+                            guard position < deltaCount else {
+                                throw GitError.object("truncated delta copy")
+                            }
+                            copyOffset |= Int(deltaPtr[position]) << (bit * 8)
+                            position += 1
+                        }
+                        for bit in 0..<3 where command & UInt8(1 << (4 + bit)) != 0 {
+                            guard position < deltaCount else {
+                                throw GitError.object("truncated delta copy")
+                            }
+                            copySize |= Int(deltaPtr[position]) << (bit * 8)
+                            position += 1
+                        }
+                        if copySize == 0 { copySize = 0x10000 }
+                        guard copyOffset >= 0, copySize >= 0,
+                              copyOffset <= baseCount,
+                              copySize <= baseCount - copyOffset else {
+                            throw GitError.object("delta copy out of bounds")
+                        }
+                        guard out.count <= targetSize, copySize <= targetSize - out.count else {
+                            throw GitError.object(
+                                "delta copy exceeds declared target size \(targetSize) at output \(out.count)")
+                        }
+                        out.append(contentsOf: basePtr[copyOffset..<(copyOffset + copySize)])
+                    } else if command != 0 {
+                        let count = Int(command)
+                        guard position <= deltaCount,
+                              count <= deltaCount - position else {
+                            throw GitError.object("truncated delta insert")
+                        }
+                        guard out.count <= targetSize, count <= targetSize - out.count else {
+                            throw GitError.object(
+                                "delta insert exceeds declared target size \(targetSize) at output \(out.count)")
+                        }
+                        out.append(contentsOf: deltaPtr[position..<(position + count)])
+                        position += count
+                    } else {
+                        throw GitError.object("delta command 0 is reserved")
+                    }
                 }
-                if copySize == 0 { copySize = 0x10000 }
-                guard copyOffset >= 0, copySize >= 0,
-                      copyOffset <= baseBytes.count,
-                      copySize <= baseBytes.count - copyOffset else {
-                    throw GitError.object("delta copy out of bounds")
+                guard out.count == targetSize else {
+                    throw GitError.object("delta produced \(out.count) bytes, expected \(targetSize)")
                 }
-                guard out.count <= targetSize, copySize <= targetSize - out.count else {
-                    throw GitError.object(
-                        "delta copy exceeds declared target size \(targetSize) at output \(out.count)")
-                }
-                out.append(contentsOf: baseBytes[copyOffset..<(copyOffset + copySize)])
-            } else if command != 0 {
-                let count = Int(command)
-                guard position <= deltaBytes.count,
-                      count <= deltaBytes.count - position else {
-                    throw GitError.object("truncated delta insert")
-                }
-                guard out.count <= targetSize, count <= targetSize - out.count else {
-                    throw GitError.object(
-                        "delta insert exceeds declared target size \(targetSize) at output \(out.count)")
-                }
-                out.append(contentsOf: deltaBytes[position..<(position + count)])
-                position += count
-            } else {
-                throw GitError.object("delta command 0 is reserved")
             }
         }
-        guard out.count == targetSize else {
-            throw GitError.object("delta produced \(out.count) bytes, expected \(targetSize)")
-        }
-        return Data(out)
+        return out
     }
 }
 

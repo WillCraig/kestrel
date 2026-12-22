@@ -169,9 +169,34 @@ public struct RefAdvertisement: Equatable, Sendable {
     }
 }
 
+struct AdvertisementLimits: Equatable, Sendable {
+    var maxRefs: Int
+    var maxDerivedBytes: Int
+    var maxCapabilities: Int
+    var maxSymrefs: Int
+
+    init(maxRefs: Int, maxDerivedBytes: Int, maxCapabilities: Int, maxSymrefs: Int) {
+        self.maxRefs = maxRefs
+        self.maxDerivedBytes = maxDerivedBytes
+        self.maxCapabilities = maxCapabilities
+        self.maxSymrefs = maxSymrefs
+    }
+
+    static let `default` = AdvertisementLimits(
+        maxRefs: 100_000,
+        maxDerivedBytes: 16 << 20,
+        maxCapabilities: 1_024,
+        maxSymrefs: 1_024)
+}
+
+let uploadPackMaxAcknowledgementLines = 4_096
+let uploadPackMaxProgressLines = 4_096
+let uploadPackMaxRetainedLineBytes = 1 << 20
+
 private func parseAdvertisementLine(
     _ payload: [UInt8],
     firstLine: Bool,
+    limits: AdvertisementLimits,
     into result: inout RefAdvertisement
 ) throws {
     var line = String(decoding: payload, as: UTF8.self)
@@ -186,7 +211,12 @@ private func parseAdvertisementLine(
             let capabilityText = String(parts[1])
             for token in capabilityText.split(whereSeparator: { $0 == " " || $0 == "\t" }) {
                 let text = String(token)
-                result.capabilities.insert(text)
+                if result.capabilities.insert(text).inserted {
+                    guard result.capabilities.count <= limits.maxCapabilities else {
+                        throw GitError.object(
+                            "ref advertisement capability count exceeds limit of \(limits.maxCapabilities)")
+                    }
+                }
                 if text.hasPrefix("symref=") {
                     let mapping = String(text.dropFirst("symref=".count))
                     guard let colon = mapping.firstIndex(of: ":") else {
@@ -198,6 +228,12 @@ private func parseAdvertisementLine(
                           Repository.isValidRefFullName(to) else {
                         throw GitError.invalidRefName("invalid symref capability \"\(text)\"")
                     }
+                    if result.symrefs[from] == nil {
+                        guard result.symrefs.count < limits.maxSymrefs else {
+                            throw GitError.object(
+                                "ref advertisement symref count exceeds limit of \(limits.maxSymrefs)")
+                        }
+                    }
                     result.symrefs[from] = to
                 }
             }
@@ -208,10 +244,10 @@ private func parseAdvertisementLine(
     guard fields.count == 2 else {
         throw GitError.object("malformed ref advertisement line")
     }
-    let oid = String(fields[0])
+    let oid = String(fields[0]).lowercased()
     let name = String(fields[1])
     guard GitHash.isHexOid(oid) else {
-        throw GitError.object("malformed object id in ref advertisement: \(oid)")
+        throw GitError.object("malformed object id in ref advertisement: \(fields[0])")
     }
     if name == "capabilities^{}" && GitHash.isZeroId(oid) {
         return
@@ -220,6 +256,12 @@ private func parseAdvertisementLine(
         let peeled = String(name.dropLast(3))
         guard Repository.isValidRefFullName(peeled) else {
             throw GitError.invalidRefName("invalid advertised ref name \"\(peeled)\"")
+        }
+        if result.peeledRefs[peeled] == nil {
+            guard result.peeledRefs.count < limits.maxRefs else {
+                throw GitError.object(
+                    "ref advertisement peeled ref count exceeds limit of \(limits.maxRefs)")
+            }
         }
         result.peeledRefs[peeled] = oid
         return
@@ -232,14 +274,24 @@ private func parseAdvertisementLine(
         guard Repository.isValidRefFullName(name) else {
             throw GitError.invalidRefName("invalid advertised ref name \"\(name)\"")
         }
+        if result.refs[name] == nil {
+            guard result.refs.count < limits.maxRefs else {
+                throw GitError.object(
+                    "ref advertisement ref count exceeds limit of \(limits.maxRefs)")
+            }
+        }
         result.refs[name] = oid
     }
 }
 
-private func parseAdvertisementBody(_ parser: inout PktLineParser) throws -> RefAdvertisement {
+private func parseAdvertisementBody(
+    _ parser: inout PktLineParser,
+    limits: AdvertisementLimits
+) throws -> RefAdvertisement {
     var result = RefAdvertisement()
     var firstLine = true
     var sawFlush = false
+    var derivedBytes = 0
     while true {
         let line: PktLine
         do {
@@ -249,7 +301,14 @@ private func parseAdvertisementBody(_ parser: inout PktLineParser) throws -> Ref
         }
         switch line {
         case .data(let payload):
-            try parseAdvertisementLine(payload, firstLine: firstLine, into: &result)
+            guard derivedBytes <= limits.maxDerivedBytes,
+                  payload.count <= limits.maxDerivedBytes - derivedBytes else {
+                throw GitError.object(
+                    "ref advertisement derived bytes exceed limit of \(limits.maxDerivedBytes)")
+            }
+            derivedBytes += payload.count
+            try parseAdvertisementLine(
+                payload, firstLine: firstLine, limits: limits, into: &result)
             firstLine = false
         case .flush:
             sawFlush = true
@@ -264,12 +323,19 @@ private func parseAdvertisementBody(_ parser: inout PktLineParser) throws -> Ref
 /// Parses a raw v0/v1 ref advertisement (pkt-line payloads terminated by
 /// a flush-pkt), as emitted by `git-upload-pack --advertise-refs`.
 public func parseRefAdvertisement(_ bytes: [UInt8]) throws -> RefAdvertisement {
+    try parseRefAdvertisement(bytes, limits: .default)
+}
+
+func parseRefAdvertisement(
+    _ bytes: [UInt8],
+    limits: AdvertisementLimits
+) throws -> RefAdvertisement {
     guard bytes.count <= packMaxResponseBytes else {
         throw GitError.object(
             "ref advertisement size \(bytes.count) exceeds the supported limit of \(packMaxResponseBytes) bytes")
     }
     var parser = PktLineParser(bytes)
-    return try parseAdvertisementBody(&parser)
+    return try parseAdvertisementBody(&parser, limits: limits)
 }
 
 /// Parses a smart-HTTP discovery response: a `# service=<name>` pkt-line,
@@ -277,6 +343,15 @@ public func parseRefAdvertisement(_ bytes: [UInt8]) throws -> RefAdvertisement {
 public func parseSmartHTTPAdvertisement(
     _ bytes: [UInt8],
     expectedService: String
+) throws -> RefAdvertisement {
+    try parseSmartHTTPAdvertisement(
+        bytes, expectedService: expectedService, limits: .default)
+}
+
+func parseSmartHTTPAdvertisement(
+    _ bytes: [UInt8],
+    expectedService: String,
+    limits: AdvertisementLimits
 ) throws -> RefAdvertisement {
     guard bytes.count <= packMaxResponseBytes else {
         throw GitError.object(
@@ -299,7 +374,7 @@ public func parseSmartHTTPAdvertisement(
     guard try parser.nextRequired() == .flush else {
         throw GitError.object("smart HTTP service header is not followed by a flush-pkt")
     }
-    var result = try parseAdvertisementBody(&parser)
+    var result = try parseAdvertisementBody(&parser, limits: limits)
     result.service = service
     return result
 }
@@ -412,6 +487,9 @@ func parseUploadPackResponse(
     _ bytes: [UInt8],
     maxResponseBytes: Int,
     maxPackBytes: Int,
+    maxAcknowledgementLines: Int = uploadPackMaxAcknowledgementLines,
+    maxProgressLines: Int = uploadPackMaxProgressLines,
+    maxRetainedLineBytes: Int = uploadPackMaxRetainedLineBytes,
     cancel: CancelToken? = nil,
     onProgress: ((String) -> Void)? = nil
 ) throws -> UploadPackResponse {
@@ -433,6 +511,7 @@ func parseUploadPackResponse(
     var pack: [UInt8] = []
     var acknowledgements: [String] = []
     var progress: [String] = []
+    var retainedMessageBytes = 0
     var sawSideband = false
     var finished = false
 
@@ -487,9 +566,32 @@ func parseUploadPackResponse(
                     pack.append(contentsOf: body)
                 case 2:
                     let lines = progressLines(from: body)
+                    guard progress.count <= maxProgressLines,
+                          lines.count <= maxProgressLines - progress.count else {
+                        throw GitError.object(
+                            "upload-pack progress line count exceeds limit of \(maxProgressLines)")
+                    }
+                    guard retainedMessageBytes <= maxRetainedLineBytes else {
+                        throw GitError.object(
+                            "upload-pack retained acknowledgement/progress bytes exceed limit of \(maxRetainedLineBytes)")
+                    }
+                    let remainingBytes = maxRetainedLineBytes - retainedMessageBytes
+                    var addedBytes = 0
+                    for line in lines {
+                        let byteCount = line.utf8.count
+                        guard addedBytes <= remainingBytes,
+                              byteCount <= remainingBytes - addedBytes else {
+                            throw GitError.object(
+                                "upload-pack retained acknowledgement/progress bytes exceed limit of \(maxRetainedLineBytes)")
+                        }
+                        addedBytes += byteCount
+                    }
+                    retainedMessageBytes += addedBytes
                     progress.append(contentsOf: lines)
-                    for line in lines { onProgress?(line) }
-                    try cancel?.check()
+                    for line in lines {
+                        try cancel?.check()
+                        onProgress?(line)
+                    }
                 case 3:
                     let text = String(decoding: body, as: UTF8.self)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -507,6 +609,17 @@ func parseUploadPackResponse(
                 if text == "NAK" || text.hasPrefix("ACK ") || text.hasPrefix("shallow ")
                     || text.hasPrefix("unshallow ") || text == "shallow" || text == "unshallow"
                 {
+                    guard acknowledgements.count < maxAcknowledgementLines else {
+                        throw GitError.object(
+                            "upload-pack acknowledgement line count exceeds limit of \(maxAcknowledgementLines)")
+                    }
+                    let byteCount = text.utf8.count
+                    guard retainedMessageBytes <= maxRetainedLineBytes,
+                          byteCount <= maxRetainedLineBytes - retainedMessageBytes else {
+                        throw GitError.object(
+                            "upload-pack retained acknowledgement/progress bytes exceed limit of \(maxRetainedLineBytes)")
+                    }
+                    retainedMessageBytes += byteCount
                     acknowledgements.append(text)
                 } else {
                     throw GitError.object("unexpected upload-pack line: \(text)")

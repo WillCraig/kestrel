@@ -28,6 +28,36 @@ private final class ErrorBox: @unchecked Sendable {
     }
 }
 
+private final class StringBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = ""
+    private var port: UInt16 = 0
+
+    func set(_ text: String) {
+        lock.lock()
+        value = text
+        lock.unlock()
+    }
+
+    func get() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func setPort(_ port: UInt16) {
+        lock.lock()
+        self.port = port
+        lock.unlock()
+    }
+
+    func portValue() -> UInt16 {
+        lock.lock()
+        defer { lock.unlock() }
+        return port
+    }
+}
+
 /// Adversarial coverage for ref transactions, symlink-safe ref writes,
 /// fast-forward validation, redirect/content-type checks and in-flight cancel.
 final class FetchHardeningTests: XCTestCase {
@@ -234,6 +264,227 @@ final class FetchHardeningTests: XCTestCase {
             outcome.refs.first { $0.localRef == "refs/remotes/origin/main" }?.newOid,
             blob)
         XCTAssertEqual(handle.resolveRef("refs/remotes/origin/main"), blob)
+    }
+
+    func testObjectStoreRejectsNonHexTraversalIDsAndTagTargets() throws {
+        let repo = TestRepo(label: "tag-traversal")
+        let handle = try repo.open()
+        let escapedName = String(repeating: "e", count: 29)
+        let traversal = "aa" + "../../../" + escapedName
+        XCTAssertEqual(traversal.count, 40)
+        let escapedPath = repo.dir + "/" + escapedName
+        try Data("sentinel".utf8).write(to: URL(fileURLWithPath: escapedPath))
+
+        XCTAssertFalse(handle.objectStore.hasObject(traversal))
+        XCTAssertThrowsError(try handle.objectStore.readObject(traversal)) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("object not found"), message)
+            XCTAssertFalse(message.contains("inflate"), message)
+            XCTAssertFalse(message.contains("checksum"), message)
+        }
+
+        let tagData = Data("object \(traversal)\ntype commit\ntag v1\n\nmsg\n".utf8)
+        let tagOid = try handle.objectStore.writeObject(type: "tag", data: tagData)
+        XCTAssertThrowsError(try handle.peelToCommit(tagOid)) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(
+                message.contains("invalid object id") || message.contains("tag"), message)
+            XCTAssertFalse(message.contains("inflate"), message)
+            XCTAssertFalse(message.contains("checksum"), message)
+        }
+
+        let malformedTag = Data("object \(GitHash.emptyTreeHex)\nno-type-or-tag\n\nmsg\n".utf8)
+        let malformedTagOid = try handle.objectStore.writeObject(
+            type: "tag", data: malformedTag)
+        XCTAssertThrowsError(try handle.peelToCommit(malformedTagOid))
+    }
+
+    func testFetchNonForceRejectsMalformedCommitHeadersAndAcceptsRichHeaders() throws {
+        let repo = TestRepo(label: "commit-validation")
+        let handle = try Repository.open(
+            repo.dir, remoteTransport: SmartHTTPRemoteTransport())
+        let treeOid = try handle.objectStore.writeTree(Data())
+        let validIdentity = "A <a@example.com> 1700000000 +0000"
+        let malformed: [(String, String)] = [
+            (
+                "non-hex tree",
+                "tree not-a-sha\nauthor \(validIdentity)\ncommitter \(validIdentity)\n\nmsg\n"
+            ),
+            (
+                "non-hex parent",
+                "tree \(treeOid)\nparent not-a-sha\nauthor \(validIdentity)\ncommitter \(validIdentity)\n\nmsg\n"
+            ),
+            (
+                "missing author",
+                "tree \(treeOid)\ncommitter \(validIdentity)\n\nmsg\n"
+            ),
+            (
+                "missing committer",
+                "tree \(treeOid)\nauthor \(validIdentity)\n\nmsg\n"
+            ),
+            (
+                "malformed author",
+                "tree \(treeOid)\nauthor not-an-identity\ncommitter \(validIdentity)\n\nmsg\n"
+            ),
+            (
+                "continuation junk",
+                "tree \(treeOid)\n junk\nauthor \(validIdentity)\ncommitter \(validIdentity)\n\nmsg\n"
+            ),
+        ]
+
+        for (label, body) in malformed {
+            let oid = try handle.objectStore.writeObject(type: "commit", data: Data(body.utf8))
+            let advertisement = try hardeningAdvertisement(["\(oid) refs/heads/main"])
+            let server = try TestHTTPServer { request in
+                if request.method == "GET" {
+                    return TestHTTPServer.Response(
+                        status: 200,
+                        headers: ["Content-Type": "application/x-git-upload-pack-advertisement"],
+                        body: advertisement)
+                }
+                return TestHTTPServer.Response(status: 500)
+            }
+            defer { server.stop() }
+            repo.gitOk([
+                "config", "remote.origin.url",
+                "http://127.0.0.1:\(server.port)/origin.git",
+            ])
+            repo.gitOk([
+                "config", "remote.origin.fetch",
+                "refs/heads/*:refs/remotes/origin/*",
+            ])
+            XCTAssertThrowsError(
+                try handle.fetch(
+                    remote: .named("origin"),
+                    options: RemoteOptions(cancel: CancelToken())),
+                "expected malformed commit rejection: \(label)")
+            XCTAssertNil(
+                handle.resolveRef("refs/remotes/origin/main"),
+                "malformed commit must not update ref: \(label)")
+        }
+
+        // Valid commit with standard optional headers plus multiline
+        // gpgsig and mergetag headers.
+        let parentBody = "tree \(treeOid)\nauthor \(validIdentity)\ncommitter \(validIdentity)\n\nparent\n"
+        let parentOid = try handle.objectStore.writeCommit(Data(parentBody.utf8))
+        let richLines = [
+            "tree \(treeOid)",
+            "parent \(parentOid)",
+            "author \(validIdentity)",
+            "committer \(validIdentity)",
+            "encoding UTF-8",
+            "gpgsig -----BEGIN PGP SIGNATURE-----",
+            " Version: test",
+            " ",
+            " abcdef",
+            " -----END PGP SIGNATURE-----",
+            "mergetag object \(parentOid)",
+            " type commit",
+            " tag v1",
+            " tagger T <t@example.com> 1700000000 +0000",
+            " ",
+            " merged",
+            "",
+            "rich commit message",
+        ]
+        let richBody = richLines.joined(separator: "\n") + "\n"
+        let richOid = try handle.objectStore.writeCommit(Data(richBody.utf8))
+        let info = try handle.commitInfo(richOid)
+        XCTAssertEqual(info.treeOid, treeOid)
+        XCTAssertEqual(info.parents, [parentOid])
+        XCTAssertEqual(info.author.name, "A")
+        XCTAssertEqual(info.committer.email, "a@example.com")
+        XCTAssertTrue(info.message.contains("rich commit message"))
+
+        try handle.writeRefFile("refs/remotes/origin/main", hex: parentOid)
+        let advertisement = try hardeningAdvertisement(["\(richOid) refs/heads/main"])
+        let server = try TestHTTPServer { request in
+            if request.method == "GET" {
+                return TestHTTPServer.Response(
+                    status: 200,
+                    headers: ["Content-Type": "application/x-git-upload-pack-advertisement"],
+                    body: advertisement)
+            }
+            return TestHTTPServer.Response(status: 500)
+        }
+        defer { server.stop() }
+        repo.gitOk([
+            "config", "remote.origin.url",
+            "http://127.0.0.1:\(server.port)/origin.git",
+        ])
+        repo.gitOk([
+            "config", "remote.origin.fetch",
+            "refs/heads/*:refs/remotes/origin/*",
+        ])
+        _ = try handle.fetch(
+            remote: .named("origin"),
+            options: RemoteOptions(cancel: CancelToken()))
+        XCTAssertEqual(handle.resolveRef("refs/remotes/origin/main"), richOid)
+    }
+
+    func testSameOriginRedirectSucceedsAndRedirectedErrorsRedactUserinfo() throws {
+        let repo = TestRepo(label: "same-origin-redirect")
+        repo.write("a.txt", "one\n")
+        repo.commitAll("first")
+        let first = repo.gitOut(["rev-parse", "HEAD"])
+        let ad = try hardeningAdvertisement(["\(first) refs/heads/main"])
+        let handle = try Repository.open(
+            repo.dir, remoteTransport: SmartHTTPRemoteTransport())
+
+        let baseBox = StringBox()
+        let server = try TestHTTPServer { request in
+            if request.path.hasPrefix("/origin.git/info/refs") {
+                return TestHTTPServer.Response(
+                    status: 302,
+                    headers: [
+                        "Location":
+                            "\(baseBox.get())/redirected/info/refs?service=git-upload-pack"
+                    ])
+            }
+            if request.path.hasPrefix("/redirected/info/refs") {
+                return TestHTTPServer.Response(
+                    status: 200,
+                    headers: ["Content-Type": "application/x-git-upload-pack-advertisement"],
+                    body: ad)
+            }
+            return TestHTTPServer.Response(status: 404)
+        }
+        defer { server.stop() }
+        baseBox.set("http://127.0.0.1:\(server.port)")
+        let outcome = try handle.fetch(
+            remote: .url("http://127.0.0.1:\(server.port)/origin.git"),
+            options: RemoteOptions(cancel: CancelToken()))
+        XCTAssertEqual(
+            outcome.refs.first { $0.localRef == "refs/remotes/origin/main" }?.newOid,
+            first)
+        XCTAssertEqual(server.requests.count, 2)
+        XCTAssertTrue(server.requests[1].path.hasPrefix("/redirected/info/refs"))
+
+        let secretBox = StringBox()
+        let failing = try TestHTTPServer { request in
+            if request.path.hasPrefix("/origin.git/info/refs") {
+                return TestHTTPServer.Response(
+                    status: 302,
+                    headers: [
+                        "Location":
+                            "http://user:topsecret@127.0.0.1:\(secretBox.portValue())/redirected/info/refs?service=git-upload-pack"
+                    ])
+            }
+            return TestHTTPServer.Response(status: 404, body: Array("missing".utf8))
+        }
+        defer { failing.stop() }
+        secretBox.setPort(failing.port)
+        XCTAssertThrowsError(
+            try handle.fetch(
+                remote: .url("http://user:topsecret@127.0.0.1:\(failing.port)/origin.git"),
+                options: RemoteOptions(cancel: CancelToken()))
+        ) { error in
+            XCTAssertFalse(String(describing: error).contains("topsecret"), "\(error)")
+        }
     }
 
     func testFetchNonForceRejectsRewindAndAcceptsFastForward() throws {

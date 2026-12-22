@@ -1,5 +1,13 @@
 // Multi-ref fetch updates with Git-style `.lock` files, old-OID CAS
 // verification and prepare/commit rollback semantics.
+//
+// Residual follow-ups (documented, not claimed as solved here):
+// - Symlink parent checks are path-based, not openat/O_NOFOLLOW race-free
+//   against a hostile concurrent filesystem writer (TOCTOU).
+// - Rollback covers in-process late rename/write failures; a crash or power
+//   loss mid-commit is not journaled and can leave partial refs/lock files.
+// - Non-cooperating writers that ignore Git `.lock` files can still race
+//   after CAS verification (normal Git lock protocol is cooperative).
 import Foundation
 import Darwin
 
