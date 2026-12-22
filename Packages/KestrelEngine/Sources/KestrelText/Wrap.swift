@@ -188,6 +188,10 @@ public struct WrapConfig {
         self.preserveIndent = preserveIndent
     }
 
+    public static func new(width: Double, provider: any WidthProvider) -> WrapConfig {
+        WrapConfig(width: width, provider: provider)
+    }
+
     public func withPreserveIndent(_ preserve: Bool) -> WrapConfig {
         var copy = self
         copy.preserveIndent = preserve
@@ -238,6 +242,10 @@ public struct WrapMap {
         self.lines = []
         self.segments = []
         rebuild(lines)
+    }
+
+    public static func new(config: WrapConfig, lines: [String]) -> WrapMap {
+        WrapMap(config: config, lines: lines)
     }
 
     /// Re-wraps all lines with the existing config, discarding the old map.

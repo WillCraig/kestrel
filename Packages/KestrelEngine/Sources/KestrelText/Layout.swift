@@ -73,7 +73,7 @@ public struct FontKey: Hashable {
         self = FontKey.monospace()
     }
 
-    public init(family: String, weight: UInt16, italic: Bool) {
+    init(family: String, weight: UInt16, italic: Bool) {
         self.family = family
         self.weight = weight
         self.italic = italic
@@ -89,6 +89,10 @@ public struct FontKey: Hashable {
         self.family = family
         self.weight = 400
         self.italic = false
+    }
+
+    public static func new(_ family: String) -> FontKey {
+        FontKey(family)
     }
 
     /// Sets the weight, clamped to `100...900` (Thin...Black).
@@ -376,6 +380,10 @@ public struct MonospaceShaper: Shaper, Equatable {
         self.tabWidth = DEFAULT_TAB_WIDTH
     }
 
+    public static func new() -> MonospaceShaper {
+        MonospaceShaper()
+    }
+
     private init(charWidthRatio: Float, tabWidth: Int) {
         self.charWidthRatio = charWidthRatio
         self.tabWidth = tabWidth
@@ -447,29 +455,18 @@ public struct MonospaceShaper: Shaper, Equatable {
                 i += 1
                 continue
             }
-            // Remaining ASCII controls (including DEL) and '~': measure with graphemeWidth.
-            let w = graphemeWidth(String(UnicodeScalar(b)))
-            if w == 0 {
-                if !clusters.isEmpty {
-                    let last = clusters.count - 1
-                    clusters[last].charRange = clusters[last].charRange.lowerBound..<(i + 1)
-                    clusters[last].byteRange = clusters[last].byteRange.lowerBound..<(i + 1)
-                } else {
-                    pushCluster(
-                        &clusters, &glyphs,
-                        charRange: i..<(i + 1), byteRange: i..<(i + 1),
-                        x: x, advance: 0.0, glyphId: UInt32(b)
-                    )
-                }
+            // Remaining ASCII controls (including DEL) are zero-width and fold into
+            // the previous cluster, exactly like the generic path.
+            if !clusters.isEmpty {
+                let last = clusters.count - 1
+                clusters[last].charRange = clusters[last].charRange.lowerBound..<(i + 1)
+                clusters[last].byteRange = clusters[last].byteRange.lowerBound..<(i + 1)
             } else {
-                let advance = Float(w) * advancePerColumn
                 pushCluster(
                     &clusters, &glyphs,
                     charRange: i..<(i + 1), byteRange: i..<(i + 1),
-                    x: x, advance: advance, glyphId: UInt32(b)
+                    x: x, advance: 0.0, glyphId: UInt32(b)
                 )
-                x += advance
-                columns += w
             }
             i += 1
         }
@@ -669,6 +666,10 @@ public final class LayoutCache {
 
     public static func withCapacity(_ capacity: Int) -> LayoutCache {
         LayoutCache(capacity: capacity)
+    }
+
+    public static func new() -> LayoutCache {
+        LayoutCache()
     }
 
     /// Number of lines currently cached.
