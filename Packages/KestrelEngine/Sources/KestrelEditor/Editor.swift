@@ -68,7 +68,22 @@ public final class Editor {
     public private(set) var wrapGeneration: UInt64 = 0
     var storedHighlights: [HighlightSpan] = []
     public private(set) var savedFingerprint: SavedFingerprint
+    /// Whether `savedFingerprint` is an active saved baseline. Cleared
+    /// for carried-text documents with no saved state (`EditorDocument
+    /// .savedText == nil`) and re-established by `markSaved()` or
+    /// `reseed(_:)`. Without a baseline the editor always reads dirty
+    /// and external changes use the no-baseline truth table.
+    public private(set) var savedBaselinePresent: Bool
+    /// Pending async-save capture (issues #642/#723): `captureSaveBytes()`
+    /// records what was serialized, and `markSaved()` adopts it only when
+    /// the live buffer still matches. Retained across reseed so a stale
+    /// mark after reseed+edit cannot falsely clean the buffer.
+    private var pendingSaveFingerprint: SavedFingerprint?
     private var currentFingerprintCache: SavedFingerprint?
+    /// Active IME marked-text preview (nil when not composing). Preview
+    /// edits mutate the buffer/version without recording undo; commit
+    /// records one transaction for the whole composition.
+    private var activeComposition: ActiveComposition?
     public private(set) var bufferEpoch: UInt64 = 0
     private var goalColumn: Int?
     private var movedSinceEdit = false
@@ -89,6 +104,7 @@ public final class Editor {
         self.cache = LayoutCache(capacity: DEFAULT_LAYOUT_CACHE_CAPACITY)
         let (h, len) = fingerprintBuffer(buffer)
         self.savedFingerprint = SavedFingerprint(hash: h, byteLen: len, bufferVersion: buffer.version)
+        self.savedBaselinePresent = true
         self.foldState = FoldState()
     }
 
@@ -169,6 +185,10 @@ public final class Editor {
 
     @discardableResult
     public func reseed(_ newBuffer: Buffer) -> Bool {
+        // A reseed replaces the document wholesale; any active IME
+        // composition belongs to the old text and is dropped without
+        // recording undo (the undo tree is reset below).
+        activeComposition = nil
         let changed = buffer.text != newBuffer.text
         buffer = newBuffer
         bufferEpoch &+= 1
@@ -186,11 +206,55 @@ public final class Editor {
         return changed
     }
 
-    public func markSaved() { captureSavedFingerprint() }
+    /// Clears the saved baseline while keeping the live buffer. Used by
+    /// carried-text dirty documents restored/imported without a disk
+    /// baseline (`EditorDocument.savedText == nil`). While absent,
+    /// `isDirty` is always true and external classification follows the
+    /// no-baseline planner truth table (equal buffer/disk `unchanged`,
+    /// differing disk `conflict`, missing disk `deleted`).
+    public func clearSavedBaseline() {
+        savedBaselinePresent = false
+    }
+
+    /// The active saved baseline fingerprint, or nil when baseline
+    /// absence was requested with `clearSavedBaseline()`.
+    public var savedBaselineFingerprint: SavedFingerprint? {
+        savedBaselinePresent ? savedFingerprint : nil
+    }
+
+    /// Serializes the live buffer and captures a pending save identity
+    /// (issues #642/#723). The shell writes the returned bytes and calls
+    /// `markSaved()` after the write completes; an edit interleaved
+    /// between capture and mark keeps the editor dirty instead of
+    /// adopting content the disk does not hold.
+    @discardableResult
+    public func captureSaveBytes() -> [UInt8] {
+        pendingSaveFingerprint = currentFingerprint()
+        return buffer.toBytes()
+    }
+
+    /// Drops a pending async-save capture (e.g. a synchronous save path
+    /// that writes the live buffer and marks it saved directly).
+    public func discardPendingSave() {
+        pendingSaveFingerprint = nil
+    }
+
+    public var hasPendingSaveCapture: Bool { pendingSaveFingerprint != nil }
+
+    public func markSaved() {
+        // Issue #642: adopt a pending capture only if the live buffer
+        // still matches it. A mismatch keeps the editor dirty and leaves
+        // the capture pending until the shell recaptures (or discards it).
+        if let pending = pendingSaveFingerprint {
+            if !currentFingerprint().matchesContent(pending) { return }
+            pendingSaveFingerprint = nil
+        }
+        captureSavedFingerprint()
+    }
 
     public func currentFingerprint() -> SavedFingerprint {
         let v = buffer.version
-        if v == savedFingerprint.bufferVersion { return savedFingerprint }
+        if savedBaselinePresent, v == savedFingerprint.bufferVersion { return savedFingerprint }
         if let cached = currentFingerprintCache, cached.bufferVersion == v { return cached }
         let (h, len) = fingerprintBuffer(buffer)
         let fp = SavedFingerprint(hash: h, byteLen: len, bufferVersion: v)
@@ -199,6 +263,9 @@ public final class Editor {
     }
 
     public var isDirty: Bool {
+        // No saved baseline (imported/restored carried text) always reads
+        // dirty until an explicit save establishes one.
+        if !savedBaselinePresent { return true }
         if buffer.version == savedFingerprint.bufferVersion { return false }
         if buffer.isLargeFile { return true }
         return !currentFingerprint().matchesContent(savedFingerprint)
@@ -209,6 +276,11 @@ public final class Editor {
         let disk = SavedFingerprint.fromDiskBytes(diskBytes)
         let current = currentFingerprint()
         if disk.matchesContent(current) { return .unchanged }
+        guard savedBaselinePresent else {
+            // No saved baseline: identical buffer/disk was handled above;
+            // any differing disk might be someone else's edit -> conflict.
+            return .conflict
+        }
         let localDirty = !current.matchesContent(savedFingerprint)
         let diskDirty = !disk.matchesContent(savedFingerprint)
         switch (diskDirty, localDirty) {
@@ -222,12 +294,14 @@ public final class Editor {
     private func captureSavedFingerprint() {
         let (h, len) = fingerprintBuffer(buffer)
         savedFingerprint = SavedFingerprint(hash: h, byteLen: len, bufferVersion: buffer.version)
+        savedBaselinePresent = true
         currentFingerprintCache = nil
     }
 
     // MARK: Commands
 
     public func handle(_ command: EditorCommand) throws -> HandleOutcome {
+        commitMarkedCompositionIfNeeded()
         switch command {
         case let .insertText(text):
             let groupable = text.unicodeScalars.count == 1
@@ -279,6 +353,7 @@ public final class Editor {
 
     public func applyReplaceRange(_ range: Range<Int>, _ text: String, selectionsAfter: SelectionSet,
                                   groupableTyping: Bool) throws -> HandleOutcome {
+        commitMarkedCompositionIfNeeded()
         let len = buffer.lenChars
         let start = min(range.lowerBound, len)
         let end = min(range.upperBound, len)
@@ -290,6 +365,7 @@ public final class Editor {
 
     public func applyReplaceHunks(_ hunks: [Edit], selectionsAfter: SelectionSet,
                                   groupableTyping: Bool) throws -> HandleOutcome {
+        commitMarkedCompositionIfNeeded()
         let len = buffer.lenChars
         var lo = len, hi = 0
         for h in hunks {
@@ -353,6 +429,7 @@ public final class Editor {
 
     @discardableResult
     public func findNextMatch(_ pattern: String, _ options: FindOptions = .default, wrap: Bool) throws -> FindMatch? {
+        commitMarkedCompositionIfNeeded()
         let from = primarySelection?.head ?? 0
         guard let found = try findNext(buffer, pattern, options, fromChar: from, wrap: wrap) else { return nil }
         try selectFoundMatch(found)
@@ -361,6 +438,7 @@ public final class Editor {
 
     @discardableResult
     public func findPrevMatch(_ pattern: String, _ options: FindOptions = .default, wrap: Bool) throws -> FindMatch? {
+        commitMarkedCompositionIfNeeded()
         let from = primarySelection?.start ?? 0
         guard let found = try findPrev(buffer, pattern, options, fromChar: from, wrap: wrap) else { return nil }
         try selectFoundMatch(found)
@@ -378,6 +456,7 @@ public final class Editor {
     @discardableResult
     public func replaceNextMatch(_ pattern: String, _ options: FindOptions = .default,
                                  _ replacement: String, wrap: Bool) throws -> Int {
+        commitMarkedCompositionIfNeeded()
         let from = primarySelection?.start ?? 0
         guard let found = try findNext(buffer, pattern, options, fromChar: from, wrap: wrap) else { return 0 }
         let matchLine = buffer.lineOfChar(found.start)
@@ -401,6 +480,7 @@ public final class Editor {
     @discardableResult
     public func replaceAllMatches(_ pattern: String, _ options: FindOptions = .default,
                                   _ replacement: String) throws -> Int {
+        commitMarkedCompositionIfNeeded()
         let matches = try findAll(buffer, pattern, options)
         guard let first = matches.first, let last = matches.last else { return 0 }
         let span = (first.start, last.end)
@@ -719,6 +799,204 @@ public final class Editor {
         let rem = min(removedLinesPre, map.lineCount - f)
         map.applyEdit(firstLine: f, removedLines: rem, newLines: newLines)
         wrapMap = map
+    }
+}
+
+// MARK: - IME marked-text composition (preview / cancel / one-undo commit)
+
+extension Editor {
+    /// Whether an IME marked-text composition is active.
+    public var isComposingMarkedText: Bool { activeComposition != nil }
+
+    /// Current char range occupied by the active composition, if any.
+    public var markedCompositionRange: Range<Int>? { activeComposition?.currentRange }
+
+    /// Current marked text, if any.
+    public var markedCompositionText: String? { activeComposition?.currentText }
+
+    /// Previews one IME composition replacement without recording undo.
+    /// The first call replaces `range`, captures the pre-composition
+    /// selection/content, and opens the composition; repeated/nested
+    /// calls replace the active composition span (the active span is
+    /// authoritative, so a stale `range` or a nested start cannot create
+    /// a second composition or a second undo branch). Buffer versions
+    /// advance on each step so input delegates observe the change, while
+    /// `transaction` stays nil and the undo tree is untouched.
+    @discardableResult
+    public func updateMarkedComposition(
+        replacing range: Range<Int>, with text: String,
+        selectionsAfter: SelectionSet
+    ) throws -> HandleOutcome {
+        if let active = activeComposition {
+            let editRange = active.currentRange
+            let changed = try applyCompositionPreview(
+                replacing: editRange, with: text, selectionsAfter: selectionsAfter)
+            let newUpper = editRange.lowerBound + text.unicodeScalars.count
+            activeComposition = ActiveComposition(
+                originalRange: active.originalRange,
+                replacedText: active.replacedText,
+                selectionsBefore: active.selectionsBefore,
+                currentRange: editRange.lowerBound..<newUpper,
+                currentText: text)
+            return HandleOutcome(
+                selections: selections, transaction: nil, bufferChanged: changed)
+        }
+        try validateCompositionRange(range)
+        let before = selections
+        let replaced = buffer.slice(range)
+        let changed = try applyCompositionPreview(
+            replacing: range, with: text, selectionsAfter: selectionsAfter)
+        let newUpper = range.lowerBound + text.unicodeScalars.count
+        activeComposition = ActiveComposition(
+            originalRange: range,
+            replacedText: replaced,
+            selectionsBefore: before,
+            currentRange: range.lowerBound..<newUpper,
+            currentText: text)
+        return HandleOutcome(
+            selections: selections, transaction: nil, bufferChanged: changed)
+    }
+
+    /// UTF-16 selection convenience for `updateMarkedComposition`: maps
+    /// the platform's `selectedRange16` inside the newly marked text to
+    /// scalar offsets, clamps stale ranges, and snaps mid-surrogate
+    /// offsets to the scalar start. The caret (`head`) lands at the
+    /// selection end, matching UITextInput's selection orientation.
+    @discardableResult
+    public func updateMarkedComposition(
+        replacing range: Range<Int>, with text: String,
+        selectedRange16: NSRange
+    ) throws -> HandleOutcome {
+        let start = activeComposition?.currentRange.lowerBound ?? range.lowerBound
+        let map = ScalarUTF16Map(text)
+        let clamped = map.clampedSelection(selectedRange16)
+        let lower = map.charIndex(forUTF16Offset: clamped.location)
+        let upper = map.charIndex(forUTF16Offset: clamped.location + clamped.length)
+        let selection = SelectionSet([Selection(anchor: start + lower, head: start + upper)])
+        return try updateMarkedComposition(
+            replacing: range, with: text, selectionsAfter: selection)
+    }
+
+    /// Commits the active composition as exactly one standalone undo
+    /// transaction covering the whole composition. `selectionsBefore`
+    /// is the pre-composition selection and `selectionsAfter` is the
+    /// live composition selection; no preview step enters the undo tree.
+    /// No-op when not composing, and an empty composition (no chars
+    /// replaced or inserted) records no branch.
+    @discardableResult
+    public func commitMarkedComposition() -> HandleOutcome {
+        guard let active = activeComposition else {
+            return HandleOutcome(
+                selections: selections, transaction: nil, bufferChanged: false)
+        }
+        activeComposition = nil
+        let forwardIsEmpty =
+            active.originalRange.isEmpty && active.currentText.isEmpty
+        guard !forwardIsEmpty else {
+            return HandleOutcome(
+                selections: selections, transaction: nil, bufferChanged: false)
+        }
+        let currentStart = active.originalRange.lowerBound
+        let tx = Transaction(
+            edits: [Edit(range: active.originalRange, text: active.currentText)],
+            inverseEdits: [Edit(
+                range: currentStart..<active.currentRange.upperBound,
+                text: active.replacedText)],
+            selectionsBefore: active.selectionsBefore,
+            selectionsAfter: selections)
+        do {
+            _ = try undo.record(
+                tx, selectionBefore: tx.selectionsBefore,
+                selectionAfter: tx.selectionsAfter,
+                atMs: nowMs(), options: .standalone)
+        } catch {
+            assertionFailure("standalone composition transaction must record: \(error)")
+            return HandleOutcome(
+                selections: selections, transaction: nil, bufferChanged: false)
+        }
+        movedSinceEdit = false
+        goalColumn = nil
+        return HandleOutcome(
+            selections: selections, transaction: tx, bufferChanged: false)
+    }
+
+    /// Ends an active composition (if any) keeping its marked text and
+    /// registering the single commit undo step. Explicit non-IME
+    /// commands call this before running so their edits/selections never
+    /// land inside or merge with the composition step.
+    public func commitMarkedCompositionIfNeeded() {
+        if activeComposition != nil { _ = commitMarkedComposition() }
+    }
+
+    /// Cancels an active composition: removes the marked span, restores
+    /// replaced text and the pre-composition selection, and records no
+    /// undo branch or preview transaction. No-op when not composing.
+    @discardableResult
+    public func cancelMarkedComposition() -> HandleOutcome {
+        guard let active = activeComposition else {
+            return HandleOutcome(
+                selections: selections, transaction: nil, bufferChanged: false)
+        }
+        activeComposition = nil
+        var changed = false
+        do {
+            changed = try applyCompositionPreview(
+                replacing: active.currentRange, with: active.replacedText,
+                selectionsAfter: active.selectionsBefore)
+        } catch {
+            assertionFailure("composition cancel edit must stay in bounds: \(error)")
+        }
+        selections = clamped(active.selectionsBefore)
+        return HandleOutcome(
+            selections: selections, transaction: nil, bufferChanged: changed)
+    }
+
+    private func validateCompositionRange(_ range: Range<Int>) throws {
+        let len = buffer.lenChars
+        if range.lowerBound < 0 || range.upperBound > len
+            || range.lowerBound > range.upperBound {
+            let offset = range.lowerBound < 0
+                ? range.lowerBound
+                : (range.upperBound > len ? range.upperBound : range.lowerBound)
+            throw EditError.selectionOutOfBounds(offset: offset, lenChars: len)
+        }
+    }
+
+    /// Applies one composition preview replacement to the live buffer
+    /// without recording undo, mirroring `applyEdit`'s fold/wrap/
+    /// selection-clamp bookkeeping so presentation state stays coherent.
+    private func applyCompositionPreview(
+        replacing range: Range<Int>, with text: String,
+        selectionsAfter: SelectionSet
+    ) throws -> Bool {
+        try validateCompositionRange(range)
+        let len = buffer.lenChars
+        let firstLinePre = buffer.lineOfChar(min(range.lowerBound, len))
+        let lastLinePre = buffer.lineOfChar(min(range.upperBound, len))
+        let removedLinesPre = lastLinePre + 1 - firstLinePre
+        let outcome: EditOutcome
+        if foldState.ranges.isEmpty {
+            outcome = try EditEngine.replaceRange(
+                &buffer, range: range, text: text,
+                before: selections, after: selectionsAfter)
+        } else {
+            var preview = buffer.snapshot()
+            outcome = try EditEngine.replaceRange(
+                &preview, range: range, text: text,
+                before: selections, after: selectionsAfter)
+            openFoldsForEdits(outcome.transaction.edits)
+            afterTransaction(outcome.transaction)
+        }
+        selections = clamped(selectionsAfter)
+        let changed = !outcome.transaction.isEmpty
+        if changed {
+            let postEnd = range.lowerBound + text.unicodeScalars.count
+            resyncWrap(
+                firstLinePre: firstLinePre,
+                removedLinesPre: removedLinesPre,
+                postEndChar: postEnd)
+        }
+        return changed
     }
 }
 
