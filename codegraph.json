@@ -1,0 +1,32 @@
+{
+  "exclude": [
+    ".git/",
+    ".codegraph/",
+    ".build/",
+    "build/",
+    "DerivedData/",
+    "target/",
+    "core/target/",
+    "core/fuzz/target/",
+    "core/fuzz/artifacts/",
+    "Frameworks/KestrelCore.xcframework/",
+    "**/*.xcframework/",
+    "Sources/Kestrel/Assets.xcassets/",
+    "core/assets/",
+    "core/crates/vim/assets/",
+    "core/crates/commands/assets/",
+    "**/*.glb",
+    "**/*.gltf",
+    "**/*.usdz",
+    "**/*.png",
+    "**/*.jpg",
+    "**/*.jpeg",
+    "**/*.heic",
+    "**/*.ttf",
+    "**/*.otf",
+    "**/*.woff",
+    "**/*.woff2",
+    "**/*.svg",
+    "*.xcresult/"
+  ]
+}
