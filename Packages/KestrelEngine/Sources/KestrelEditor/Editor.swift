@@ -67,6 +67,9 @@ public final class Editor {
     private var wrapCharAdvanceBits: UInt32?
     private var wrapTabWidth: Int?
     public private(set) var wrapGeneration: UInt64 = 0
+    /// Invalidates display/wrap cache generations after a layout-source change
+    /// (for example synchronizing the default shaper's tab width).
+    func invalidateWrapGeneration() { wrapGeneration &+= 1 }
     var storedHighlights: [HighlightSpan] = []
     /// Backing storage for the active saved baseline. Facade code must
     /// read `savedBaselineFingerprint` instead: this raw value is retained
@@ -215,6 +218,9 @@ public final class Editor {
         // A reseed replaces the document wholesale; any active IME
         // composition belongs to the old text and is dropped without
         // recording undo (the undo tree is reset below).
+        // The active layout context (font/advance/viewport metrics) is view
+        // state and intentionally survives reseed until another frame renders;
+        // bufferEpoch invalidates display/wrap/content-size caches.
         activeComposition = nil
         let changed = buffer.text != newBuffer.text
         buffer = newBuffer

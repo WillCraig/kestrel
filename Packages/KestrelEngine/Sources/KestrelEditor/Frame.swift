@@ -299,6 +299,17 @@ extension Editor {
     }
 
     public func frameWithTheme(_ viewport: Viewport, theme: FrameTheme) -> EncodedFrame {
+        // `config.tabWidth` is authoritative for the default frame source.
+        // `Editor.shaper` is fixed at construction, so synchronize it here
+        // (invalidating the Monospace layout cache whose key does not include
+        // shaper tab width) before shaping. Unchanged tab width leaves the
+        // shaper/cache untouched, keeping default frames byte-identical.
+        let tabWidth = max(1, config.tabWidth)
+        if shaper.tabWidth != tabWidth {
+            shaper = shaper.withTabWidth(tabWidth)
+            cache.clear()
+            invalidateWrapGeneration()
+        }
         let source = MonospaceFrameSource(
             shaper: shaper, cache: cache, fontSize: fontSize)
         return buildFrame(viewport, theme: theme, source: source).frame
