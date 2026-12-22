@@ -1,10 +1,11 @@
 # Kestrel native Swift rewrite — architecture
 
-Status: **proposed (2026-12-21)**. This document is the contract for replacing the Rust
-engine (`core/`) with native Swift in this repository. The Rust core remains the behavioral
-specification and oracle until each module's Swift port passes its ported test suite and
-benchmark gate; removing `core/` and the C ABI is a later, separate PR with Will's explicit
-approval (see §11).
+Status: **ready for execution (2026-12-21)** — architecture and all decisions D1–D6 are
+approved (see §11); this document is the contract for replacing the Rust engine (`core/`)
+with native Swift in this repository. The Rust core remains the behavioral specification and
+oracle until each module's Swift port passes its ported test suite and benchmark gate;
+removing `core/` and the C ABI is a later, separate PR with Will's explicit approval (see
+§11). Start the execution thread with §9 slices S1 onward and the runbook in §12.
 
 The current engine is ~208k lines of Rust across 19 crates (`core/crates/*`), 2,617 Rust
 `#[test]` functions, property tests and fuzz corpora, reaching the iPad shell through a C ABI
@@ -101,7 +102,7 @@ Hard constraints:
 │   KestrelTerminal VT parser · styled cell grid · scrollback · wrap/reflow · link detection       │
 │   KestrelRemoteProto  protocol v1/v2 messages · framing · golden JSON                             │
 │   KestrelRemote   client state machines · known hosts · bootstrap · SSH/TCP channels              │
-│   KestrelSSH      SSH client (CryptoKit) · key exchange/auth/channels (decision D2)               │
+│   KestrelSSH      SSH client (CryptoKit, D2 resolved) · key exchange/auth/channels            │
 │   KestrelRegex    linear-time regex engine (Rust-compatible subset) for find/search/matchers      │
 ├────────────────────────────────────────────────────────────────────────────────────────────────┤
 │ Platform frameworks: Metal · CoreText · UIKit · CryptoKit · Foundation · Security/Keychain ·    │
@@ -473,11 +474,11 @@ fold state, dirty fingerprint and optional syntax highlight spans.
   `Task`/actor for I/O but frame channel bookkeeping stays lock-bounded and closure-light.
   Remote transport default connect timeout 15 s; host-key prompt 120 s fail-closed; bootstrap
   command timeout 60 s; bounded stderr tail 16 KiB.
-- `KestrelSSH` (decision D2): SSH-2 client over CryptoKit (X25519 KEX, Ed25519/RSA/ECDSA host
-  and user keys via Security/CryptoKit, AES-GCM/ChaCha20-Poly1305, SHA-2) with host-key
-  verification callback, known_hosts persistence, session channel opening and exec. Keys stay
-  in Keychain via the shell; no private keys in logs. Interop tests against local `sshd`
-  fixtures where available; protocol vectors pinned.
+- `KestrelSSH` (D2 resolved: pure Swift CryptoKit): SSH-2 client over CryptoKit (X25519 KEX,
+  Ed25519/RSA/ECDSA host and user keys via Security/CryptoKit, AES-GCM/ChaCha20-Poly1305,
+  SHA-2) with host-key verification callback, known_hosts persistence, session channel
+  opening and exec. Keys stay in Keychain via the shell; no private keys in logs. Interop
+  tests against local `sshd` fixtures where available; protocol vectors pinned.
 - `KestrelLsp`: JSON-RPC over pipes/remote channel; diagnostics anchored via `KestrelBuffer`
   anchors (start right bias, end left bias), versioned publish stale-drop, pull full/unchanged
   resultIds, 10k cap; completion session with trigger policy, local re-filter via fuzzy matcher,
@@ -493,7 +494,8 @@ fold state, dirty fingerprint and optional syntax highlight spans.
   chains, index v2/v3/v4 (the shell's `GitObjectStore`/`GitIndex`/`LineDiffer` are the starting
   point and are largely already in Swift), status/diff/gutter, stage/unstage/discard,
   commit/amend, branches/log, config/upstream, ignore rules. No libgit2. Remote transport
-  (push/pull/fetch) is completed last (decision D5), reusing SSH/Network transports.
+  (push/pull/fetch) is completed in S9 (D5 resolved) and is required before Rust removal,
+  reusing the Swift SSH/HTTPS transports.
 - `KestrelTerminal`: VT parser port (SGR 16/256/truecolor, cursor motion, erase, scroll
   regions, alternate screen, LF/CRLF mode 20/IND), styled cell grid with capped scrollback,
   row soft-wrap metadata with reflow on resize, cursor remap, `file:line:col` link detection;
@@ -550,9 +552,10 @@ fold state, dirty fingerprint and optional syntax highlight spans.
 - **Isolation choices**: value types (`struct`, `enum`, `ContiguousArray`,
   `UnsafeBufferPointer`) for data; final classes only for arenas, controllers and I/O
   transports. Avoid actors in per-frame paths (actor hops cost latency); actors are fine for
-  remote/LSP/session coordinators. Swift 5 language mode in the app is kept during the
-  transition; new package targets build under Swift 6 compiler with strict concurrency where
-  it does not block performance (decision D6), and all `@MainActor` boundaries are explicit.
+  remote/LSP/session coordinators. All targets build with the Swift 6 compiler in Swift 5
+  language mode during S1–S9 (D6 resolved), with explicit `@MainActor`/actor boundaries and
+  strict-concurrency warnings; the engine/daemon package targets flip to Swift 6 strict mode
+  in S10.
 
 ## 6. Render pipeline and editor surface
 
@@ -689,13 +692,12 @@ the new direct frame path; keep `DisplayListCodecTests` for KDL1.
 
 ### 6.7 App shell: UIKit, scenes, startup
 
-- **UIKit-first.** The editor window/scene is a UIKit `UIWindowScene` host (UIViewController
-  hierarchy) with the Metal editor view, sidebar, toolbar, inspector, panels. Migrate the
-  existing SwiftUI chrome that wraps the editor (`EditorWindowView`, toolbar, find bar, run
-  panel, source-control panel, remote/settings screens) to UIKit where it is on the
-  editor/interaction path; low-frequency settings/diagnostics screens may remain SwiftUI if
-  desired, but no SwiftUI view wraps or sits in the render/input path. This is decision D4;
-  the default is full UIKit for the editor window and chrome.
+- **UIKit-first (D4 resolved: full UIKit for chrome).** The editor window/scene is a UIKit
+  `UIWindowScene` host (UIViewController hierarchy) with the Metal editor view, sidebar,
+  toolbar, inspector, panels. Migrate the existing SwiftUI chrome (`EditorWindowView`,
+  toolbar, sidebar, inspector, find bar, run panel, source-control panel, remote panels,
+  palette, status bar) to UIKit; only static low-frequency screens (About/advanced settings
+  if kept) may remain SwiftUI — never the editor/render/input path or per-keystroke state.
 - Preserve scenes/multitasking: multiple windows, Split View/Slide Over adaptive layouts,
   external display independent scene, drag tabs/files between windows, per-scene window state
   restoration (`SceneTypes`, `AdaptiveLayout`, `FileDropPolicy`, `ExternalDisplay`, tests
@@ -921,11 +923,13 @@ tests. Rust stays linked until the final removal PR; temporary coexistence uses 
 calls where available and the old C bridge only for not-yet-ported modules.
 
 1. **S0 — Architecture document** (this PR, docs-only): decisions and contracts.
-2. **S1 — Swift package skeleton + test-porting harness**: `Packages/KestrelEngine` targets,
-   `swift test` setup, property harness, fixture copies, port the first pure test suites
-   (buffer index/anchor/load, theme, text width/wrap, settings JSONC, commands/keymaps,
-   search fuzzy, remote-proto golden, render KDL1) against stubs. Integration branch only
-   until stubs are implemented (or tests compile + explicit failures reported).
+2. **S1 — Swift package skeleton + test-porting harness + tooling**: `Packages/KestrelEngine`
+   targets/stubs, `Packages/KestrelRemoteDaemon` layout, `.swift-format`, fixture/resource
+   copies, `KestrelTestSupport` property/fuzz harness, gate/benchmark/license scripts,
+   `docs/swift-rewrite-test-ledger.md`, and the first pure test suites (buffer index/anchor/
+   load, theme, text width/wrap, settings JSONC, commands/keymaps, search fuzzy,
+   remote-proto golden, render KDL1) against stubs. Integration branch only until stubs are
+   implemented (or tests compile with explicit failures reported).
 3. **S2 — Buffer + text + theme**: full buffer/index/anchor/load/encoding/save + snapshot/
    version; CoreText shaper/layout/wrap; theme. Benchmarks vs Rust. Green ported suites.
 4. **S3 — Editor core + frame**: selections/multi-cursor/transactions/undo/movement/dirty/
@@ -933,10 +937,10 @@ calls where available and the old C bridge only for not-yet-ported modules.
    build. No UI cutover yet.
 5. **S4 — Native Metal editor surface + UIKit shell host**: replace the Swift display-list
    builder and C-ABI shadow handles in the app with the Swift editor; new Metal pipeline
-   (triple buffering, display-refresh display link up to 120 Hz, direct frame, retained
-   damage, no SwiftUI in surface);
-   input/IME/key/touch/pointer/accessibility wiring; wire open/edit/save/dirty/undo/folds;
-   existing Swift tests migrated. App runs the new editor without syntax/Vim yet.
+   (triple buffering, display-refresh display link up to 120 Hz, direct frame, precompiled
+   shaders, retained damage, no SwiftUI in surface) and full UIKit window/chrome migration
+   (D4); input/IME/key/touch/pointer/accessibility wiring; wire open/edit/save/dirty/undo/
+   folds; existing Swift tests migrated. App runs the new editor without syntax/Vim yet.
 6. **S5 — Syntax + large-file**: vendored tree-sitter C target and queries, registry,
    incremental parse/highlight, folds/indent/brackets/outline, Blood fallback, large-file
    policy + syntax benchmarks; remove the `KestrelEditorHandle` highlight oracle.
@@ -946,14 +950,17 @@ calls where available and the old C bridge only for not-yet-ported modules.
 8. **S7 — Find/replace, regex, search, project**: `KestrelRegex`, in-file find/replace,
    fuzzy/project search/finder, `LocalFs`/watch/scan, recovery store; remove `CoreFindEngine`/
    `CoreRecoveryStore` C bridges; workspace tests green.
-9. **S8 — Remote, SSH, daemon, LSP, tasks**: remote-proto Swift (+golden), SSH stack, client
-   channels, Swift daemon (D1), LSP, completion/navigation/diagnostics, tasks/problem
-   matcher/test results; remove `CoreRemoteWorkspace`/`CoreTaskRunner`/remote C bridges.
-10. **S9 — Git + terminal + polish**: pure-Swift git engine + remote push/pull/fetch (D5),
-    terminal emulator, remaining shell integration, scratchpad/scenes/accessibility UI test
-    parity.
-11. **S10 — Benchmark report** (deliverable 4): Rust vs Swift p50/p99, frame times, memory,
-    startup, 100k-line file on device + simulator.
+9. **S8 — Remote, SSH, daemon, LSP, tasks**: remote-proto Swift (+golden), pure-Swift SSH
+   stack (D2), client channels, **macOS-only** Swift `kestrel-remote` daemon (D1), LSP,
+   completion/navigation/diagnostics, tasks/problem matcher/test results; remove
+   `CoreRemoteWorkspace`/`CoreTaskRunner`/remote C bridges.
+10. **S9 — Git + terminal + polish**: pure-Swift git engine with local parity + remote
+    fetch/pull/push over Swift SSH/HTTPS (D5 — required before S11), terminal emulator,
+    remaining shell integration, scratchpad/scenes/accessibility UI test parity.
+11. **S10 — Benchmark report + Swift 6 hardening** (deliverable 4): Rust vs Swift p50/p99,
+    frame times, memory, startup, 100k-line file on the iPad Air 4 (60 Hz) + simulator;
+    record 120 Hz only on ProMotion hardware if available; flip engine/daemon package targets
+    to Swift 6 language mode with strict concurrency and re-run tests/benches (D6).
 12. **S11 — Rust removal proposal** (deliverable 5, separate PR, only when 1–4 green and with
     Will's explicit approval): delete `core/`, `Frameworks/KestrelCore.xcframework`, C ABI
     bridge files, build scripts, update `project.yml`, README/CONTRIBUTING/LICENSING;
@@ -971,9 +978,10 @@ calls where available and the old C bridge only for not-yet-ported modules.
 - **Regex dialect divergence**: custom linear-time engine + full Rust pattern tests; reject
   unsupported constructs as `InvalidPattern`; fuzz corpus replay. Starting slice uses literal
   fast paths; regex needed by find/search/tasks must be finished before removing Rust.
-- **SSH from scratch**: highest security risk; decision D2 (pure Swift CryptoKit vs vendored
-  BSD libssh2). Either way: host-key verification, known_hosts, key auth from Keychain, no
-  plaintext fallback, interop tests against OpenSSH, explicit failure surfacing.
+- **SSH from scratch**: highest security risk; D2 resolved as pure Swift CryptoKit/Security
+  (no libssh2). Mitigations: narrow algorithm suite, host-key verification, known_hosts,
+  key auth from Keychain, no plaintext fallback, interop tests against OpenSSH/fake server
+  and pinned protocol vectors, explicit failure surfacing.
 - **macOS daemon build**: Swift executable for macOS only (D1 resolved: no Linux target, no
   cross-platform PTY/inotify pipeline). Protocol golden tests and stdio daemon integration
   tests are the gate; keep the daemon separate from the app target so the iOS build never
@@ -987,49 +995,266 @@ calls where available and the old C bridge only for not-yet-ported modules.
 - **Behavior regressions in shell features**: exhaustive test porting, golden fixtures,
   XCUITests/accessibility audit, manual on-device smoke checklists per slice.
 
-## 11. Decisions required before the affected implementation slices
+## 11. Decisions — all resolved (Will, 2026-12-21)
 
-The rewrite is not blocked for buffer/text/editor/syntax/Vim/search modules, but the following
-choices are genuinely uncertain and need Will's explicit call before their slices:
+All architectural choices are settled; the execution thread can build directly to this
+document without further sign-off.
 
-- **D1 — Host daemon (`kestrel-remote`) build/packaging — RESOLVED (Will, 2026-12-21):**
-  **macOS only, no Linux target.** Rewrite it as a separate Swift executable target for macOS
-  (host architecture; include x86_64 universal if Intel Macs are still used), keeping
-  protocol v1/v2 wire-compatible, the `--stdio`/`--root`/`--require-token` contract and the
-  manual `~/.kestrel/bin/kestrel-remote` install path. No Linux Swift pipeline, no Linux
-  PTY/inotify stubs.
-- **D2 — SSH client implementation.** Recommended: pure Swift over CryptoKit/Security (X25519
-  KEX, Ed25519/RSA/ECDSA keys, AES-GCM/ChaCha20-Poly1305, SHA-2) with host-key callback and
-  known_hosts; the shell already generates/imports Ed25519 OpenSSH keys with CryptoKit.
-  Alternative: vendored C libssh2 (BSD-3-Clause, needs a crypto backend) behind a Swift
-  interface — faster to harden, but adds a C dependency that is not a hot-path exception
-  under the "Swift unless it cannot hit the target" rule. Confirm before S8.
-- **D3 — Benchmark device and fixtures — RESOLVED (Will, 2026-12-21):** primary device is the
-  **iPad Air (4th generation), 11-inch class**, a 60 Hz LCD (no ProMotion). Device gating,
-  p50/p99 input→photon, dropped-frame and scroll tests use that iPad at 60 Hz (16.7 ms
-  frame budget) with Release builds and the deterministic in-repo 100k-line / 100 MB
-  fixtures. 120 Hz ProMotion verification remains an explicit open item only for hardware
-  that supports it (unverified until such a device runs the harness); CPU frame-build
-  budgets still target the 8.3 ms / 120 Hz bar.
-- **D4 — UIKit migration scope for chrome.** Recommended: UIKit for the editor window and
-  editor-adjacent chrome (toolbar/sidebar/find/run/source-control/inspector); SwiftUI only for
-  low-frequency settings/about screens if desired, never in the editor/render/input path.
-  Confirm whether full UIKit for all chrome is required.
-- **D5 — Git scope and transport.** Pure Swift only (licensing excludes libgit2); confirm
-  push/pull/fetch are required for the first Swift git cutover or can land in a later slice
-  while status/diff/stage/commit/branch match the current shell.
-- **D6 — Swift language mode / concurrency.** App stays Swift 5 mode during the transition;
-  new package targets build with the Swift 6 compiler. Confirm whether to adopt Swift 6 strict
-  concurrency in new package targets (recommended, with `@MainActor` shell boundaries) or keep
-  Swift 5 mode everywhere until the rewrite lands.
+- **D1 — Host daemon (`kestrel-remote`) — RESOLVED:** **macOS only, no Linux target.**
+  Separate Swift executable target for macOS (host architecture; include x86_64 universal
+  only if Intel Macs are still used), keeping protocol v1/v2 wire-compatible, the
+  `--stdio`/`--root`/`--require-token` contract and the manual
+  `~/.kestrel/bin/kestrel-remote` install path. No Linux pipeline, no Linux PTY/inotify
+  stubs.
+- **D2 — SSH client — RESOLVED:** **pure Swift over CryptoKit/Security** (X25519 KEX,
+  Ed25519/RSA/ECDSA keys, AES-GCM/ChaCha20-Poly1305, SHA-2) with host-key verification
+  callbacks and known_hosts. No libssh2. Narrow, well-tested algorithm set; interop tests
+  against OpenSSH/the fake server; unchanged-keyed-host is a hard failure; never silently
+  falls back to plaintext TCP.
+- **D3 — Benchmark device — RESOLVED:** primary device is the **iPad Air (4th generation),
+  11-inch class**, a 60 Hz display. Device gating (p50/p99 input→photon, scroll
+  dropped-frame count, startup, memory) runs there in Release with the deterministic
+  in-repo 100k-line and 100 MB fixtures at the 60 Hz / 16.7 ms budget. 120 Hz ProMotion
+  verification is conditional on ProMotion hardware and remains explicitly unverified until
+  then; CPU frame-build budgets still target 8.3 ms / 120 Hz.
+- **D4 — UIKit scope — RESOLVED:** **full UIKit** for the editor window and all chrome
+  (toolbar, sidebar, inspector, find, run, source-control, palette, remote panels, status
+  bar). SwiftUI may remain only for static, low-frequency screens such as About/advanced
+  settings if useful, never in the editor, render, input, or per-keystroke state path.
+  Preserve accessibility identifiers, toolbar tiers, sheets/alerts, and XCUITest journeys.
+- **D5 — Git scope/transport — RESOLVED:** **pure Swift only** (licensing excludes
+  libgit2). Local parity first (objects/pack+delta, index v2/v3/v4, status, diff/gutter,
+  stage/unstage/discard, commit/amend, branch, log, ignore) reusing/extending the shell's
+  object-store/index/diff work; fetch/pull/push over the Swift SSH/HTTPS transports is
+  completed in S9 and is a **hard gate for the Rust removal PR**. Until then, the panel keeps
+  today's honest "unavailable" message rather than faking transport.
+- **D6 — Swift language mode/concurrency — RESOLVED:** build with the **Swift 6 compiler**
+  but keep **Swift 5 language mode** (`swiftLanguageModes: [.v5]`) across the app and new
+  engine/daemon targets during S1–S9, with explicit `@MainActor`/actor boundaries, documented
+  ownership rules, and strict-concurrency warnings enabled. Flip the engine/daemon package
+  targets to Swift 6 strict mode as a dedicated hardening step in S10 (compiler/test/bench
+  gates remain the gate; app target may follow after Rust removal).
 
-D1 and D3 are resolved (macOS-only Swift daemon; primary device = iPad Air 4th generation at
-60 Hz). D2, D4, D5 and D6 are still open; implementation can proceed independently on S1–S7
-(package skeleton, buffer, text, editor, renderer/surface, syntax, Vim,
-find/search/settings/project), none of which depend on those four beyond D4 for the shell-host
-cutover and D6 for package build settings. D2 and D5 block S8/S9 respectively.
+## 12. Tooling, workflow, and execution handoff
 
-## 12. References
+### 12.1 Verified local toolchain (2026-12-21)
+
+| Tool | State / path | Use |
+|---|---|---|
+| macOS / Xcode | macOS 27.0.1, Xcode 27.3 (27C47) | iOS 17+ builds, device/simulator |
+| Swift | Apple Swift 6.4.4 (`swiftlang-6.4.4.3.6`), target arm64-macOS 27 | package builds/tests |
+| XcodeGen | 2.49.1 (`/opt/homebrew/bin/xcodegen`) | regenerate `Kestrel.xcodeproj` from `project.yml` |
+| `xcrun simctl` / `xctrace` / `devicectl` | present in Xcode toolchain | simulators, Instruments, device install/launch |
+| `xcrun swift-format` | present under toolchain (`xcrun --find swift-format`) | format/lint new package Swift files |
+| `shlock` | `/usr/bin/shlock` (`shlock -f <lock> -p $$`) | serialize heavy local gates under `/tmp/kestrel-shell-gate.lock` |
+| `gh` | authenticated as WillCraig | PRs, review, merge |
+| CodeGraph | CLI 1.6.7 (`/Users/willy/.local/bin/codegraph`), `.codegraph/` index initialized + gitignored | symbol/call-graph/blast-radius exploration |
+| `bgrep` | `/opt/homebrew/bin/bgrep` (aliases `grep`) | see shell note below |
+| Rust baseline (pre-removal only) | cargo/rustc 1.100.1; targets aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios | Rust oracle tests/criterion until S11 |
+| Simulator | iOS 27.0 runtime only; iPad Air 4 sim `Keyflow-Rune-iPad-Air-4` (`2EDAB2B7-71E6-4D04-B27B-C3693F2F0D62`, booted), plus other iPad/Air sims | local `xcodebuild test` |
+| Disk | ~51 GiB free at plan time | recheck before heavy parallel builds |
+
+Notes:
+
+- **Rust baseline caveat:** the checked-in `Frameworks/KestrelCore.xcframework` currently has
+  only the device slice (`ios-arm64`). Before simulator tests, rebuild a simulator slice with
+  `KESTREL_CORE_SIM_ONLY=1 scripts/build-core-xcframework.sh` (or the full script). For
+  benchmarks, run criterion from `core/` directly; do not depend on the XCFramework cache
+  layout. All tree-sitter C sources are available in
+  `~/.cargo/registry/src/index.crates.io-*/tree-sitter-*` for vendoring; do not rely on the
+  cargo cache at build time after vendoring.
+- **Shell search note:** on this machine `grep` is `bgrep`. Do **not** pass `-r` (bgrep's
+  `-r` means `--replace`) or `-E` (bgrep's `-E` means `--encoding`); patterns are recursive
+  by default on directories, use `-g/--glob` for globs and `-P` for PCRE, or invoke
+  `/usr/bin/grep` when GNU semantics are required. Prefer CodeGraph, `read`, and `glob`
+  first.
+- **No new third-party packages:** no SwiftPM/SwiftNIO/fetch dependencies; the only C code is
+  the vendored MIT tree-sitter runtime/grammars plus, if needed, a tiny Darwin C shim in the
+  daemon. No Rust in app or daemon targets after S11.
+
+### 12.2 Package and project-generation layout
+
+- `Packages/KestrelEngine/Package.swift` — `swift-tools-version: 6.0`, platforms
+  `.iOS(.v17)` and `.macOS(.v14)` (adjust macOS floor if CoreText APIs require), Swift
+  language mode `.v5` per D6. Targets: the engine modules in §3 (`KestrelBuffer`,
+  `KestrelTheme`, `KestrelText`, `KestrelRender`, `KestrelSyntax`, `KestrelEditor`,
+  `KestrelCommands`, `KestrelSettings`, `KestrelSearch`, `KestrelProject`, `KestrelRegex`,
+  `KestrelVim`, `KestrelLsp`, `KestrelTasks`, `KestrelGit`, `KestrelTerminal`,
+  `KestrelRemoteProto`, `KestrelSSH`, `KestrelRemote`, plus `KestrelTestSupport` test
+  target), the vendored Clang target `CTreeSitter`, test targets per module, and the
+  `KestrelEngineBench` executable. Export each engine module as its own library product so
+  the app and daemon import only what they need.
+- `Packages/KestrelRemoteDaemon/Package.swift` — separate macOS-only executable package
+  (`platforms: [.macOS(.v14)]`) depending on the engine package's products; product
+  `kestrel-remote`. It is never a dependency of the iOS app target.
+- Resources: move `core/assets/themes/*.json`, `core/crates/commands/assets/keymaps/*.json`,
+  and `core/crates/vim/assets/ideavimrc` into package resources (`.copy`/`.process`, loaded
+  through `Bundle.module`) or app resources with the same bytes; OpenMono fonts + OFL stay in
+  `Sources/Kestrel/Resources/Fonts/OpenMono` with `UIAppFonts` unchanged.
+- C target: vendor tree-sitter runtime 0.25.10 and the eight grammar source trees under
+  `Packages/KestrelEngine/Sources/CTreeSitter/` with `include/` headers, a module map, and
+  license files; exclude Rust bindings/tests/grammar fixtures from compilation; compile with
+  `-O2`; expose only the typed Swift wrapper in `KestrelSyntax`.
+- `project.yml`: add the local package (`packages: KestrelEngine: path: Packages/KestrelEngine`),
+  link app target to the needed products, link `KestrelTests` to package products if needed,
+  add Metal shader sources so they compile into the app's default `MTLLibrary`, keep the
+  fixture-copy post-build script, and drop `Frameworks/KestrelCore.xcframework` only in S11.
+  Never commit `Kestrel.xcodeproj` or generated `Sources/Kestrel/Info.plist`; run
+  `xcodegen generate` after every `project.yml` edit.
+- New app-shell code goes under the existing `Sources/Kestrel/` folders; new files are
+  picked up by XcodeGen's path source; delete `Sources/Kestrel/Bridge/*` slice by slice.
+
+### 12.3 Build and test commands
+
+```sh
+# 1. Regenerate project after project.yml/package changes
+xcodegen generate
+
+# 2. Fast inner loop: platform-neutral engine tests on macOS (no simulator)
+swift build --package-path Packages/KestrelEngine
+swift test  --package-path Packages/KestrelEngine --filter KestrelBufferTests
+swift test  --package-path Packages/KestrelEngine --filter AnchorTests
+
+# 3. App build + unit tests on the iPad simulator (pick the Air 4 sim UDID)
+xcodebuild test -project Kestrel.xcodeproj -scheme Kestrel \
+  -destination "platform=iOS Simulator,id=<UDID>" -configuration Debug \
+  CODE_SIGNING_ALLOWED=NO -only-testing:KestrelTests
+
+# 4. XCUITest smoke + strict accessibility audit, serial on an iPad Air sim
+xcodebuild test -project Kestrel.xcodeproj -scheme Kestrel \
+  -destination "platform=iOS Simulator,id=<UDID>" -configuration Debug \
+  CODE_SIGNING_ALLOWED=NO -only-testing:KestrelUITests -parallel-testing-enabled NO
+
+# 5. Full local gate under the lock (before every merge + combined main re-gate)
+shlock -f /tmp/kestrel-shell-gate.lock -p $$
+# gate script (to add in S1) runs: xcodegen, package tests, app build, unit tests, UI tests
+
+# 6. Host daemon (macOS only, after S8)
+swift build -c release --package-path Packages/KestrelRemoteDaemon --product kestrel-remote
+mkdir -p ~/.kestrel/bin && cp .build/release/kestrel-remote ~/.kestrel/bin/ && chmod 755 ~/.kestrel/bin/kestrel-remote
+```
+
+- Use XCTest for both package and app targets (one test model; existing app tests are
+  XCTest). No test framework dependency. Ported tests live in
+  `Packages/KestrelEngine/Tests/<Module>Tests/` mirroring the Rust source/test layout; each
+  test carries a comment with the Rust origin (`core/crates/<crate>/src/<file>.rs:<test>`)
+  and asserts the same behavior/fixture.
+- `KestrelTestSupport` provides the deterministic property harness (SplitMix64 seed +
+  shrinking), fixture loading (`Bundle.module` resources or copied fixtures), a table-driven
+  fuzz-corpus replayer, and test clocks. Property/fuzz tests must be bounded and
+  deterministic in normal `swift test`; deep fuzzing is an optional local mode, not a merge
+  gate.
+- Maintain `docs/swift-rewrite-test-ledger.md`: per crate/module, Rust test count and
+  source files, Swift ported count/status, golden/fuzz fixture mapping, and any gaps flagged
+  for Will. Update it in every slice PR; a module is not done until its ledger row is green.
+- Existing Swift test files stay green unchanged until their module lands; then C-ABI tests
+  are migrated to the Swift API with the same assertions. XCUITests pin launch arguments
+  (`--kestrel-uitest-workspace`, `--kestrel-uitest-reset-state`, `--kestrel-warm-launch`),
+  UI fixtures, accessibility identifiers, and screenshots.
+- `XCTSkip` is permitted only on the rewrite branch for unimplemented stubs; nothing skipped
+  may merge to `main`. A failing ported test is fixed or flagged, never deleted.
+- Local gate must run under `shlock` and the combined-main re-gate per `CONTRIBUTING.md`;
+  CI remains `workflow_dispatch` until runners are re-enabled, and workflow definitions
+  stay updated (remove XCFramework cache/build steps in S11).
+- Test artifacts: temporary fixtures/test files under `NSTemporaryDirectory()`; `xcresult`
+  bundles are disposable (not committed). Delete `.build/`, `Packages/*/.build/`,
+  `DerivedData/`, and `Frameworks/KestrelCore.xcframework` after S11; never commit generated
+  Xcode files or build output.
+
+### 12.4 Benchmark, profiling, and device tooling
+
+- **Benchmark harness**: `KestrelEngineBench` (release executable) with `--filter`,
+  `--iterations`, `--warmup`, `--json <path>`, deterministic fixture generation (100k-line
+  text of Rust/Swift/TypeScript/Java, 10 MB/100 MB logs). Outputs mean/min/p50/p95/p99/max
+  ns/iteration and memory/alloc evidence. Timing uses `ContinuousClock`/`mach_absolute_time`;
+  allocations/footprint via `task_vm_info.phys_footprint`, `malloc_zone_statistics` and
+  `os_proc_available_memory`; per-phase spans via `OSSignposter`.
+- **Rust baseline**: run criterion from `core/` (`cargo bench -p kestrel-bench` with
+  `--quick` for smoke; frame/workload filters as needed), and use the existing
+  `bench-gate` semantics (`core/crates/bench/src/bin/bench-gate.rs`: absolute budgets from
+  `core/crates/bench/budgets.toml`, >5% noise-adjusted regression gate on frame-path
+  workloads, `--allow-regression <justification>` only with Will's approval). Record raw
+  JSON/estimates under `docs/benchmarks/<date>-<slice>.json` or PR artifacts and summarize
+  Rust vs Swift in the benchmark report PR (deliverable 4); do not hide regressions or
+  loosen budgets.
+- **Signposts/Instruments**: subsystem `com.willcraig.kestrel`, categories already in use
+  (`Launch`, `EditorRender`, `EditorTouch`, `Vim`, `LargeFile`, `Workspace`, `Memory`).
+  Add `InputToPresent` (touch/key-down timestamp → `presentedHandler` for the frame),
+  `FrameBuild` (fold/wrap/shape/encode), `VertexEncode`, `ScrollTick`, `SyntaxJob`,
+  `ParseJob`, `SearchJob`, `MetalEncode` intervals. Inspect with Xcode Instruments (Time
+  Profiler, Points of Interest, Allocations, VM Tracker, Metal System Trace) or
+  `xcrun xctrace record --template 'Points of Interest'` / `Time Profiler`; save `.trace`
+  outside the repo. Measure in Release with Release-only optimizations enabled.
+- **Device (iPad Air 4, 60 Hz)**: install/launch the Release build with Xcode or
+  `xcrun devicectl`; run the 100k-line and 100 MB fixtures. Measure launch to editable as
+  median of 5 cold/warm runs on device (launch profiler intervals + Instruments); frame
+  pacing/dropped frames via `CADisplayLink` timestamps and presented handlers during
+  scripted scroll/edit; p50/p99 input→photon from `InputToPresent` signposts; memory via
+  `task_vm_info`/Instruments. Simulator numbers are upper-level diagnostics only. Report
+  60 Hz device numbers as the device gate; report 120 Hz only when ProMotion hardware is
+  available.
+- **Budget gate for Swift**: in S1/S2 add a Swift gate runner with the same semantics
+  (absolute per-bench budgets + noise-adjusted >5% regression check on stable frame-path
+  benches, with an explicit `--allow-regression` justification path). Until Rust removal,
+  compare Swift runs against fresh Rust baselines on the same machine; after removal, the
+  Swift baseline becomes the reference. Add a self-test that trips the gate on a slowed
+  bench.
+
+### 12.5 CodeGraph, formatting, licensing, and repository conventions
+
+- **CodeGraph**: the project-local index is initialized (`.codegraph/`, gitignored;
+  `codegraph.json` excludes build/vendor/assets). Use `codegraph explore "<symbol/question>"`
+  (or the MCP `codegraph_codegraph_explore` tool in OpenCode) for architecture/call
+  paths/dependents before reading or editing; `codegraph node`, `callers`, `callees`,
+  `impact` for focused questions; run `codegraph sync` after substantial edits. Verify
+  answers against source — CodeGraph misses some C ABI/FFI, trait/macro, and dynamic-dispatch
+  edges. Use `swift package` / repo `glob`/`read` for files it does not index.
+- **Formatting/linting**: `xcrun swift-format` is available in the toolchain. Format/lint
+  new package sources and changed Swift files with `xcrun swift-format`; add a
+  `.swift-format` config in S1 and keep generated/vendored C and existing app files
+  un-churned (formatting-only diffs are not graded well and make reviews noisy). Build new
+  engine targets warning-clean (`-warnings-as-errors` where practical); do not mass-clean
+  legacy shell warnings during the rewrite. No SwiftLint/Homebrew tool dependency.
+- **Licensing**: keep `LICENSING.md` current; every vendored tree-sitter runtime/grammar
+  source keeps its MIT header/license file and is listed in §7/§13; add
+  `scripts/check-vendored-licenses.sh` in S1 to fail if a vendored file lacks provenance or
+  if a non-permissive dependency appears. Assets (themes/keymaps/ideavimrc/OpenMono OFL)
+  stay byte-identical. Never copy Zed code/queries/tests.
+- **Git/issue/PR/hygiene**: integration branch `rewrite/swift-core` (created from `main` at
+  S1); each slice is a focused PR into it (or a working slice PR to `main` once green),
+  `Closes #N` when an issue exists. Commit and push early/often (WIP commits welcome);
+  keep worktrees clean and pushed; do not leave uncommitted work; delete branches after
+  merge; never commit Xcode projects, `Info.plist`, build artifacts, or secrets; lock heavy
+  local gates; check free disk (<20 GiB free → no parallel heavy builds); agents never
+  settle/archive threads automatically (Will or the coordinator does). Every report ends
+  with the hygiene line: branch | commit | pushed | PR | worktree path + safe-to-remove.
+- **Execution thread start (S1)**: read this document; confirm clean `main` and
+  `rewrite/swift-core`; create/refresh the package skeleton under `Packages/KestrelEngine`
+  (targets stubs with `NotImplemented` errors), `KestrelTestSupport`, fixture/resource
+  copies, `.swift-format`, gate/benchmark/license scripts, `docs/swift-rewrite-test-ledger.md`;
+  port the first pure test suites (buffer index/anchor/load, theme, text width/wrap,
+  settings JSONC, commands/keymaps, search fuzzy, remote-proto golden, render KDL1) against
+  stubs; commit and push; run `xcodegen generate` and verify the existing app still builds
+  and existing tests stay green on main-compatible paths. Then proceed S2→S9 module slices
+  with the tests-first workflow in §7.1.
+
+### 12.6 CI and orchestration
+
+- `.github/workflows/ci.yml` is manual (`workflow_dispatch`) and must be updated as the
+  build changes: remove XCFramework restore/build/cache steps and Rust targets once S11
+  removes Rust; add `swift test`/package tests to the workflow where the runner supports it;
+  keep simulator unit + serial UI/accessibility smoke. `core/.github/workflows/*` stay
+  reference-only and are deleted from the active tree in S11. Because CI is paused, the
+  local gate (§12.3) is authoritative; rerun it on combined `main` after each merge.
+- Parallel agents work in separate git worktrees per module; each owns a disjoint path and
+  branch, tests first, commits+pushed WIP early. The coordinator resolves cross-module
+  conflicts, keeps the architecture doc/ledger updated, and never lets an agent settle
+  threads. Never run two heavy local gates at once (use the lock); check disk before builds.
+- Security-sensitive slices (SSH, remote protocol, recovery, fs atomic writes) get explicit
+  review gates: golden/wire fixtures, adversarial/fuzz inputs, host-key/token tests, and
+  failure-path checks before merging.
+
+## 13. References
 
 - `core/ARCHITECTURE.md` — current Rust engine contracts, budgets, C ABI/display-list detail.
 - `core/crates/*` — behavioral specification and test suite (2,617 tests; fuzz/fixtures).
@@ -1039,3 +1264,4 @@ cutover and D6 for package build settings. D2 and D5 block S8/S9 respectively.
 - `core/docs/vim-folds.md`, `core/docs/blood.md`, `core/docs/tear.md`.
 - `LICENSING.md` — MIT stance; permissive dependency policy; no Zed code.
 - `core/crates/bench/budgets.toml` — 175 benchmark budgets (perf contract).
+- `core/crates/bench/src/bin/bench-gate.rs` — reference benchmark-gate semantics.
