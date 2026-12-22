@@ -1,5 +1,6 @@
 import Foundation
-import KestrelCore
+import KestrelRemote
+import KestrelSSH
 
 /// Typed terminal-failure classification of an SSH carrier
 /// (mirrors core `KestrelRemoteSshFailureKind`; discriminants are the
@@ -572,229 +573,509 @@ final class SSHRemoteFrameChannel: RemoteFrameChannel {
     }
 }
 
-// MARK: - Live carrier over the core C ABI
+// MARK: - Live carrier over KestrelSSH
 
-/// Owns one `kestrel_remote_ssh_*` handle. Callbacks arrive on the
-/// core runtime thread and hop through the handlers box (retained
-/// here for exactly the handle's lifetime, mirroring
-/// `VimBridge`'s clipboard box). `close` is exactly-once via the
-/// lock + nil handle; `deinit` closes defensively.
+/// Live SSH byte carrier backed by the native `KestrelSSH` client: connects
+/// with public-key auth, resolves the remote daemon path if needed, execs
+/// `kestrel-remote --stdio`, fires `ready`, then pumps raw bytes both ways.
+/// Daemon stderr is never forwarded as data: the bounded tail is folded into
+/// the terminal close reason so "daemon exited at startup" stays diagnosable.
+///
+/// Unknown host keys pause the handshake on a bounded wait for the shell's
+/// trust decision; a pinned key is compared in-process (mismatch is a hard
+/// `hostKeyChanged` failure and never prompts). A locally initiated `close()`
+/// fires the terminal close with `.noFailure` and an empty message, which the
+/// frame-channel shim suppresses.
 final class LiveRemoteSshCarrier: RemoteSshCarrier {
-    private let box: RemoteSshHandlersBox
-    private let lock = NSLock()
-    private var handle: OpaquePointer?
+    private let shared: LiveCarrierShared
+    private let host: RemoteHost
+    private let identity: KestrelSSH.Identity
+    private let pinnedFingerprint: String?
+    private let handlers: RemoteSshCarrierHandlers
+    private let workQueue = DispatchQueue(label: "com.willcraig.kestrel.remote-ssh-live")
 
-    private init(box: RemoteSshHandlersBox, handle: OpaquePointer) {
-        self.box = box
-        self.handle = handle
-        box.handle = handle
+    private init(
+        host: RemoteHost,
+        identity: KestrelSSH.Identity,
+        pinnedFingerprint: String?,
+        handlers: RemoteSshCarrierHandlers
+    ) {
+        self.host = host
+        self.identity = identity
+        self.pinnedFingerprint = pinnedFingerprint.map(Self.normalizeFingerprint)
+        self.handlers = handlers
+        self.shared = LiveCarrierShared()
     }
 
-    /// Opens the carrier (returns immediately; the core connects on
-    /// its runtime thread). Nil when the core refuses the arguments
-    /// (unparseable identity, bad roots JSON, …) — the shim reports
-    /// that as an SSH failure.
+    /// Opens the carrier (returns immediately; connects on its own queue).
+    /// Nil when the identity PEM cannot be parsed — the shim reports that as
+    /// an SSH failure, never falling back to plaintext.
     static func open(
         host: RemoteHost,
         identityPEM: String,
         pinnedFingerprint: String?,
         handlers: RemoteSshCarrierHandlers
     ) -> LiveRemoteSshCarrier? {
-        let box = RemoteSshHandlersBox(handlers: handlers)
-        let userData = Unmanaged.passUnretained(box).toOpaque()
-        let pemBytes = [UInt8](identityPEM.utf8)
-        let rootsJSON = Self.rootsJSON(host.roots)
-        let port = UInt16(clamping: host.port)
-        let handle: OpaquePointer? = host.host.withCString { hostPtr in
-            host.username.withCString { userPtr in
-                rootsJSON.withCString { rootsPtr in
-                    let pinnedPtr = pinnedFingerprint
-                    return pinnedPtr.withCStringIfPresent { pinnedCString in
-                        pemBytes.withUnsafeBufferPointer { pemBuffer in
-                            kestrel_remote_ssh_open(
-                                hostPtr,
-                                port,
-                                userPtr,
-                                pemBuffer.baseAddress,
-                                pemBytes.count,
-                                nil,
-                                nil,
-                                rootsPtr,
-                                pinnedCString,
-                                0,
-                                remoteSshHostKeyCallback,
-                                userData,
-                                remoteSshDataCallback,
-                                userData,
-                                remoteSshReadyCallback,
-                                userData,
-                                remoteSshCloseCallback,
-                                userData)
-                        }
-                    }
-                }
-            }
+        guard let identity = try? KestrelSSH.Identity(opensshPEM: identityPEM, passphrase: nil) else {
+            return nil
         }
-        guard let handle else { return nil }
-        return LiveRemoteSshCarrier(box: box, handle: handle)
+        let carrier = LiveRemoteSshCarrier(
+            host: host,
+            identity: identity,
+            pinnedFingerprint: pinnedFingerprint,
+            handlers: handlers)
+        carrier.workQueue.async { [weak carrier] in
+            carrier?.run()
+        }
+        return carrier
     }
 
-    private static func rootsJSON(_ roots: [String]) -> String {
-        guard let data = try? JSONSerialization.data(withJSONObject: roots),
-              let text = String(data: data, encoding: .utf8) else { return "[]" }
-        return text
+    private static func normalizeFingerprint(_ raw: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("SHA256:") {
+            value = String(value.dropFirst("SHA256:".count))
+        }
+        while value.hasSuffix("=") {
+            value = String(value.dropLast())
+        }
+        return value
     }
+
+    // MARK: - RemoteSshCarrier
 
     func send(_ data: Data) -> RemoteSshSendOutcome {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let handle else { return .closed }
-        let status: KestrelStatus = data.withUnsafeBytes { raw in
-            let bytes = raw.bindMemory(to: UInt8.self).baseAddress
-            return kestrel_remote_ssh_send(handle, bytes, data.count)
-        }
-        switch status.rawValue {
-        case 0:
-            return .sent
-        case 14: // KestrelStatus.WouldBlock
-            return .wouldBlock
-        default:
-            return .closed
-        }
+        shared.enqueueSend(data)
     }
 
     func decide(requestID: UInt64, trusted: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let handle else { return }
-        _ = kestrel_remote_ssh_host_key_decide(handle, requestID, trusted ? 1 : 0)
+        shared.decidePrompt(requestID: requestID, trusted: trusted)
     }
 
     var failureKind: RemoteSshFailureKind {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let handle else { return .other }
-        return RemoteSshFailureKind(coreRawValue: kestrel_remote_ssh_failure_kind(handle).rawValue)
+        shared.failureKindValue
     }
 
     var lastError: String {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let handle else { return "" }
-        var out = KestrelString(ptr: nil, len: 0)
-        let status = kestrel_remote_ssh_last_error(handle, &out)
-        guard status.rawValue == 0 else {
-            _ = kestrel_string_free(&out)
-            return ""
-        }
-        return CoreTaskRunner.takeString(&out)
+        shared.lastErrorValue
     }
 
     func close() {
-        lock.lock()
-        let closing = handle
-        handle = nil
-        lock.unlock()
-        if let closing {
-            _ = kestrel_remote_ssh_close(closing)
-        }
+        shared.markClosed()
+        shared.cancelPrompts()
+        shared.abortChannel()
     }
 
     deinit {
         close()
     }
+
+    // MARK: - Carrier body (work queue)
+
+    private func run() {
+        let port = UInt16(clamping: host.port)
+        let verifier = LiveCarrierVerifier(
+            shared: shared,
+            host: host.host,
+            port: port,
+            pinnedFingerprint: pinnedFingerprint,
+            handlers: handlers)
+        var config = KestrelSSH.ConnectionConfig(
+            host: host.host,
+            username: host.username,
+            identity: identity,
+            verifier: verifier)
+        config.port = port
+        config.connectTimeout = .seconds(15)
+        config.hostKeyPromptTimeout = .seconds(120)
+
+        let connection: KestrelSSH.SshConnection
+        do {
+            connection = try KestrelSSH.SshConnection.connectSync(config)
+        } catch {
+            fail(with: error)
+            return
+        }
+        shared.storeConnection(connection)
+        if shared.isClosed {
+            connection.disconnectSync()
+            fireClose(kind: .noFailure, message: "")
+            return
+        }
+
+        let daemonPath: String
+        do {
+            let homeOutput = try connection.execCheckedSync(
+                "printf %s \"$HOME\"",
+                limits: KestrelSSH.ExecLimits(timeout: .seconds(60)))
+            let home = try validateRemoteHome(homeOutput.stdoutStr)
+            daemonPath = remoteDaemonPath(remoteDir: nil, home: home)
+        } catch {
+            connection.disconnectSync()
+            fail(with: error)
+            return
+        }
+
+        let command = daemonStartCommand(path: daemonPath, roots: host.roots)
+        let channel: KestrelSSH.SSHChannel
+        do {
+            channel = try connection.openExecChannelSync(command)
+        } catch {
+            connection.disconnectSync()
+            fail(with: error)
+            return
+        }
+        shared.storeChannel(channel)
+        if shared.isClosed {
+            channel.close(timeout: .milliseconds(250))
+            connection.disconnectSync()
+            fireClose(kind: .noFailure, message: shared.lastErrorValue)
+            return
+        }
+        handlers.ready()
+        pump(connection: connection, channel: channel)
+    }
+
+    private func pump(connection: KestrelSSH.SshConnection, channel: KestrelSSH.SSHChannel) {
+        pumpLoop: while true {
+            if shared.isClosed {
+                channel.close(timeout: .milliseconds(250))
+                connection.disconnectSync()
+                fireClose(kind: .noFailure, message: shared.lastErrorValue)
+                return
+            }
+            let pending = shared.drainSends()
+            for frame in pending {
+                do {
+                    try channel.send([UInt8](frame))
+                } catch {
+                    break pumpLoop
+                }
+            }
+
+            do {
+                guard let event = try channel.nextEvent(timeout: .milliseconds(10)) else {
+                    break pumpLoop
+                }
+                switch event {
+                case .data(let bytes):
+                    if !shared.isClosed {
+                        handlers.data(Data(bytes))
+                    }
+                case .closed:
+                    if shared.isClosed {
+                        connection.disconnectSync()
+                        fireClose(kind: .noFailure, message: shared.lastErrorValue)
+                        return
+                    }
+                    break pumpLoop
+                default:
+                    // stderr stays in the channel's bounded tail; exit status
+                    // is read below when the channel ends.
+                    continue
+                }
+            } catch let error as SSHError {
+                if case .deadlineExceeded = error { continue }
+                break pumpLoop
+            } catch {
+                break pumpLoop
+            }
+        }
+
+        if shared.isClosed {
+            channel.close(timeout: .milliseconds(250))
+            connection.disconnectSync()
+            fireClose(kind: .noFailure, message: shared.lastErrorValue)
+            return
+        }
+        let status = channel.exitCode
+        let stderrText = channel.stderrTailText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var message = "kestrel-remote closed the SSH channel"
+        if let status {
+            message += " (exit status \(status))"
+        }
+        if !stderrText.isEmpty {
+            message += ": \(stderrText)"
+        }
+        shared.setFailure(.daemonExited, message: message)
+        let kind = shared.failureKindValue
+        let reason = shared.lastErrorValue.isEmpty ? message : shared.lastErrorValue
+        connection.disconnectSync()
+        fireClose(kind: kind, message: reason)
+    }
+
+    private func fail(with error: Error) {
+        let (kind, detail) = Self.classify(error)
+        shared.setFailure(kind, message: detail)
+        fireClose(kind: shared.failureKindValue, message: shared.lastErrorValue)
+    }
+
+    private func fireClose(kind: RemoteSshFailureKind, message: String) {
+        guard shared.markCloseFired() else { return }
+        handlers.close(kind, message)
+    }
+
+    private static func classify(_ error: Error) -> (RemoteSshFailureKind, String) {
+        if let ssh = error as? SSHError {
+            switch ssh {
+            case .authFailed:
+                return (.authFailed, ssh.description)
+            case .hostKeyRejected(let fingerprint):
+                return (.hostKeyRejected, "unknown host key rejected (SHA256:\(fingerprint))")
+            case .hostKeyChanged(let fingerprint, let line):
+                return (.hostKeyChanged,
+                        "host key changed: presented SHA256:\(fingerprint), line \(line)")
+            case .timeout, .deadlineExceeded:
+                return (.timeout, ssh.description)
+            case .io, .unreachable:
+                return (.unreachable, ssh.description)
+            case .remoteCommand, .closed:
+                return (.daemonExited, ssh.description)
+            default:
+                return (.other, ssh.description)
+            }
+        }
+        return (.other, String(describing: error))
+    }
 }
 
-/// Retained-for-the-handle callback context (the `user_data`).
-/// `handle` is filled in right after open so the close callback can
-/// read the typed failure kind from the core.
-private final class RemoteSshHandlersBox {
-    let handlers: RemoteSshCarrierHandlers
-    var handle: OpaquePointer?
+/// Shared thread-safe state for one live carrier: terminal failure (first
+/// wins), bounded send queue, host-key prompt slots, and the live channel.
+private final class LiveCarrierShared: @unchecked Sendable {
+    private static let sendCapacity = 64
 
-    init(handlers: RemoteSshCarrierHandlers) {
+    private let stateLock = NSLock()
+    private let promptCondition = NSCondition()
+    private var closed = false
+    private var closeFired = false
+    private var failureKind: RemoteSshFailureKind = .noFailure
+    private var errorText = ""
+    private var sends: [Data] = []
+    private var connection: KestrelSSH.SshConnection?
+    private var channel: KestrelSSH.SSHChannel?
+
+    private var nextPromptID: UInt64 = 1
+    private var waitingPromptIDs: Set<UInt64> = []
+    private var promptAnswers: [UInt64: Bool] = [:]
+    private var promptsCancelled = false
+
+    var isClosed: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return closed
+    }
+
+    var failureKindValue: RemoteSshFailureKind {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return failureKind
+    }
+
+    var lastErrorValue: String {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return errorText
+    }
+
+    func markClosed() {
+        stateLock.lock()
+        closed = true
+        sends.removeAll(keepingCapacity: false)
+        stateLock.unlock()
+    }
+
+    func markCloseFired() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if closeFired { return false }
+        closeFired = true
+        return true
+    }
+
+    /// First-wins terminal failure classification (mirrors the core's
+    /// compare-exchange so a verifier-recorded kind/message survives).
+    func setFailure(_ kind: RemoteSshFailureKind, message: String) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if failureKind == .noFailure {
+            failureKind = kind
+            errorText = message
+        }
+    }
+
+    func storeConnection(_ connection: KestrelSSH.SshConnection) {
+        stateLock.lock()
+        self.connection = connection
+        stateLock.unlock()
+    }
+
+    func storeChannel(_ channel: KestrelSSH.SSHChannel) {
+        stateLock.lock()
+        self.channel = channel
+        stateLock.unlock()
+    }
+
+    func abortChannel() {
+        stateLock.lock()
+        let channel = self.channel
+        stateLock.unlock()
+        channel?.close(timeout: .milliseconds(250))
+    }
+
+    // MARK: - Send queue
+
+    func enqueueSend(_ data: Data) -> RemoteSshSendOutcome {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if closed || closeFired { return .closed }
+        if sends.count >= Self.sendCapacity { return .wouldBlock }
+        sends.append(data)
+        return .sent
+    }
+
+    func drainSends() -> [Data] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard !sends.isEmpty else { return [] }
+        let drained = sends
+        sends.removeAll(keepingCapacity: true)
+        return drained
+    }
+
+    // MARK: - Host-key prompt slots
+
+    func nextPromptIDValue() -> UInt64 {
+        promptCondition.lock()
+        defer { promptCondition.unlock() }
+        let id = nextPromptID
+        nextPromptID &+= 1
+        if nextPromptID == 0 { nextPromptID = 1 }
+        return id
+    }
+
+    func beginPrompt(id: UInt64) -> Bool {
+        promptCondition.lock()
+        defer { promptCondition.unlock() }
+        if promptsCancelled { return false }
+        waitingPromptIDs.insert(id)
+        return true
+    }
+
+    /// Waits for `decide(requestID:)` up to `timeout` seconds.
+    /// `.some(true)` trusted, `.some(false)` rejected, `.none(timeout:)`
+    /// timeout, `.none(cancelled:)` local close/cancel.
+    func waitForPrompt(
+        id: UInt64, timeout: TimeInterval
+    ) -> (trusted: Bool?, reason: PromptWaitEnd) {
+        promptCondition.lock()
+        defer { promptCondition.unlock() }
+        let deadline = Date().addingTimeInterval(timeout)
+        while promptAnswers[id] == nil && waitingPromptIDs.contains(id) && !promptsCancelled {
+            if !promptCondition.wait(until: deadline) { break }
+            if Date() >= deadline { break }
+        }
+        let answer = promptAnswers.removeValue(forKey: id)
+        let wasWaiting = waitingPromptIDs.remove(id) != nil
+        let cancelled = promptsCancelled
+        if let answer {
+            return (answer, .answered)
+        }
+        if cancelled || !wasWaiting {
+            return (nil, .cancelled)
+        }
+        return (nil, .timeout)
+    }
+
+    enum PromptWaitEnd {
+        case answered, timeout, cancelled
+    }
+
+    func decidePrompt(requestID: UInt64, trusted: Bool) {
+        promptCondition.lock()
+        guard waitingPromptIDs.remove(requestID) != nil else {
+            promptCondition.unlock()
+            return
+        }
+        promptAnswers[requestID] = trusted
+        promptCondition.broadcast()
+        promptCondition.unlock()
+    }
+
+    func cancelPrompts() {
+        promptCondition.lock()
+        promptsCancelled = true
+        waitingPromptIDs.removeAll()
+        promptAnswers.removeAll()
+        promptCondition.broadcast()
+        promptCondition.unlock()
+    }
+}
+
+/// Synchronous host-key verifier for the live carrier: compares against a
+/// pinned fingerprint when present, otherwise prompts the shell and blocks
+/// the handshake thread until the decision or the 120 s prompt timeout.
+private final class LiveCarrierVerifier: KestrelSSH.HostKeyVerifier, @unchecked Sendable {
+    private let shared: LiveCarrierShared
+    private let host: String
+    private let port: UInt16
+    private let pinnedFingerprint: String?
+    private let handlers: RemoteSshCarrierHandlers
+
+    init(
+        shared: LiveCarrierShared,
+        host: String,
+        port: UInt16,
+        pinnedFingerprint: String?,
+        handlers: RemoteSshCarrierHandlers
+    ) {
+        self.shared = shared
+        self.host = host
+        self.port = port
+        self.pinnedFingerprint = pinnedFingerprint
         self.handlers = handlers
     }
 
-    func failureKind() -> RemoteSshFailureKind {
-        guard let handle else { return .other }
-        return RemoteSshFailureKind(coreRawValue: kestrel_remote_ssh_failure_kind(handle).rawValue)
-    }
-
-    func lastError() -> String {
-        guard let handle else { return "" }
-        var out = KestrelString(ptr: nil, len: 0)
-        let status = kestrel_remote_ssh_last_error(handle, &out)
-        guard status.rawValue == 0 else {
-            _ = kestrel_string_free(&out)
-            return ""
+    func verify(host: String, port: UInt16, key: KestrelSSH.SSHHostKey) throws -> Bool {
+        let fingerprint = key.fingerprint
+        if let pinned = pinnedFingerprint {
+            if fingerprint == pinned {
+                return true
+            }
+            shared.setFailure(
+                .hostKeyChanged,
+                message: "host key changed: presented SHA256:\(fingerprint), recorded SHA256:\(pinned)")
+            throw SSHError.hostKeyChanged(fingerprint: fingerprint, line: 0)
         }
-        return CoreTaskRunner.takeString(&out)
-    }
-}
-
-private func remoteSshBox(_ userData: UnsafeMutableRawPointer?) -> RemoteSshHandlersBox? {
-    guard let userData else { return nil }
-    return Unmanaged<RemoteSshHandlersBox>.fromOpaque(userData).takeUnretainedValue()
-}
-
-/// `KestrelRemoteSshDataCallback`: copy-or-lose inbound bytes.
-private func remoteSshDataCallback(
-    _ userData: UnsafeMutableRawPointer?,
-    _ data: UnsafePointer<UInt8>?,
-    _ len: Int
-) {
-    guard let box = remoteSshBox(userData), let data, len > 0 else { return }
-    box.handlers.data(Data(bytes: data, count: len))
-}
-
-/// `KestrelRemoteSshReadyCallback`.
-private func remoteSshReadyCallback(_ userData: UnsafeMutableRawPointer?) {
-    remoteSshBox(userData)?.handlers.ready()
-}
-
-/// `KestrelRemoteSshCloseCallback`: reason is valid only for the
-/// call (null = clean local close); the typed kind comes from the
-/// core getter while the handle is still live inside the callback.
-private func remoteSshCloseCallback(
-    _ userData: UnsafeMutableRawPointer?,
-    _ reason: UnsafePointer<CChar>?
-) {
-    guard let box = remoteSshBox(userData) else { return }
-    let message = reason.map { String(cString: $0) } ?? box.lastError()
-    box.handlers.close(box.failureKind(), message)
-}
-
-/// `KestrelRemoteSshHostKeyCallback`: an unknown host key awaits a
-/// decision (120 s core timeout); the handler hops to the main
-/// actor and answers via `decide`, never from this thread.
-private func remoteSshHostKeyCallback(
-    _ userData: UnsafeMutableRawPointer?,
-    _ requestID: UInt64,
-    _ host: UnsafePointer<CChar>?,
-    _ port: UInt16,
-    _ fingerprint: UnsafePointer<CChar>?,
-    _ keyType: UnsafePointer<CChar>?
-) {
-    guard let box = remoteSshBox(userData) else { return }
-    box.handlers.hostKey(RemoteSshHostKeyRequest(
-        requestID: requestID,
-        host: host.map { String(cString: $0) } ?? "",
-        port: port,
-        fingerprint: fingerprint.map { String(cString: $0) } ?? "",
-        keyType: keyType.map { String(cString: $0) } ?? ""))
-}
-
-private extension Optional where Wrapped == String {
-    /// `withCString` over an optional string (nil stays nil).
-    func withCStringIfPresent<R>(
-        _ body: (UnsafePointer<CChar>?) throws -> R
-    ) rethrows -> R {
-        switch self {
-        case .none:
-            return try body(nil)
-        case .some(let value):
-            return try value.withCString(body)
+        let requestID = shared.nextPromptIDValue()
+        guard shared.beginPrompt(id: requestID) else { return false }
+        let keyType: String
+        if key.algorithm == "ssh-rsa" || key.algorithm.hasPrefix("rsa-sha2-") {
+            keyType = "ssh-rsa"
+        } else {
+            keyType = key.algorithm
+        }
+        handlers.hostKey(RemoteSshHostKeyRequest(
+            requestID: requestID,
+            host: host,
+            port: port,
+            fingerprint: fingerprint,
+            keyType: keyType))
+        let (trusted, end) = shared.waitForPrompt(id: requestID, timeout: 120)
+        switch end {
+        case .answered:
+            if trusted == true {
+                return true
+            }
+            shared.setFailure(
+                .hostKeyRejected,
+                message: "host key rejected (SHA256:\(fingerprint))")
+            return false
+        case .timeout:
+            shared.setFailure(
+                .hostKeyPromptTimeout,
+                message: "timed out waiting for host-key confirmation (SHA256:\(fingerprint))")
+            return false
+        case .cancelled:
+            return false
         }
     }
 }
