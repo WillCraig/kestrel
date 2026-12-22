@@ -40,6 +40,8 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   19 targets (KestrelText 98, KestrelEditor 121), plus the Vim corpus.
 - #146 full engine gate on reviewed head `6de9076`: **1,900 XCTest methods passed, 0 failures**
   across 19 targets (KestrelGit 247), plus the Vim corpus.
+- Combined integration gate on `50a1918` (all merged slices): **1,921 XCTest methods passed,
+  0 failures** across 19 targets, plus the Vim corpus.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 daemon binary stdio integration tests pass.
 - App simulator unit tests (`KestrelTests`): **836 tests passed, 1 existing skip, 0 failures**;
   serial `KestrelUITests`: **3/3 passed** (Folds, Smoke, Scratchpad journey). Device build
