@@ -1,5 +1,6 @@
 // Ported from core/crates/text/src/layout.rs
 // Line layout: Shaper, monospace fallback shaper, LRU line-layout cache, hit-testing.
+import CoreText
 import Foundation
 
 /// Default number of lines kept in a `LayoutCache`.
@@ -614,19 +615,26 @@ struct CacheKey: Hashable {
     let contentHash: UInt64
     let fontHash: UInt64
     let sizeBits: UInt32
+    /// 0 for the default deterministic MonospaceShaper; non-zero identity
+    /// for a resolved CoreText font so the two glyph-id spaces never mix.
+    let shaperKey: UInt64
 }
 
 private final class CacheEntry {
     let key: CacheKey
     let font: FontKey
     let line: LaidOutLine
+    /// Present only for CoreText-shaped entries; validated with CFEqual on a
+    /// hit so a 64-bit shaperKey hash collision can never return wrong glyphs.
+    let coreTextFont: CTFont?
     var prev: Int?
     var next: Int?
 
-    init(key: CacheKey, font: FontKey, line: LaidOutLine) {
+    init(key: CacheKey, font: FontKey, line: LaidOutLine, coreTextFont: CTFont?) {
         self.key = key
         self.font = font
         self.line = line
+        self.coreTextFont = coreTextFont
     }
 }
 
@@ -711,23 +719,82 @@ public final class LayoutCache {
         let key = CacheKey(
             contentHash: hashContent(line),
             fontHash: font.hash64(),
-            sizeBits: size.bitPattern
+            sizeBits: size.bitPattern,
+            shaperKey: 0
         )
-        if capacity > 0, let idx = map[key] {
-            if let entry = slab[idx], entry.font == font && entry.line.text == line {
-                stats.hits += 1
-                moveToFront(idx)
-                return entry.line
-            }
-            // Hash collision (or stale slot): drop and shape fresh; counted as a miss.
-            removeEntry(idx)
+        if let hit = lookup(key, line: line, font: font, coreTextFont: nil) {
+            return hit
         }
         stats.misses += 1
         let shaped = shaper.shape(line, font: font, size: size)
         if capacity > 0 {
-            insert(key, font: font, line: shaped)
+            insert(key, font: font, line: shaped, coreTextFont: nil)
         }
         return shaped
+    }
+
+    /// Concrete CoreText line layout for architecture §4.4/§6.2: no
+    /// `any Shaper` existential is created on the line-shaping path, and the
+    /// supplied CTFont is used directly (glyph ids and advances belong to it).
+    public func layoutCoreText(
+        _ line: String,
+        font: FontKey,
+        size: Float,
+        shaper: CoreTextMonospaceShaper,
+        ctFont: CTFont,
+        advancePerColumn: Float? = nil,
+        shaperKey: UInt64? = nil
+    ) -> LaidOutLine {
+        let size = sanitizeFontSize(size)
+        let resolvedKey = shaperKey ?? CoreTextMonospaceShaper.fontIdentity(for: ctFont)
+        let key = CacheKey(
+            contentHash: hashContent(line),
+            fontHash: font.hash64(),
+            sizeBits: size.bitPattern,
+            shaperKey: resolvedKey
+        )
+        if let hit = lookup(key, line: line, font: font, coreTextFont: ctFont) {
+            return hit
+        }
+        stats.misses += 1
+        let shaped = shaper.shape(
+            line, resolvedFont: ctFont, advancePerColumn: advancePerColumn)
+        if capacity > 0 {
+            insert(key, font: font, line: shaped, coreTextFont: ctFont)
+        }
+        return shaped
+    }
+
+    /// Looks up a cache hit, dropping a stale/colliding slot as a miss.
+    private func lookup(
+        _ key: CacheKey,
+        line: String,
+        font: FontKey,
+        coreTextFont: CTFont?
+    ) -> LaidOutLine? {
+        guard capacity > 0, let idx = map[key] else { return nil }
+        if let entry = slab[idx], entry.font == font, entry.line.text == line,
+            sameFont(entry.coreTextFont, coreTextFont)
+        {
+            stats.hits += 1
+            moveToFront(idx)
+            return entry.line
+        }
+        // Hash collision (or stale slot): drop and shape fresh; counted as a miss.
+        removeEntry(idx)
+        return nil
+    }
+
+    @inline(__always)
+    private func sameFont(_ stored: CTFont?, _ requested: CTFont?) -> Bool {
+        switch (stored, requested) {
+        case (nil, nil):
+            return true
+        case let (stored?, requested?):
+            return CFEqual(stored, requested)
+        default:
+            return false
+        }
     }
 
     /// Lays out a viewport's worth of lines, in order.
@@ -800,14 +867,20 @@ public final class LayoutCache {
         }
     }
 
-    private func insert(_ key: CacheKey, font: FontKey, line: LaidOutLine) {
+    private func insert(
+        _ key: CacheKey,
+        font: FontKey,
+        line: LaidOutLine,
+        coreTextFont: CTFont?
+    ) {
         while len >= capacity {
             let before = len
             evictLRU()
             if len == before { break }
         }
         let idx = allocSlot()
-        slab[idx] = CacheEntry(key: key, font: font, line: line)
+        slab[idx] = CacheEntry(
+            key: key, font: font, line: line, coreTextFont: coreTextFont)
         map[key] = idx
         pushFront(idx)
     }

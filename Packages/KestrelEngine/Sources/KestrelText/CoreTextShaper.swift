@@ -12,6 +12,14 @@ import Foundation
 public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
     public let tabWidth: Int
 
+    /// Stable non-zero identity for a resolved CoreText font, used to keep
+    /// its cached laid-out lines separate from the scalar-id MonospaceShaper
+    /// (and other CTFonts) inside a shared `LayoutCache`.
+    public static func fontIdentity(for font: CTFont) -> UInt64 {
+        let hash = UInt64(CFHash(font))
+        return hash == 0 ? 1 : hash
+    }
+
     private struct FontCacheKey: Hashable {
         let family: String
         let weight: UInt16
@@ -121,10 +129,62 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
         return 0
     }
 
-    private func shapeASCII(_ line: String, _ bytes: UnsafeBufferPointer<UInt8>, _ font: CTFont)
+    /// Resolves `fontKey` at sanitized `size` to the concrete CoreText font
+    /// used for shaping/metrics (cached per font key and size bits).
+    public func resolvedFont(_ font: FontKey, size: Float) -> CTFont {
+        makeFont(font, size: size)
+    }
+
+    /// Advance of one display column for a resolved CoreText font.
+    public func charAdvance(for font: CTFont) -> Float {
+        columnAdvance(for: font)
+    }
+
+    /// Vertical metrics for a resolved CoreText font. Non-finite/non-positive
+    /// fonts sanitize to the deterministic `FontMetrics(fromSize:)` fallback
+    /// so frame primitives never inherit NaN metrics.
+    public func fontMetrics(_ font: CTFont) -> FontMetrics {
+        let ascent = Float(CTFontGetAscent(font))
+        let descent = Float(CTFontGetDescent(font))
+        if ascent.isFinite, descent.isFinite, ascent >= 0, descent >= 0,
+            ascent + descent > 0
+        {
+            return FontMetrics(ascent: ascent, descent: descent)
+        }
+        return FontMetrics(fromSize: Float(CTFontGetSize(font)))
+    }
+
+    /// Shapes a line with an explicit resolved CTFont. The font's own glyph
+    /// ids, column advance, and metrics are used; no font key lookup occurs.
+    public func shape(_ line: String, resolvedFont font: CTFont) -> LaidOutLine {
+        shape(line, resolvedFont: font, advancePerColumn: nil)
+    }
+
+    /// Shapes a line with an explicit resolved CTFont and a precomputed
+    /// column advance (avoids re-reading the space glyph advance per row).
+    public func shape(
+        _ line: String,
+        resolvedFont font: CTFont,
+        advancePerColumn: Float?
+    ) -> LaidOutLine {
+        let advance: Float
+        if let advancePerColumn, advancePerColumn.isFinite, advancePerColumn > 0 {
+            advance = advancePerColumn
+        } else {
+            advance = columnAdvance(for: font)
+        }
+        if isASCIIString(line) {
+            return withUTF8Bytes(line) { bytes in
+                shapeASCII(line, bytes, font, advancePerColumn: advance)
+            }
+        }
+        return shapeNonASCII(line, font: font, advancePerColumn: advance)
+    }
+
+    private func shapeASCII(_ line: String, _ bytes: UnsafeBufferPointer<UInt8>, _ font: CTFont,
+                            advancePerColumn: Float)
         -> LaidOutLine
     {
-        let advancePerColumn = columnAdvance(for: font)
         var chars = [UniChar](repeating: 0, count: bytes.count)
         for i in 0..<bytes.count {
             chars[i] = UniChar(bytes[i])
@@ -210,12 +270,14 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
 
     public func shape(_ line: String, font fontKey: FontKey, size: Float) -> LaidOutLine {
         let font = makeFont(fontKey, size: size)
-        if isASCIIString(line) {
-            return withUTF8Bytes(line) { bytes in
-                shapeASCII(line, bytes, font)
-            }
-        }
-        let advancePerColumn = columnAdvance(for: font)
+        return shape(line, resolvedFont: font, advancePerColumn: nil)
+    }
+
+    private func shapeNonASCII(
+        _ line: String,
+        font: CTFont,
+        advancePerColumn: Float
+    ) -> LaidOutLine {
         var clusters: [Cluster] = []
         var glyphs: [Glyph] = []
         var x: Float = 0.0
@@ -292,8 +354,6 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
 
     public func fontMetrics(_ font: FontKey, size: Float) -> FontMetrics {
         let resolved = makeFont(font, size: size)
-        let ascent = CTFontGetAscent(resolved)
-        let descent = CTFontGetDescent(resolved)
-        return FontMetrics(ascent: Float(ascent), descent: Float(descent))
+        return fontMetrics(resolved)
     }
 }

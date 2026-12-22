@@ -1,4 +1,5 @@
 // Ported from core/crates/editor/src/view.rs (core surface; frame/display in Frame.swift)
+import CoreText
 import Foundation
 import KestrelBuffer
 import KestrelSyntax
@@ -57,7 +58,12 @@ public final class Editor {
     public var shaper: MonospaceShaper
     public var cache: LayoutCache
     public var wrapMap: WrapMap?
+    /// Lazily created only when the additive CoreText frame path is used;
+    /// the default MonospaceShaper path never touches these fields.
+    var coreTextShaper: CoreTextMonospaceShaper?
+    var coreTextFontTokenCache: (font: CTFont, token: UInt64)?
     private var wrapTextWidth: Float = 0
+    private var wrapCharAdvanceBits: UInt32?
     public private(set) var wrapGeneration: UInt64 = 0
     var storedHighlights: [HighlightSpan] = []
     public private(set) var savedFingerprint: SavedFingerprint
@@ -646,18 +652,49 @@ public final class Editor {
     }
 
     public func ensureWrapMap(textWidth: Float) {
+        ensureWrapMap(
+            textWidth: textWidth,
+            charAdvance: shaper.charAdvance(size: config.fontSize))
+    }
+
+    /// Shared wrap-map builder for the default and direct CoreText frame
+    /// paths. The map records the column advance it was built with so a
+    /// CoreText font's advance (or a shaper change) cannot reuse a stale
+    /// wrap segmentation.
+    func ensureWrapMap(textWidth: Float, charAdvance: Float) {
         if !config.wrapEnabled {
             if wrapMap != nil { wrapMap = nil; wrapGeneration &+= 1 }
             return
         }
+        let advance: Float = charAdvance.isFinite && charAdvance > 0 ? charAdvance : 0
         if let map = wrapMap, wrapTextWidth.bitPattern == textWidth.bitPattern,
+           wrapCharAdvanceBits == advance.bitPattern,
            map.lineCount == buffer.lineCount { return }
-        let charAdvance = shaper.charAdvance(size: config.fontSize)
-        let provider = MonospaceWidth(Double(charAdvance), Double(Float(config.tabWidth) * charAdvance))
+        let provider = MonospaceWidth(Double(advance), Double(Float(config.tabWidth) * advance))
         let lines = collectLines(0, buffer.lineCount)
         wrapMap = WrapMap(config: WrapConfig(width: Double(max(0, textWidth)), provider: provider), lines: lines)
         wrapTextWidth = textWidth
+        wrapCharAdvanceBits = advance.bitPattern
         wrapGeneration &+= 1
+    }
+
+    func ensureCoreTextShaper() -> CoreTextMonospaceShaper {
+        let tabWidth = max(1, config.tabWidth)
+        if let shaper = coreTextShaper, shaper.tabWidth == tabWidth {
+            return shaper
+        }
+        let created = CoreTextMonospaceShaper(tabWidth: tabWidth)
+        coreTextShaper = created
+        return created
+    }
+
+    func coreTextFontIdentity(for font: CTFont) -> UInt64 {
+        if let cached = coreTextFontTokenCache, CFEqual(cached.font, font) {
+            return cached.token
+        }
+        let token = CoreTextMonospaceShaper.fontIdentity(for: font)
+        coreTextFontTokenCache = (font, token)
+        return token
     }
 
     private func resyncWrap(firstLinePre: Int, removedLinesPre: Int, postEndChar: Int) {
