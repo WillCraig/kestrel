@@ -1,0 +1,503 @@
+// Loose + packed git object store with delta chains (read-only packs,
+// loose writes). Ported from the Shell GitObjectStore and the behavioral
+// contract used by core/crates/git (gix ODB semantics).
+import Foundation
+import Compression
+
+public struct GitObject: Equatable, Sendable {
+    public var type: String
+    public var data: Data
+
+    public init(type: String, data: Data) {
+        self.type = type
+        self.data = data
+    }
+}
+
+public struct GitTreeEntry: Equatable, Sendable {
+    public var mode: UInt32
+    public var name: String
+    public var nameBytes: [UInt8]
+    public var oidHex: String
+
+    public init(mode: UInt32, name: String, nameBytes: [UInt8], oidHex: String) {
+        self.mode = mode
+        self.name = name
+        self.nameBytes = nameBytes
+        self.oidHex = oidHex
+    }
+}
+
+public final class GitObjectStore: @unchecked Sendable {
+    public let objectsDir: URL
+    private let extraObjectDirs: [URL]
+    private let packs: [PackIndex]
+
+    public convenience init(objectsDir: String) {
+        self.init(objectsDir: URL(fileURLWithPath: objectsDir, isDirectory: true))
+    }
+
+    public init(objectsDir: URL) {
+        self.objectsDir = objectsDir
+        var dirs: [URL] = []
+        let alternates = objectsDir.appendingPathComponent("info/alternates")
+        if let text = try? String(contentsOf: alternates, encoding: .utf8) {
+            for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+                let path = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if path.isEmpty || path.hasPrefix("#") { continue }
+                if path.hasPrefix("/") {
+                    dirs.append(URL(fileURLWithPath: path, isDirectory: true))
+                } else {
+                    dirs.append(objectsDir.appendingPathComponent(path))
+                }
+            }
+        }
+        self.extraObjectDirs = dirs
+        var found: [PackIndex] = []
+        let fm = FileManager.default
+        for dir in [objectsDir] + dirs {
+            let packDir = dir.appendingPathComponent("pack", isDirectory: true)
+            let names = (try? fm.contentsOfDirectory(atPath: packDir.path)) ?? []
+            for name in names.sorted() where name.hasSuffix(".idx") {
+                let base = String(name.dropLast(4))
+                let idxURL = packDir.appendingPathComponent(name)
+                let packURL = packDir.appendingPathComponent(base + ".pack")
+                if let pack = try? PackIndex(idxURL: idxURL, packURL: packURL) {
+                    found.append(pack)
+                }
+            }
+        }
+        self.packs = found
+    }
+
+    public var objectDirs: [URL] { [objectsDir] + extraObjectDirs }
+
+    public func hasObject(_ hex: String) -> Bool {
+        let key = hex.lowercased()
+        if loosePath(for: key) != nil { return true }
+        return packs.contains { $0.offset(forHex: key) != nil }
+    }
+
+    public func readObject(_ hex: String) throws -> GitObject {
+        let key = hex.lowercased()
+        guard key.count == 40 else { throw GitError.objectNotFoundLike(key) }
+        if let loose = loosePath(for: key) {
+            return try readLoose(path: loose, expectedHex: key)
+        }
+        for pack in packs {
+            if let offset = pack.offset(forHex: key) {
+                return try readPacked(pack, offset: offset, depth: 0)
+            }
+        }
+        throw GitError.object("object not found: \(hex)")
+    }
+
+    public func readBlob(_ hex: String) throws -> Data {
+        let object = try readObject(hex)
+        guard object.type == "blob" else {
+            throw GitError.object("object \(hex) is a \(object.type), not a blob")
+        }
+        return object.data
+    }
+
+    /// Writes a loose object (no-op if it already exists) and returns its
+    /// hex id.
+    @discardableResult
+    public func writeObject(type: String, data: Data) throws -> String {
+        let hex = GitHash.objectID(type: type, data: data)
+        let dir = objectsDir.appendingPathComponent(String(hex.prefix(2)), isDirectory: true)
+        let destination = dir.appendingPathComponent(String(hex.dropFirst(2)))
+        if FileManager.default.fileExists(atPath: destination.path) {
+            return hex
+        }
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            throw GitError.io("Couldn't write the Git object database: \(error.localizedDescription)")
+        }
+        var framed = Data("\(type) \(data.count)\0".utf8)
+        framed.append(data)
+        let compressed = GitZlib.deflate(framed)
+        do {
+            try writeAtomicWithMode(destination.path, bytes: [UInt8](compressed), modeOverride: 0o444)
+        } catch {
+            if FileManager.default.fileExists(atPath: destination.path) {
+                return hex
+            }
+            throw GitError.io("Couldn't write the Git object database: \(error)")
+        }
+        return hex
+    }
+
+    @discardableResult
+    public func writeObject(type: String, bytes: [UInt8]) throws -> String {
+        try writeObject(type: type, data: Data(bytes))
+    }
+
+    public func writeBlob(_ data: Data) throws -> String {
+        try writeObject(type: "blob", data: data)
+    }
+
+    public func writeBlob(_ bytes: [UInt8]) throws -> String {
+        try writeObject(type: "blob", data: Data(bytes))
+    }
+
+    public func writeTree(_ data: Data) throws -> String {
+        try writeObject(type: "tree", data: data)
+    }
+
+    public func writeCommit(_ data: Data) throws -> String {
+        try writeObject(type: "commit", data: data)
+    }
+
+    // MARK: - Loose objects
+
+    private func loosePath(for hex: String) -> URL? {
+        guard hex.count == 40 else { return nil }
+        for dir in objectDirs {
+            let url = dir.appendingPathComponent(String(hex.prefix(2)))
+                .appendingPathComponent(String(hex.dropFirst(2)))
+            if FileManager.default.fileExists(atPath: url.path) { return url }
+        }
+        return nil
+    }
+
+    private func readLoose(path: URL, expectedHex: String) throws -> GitObject {
+        let raw: Data
+        do {
+            raw = try Data(contentsOf: path)
+        } catch {
+            throw GitError.io("read loose object \(expectedHex): \(error.localizedDescription)")
+        }
+        guard let framed = GitZlib.inflate(raw, expectedSize: nil) else {
+            throw GitError.object("loose object \(expectedHex) does not inflate")
+        }
+        guard GitHash.hexString(GitHash.sha1(framed)) == expectedHex else {
+            throw GitError.object("loose object \(expectedHex) fails its checksum")
+        }
+        return try parseFramed(framed, hex: expectedHex)
+    }
+
+    private func parseFramed(_ framed: Data, hex: String) throws -> GitObject {
+        guard let separator = framed.firstIndex(of: 0) else {
+            throw GitError.object("object \(hex) has no header")
+        }
+        let headerData = framed[..<separator]
+        guard let header = String(data: Data(headerData), encoding: .ascii) else {
+            throw GitError.object("object \(hex) has a non-ASCII header")
+        }
+        let parts = header.split(separator: " ")
+        guard parts.count == 2, let size = Int(parts[1]),
+              size == framed.count - separator - 1 else {
+            throw GitError.object("object \(hex) has a malformed header")
+        }
+        let type = String(parts[0])
+        guard ["blob", "tree", "commit", "tag"].contains(type) else {
+            throw GitError.object("object \(hex) has unknown type \(type)")
+        }
+        return GitObject(type: type, data: Data(framed[(separator + 1)...]))
+    }
+
+    // MARK: - Trees
+
+    public func parseTree(_ data: Data) throws -> [GitTreeEntry] {
+        let bytes = [UInt8](data)
+        var entries: [GitTreeEntry] = []
+        var position = 0
+        while position < bytes.count {
+            var space = position
+            while space < bytes.count && bytes[space] != 0x20 { space += 1 }
+            guard space < bytes.count,
+                  let modeText = String(bytes: bytes[position..<space], encoding: .ascii),
+                  let mode = UInt32(modeText, radix: 8) else {
+                throw GitError.object("malformed tree entry")
+            }
+            var nul = space + 1
+            while nul < bytes.count && bytes[nul] != 0 { nul += 1 }
+            guard nul < bytes.count, nul + 21 <= bytes.count else {
+                throw GitError.object("truncated tree entry")
+            }
+            let nameBytes = Array(bytes[(space + 1)..<nul])
+            let oidHex = GitHash.hexString(Data(bytes[(nul + 1)..<(nul + 21)]))
+            entries.append(GitTreeEntry(
+                mode: mode,
+                name: String(decoding: nameBytes, as: UTF8.self),
+                nameBytes: nameBytes,
+                oidHex: oidHex))
+            position = nul + 21
+        }
+        return entries
+    }
+
+    public func readTree(_ hex: String) throws -> [GitTreeEntry] {
+        let object = try readObject(hex)
+        guard object.type == "tree" else {
+            throw GitError.object("object \(hex) is a \(object.type), not a tree")
+        }
+        return try parseTree(object.data)
+    }
+
+    // MARK: - Packed objects
+
+    private func readPacked(_ pack: PackIndex, offset: UInt64, depth: Int) throws -> GitObject {
+        guard depth <= 64 else {
+            throw GitError.object("delta chain too deep in \(pack.packURL.lastPathComponent)")
+        }
+        let bytes = try pack.readBytes(at: offset, count: 64)
+        guard !bytes.isEmpty else {
+            throw GitError.object("truncated pack entry at \(offset)")
+        }
+        var position = 0
+        var byte = bytes[position]
+        let typeCode = Int((byte >> 4) & 0x07)
+        var size = Int(byte & 0x0F)
+        var shift = 4
+        while byte & 0x80 != 0 {
+            position += 1
+            guard position < bytes.count else {
+                throw GitError.object("truncated pack entry header at \(offset)")
+            }
+            byte = bytes[position]
+            size |= Int(byte & 0x7F) << shift
+            shift += 7
+            if shift > 62 { throw GitError.object("pack entry size overflow at \(offset)") }
+        }
+        position += 1
+
+        switch typeCode {
+        case 1, 2, 3, 4:
+            let type = Self.typeNames[typeCode]!
+            let inflated = try inflatePackEntry(
+                pack: pack, dataStart: offset + UInt64(position), expectedSize: size)
+            guard inflated.count == size else {
+                throw GitError.object("pack entry at \(offset) inflated to \(inflated.count), expected \(size)")
+            }
+            return GitObject(type: type, data: inflated)
+        case 6:
+            guard position < bytes.count else {
+                throw GitError.object("truncated ofs-delta at \(offset)")
+            }
+            var baseByte = bytes[position]
+            var back = Int(baseByte & 0x7F)
+            while baseByte & 0x80 != 0 {
+                position += 1
+                guard position < bytes.count else {
+                    throw GitError.object("truncated ofs-delta at \(offset)")
+                }
+                baseByte = bytes[position]
+                back = ((back + 1) << 7) | Int(baseByte & 0x7F)
+            }
+            guard UInt64(back) <= offset else {
+                throw GitError.object("ofs-delta points before pack start at \(offset)")
+            }
+            let baseOffset = offset - UInt64(back)
+            let base = try readPacked(pack, offset: baseOffset, depth: depth + 1)
+            let delta = try inflatePackEntry(
+                pack: pack, dataStart: offset + UInt64(position + 1), expectedSize: size)
+            return GitObject(type: base.type, data: try Self.applyDelta(base: base.data, delta: delta))
+        case 7:
+            guard position + 20 <= bytes.count else {
+                throw GitError.object("truncated ref-delta at \(offset)")
+            }
+            let baseHex = GitHash.hexString(Data(bytes[position..<(position + 20)]))
+            let base = try readObject(baseHex)
+            let delta = try inflatePackEntry(
+                pack: pack, dataStart: offset + UInt64(position + 20), expectedSize: size)
+            return GitObject(type: base.type, data: try Self.applyDelta(base: base.data, delta: delta))
+        default:
+            throw GitError.object("pack entry at \(offset) has unknown type \(typeCode)")
+        }
+    }
+
+    private static let typeNames = [0: "", 1: "commit", 2: "tree", 3: "blob", 4: "tag"]
+
+    private func inflatePackEntry(pack: PackIndex, dataStart: UInt64, expectedSize: Int) throws -> Data {
+        if expectedSize == 0 { return Data() }
+        let available = pack.count > dataStart ? Int(pack.count - dataStart) : 0
+        guard available > 0 else { throw GitError.object("truncated pack entry at \(dataStart)") }
+        let bytes = try pack.readBytes(at: dataStart, count: available)
+        if let inflated = GitZlib.inflate(Data(bytes), expectedSize: expectedSize),
+           inflated.count == expectedSize {
+            return inflated
+        }
+        // Retry with growing capacities for larger outputs / trailing bytes.
+        var capacity = max(expectedSize, 256)
+        let stream = bytes.count > 2 ? Array(bytes.dropFirst(2)) : []
+        while capacity <= (1 << 28) {
+            var dst = Data(count: capacity)
+            let written: Int = stream.withUnsafeBufferPointer { src in
+                dst.withUnsafeMutableBytes { dstPtr in
+                    compression_decode_buffer(
+                        dstPtr.baseAddress!.assumingMemoryBound(to: UInt8.self),
+                        capacity,
+                        src.baseAddress!,
+                        src.count,
+                        nil,
+                        COMPRESSION_ZLIB
+                    )
+                }
+            }
+            if written == expectedSize {
+                return Data(dst.prefix(written))
+            }
+            capacity *= 2
+        }
+        throw GitError.object("pack entry at \(dataStart) does not inflate to \(expectedSize) bytes")
+    }
+
+    /// Applies a git delta (copy/insert program) to `base`.
+    public static func applyDelta(base: Data, delta: Data) throws -> Data {
+        let baseBytes = [UInt8](base)
+        let deltaBytes = [UInt8](delta)
+        var position = 0
+        func readVarint() throws -> Int {
+            var value = 0
+            var shift = 0
+            while true {
+                guard position < deltaBytes.count else {
+                    throw GitError.object("truncated delta header")
+                }
+                let byte = deltaBytes[position]
+                position += 1
+                value |= Int(byte & 0x7F) << shift
+                shift += 7
+                if byte & 0x80 == 0 { break }
+                if shift > 62 { throw GitError.object("delta varint overflow") }
+            }
+            return value
+        }
+        let sourceSize = try readVarint()
+        let targetSize = try readVarint()
+        guard sourceSize == baseBytes.count else {
+            throw GitError.object("delta base is \(baseBytes.count) bytes, delta expects \(sourceSize)")
+        }
+        var out = [UInt8]()
+        out.reserveCapacity(targetSize)
+        while position < deltaBytes.count {
+            let command = deltaBytes[position]
+            position += 1
+            if command & 0x80 != 0 {
+                var copyOffset = 0
+                var copySize = 0
+                for bit in 0..<4 where command & UInt8(1 << bit) != 0 {
+                    guard position < deltaBytes.count else {
+                        throw GitError.object("truncated delta copy")
+                    }
+                    copyOffset |= Int(deltaBytes[position]) << (bit * 8)
+                    position += 1
+                }
+                for bit in 0..<3 where command & UInt8(1 << (4 + bit)) != 0 {
+                    guard position < deltaBytes.count else {
+                        throw GitError.object("truncated delta copy")
+                    }
+                    copySize |= Int(deltaBytes[position]) << (bit * 8)
+                    position += 1
+                }
+                if copySize == 0 { copySize = 0x10000 }
+                guard copyOffset >= 0, copySize >= 0,
+                      copyOffset + copySize <= baseBytes.count else {
+                    throw GitError.object("delta copy out of bounds")
+                }
+                out.append(contentsOf: baseBytes[copyOffset..<(copyOffset + copySize)])
+            } else if command != 0 {
+                let count = Int(command)
+                guard position + count <= deltaBytes.count else {
+                    throw GitError.object("truncated delta insert")
+                }
+                out.append(contentsOf: deltaBytes[position..<(position + count)])
+                position += count
+            } else {
+                throw GitError.object("delta command 0 is reserved")
+            }
+        }
+        guard out.count == targetSize else {
+            throw GitError.object("delta produced \(out.count) bytes, expected \(targetSize)")
+        }
+        return Data(out)
+    }
+}
+
+private extension GitError {
+    static func objectNotFoundLike(_ hex: String) -> GitError {
+        .object("object not found: \(hex)")
+    }
+}
+
+/// A parsed pack `.idx` (v1 or v2) plus mapped pack data.
+private final class PackIndex {
+    let packURL: URL
+    private let packData: Data
+    private let offsetsByHex: [String: UInt64]
+    var count: UInt64 { UInt64(packData.count) }
+
+    init(idxURL: URL, packURL: URL) throws {
+        let data = try Data(contentsOf: idxURL)
+        guard data.count >= 1024 + 40 else {
+            throw GitError.object("pack index \(idxURL.lastPathComponent) is too short")
+        }
+        func be32(_ offset: Int) -> Int {
+            (Int(data[offset]) << 24) | (Int(data[offset + 1]) << 16)
+                | (Int(data[offset + 2]) << 8) | Int(data[offset + 3])
+        }
+        var map: [String: UInt64] = [:]
+        if data.count >= 8 && data[0] == 0xFF && data[1] == 0x74 && data[2] == 0x4F && data[3] == 0x63 {
+            let version = be32(4)
+            guard version == 2 else {
+                throw GitError.object("pack index version \(version) is unsupported")
+            }
+            let count = be32(8 + 255 * 4)
+            let shaStart = 8 + 256 * 4
+            let crcStart = shaStart + count * 20
+            let offsetStart = crcStart + count * 4
+            let largeStart = offsetStart + count * 4
+            guard data.count >= largeStart + 40 else {
+                throw GitError.object("pack index \(idxURL.lastPathComponent) is truncated")
+            }
+            map.reserveCapacity(count)
+            for i in 0..<count {
+                let hex = GitHash.hexString(Data(data[(shaStart + i * 20)..<(shaStart + i * 20 + 20)]))
+                var offset = UInt64(be32(offsetStart + i * 4))
+                if offset & 0x8000_0000 != 0 {
+                    let largeIndex = Int(offset & 0x7FFF_FFFF)
+                    let largeOffset = largeStart + largeIndex * 8
+                    guard largeOffset + 8 <= data.count else {
+                        throw GitError.object("pack index large-offset table is truncated")
+                    }
+                    offset = 0
+                    for byteIndex in 0..<8 {
+                        offset = (offset << 8) | UInt64(data[largeOffset + byteIndex])
+                    }
+                }
+                map[hex] = offset
+            }
+        } else {
+            // Version 1: fanout table, then (4-byte offset, 20-byte sha) entries.
+            let count = be32(255 * 4)
+            let entryStart = 1024
+            guard data.count >= entryStart + count * 24 + 40 else {
+                throw GitError.object("pack index v1 \(idxURL.lastPathComponent) is truncated")
+            }
+            for i in 0..<count {
+                let base = entryStart + i * 24
+                let offset = UInt64(be32(base))
+                let hex = GitHash.hexString(Data(data[(base + 4)..<(base + 24)]))
+                map[hex] = offset
+            }
+        }
+        self.packURL = packURL
+        self.offsetsByHex = map
+        self.packData = try Data(contentsOf: packURL, options: .mappedIfSafe)
+    }
+
+    func offset(forHex hex: String) -> UInt64? {
+        offsetsByHex[hex]
+    }
+
+    func readBytes(at offset: UInt64, count: Int) throws -> [UInt8] {
+        guard offset <= UInt64(packData.count) else { return [] }
+        let start = Int(offset)
+        let end = min(packData.count, start + count)
+        if end <= start { return [] }
+        return [UInt8](packData[start..<end])
+    }
+}

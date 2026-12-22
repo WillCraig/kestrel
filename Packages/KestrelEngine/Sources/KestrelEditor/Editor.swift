@@ -1,0 +1,679 @@
+// Ported from core/crates/editor/src/view.rs (core surface; frame/display in Frame.swift)
+import Foundation
+import KestrelBuffer
+import KestrelSyntax
+import KestrelText
+import KestrelTheme
+
+public typealias EditorUndoTree = UndoTree<Transaction, SelectionSet>
+public let DEFAULT_EDITOR_FONT_SIZE: Float = 14.0
+
+public struct EditorConfig {
+    public var undo: UndoConfig
+    public var wrapEnabled: Bool
+    public var fontSize: Float
+    public var tabWidth: Int
+    public var layoutCacheCapacity: Int
+    public var showGutter: Bool
+    public var absoluteLineNumbers: Bool
+    public var relativeLineNumbers: Bool
+
+    public init(undo: UndoConfig = .default, wrapEnabled: Bool = false,
+                fontSize: Float = DEFAULT_EDITOR_FONT_SIZE, tabWidth: Int = DEFAULT_TAB_WIDTH,
+                layoutCacheCapacity: Int = DEFAULT_LAYOUT_CACHE_CAPACITY,
+                showGutter: Bool = true, absoluteLineNumbers: Bool = true,
+                relativeLineNumbers: Bool = false) {
+        self.undo = undo; self.wrapEnabled = wrapEnabled; self.fontSize = fontSize
+        self.tabWidth = max(1, tabWidth); self.layoutCacheCapacity = layoutCacheCapacity
+        self.showGutter = showGutter; self.absoluteLineNumbers = absoluteLineNumbers
+        self.relativeLineNumbers = relativeLineNumbers
+    }
+    public static let `default` = EditorConfig()
+}
+
+public enum EditorCommand: Equatable {
+    case insertText(String)
+    case paste(String)
+    case backspace
+    case deleteForward
+    case insertNewline
+    case move(Motion)
+    case undo
+    case redo
+    case setSelections(SelectionSet)
+}
+
+public struct HandleOutcome: Equatable {
+    public var selections: SelectionSet
+    public var transaction: Transaction?
+    public var bufferChanged: Bool
+}
+
+public final class Editor {
+    public var buffer: Buffer
+    public private(set) var selections: SelectionSet
+    private var undo: EditorUndoTree
+    public var config: EditorConfig
+    public var shaper: MonospaceShaper
+    public var cache: LayoutCache
+    public var wrapMap: WrapMap?
+    private var wrapTextWidth: Float = 0
+    public private(set) var wrapGeneration: UInt64 = 0
+    var storedHighlights: [HighlightSpan] = []
+    public private(set) var savedFingerprint: SavedFingerprint
+    private var currentFingerprintCache: SavedFingerprint?
+    public private(set) var bufferEpoch: UInt64 = 0
+    private var goalColumn: Int?
+    private var movedSinceEdit = false
+    public var foldState: FoldState
+    var display = DisplayState()
+    private var indentLanguageValue: (Language, IndentOptions)?
+    private var textCache: (UInt64, String)?
+    private let startTime = Date()
+
+    public init(buffer: Buffer) {
+        self.buffer = buffer
+        self.config = .default
+        var sels = SelectionSet()
+        sels.add(.cursor(0))
+        self.selections = sels
+        self.undo = UndoTree(initialSelection: sels, config: .default)
+        self.shaper = MonospaceShaper().withTabWidth(DEFAULT_TAB_WIDTH)
+        self.cache = LayoutCache(capacity: DEFAULT_LAYOUT_CACHE_CAPACITY)
+        let (h, len) = fingerprintBuffer(buffer)
+        self.savedFingerprint = SavedFingerprint(hash: h, byteLen: len, bufferVersion: buffer.version)
+        self.foldState = FoldState()
+    }
+
+    public static func fromText(_ text: String) -> Editor { Editor(buffer: Buffer.fromText(text)) }
+
+    public convenience init(buffer: Buffer, config: EditorConfig) {
+        self.init(buffer: buffer)
+        self.config = config
+        self.shaper = MonospaceShaper().withTabWidth(config.tabWidth)
+        self.cache = LayoutCache(capacity: config.layoutCacheCapacity)
+        self.undo = UndoTree(initialSelection: selections, config: config.undo)
+    }
+
+    public static func withConfig(_ buffer: Buffer, _ config: EditorConfig) -> Editor {
+        Editor(buffer: buffer, config: config)
+    }
+
+    // MARK: Folds
+
+    public var foldRanges: [InstalledFold] { foldState.ranges }
+
+    public func applyFoldAction(_ action: FoldAction, line: Int, count: Int? = nil) {
+        let l = min(max(0, line), max(0, buffer.lineCount - 1))
+        let target = hiddenHeaderForLine(l) ?? l
+        foldState.apply(action, line: target, count: count)
+        snapSelections()
+    }
+
+    public func setFoldRanges(_ ranges: [FoldRange]) {
+        let normalized: [FoldRange] = ranges.map { r in
+            let startChar = buffer.byteToChar(r.startByte)
+            let endChar = buffer.byteToChar(r.endByte)
+            return FoldRange(startByte: buffer.charToByte(startChar),
+                             endByte: buffer.charToByte(endChar),
+                             startRow: buffer.lineOfChar(startChar),
+                             endRow: buffer.lineOfChar(endChar))
+        }
+        foldState.install(normalized)
+        snapSelections()
+    }
+
+    public func clearFoldRanges() {
+        foldState.clearRanges()
+        snapSelections()
+    }
+
+    public func setFoldEnabled(_ enabled: Bool) {
+        foldState.setEnabled(enabled)
+        snapSelections()
+    }
+
+    public func setFoldlevel(_ level: Int32) {
+        foldState.setFoldlevelClearManual(level)
+        snapSelections()
+    }
+
+    public func revealLine(_ line: Int) {
+        let l = min(max(0, line), max(0, buffer.lineCount - 1))
+        foldState.revealLine(l)
+        snapSelections()
+    }
+
+    public func adoptFoldClosedState(manual: [FoldKey: Bool], foldlevel: Int32, enabled: Bool) {
+        foldState.adoptFoldClosedState(manual: manual, foldlevel: foldlevel, enabled: enabled)
+        snapSelections()
+    }
+
+    // MARK: Undo / snapshot / dirty
+
+    public var undoTree: EditorUndoTree { undo }
+    public var canUndo: Bool { undo.canUndo }
+    public var canRedo: Bool { undo.canRedo }
+
+    @discardableResult
+    public func flushUndoGroup() -> NodeId? { undo.flushPending() }
+
+    public func snapshot() -> Buffer { buffer.snapshot() }
+
+    @discardableResult
+    public func reseed(_ newBuffer: Buffer) -> Bool {
+        let changed = buffer.text != newBuffer.text
+        buffer = newBuffer
+        bufferEpoch &+= 1
+        textCache = nil
+        captureSavedFingerprint()
+        let existing = selections
+        foldState.clear()
+        selections = clamped(existing)
+        undo = UndoTree(initialSelection: selections, config: config.undo)
+        storedHighlights.removeAll()
+        wrapMap = nil
+        wrapGeneration &+= 1
+        goalColumn = nil
+        movedSinceEdit = true
+        return changed
+    }
+
+    public func markSaved() { captureSavedFingerprint() }
+
+    public func currentFingerprint() -> SavedFingerprint {
+        let v = buffer.version
+        if v == savedFingerprint.bufferVersion { return savedFingerprint }
+        if let cached = currentFingerprintCache, cached.bufferVersion == v { return cached }
+        let (h, len) = fingerprintBuffer(buffer)
+        let fp = SavedFingerprint(hash: h, byteLen: len, bufferVersion: v)
+        currentFingerprintCache = fp
+        return fp
+    }
+
+    public var isDirty: Bool {
+        if buffer.version == savedFingerprint.bufferVersion { return false }
+        if buffer.isLargeFile { return true }
+        return !currentFingerprint().matchesContent(savedFingerprint)
+    }
+
+    public func checkExternalChange(diskBytes: [UInt8]?) -> ExternalChange {
+        guard let diskBytes = diskBytes else { return .deleted }
+        let disk = SavedFingerprint.fromDiskBytes(diskBytes)
+        let current = currentFingerprint()
+        if disk.matchesContent(current) { return .unchanged }
+        let localDirty = !current.matchesContent(savedFingerprint)
+        let diskDirty = !disk.matchesContent(savedFingerprint)
+        switch (diskDirty, localDirty) {
+        case (false, true): return .localOnly
+        case (true, false): return .externalOnly
+        case (true, true): return .conflict
+        case (false, false): return .unchanged
+        }
+    }
+
+    private func captureSavedFingerprint() {
+        let (h, len) = fingerprintBuffer(buffer)
+        savedFingerprint = SavedFingerprint(hash: h, byteLen: len, bufferVersion: buffer.version)
+        currentFingerprintCache = nil
+    }
+
+    // MARK: Commands
+
+    public func handle(_ command: EditorCommand) throws -> HandleOutcome {
+        switch command {
+        case let .insertText(text):
+            let groupable = text.unicodeScalars.count == 1
+            return try applyEdit({ buf, sels in try EditEngine.insertText(&buf, selections: sels, text: text) },
+                                 groupable: groupable, span: plannedSpan(.replace))
+        case let .paste(text):
+            return try applyEdit({ buf, sels in try EditEngine.paste(&buf, selections: sels, clipboard: text) },
+                                 groupable: false, span: plannedSpan(.replace))
+        case .backspace:
+            return try applyEdit({ buf, sels in try EditEngine.backspace(&buf, selections: sels) },
+                                 groupable: true, span: plannedSpan(.backspace))
+        case .deleteForward:
+            return try applyEdit({ buf, sels in try EditEngine.deleteForward(&buf, selections: sels) },
+                                 groupable: true, span: plannedSpan(.deleteForward))
+        case .insertNewline:
+            if let (language, options) = indentLanguageValue {
+                let snapshot = buffer.text
+                let byteOfChar = byteOffsets(of: snapshot)
+                return try applyEdit({ buf, sels in
+                    try EditEngine.insertNewline(buffer: &buf, selections: sels) { ctx in
+                        let byte = ctx.offset < byteOfChar.count ? byteOfChar[ctx.offset] : snapshot.utf8.count
+                        return suggestIndent(source: snapshot, byteOffset: byte, language: language, options: options)
+                    }
+                }, groupable: false, span: plannedSpan(.replace))
+            }
+            return try applyEdit({ buf, sels in try EditEngine.insertNewline(&buf, selections: sels) },
+                                 groupable: false, span: plannedSpan(.replace))
+        case let .move(motion):
+            return applyMove(motion)
+        case .undo:
+            if let step = undo.undo() {
+                applyStep(step)
+                return HandleOutcome(selections: selections, transaction: nil, bufferChanged: true)
+            }
+            return HandleOutcome(selections: selections, transaction: nil, bufferChanged: false)
+        case .redo:
+            if let step = undo.redo() {
+                applyStep(step)
+                return HandleOutcome(selections: selections, transaction: nil, bufferChanged: true)
+            }
+            return HandleOutcome(selections: selections, transaction: nil, bufferChanged: false)
+        case let .setSelections(set):
+            selections = clamped(set)
+            movedSinceEdit = true
+            goalColumn = nil
+            return HandleOutcome(selections: selections, transaction: nil, bufferChanged: false)
+        }
+    }
+
+    public func applyReplaceRange(_ range: Range<Int>, _ text: String, selectionsAfter: SelectionSet,
+                                  groupableTyping: Bool) throws -> HandleOutcome {
+        let len = buffer.lenChars
+        let start = min(range.lowerBound, len)
+        let end = min(range.upperBound, len)
+        let span = (min(start, end), max(start, end))
+        return try applyEdit({ buf, sels in
+            try EditEngine.replaceRange(&buf, range: range, text: text, before: sels, after: selectionsAfter)
+        }, groupable: groupableTyping, span: span)
+    }
+
+    public func applyReplaceHunks(_ hunks: [Edit], selectionsAfter: SelectionSet,
+                                  groupableTyping: Bool) throws -> HandleOutcome {
+        let len = buffer.lenChars
+        var lo = len, hi = 0
+        for h in hunks {
+            let s = min(h.range.lowerBound, len), e = min(h.range.upperBound, len)
+            lo = min(lo, min(s, e)); hi = max(hi, max(s, e))
+        }
+        if hunks.isEmpty { lo = 0; hi = 0 }
+        return try applyEdit({ buf, sels in
+            try EditEngine.replaceHunks(&buf, hunks: hunks, before: sels, after: selectionsAfter)
+        }, groupable: groupableTyping, span: (lo, hi))
+    }
+
+
+    public func setIndentLanguage(_ language: Language?) {
+        indentLanguageValue = language.map { ($0, IndentOptions.forLanguage($0)) }
+    }
+
+    public func setIndentOptions(_ language: Language, _ options: IndentOptions) {
+        indentLanguageValue = (language, options)
+    }
+
+    public var indentLanguage: Language? { indentLanguageValue?.0 }
+
+    private func byteOffsets(of text: String) -> [Int] {
+        var out: [Int] = [0]
+        out.reserveCapacity(text.unicodeScalars.count + 1)
+        var off = 0
+        for sc in text.unicodeScalars { off += sc.utf8.count; out.append(off) }
+        return out
+    }
+
+    /// Installs syntax highlight byte spans mapped to char offsets + theme colours.
+    public func setSyntaxHighlights(_ spans: [KestrelSyntax.HighlightSpan], theme: Theme) {
+        let paint: [HighlightSpan] = spans.compactMap { s in
+            guard s.scope != .none, !s.isEmpty else { return nil }
+            let range = buffer.byteToChar(s.startByte)..<buffer.byteToChar(s.endByte)
+            guard range.lowerBound < range.upperBound else { return nil }
+            let fg = theme.styleFor(s.scope.captureName).foreground
+            let rgba = (UInt32(fg.r) << 24) | (UInt32(fg.g) << 16) | (UInt32(fg.b) << 8) | UInt32(fg.a)
+            return HighlightSpan(range: range, rgba: rgba)
+        }
+        updateHighlights(paint)
+    }
+
+    private func updateHighlights(_ spans: [HighlightSpan]) {
+        var s = spans
+        s.sort { a, b in
+            if a.range.lowerBound != b.range.lowerBound { return a.range.lowerBound < b.range.lowerBound }
+            return a.range.upperBound < b.range.upperBound
+        }
+        storedHighlights = s
+    }
+
+    // MARK: Find/replace on the editor
+
+    var primarySelection: Selection? { selections.asSlice.first }
+
+    public func findMatchCount(_ pattern: String, _ options: FindOptions = .default) throws -> Int {
+        try findAll(buffer, pattern, options).count
+    }
+
+    @discardableResult
+    public func findNextMatch(_ pattern: String, _ options: FindOptions = .default, wrap: Bool) throws -> FindMatch? {
+        let from = primarySelection?.head ?? 0
+        guard let found = try findNext(buffer, pattern, options, fromChar: from, wrap: wrap) else { return nil }
+        try selectFoundMatch(found)
+        return found
+    }
+
+    @discardableResult
+    public func findPrevMatch(_ pattern: String, _ options: FindOptions = .default, wrap: Bool) throws -> FindMatch? {
+        let from = primarySelection?.start ?? 0
+        guard let found = try findPrev(buffer, pattern, options, fromChar: from, wrap: wrap) else { return nil }
+        try selectFoundMatch(found)
+        return found
+    }
+
+    private func selectFoundMatch(_ found: FindMatch) throws {
+        let line = buffer.lineOfChar(found.start)
+        revealLine(line)
+        var set = SelectionSet()
+        set.add(Selection(anchor: found.start, head: found.end))
+        _ = try handle(.setSelections(set))
+    }
+
+    @discardableResult
+    public func replaceNextMatch(_ pattern: String, _ options: FindOptions = .default,
+                                 _ replacement: String, wrap: Bool) throws -> Int {
+        let from = primarySelection?.start ?? 0
+        guard let found = try findNext(buffer, pattern, options, fromChar: from, wrap: wrap) else { return 0 }
+        let matchLine = buffer.lineOfChar(found.start)
+        revealLine(matchLine)
+        let span = (found.start, found.end)
+        let patternCopy = pattern
+        let replacementCopy = replacement
+        let optionsCopy = options
+        _ = try applyEdit({ buf, sels in
+            let before = sels
+            let outcome = try replaceAllInternal(&buf, [found], patternCopy, optionsCopy, replacementCopy)
+            var tx = outcome.outcome.transaction
+            tx.selectionsBefore = before
+            var out = outcome.outcome
+            out.transaction = tx
+            return out
+        }, groupable: false, span: span)
+        return 1
+    }
+
+    @discardableResult
+    public func replaceAllMatches(_ pattern: String, _ options: FindOptions = .default,
+                                  _ replacement: String) throws -> Int {
+        let matches = try findAll(buffer, pattern, options)
+        guard let first = matches.first, let last = matches.last else { return 0 }
+        let span = (first.start, last.end)
+        let count = matches.count
+        let patternCopy = pattern
+        let replacementCopy = replacement
+        let optionsCopy = options
+        _ = try applyEdit({ buf, sels in
+            let before = sels
+            let outcome = try replaceAllInternal(&buf, matches, patternCopy, optionsCopy, replacementCopy)
+            var tx = outcome.outcome.transaction
+            tx.selectionsBefore = before
+            var out = outcome.outcome
+            out.transaction = tx
+            return out
+        }, groupable: false, span: span)
+        return count
+    }
+
+    // MARK: Editing internals
+
+    private enum SpanKind { case replace, backspace, deleteForward }
+
+    private func plannedSpan(_ kind: SpanKind) -> (Int, Int) {
+        let len = buffer.lenChars
+        var lo = len, hi = 0
+        for sel in selections.asSlice {
+            let range: Range<Int>
+            switch kind {
+            case .replace: range = sel.start..<sel.end
+            case .backspace:
+                if sel.start < sel.end { range = sel.start..<sel.end }
+                else if sel.start > 0 { range = (sel.start - 1)..<sel.start }
+                else { range = sel.start..<sel.start }
+            case .deleteForward:
+                if sel.start < sel.end { range = sel.start..<sel.end }
+                else if sel.start < len { range = sel.start..<(sel.start + 1) }
+                else { range = sel.start..<sel.start }
+            }
+            lo = min(lo, min(range.lowerBound, len))
+            hi = max(hi, max(range.upperBound, len))
+        }
+        return selections.isEmpty ? (0, 0) : (lo, hi)
+    }
+
+    private func applyEdit(_ op: (inout Buffer, SelectionSet) throws -> EditOutcome,
+                           groupable: Bool, span: (Int, Int)) throws -> HandleOutcome {
+        let (lo, hi) = span
+        let firstLinePre = buffer.lineOfChar(min(lo, buffer.lenChars))
+        let lastLinePre = buffer.lineOfChar(min(hi, buffer.lenChars))
+        let removedLinesPre = lastLinePre + 1 - firstLinePre
+        var outcome: EditOutcome
+        if foldState.ranges.isEmpty {
+            outcome = try op(&buffer, selections)
+        } else {
+            var preview = buffer.snapshot()
+            outcome = try op(&preview, selections)
+            openFoldsForEdits(outcome.transaction.edits)
+            afterTransaction(outcome.transaction)
+        }
+        let snapped = clamped(outcome.selections)
+        if snapped != outcome.selections {
+            outcome.selections = snapped
+            outcome.transaction.selectionsAfter = snapped
+        }
+        selections = snapped
+        let transaction = outcome.transaction
+        let changed = !transaction.isEmpty
+        if changed {
+            let now = nowMs()
+            let options: RecordOptions
+            if groupable {
+                options = movedSinceEdit ? .typingAfterJump : .typing
+            } else {
+                options = .standalone
+            }
+            _ = try? undo.record(transaction, selectionBefore: transaction.selectionsBefore,
+                                 selectionAfter: transaction.selectionsAfter, atMs: now, options: options)
+            movedSinceEdit = false
+            goalColumn = nil
+            let postEnd = transaction.inverseEdits.last?.range.upperBound ?? hi
+            resyncWrap(firstLinePre: firstLinePre, removedLinesPre: removedLinesPre, postEndChar: postEnd)
+        }
+        return HandleOutcome(selections: selections, transaction: changed ? transaction : nil,
+                             bufferChanged: changed)
+    }
+
+    private func openFoldsForEdits(_ edits: [Edit]) {
+        openFoldsForEditRanges(edits.map { $0.range })
+    }
+
+    public func openFoldsForEditRanges(_ ranges: [Range<Int>]) {
+        if foldState.hiddenLines.isEmpty || ranges.isEmpty { return }
+        let len = buffer.lenChars
+        var targets: [Int] = []
+        for range in ranges {
+            let start = max(0, min(range.lowerBound, len))
+            let end = max(start, min(range.upperBound, len))
+            let firstLine = buffer.lineOfChar(start)
+            let lastLine = start == end ? firstLine : buffer.lineOfChar(end)
+            for fold in foldState.ranges where fold.endRow > fold.startRow && foldState.isEffectiveClosed(fold) {
+                let hiddenFirst = fold.startRow + 1
+                let hiddenLast = fold.endRow
+                if max(firstLine, hiddenFirst) <= min(lastLine, hiddenLast) {
+                    targets.append(max(firstLine, hiddenFirst))
+                }
+            }
+        }
+        for line in targets { foldState.revealLine(line) }
+    }
+
+    private func afterTransaction(_ transaction: Transaction) {
+        if foldState.ranges.isEmpty {
+            transaction.apply(&buffer)
+            return
+        }
+        for edit in transaction.edits.reversed() {
+            let range = edit.range
+            let replacedBytes = buffer.charToByte(range.lowerBound)..<buffer.charToByte(range.upperBound)
+            let oldLineCount = buffer.lineCount
+            buffer.replace(range, with: edit.text)
+            let lineDelta = buffer.lineCount - oldLineCount
+            let newByteLen = edit.text.utf8.count
+            let buf = buffer
+            foldState.remapEdit(replacedBytes: replacedBytes, newByteLen: newByteLen, lineDelta: lineDelta) { byte in
+                buf.lineOfChar(buf.byteToChar(byte))
+            }
+        }
+    }
+
+    private func hiddenHeaderForLine(_ line: Int) -> Int? {
+        for r in foldState.hiddenLines {
+            if r.lowerBound <= line && line < r.upperBound { return max(0, r.lowerBound - 1) }
+            if r.lowerBound > line { break }
+        }
+        return nil
+    }
+
+    private func snapOffset(_ offsetIn: Int) -> Int {
+        let offset = min(max(0, offsetIn), buffer.lenChars)
+        let line = buffer.lineOfChar(offset)
+        if let header = hiddenHeaderForLine(line) { return buffer.lineStartChar(header) }
+        return offset
+    }
+
+    private func snapSelections() {
+        if foldState.hiddenLines.isEmpty { return }
+        selections = clamped(selections)
+    }
+
+    private func clamped(_ set: SelectionSet) -> SelectionSet {
+        let len = buffer.lenChars
+        let hasHidden = !foldState.hiddenLines.isEmpty
+        var out = SelectionSet()
+        for sel in set.asSlice {
+            let anchor = min(max(0, sel.anchor), len)
+            let head = min(max(0, sel.head), len)
+            out.add(Selection(anchor: hasHidden ? snapOffset(anchor) : anchor,
+                              head: hasHidden ? snapOffset(head) : head))
+        }
+        return out
+    }
+
+    private func applyMove(_ motion: Motion) -> HandleOutcome {
+        let version = buffer.version
+        let text: String
+        if let cached = textCache, cached.0 == version {
+            text = cached.1
+        } else {
+            text = buffer.text
+            textCache = (version, text)
+        }
+        let len = buffer.lenChars
+        let incomingGoal = goalColumn
+        let hidden = foldState.hiddenLines
+        let hasHidden = !hidden.isEmpty
+        var set = SelectionSet()
+        var goal = incomingGoal
+        for sel in selections.asSlice {
+            let (pos, newGoal) = hasHidden
+                ? applyMotionFolded(text, sel.head, motion, goalColumn: incomingGoal, hidden: hidden)
+                : applyMotion(text, sel.head, motion, goalColumn: incomingGoal)
+            goal = newGoal
+            set.add(.cursor(min(pos, len)))
+        }
+        if set.isEmpty { set.add(.cursor(0)) }
+        goalColumn = goal
+        selections = hasHidden ? clamped(set) : set
+        movedSinceEdit = true
+        return HandleOutcome(selections: selections, transaction: nil, bufferChanged: false)
+    }
+
+    private func applyStep(_ step: UndoStep<Transaction, SelectionSet>) {
+        for tx in step.edits {
+            openFoldsForEdits(tx.edits)
+            afterTransaction(tx)
+        }
+        selections = clamped(step.selection)
+        movedSinceEdit = true
+        goalColumn = nil
+        if wrapMap != nil {
+            let firstLine = buffer.lineOfChar(min(step.edits.first?.edits.first?.range.lowerBound ?? 0, buffer.lenChars))
+            let removed = max(0, (wrapMap?.lineCount ?? 0) - firstLine)
+            if var map = wrapMap {
+                let lines = collectLines(firstLine, buffer.lineCount)
+                let f = min(firstLine, map.lineCount)
+                let rem = min(removed, map.lineCount - f)
+                map.applyEdit(firstLine: f, removedLines: rem, newLines: lines)
+                wrapMap = map
+            }
+        }
+    }
+
+    private func nowMs() -> UInt64 {
+        UInt64(max(0, Date().timeIntervalSince(startTime) * 1000))
+    }
+
+    // MARK: Wrap
+
+    public private(set) var wrapEnabledFlag = false
+    public var wrapEnabled: Bool { config.wrapEnabled }
+
+    public func setWrapEnabled(_ enabled: Bool) {
+        var changed = false
+        if config.wrapEnabled != enabled { config.wrapEnabled = enabled; changed = true }
+        if !enabled && wrapMap != nil { wrapMap = nil; changed = true }
+        if changed { wrapGeneration &+= 1 }
+    }
+
+    public func setShowGutter(_ show: Bool) { config.showGutter = show }
+    public func setAbsoluteLineNumbers(_ absolute: Bool) { config.absoluteLineNumbers = absolute }
+    public func setRelativeLineNumbers(_ relative: Bool) { config.relativeLineNumbers = relative }
+
+    public var fontSize: Float { sanitizeFontSize(config.fontSize) }
+    public func setFontSize(_ size: Float) {
+        let s = sanitizeFontSize(size)
+        let changed = config.fontSize.bitPattern != s.bitPattern
+        config.fontSize = s
+        if wrapMap != nil || changed { wrapMap = nil; wrapGeneration &+= 1 }
+    }
+
+    public var layoutCacheStats: CacheStats { cache.stats }
+
+    public func collectLines(_ first: Int, _ end: Int) -> [String] {
+        let e = min(end, buffer.lineCount)
+        let f = min(first, e)
+        var out: [String] = []
+        for l in f..<e { out.append(buffer.line(l)) }
+        return out
+    }
+
+    public func ensureWrapMap(textWidth: Float) {
+        if !config.wrapEnabled {
+            if wrapMap != nil { wrapMap = nil; wrapGeneration &+= 1 }
+            return
+        }
+        if let map = wrapMap, wrapTextWidth.bitPattern == textWidth.bitPattern,
+           map.lineCount == buffer.lineCount { return }
+        let charAdvance = shaper.charAdvance(size: config.fontSize)
+        let provider = MonospaceWidth(Double(charAdvance), Double(Float(config.tabWidth) * charAdvance))
+        let lines = collectLines(0, buffer.lineCount)
+        wrapMap = WrapMap(config: WrapConfig(width: Double(max(0, textWidth)), provider: provider), lines: lines)
+        wrapTextWidth = textWidth
+        wrapGeneration &+= 1
+    }
+
+    private func resyncWrap(firstLinePre: Int, removedLinesPre: Int, postEndChar: Int) {
+        guard var map = wrapMap else { return }
+        let endChar = min(postEndChar, buffer.lenChars)
+        let lastLinePost = buffer.lineOfChar(endChar)
+        let newLines = collectLines(firstLinePre, lastLinePost + 1)
+        let f = min(firstLinePre, map.lineCount)
+        let rem = min(removedLinesPre, map.lineCount - f)
+        map.applyEdit(firstLine: f, removedLines: rem, newLines: newLines)
+        wrapMap = map
+    }
+}
+
+/// Internal find replacement helper shared with Editor.
+func replaceAllInternal(_ buffer: inout Buffer, _ matches: [FindMatch], _ pattern: String,
+                        _ options: FindOptions, _ replacement: String) throws -> ReplaceOutcome {
+    try replaceMatches(&buffer, matches, pattern, options, replacement)
+}

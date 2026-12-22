@@ -1,0 +1,435 @@
+// Commit creation, amend, message cleanup and commit decoding.
+// Ported from core/crates/git/src/commit.rs.
+import Foundation
+
+public let defaultCommitTemplateText: String = """
+# Kestrel commit message
+#
+# First line: short summary of the change.
+# Blank line, then optional body: why the change was made, and
+# anything a reviewer needs that the diff does not show.
+#
+# Lines starting with # are comments and are removed before
+# committing. Git hooks are not run by Kestrel on iPadOS.
+
+"""
+
+public func defaultCommitTemplate() -> String {
+    defaultCommitTemplateText
+}
+
+/// Cleans an editor-supplied commit message like git's default cleanup:
+/// drop `#` comment lines, trim trailing whitespace per line, collapse
+/// blank runs, and trim leading/trailing blank lines.
+public func cleanCommitMessage(_ raw: String) -> String {
+    var out: [String] = []
+    var pendingBlank = false
+    for rawLine in raw.components(separatedBy: "\n") {
+        var line = rawLine
+        if line.hasSuffix("\r") { line.removeLast() }
+        if line.hasPrefix("#") { continue }
+        line = trimEndWhitespace(line)
+        if line.isEmpty {
+            if !out.isEmpty { pendingBlank = true }
+            continue
+        }
+        if pendingBlank {
+            out.append("")
+            pendingBlank = false
+        }
+        out.append(line)
+    }
+    if out.isEmpty { return "" }
+    return out.joined(separator: "\n") + "\n"
+}
+
+func trimEndWhitespace(_ text: String) -> String {
+    var scalars = text.unicodeScalars
+    while let last = scalars.last, last.properties.isWhitespace {
+        scalars.removeLast()
+    }
+    return String(scalars)
+}
+
+func trimWhitespace(_ text: String) -> String {
+    text.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+enum CommitRole {
+    case author
+    case committer
+
+    var name: String {
+        switch self {
+        case .author: return "author"
+        case .committer: return "committer"
+        }
+    }
+
+    var configNameKey: String { "\(name).name" }
+    var configEmailKey: String { "\(name).email" }
+    var envNameKey: String {
+        switch self {
+        case .author: return "GIT_AUTHOR_NAME"
+        case .committer: return "GIT_COMMITTER_NAME"
+        }
+    }
+    var envEmailKey: String {
+        switch self {
+        case .author: return "GIT_AUTHOR_EMAIL"
+        case .committer: return "GIT_COMMITTER_EMAIL"
+        }
+    }
+}
+
+struct OwnedSignature {
+    var name: String
+    var email: String
+    var time: String
+}
+
+struct DecodedCommit {
+    var oid: String
+    var treeOid: String
+    var parents: [String]
+    var author: Identity
+    var authorTime: String
+    var committer: Identity
+    var committerTime: String
+    var message: String
+
+    var details: CommitDetails {
+        CommitDetails(
+            oid: oid, treeOid: treeOid, parents: parents,
+            author: author, authorTime: authorTime,
+            committer: committer, committerTime: committerTime,
+            message: message)
+    }
+
+    var committerTimeSeconds: Int64 {
+        Int64(committerTime.split(whereSeparator: { $0 == " " || $0 == "\t" }).first ?? "") ?? 0
+    }
+}
+
+func validateNameEmail(name: String, email: String, role: CommitRole) throws {
+    func bad(_ field: String, _ value: String) -> GitError {
+        .invalidIdentity("\(role.name) \(field) \"\(value)\" is invalid")
+    }
+    if trimWhitespace(name).isEmpty { throw bad("name", name) }
+    if trimWhitespace(email).isEmpty { throw bad("email", email) }
+    for value in [name, email] {
+        for scalar in value.unicodeScalars {
+            if scalar == "\n" || scalar == "\r" || scalar == "<" || scalar == ">"
+                || scalar.value < 0x20 {
+                throw bad("field", value)
+            }
+        }
+    }
+}
+
+func normalizeIdentity(_ id: Identity, role: CommitRole) throws -> (name: String, email: String) {
+    let name = trimWhitespace(id.name)
+    let email = trimWhitespace(id.email)
+    try validateNameEmail(name: name, email: email, role: role)
+    return (name, email)
+}
+
+func nowGitTimestamp(_ date: Date = Date()) -> String {
+    let seconds = Int64(date.timeIntervalSince1970.rounded(.down))
+    let offset = TimeZone.current.secondsFromGMT(for: date)
+    let sign = offset >= 0 ? "+" : "-"
+    let magnitude = abs(offset)
+    let hours = magnitude / 3600
+    let minutes = (magnitude % 3600) / 60
+    return "\(seconds) \(sign)\(String(format: "%02d%02d", hours, minutes))"
+}
+
+func resolveCommitMessage(_ options: CommitOptions, fallback: String?) throws -> String {
+    if let message = options.message {
+        let trimmed = trimWhitespace(message)
+        if trimmed.isEmpty { throw GitError.emptyCommitMessage }
+        return trimmed + "\n"
+    }
+    if let template = options.template {
+        let cleaned = cleanCommitMessage(template)
+        if cleaned.isEmpty { throw GitError.emptyCommitMessage }
+        return cleaned
+    }
+    if let old = fallback {
+        let trimmed = trimWhitespace(old)
+        if trimmed.isEmpty { throw GitError.emptyCommitMessage }
+        return trimmed + "\n"
+    }
+    throw GitError.emptyCommitMessage
+}
+
+func decodeCommit(oid: String, data: Data) throws -> DecodedCommit {
+    let text = String(decoding: data, as: UTF8.self)
+    let headerText: String
+    let message: String
+    if let separator = text.range(of: "\n\n") {
+        headerText = String(text[..<separator.lowerBound])
+        message = String(text[separator.upperBound...])
+    } else {
+        headerText = text
+        message = ""
+    }
+    var treeOid = ""
+    var parents: [String] = []
+    var author = Identity(name: "", email: "")
+    var authorTime = ""
+    var committer = Identity(name: "", email: "")
+    var committerTime = ""
+
+    func parseSignature(_ value: String) -> (Identity, String)? {
+        guard let open = value.firstIndex(of: "<"),
+              let close = value.firstIndex(of: ">"),
+              open < close else { return nil }
+        let name = trimEndWhitespace(String(value[..<open]))
+        let email = String(value[value.index(after: open)..<close])
+        let rest = String(value[value.index(after: close)...])
+            .trimmingCharacters(in: .whitespaces)
+        return (Identity(name: name, email: email), rest)
+    }
+
+    for rawLine in headerText.components(separatedBy: "\n") {
+        if rawLine.hasPrefix(" ") { continue }
+        if rawLine.hasPrefix("tree ") {
+            treeOid = String(rawLine.dropFirst(5))
+        } else if rawLine.hasPrefix("parent ") {
+            parents.append(String(rawLine.dropFirst(7)))
+        } else if rawLine.hasPrefix("author ") {
+            if let (identity, time) = parseSignature(String(rawLine.dropFirst(7))) {
+                author = identity
+                authorTime = time
+            }
+        } else if rawLine.hasPrefix("committer ") {
+            if let (identity, time) = parseSignature(String(rawLine.dropFirst(10))) {
+                committer = identity
+                committerTime = time
+            }
+        }
+    }
+    guard !treeOid.isEmpty else {
+        throw GitError.object("commit \(oid) has no tree")
+    }
+    return DecodedCommit(
+        oid: oid, treeOid: treeOid, parents: parents,
+        author: author, authorTime: authorTime,
+        committer: committer, committerTime: committerTime,
+        message: message)
+}
+
+// MARK: - Repository commit API
+
+extension Repository {
+    public func commit(_ options: CommitOptions = CommitOptions()) throws -> String {
+        _ = try requireWorktree()
+        let message = try resolveCommitMessage(options, fallback: nil)
+        let author = try resolveConfigOrOverride(options.author, role: .author)
+        let committer = try resolveConfigOrOverride(options.committer, role: .committer)
+
+        let state = try loadIndexState()
+        let tree = try writeIndexTree(state)
+
+        var parents: [String] = []
+        var headTree: String? = nil
+        if let head = try headCommitOid() {
+            let details = try commitInfo(head)
+            parents = [head]
+            headTree = details.treeOid
+        }
+        let empty: Bool
+        if let headTree {
+            empty = tree == headTree
+        } else {
+            empty = tree == GitHash.emptyTreeHex
+        }
+        if empty && !options.allowEmpty {
+            throw GitError.nothingToCommit
+        }
+
+        var body = "tree \(tree)\n"
+        for parent in parents { body += "parent \(parent)\n" }
+        body += "author \(author.name) <\(author.email)> \(author.time)\n"
+        body += "committer \(committer.name) <\(committer.email)> \(committer.time)\n"
+        body += "\n"
+        body += message
+
+        let oid: String
+        do {
+            oid = try objectStore.writeCommit(Data(body.utf8))
+        } catch {
+            throw GitError.object("creating commit: \(error)")
+        }
+        try updateHeadRef(to: oid, reflogMessage: "commit: \(firstLineOfMessage(message))")
+        return oid
+    }
+
+    public func amend(_ options: CommitOptions = CommitOptions()) throws -> String {
+        _ = try requireWorktree()
+        guard let old = try headCommit() else {
+            throw GitError.noHeadCommit
+        }
+        let message = try resolveCommitMessage(options, fallback: old.message)
+
+        let author: OwnedSignature
+        if let override = options.author {
+            let normalized = try normalizeIdentity(override, role: .author)
+            author = OwnedSignature(name: normalized.name, email: normalized.email, time: old.authorTime)
+        } else {
+            author = OwnedSignature(
+                name: old.author.name, email: old.author.email, time: old.authorTime)
+        }
+        let committer = try resolveConfigOrOverride(options.committer, role: .committer)
+
+        let state = try loadIndexState()
+        let tree = try writeIndexTree(state)
+        let parents = old.parents
+
+        var body = "tree \(tree)\n"
+        for parent in parents { body += "parent \(parent)\n" }
+        body += "author \(author.name) <\(author.email)> \(author.time)\n"
+        body += "committer \(committer.name) <\(committer.email)> \(committer.time)\n"
+        body += "\n"
+        body += message
+
+        let oid: String
+        do {
+            oid = try objectStore.writeCommit(Data(body.utf8))
+        } catch {
+            throw GitError.object("writing amended commit: \(error)")
+        }
+        try updateHeadRef(to: oid, reflogMessage: "commit (amend): \(firstLineOfMessage(message))")
+        return oid
+    }
+
+    public func headCommit() throws -> CommitDetails? {
+        guard let oid = try? headCommitOid() else { return nil }
+        return try commitInfo(oid)
+    }
+
+    public func commitInfo(_ oid: String) throws -> CommitDetails {
+        guard GitHash.isHexOid(oid) else {
+            throw GitError.object("invalid object id \"\(oid)\"")
+        }
+        let object: GitObject
+        do {
+            object = try objectStore.readObject(oid)
+        } catch {
+            throw GitError.object("commit \(oid): \(error)")
+        }
+        guard object.type == "commit" else {
+            throw GitError.object("object \(oid) is a \(object.type), not a commit")
+        }
+        return try decodeCommit(oid: oid, data: object.data).details
+    }
+
+    private func resolveConfigOrOverride(_ override: Identity?, role: CommitRole) throws -> OwnedSignature {
+        if let id = override {
+            let normalized = try normalizeIdentity(id, role: role)
+            return OwnedSignature(
+                name: normalized.name, email: normalized.email, time: nowGitTimestamp())
+        }
+        let values = configValues()
+        let env = ProcessInfo.processInfo.environment
+        let name = env[role.envNameKey]
+            ?? values[role.configNameKey]
+            ?? values["user.name"]
+        let email = env[role.envEmailKey]
+            ?? values[role.configEmailKey]
+            ?? values["user.email"]
+        guard let name, !name.isEmpty, let email, !email.isEmpty else {
+            throw GitError.missingIdentity(role.name)
+        }
+        try validateNameEmail(name: name, email: email, role: role)
+        return OwnedSignature(name: name, email: email, time: nowGitTimestamp())
+    }
+
+    private func firstLineOfMessage(_ message: String) -> String {
+        for line in message.components(separatedBy: "\n") where !line.isEmpty {
+            return line
+        }
+        return ""
+    }
+
+    /// Writes the tree objects for the index state and returns the root
+    /// tree id. Intent-to-add entries contribute an empty blob; sparse
+    /// directory cones are skipped; unmerged entries are an error.
+    func writeIndexTree(_ state: GitIndex) throws -> String {
+        final class Node {
+            var files: [(nameBytes: [UInt8], name: String, mode: UInt32, oid: String)] = []
+            var dirs: [String: Node] = [:]
+        }
+        let emptyBlob = try writeBlob([])
+
+        func insert(_ node: Node, parts: [[UInt8]], mode: UInt32, oid: String, path: String) throws {
+            guard let first = parts.first else {
+                throw GitError.object("invalid index path \(path)")
+            }
+            let firstName = String(decoding: first, as: UTF8.self)
+            if parts.count == 1 {
+                if node.files.contains(where: { $0.nameBytes == first }) {
+                    throw GitError.object("duplicate index entry for \(path)")
+                }
+                node.files.append((first, firstName, mode, oid))
+                return
+            }
+            let child: Node
+            if let existing = node.dirs[firstName] {
+                child = existing
+            } else {
+                child = Node()
+                node.dirs[firstName] = child
+            }
+            try insert(child, parts: Array(parts.dropFirst()), mode: mode, oid: oid, path: path)
+        }
+
+        func writeNode(_ node: Node) throws -> String {
+            var entries: [(sortKey: [UInt8], mode: UInt32, name: String, nameBytes: [UInt8], oid: String)] = []
+            for file in node.files {
+                entries.append((file.nameBytes, file.mode, file.name, file.nameBytes, file.oid))
+            }
+            for (name, child) in node.dirs {
+                let oid = try writeNode(child)
+                let nameBytes = Array(name.utf8)
+                var sortKey = nameBytes
+                sortKey.append(UInt8(ascii: "/"))
+                entries.append((sortKey, 0o40000, name, nameBytes, oid))
+            }
+            entries.sort { lexicographicallyPrecedesBytes($0.sortKey, $1.sortKey) }
+            var data = Data()
+            for entry in entries {
+                data.append(Data("\(String(entry.mode, radix: 8)) \(entry.name)\0".utf8))
+                guard let oidData = GitHash.hexToData(entry.oid) else {
+                    throw GitError.object("invalid entry oid \(entry.oid)")
+                }
+                data.append(oidData)
+            }
+            do {
+                return try objectStore.writeTree(data)
+            } catch {
+                throw GitError.object("writing tree: \(error)")
+            }
+        }
+
+        let root = Node()
+        for entry in state.entries {
+            if entry.stage != 0 {
+                throw GitError.unmergedEntries(entry.path)
+            }
+            let kind = entry.mode & 0o170000
+            if kind == 0o040000 { continue }
+            let oid = entry.intentToAdd ? emptyBlob : entry.oidHex
+            let parts = entry.path.split(separator: "/", omittingEmptySubsequences: false)
+                .map { Array($0.utf8) }
+            if parts.isEmpty || parts.contains(where: { part in
+                part.isEmpty || part == [UInt8(ascii: ".")] || part == [UInt8(ascii: "."), UInt8(ascii: ".")]
+            }) {
+                throw GitError.object("invalid index path \(entry.path)")
+            }
+            try insert(root, parts: parts, mode: entry.mode, oid: oid, path: entry.path)
+        }
+        return try writeNode(root)
+    }
+}
