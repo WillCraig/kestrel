@@ -1,43 +1,33 @@
 import Foundation
-import KestrelCore
+import KestrelRemoteProto
 
-/// Swift bridge to the remote-workspace C ABI in kestrel-core
-/// (`kestrel_remote_workspace_*`, `crates/capi/src/remote.rs`,
-/// core #202).
+/// Native Swift remote-workspace frame state machine (migrated off the
+/// `kestrel_remote_workspace_*` C ABI).
 ///
-/// Like `CoreTaskRunner`, the core workspace is a pure frame state
-/// machine — it performs no I/O. The builders (`hello`, `fsRead`,
-/// `lspSpawn`, …) allocate a request id and hand back the daemon
-/// frame bytes (4-byte big-endian length + JSON, the
-/// `kestrel-remote-proto` wire format) for the shell to send over a
-/// `RemoteFrameChannel`; `feed(frame:)` consumes one daemon
-/// response frame and returns the typed events it queued (fs
-/// results, watch/search chunks, LSP pipe data, terminal
-/// exit/error). Request-id routing, pending-state cleanup and
-/// capability parsing all happen in the core; this type owns only
-/// handle lifetime, `KestrelString` byte copies and JSON mapping.
+/// The workspace is a pure frame state machine — it performs no I/O. The
+/// builders (`hello`, `fsRead`, `lspSpawn`, …) allocate a request id and hand
+/// back the daemon frame bytes (4-byte big-endian length + JSON, encoded by
+/// `KestrelRemoteProto`); `feed(frame:)` consumes one daemon response frame
+/// and queues the typed events it carries (fs results, watch/search chunks,
+/// LSP pipe data, terminal exit/error). Request-id routing, pending-state
+/// cleanup and capability parsing all live here over the shared
+/// `KestrelRemoteProto` wire types.
 ///
-/// Not thread-safe (like every core handle): drive one workspace
-/// from one thread/queue. `RemoteDaemonClient` serialises calls on
-/// its actor.
-///
-/// Every `KestrelString` out-parameter is copied into Swift-owned
-/// storage and released exactly once with `kestrel_string_free`
-/// (freeing a zeroed out is a core-supported no-op).
+/// Not thread-safe: drive one workspace from one thread/queue.
+/// `RemoteDaemonClient` serialises calls on its actor.
 final class CoreRemoteWorkspace {
-    private var handle: OpaquePointer?
-
-    init() {
-        handle = kestrel_remote_workspace_new()
+    private enum PendingKind {
+        case unary, watch, search, lsp
     }
 
-    deinit {
-        if let handle {
-            _ = kestrel_remote_workspace_close(handle)
-        }
-    }
+    private var nextID: UInt64 = 1
+    private var pending: [UInt64: PendingKind] = [:]
+    private var queuedEvents: [CoreRemoteEvent] = []
+    private var lastError = ""
 
-    var isValid: Bool { handle != nil }
+    init() {}
+
+    var isValid: Bool { true }
 
     // MARK: - Status codes
 
@@ -46,440 +36,332 @@ final class CoreRemoteWorkspace {
     /// `KestrelStatus::NoEvent` as a raw value (poll queue drained).
     static let statusNoEvent: UInt32 = 7
 
-    private func requireHandle() throws -> OpaquePointer {
-        guard let handle else { throw CoreRemoteWorkspaceError.nullHandle }
-        return handle
+    private static let maxPendingRequests = 1024
+
+    private func failure(_ message: String) -> CoreRemoteWorkspaceError {
+        lastError = message
+        return .core(statusRaw: 1, message: message)
     }
 
-    private func check(_ status: KestrelStatus) throws {
-        if status.rawValue == Self.statusOk { return }
-        throw CoreRemoteWorkspaceError.core(
-            statusRaw: status.rawValue, message: lastErrorMessage())
+    private func allocID() -> UInt64 {
+        let id = nextID
+        nextID = nextID &+ 1
+        if nextID == 0 { nextID = 1 }
+        return id
     }
 
-    /// Best-effort last core error for this handle (empty when the
-    /// handle is gone or the getter itself fails). Never throws.
-    func lastErrorMessage() -> String {
-        guard let handle else { return "" }
-        var out = KestrelString(ptr: nil, len: 0)
-        let status = kestrel_remote_workspace_last_error(handle, &out)
-        guard status.rawValue == Self.statusOk else { return "" }
-        return CoreTaskRunner.takeString(&out)
+    private func encode(_ request: Request) throws -> Data {
+        do {
+            return Data(try tryEncode(request))
+        } catch {
+            throw failure(String(describing: error))
+        }
     }
+
+    private func build(
+        _ request: Request,
+        kind: PendingKind = .unary,
+        allowWhenFull: Bool = false
+    ) throws -> (frame: Data, id: UInt64) {
+        if !allowWhenFull, pending.count >= Self.maxPendingRequests {
+            throw failure(
+                "too many pending remote requests (\(Self.maxPendingRequests)); "
+                + "feed terminal frames or cancel outstanding requests first")
+        }
+        let frame = try encode(request)
+        pending[request.id] = kind
+        lastError = ""
+        return (frame, request.id)
+    }
+
+    /// Best-effort last error (empty after a successful call or when no
+    /// error has occurred). Never throws.
+    func lastErrorMessage() -> String { lastError }
 
     // MARK: - Frame builders
 
-    /// Builds the session-opening `Hello` frame. `capabilitiesJSON`
-    /// is a capabilities object (`exec`, `pty`, `lsp`, `fs_read`,
-    /// `fs_write`, `fs_watch`, `search`, `fs_mutate`), or `nil` for
-    /// the core's workspace surface set (everything except `pty`).
-    /// A non-empty `authToken` (the host's daemon token, when one is
-    /// configured) rides in the Hello's additive `auth_token` field
-    /// via `kestrel_remote_hello_with_options`; absent/empty keeps
-    /// the plain `kestrel_remote_hello` frame byte-identical.
-    func hello(version: String, capabilitiesJSON: String?, authToken: String? = nil) throws -> (frame: Data, id: UInt64) {
-        let ws = try requireHandle()
-        var frame = KestrelString(ptr: nil, len: 0)
-        var requestID: UInt64 = 0
-        let token = authToken.flatMap { $0.isEmpty ? nil : $0 }
-        let status: KestrelStatus = version.withCString { versionPtr in
-            if let token {
-                return token.withCString { tokenPtr in
-                    if let capabilitiesJSON {
-                        return capabilitiesJSON.withCString { capsPtr in
-                            kestrel_remote_hello_with_options(
-                                ws, versionPtr, capsPtr, tokenPtr, &frame, &requestID)
-                        }
-                    }
-                    return kestrel_remote_hello_with_options(
-                        ws, versionPtr, nil, tokenPtr, &frame, &requestID)
-                }
-            }
-            if let capabilitiesJSON {
-                return capabilitiesJSON.withCString { capsPtr in
-                    kestrel_remote_hello(ws, versionPtr, capsPtr, &frame, &requestID)
-                }
-            }
-            return kestrel_remote_hello(ws, versionPtr, nil, &frame, &requestID)
+    private func parseCapabilities(_ text: String) throws -> Capabilities {
+        let data = Data(text.utf8)
+        let value: Any
+        do {
+            value = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        } catch {
+            throw failure("invalid capabilities json: \(error.localizedDescription)")
         }
-        let frameData = CoreTaskRunner.takeData(&frame)
-        try check(status)
-        return (frameData, requestID)
+        guard let object = value as? [String: Any] else {
+            throw failure("capabilities must be a JSON object")
+        }
+        func flag(_ key: String) -> Bool {
+            (object[key] as? Bool) ?? false
+        }
+        return Capabilities(
+            exec: flag("exec"),
+            pty: flag("pty"),
+            lsp: flag("lsp"),
+            fsRead: flag("fs_read"),
+            fsWrite: flag("fs_write"),
+            fsWatch: flag("fs_watch"),
+            search: flag("search"),
+            fsMutate: flag("fs_mutate"))
+    }
+
+    /// Builds the session-opening `Hello` frame.
+    func hello(
+        version: String,
+        capabilitiesJSON: String?,
+        authToken: String? = nil
+    ) throws -> (frame: Data, id: UInt64) {
+        let caps: Capabilities
+        if let capabilitiesJSON {
+            caps = try parseCapabilities(capabilitiesJSON)
+        } else {
+            caps = Capabilities(
+                exec: true, pty: false, lsp: true, fsRead: true,
+                fsWrite: true, fsWatch: true, search: true, fsMutate: true)
+        }
+        let token = authToken.flatMap { $0.isEmpty ? nil : $0 }
+        let id = allocID()
+        return try build(Request.hello(
+            id: id, protocol: 2, version: version,
+            capabilities: caps, authToken: token))
     }
 
     /// Builds an `FsRead` frame. `offset < 0` reads from the start;
     /// `maxBytes < 0` reads to the end.
-    func fsRead(path: String, offset: Int64, maxBytes: Int64) throws -> (frame: Data, id: UInt64) {
-        let ws = try requireHandle()
-        var frame = KestrelString(ptr: nil, len: 0)
-        var requestID: UInt64 = 0
-        let status = path.withCString { pathPtr in
-            kestrel_remote_fs_read(ws, pathPtr, offset, maxBytes, &frame, &requestID)
+    func fsRead(
+        path: String, offset: Int64, maxBytes: Int64
+    ) throws -> (frame: Data, id: UInt64) {
+        guard offset >= -1, maxBytes >= -1 else {
+            throw failure("offset/max_bytes must be -1 (none) or >= 0")
         }
-        let frameData = CoreTaskRunner.takeData(&frame)
-        try check(status)
-        return (frameData, requestID)
+        let id = allocID()
+        return try build(Request.fsRead(
+            id: id, path: path,
+            offset: offset >= 0 ? UInt64(offset) : nil,
+            maxBytes: maxBytes >= 0 ? UInt64(maxBytes) : nil))
     }
 
-    /// Builds an `FsWrite` frame replacing `path`'s contents with
-    /// `data`; `atomic` asks the daemon for temp-file + rename.
-    ///
-    /// Length-prefixed (issue #104, core #738 at 5edf9ab):
-    /// `kestrel_remote_fs_write_bytes` carries the full UTF-8, so
-    /// file content containing an interior NUL (e.g. pasted into a
-    /// remote document, then saved) survives instead of truncating
-    /// at the first NUL as the C-string `kestrel_remote_fs_write`
-    /// did. Requires the #99 pin bump (5edf9ab) — this symbol does
-    /// not exist in the c258500 header.
-    func fsWrite(path: String, data: String, atomic: Bool) throws -> (frame: Data, id: UInt64) {
-        let ws = try requireHandle()
-        var frame = KestrelString(ptr: nil, len: 0)
-        var requestID: UInt64 = 0
-        let bytes = [UInt8](data.utf8)
-        let status: KestrelStatus = path.withCString { pathPtr in
-            bytes.withUnsafeBufferPointer { buffer in
-                kestrel_remote_fs_write_bytes(
-                    ws, pathPtr, buffer.baseAddress, bytes.count,
-                    atomic ? 1 : 0, &frame, &requestID)
-            }
-        }
-        let frameData = CoreTaskRunner.takeData(&frame)
-        try check(status)
-        return (frameData, requestID)
+    /// Builds an `FsWrite` frame replacing `path`'s contents with `data`.
+    func fsWrite(
+        path: String, data: String, atomic: Bool
+    ) throws -> (frame: Data, id: UInt64) {
+        let id = allocID()
+        return try build(Request.fsWrite(
+            id: id, path: path, data: data, atomic: atomic))
     }
 
     /// Builds an `FsList` frame for directory `path`.
-    func fsList(path: String, includeHidden: Bool) throws -> (frame: Data, id: UInt64) {
-        let ws = try requireHandle()
-        var frame = KestrelString(ptr: nil, len: 0)
-        var requestID: UInt64 = 0
-        let status = path.withCString { pathPtr in
-            kestrel_remote_fs_list(ws, pathPtr, includeHidden ? 1 : 0, &frame, &requestID)
-        }
-        let frameData = CoreTaskRunner.takeData(&frame)
-        try check(status)
-        return (frameData, requestID)
+    func fsList(
+        path: String, includeHidden: Bool
+    ) throws -> (frame: Data, id: UInt64) {
+        let id = allocID()
+        return try build(Request.fsList(
+            id: id, path: path, includeHidden: includeHidden))
     }
 
     /// Builds an `FsStat` frame for `path` (symlinks not followed).
     func fsStat(path: String) throws -> (frame: Data, id: UInt64) {
-        let ws = try requireHandle()
-        var frame = KestrelString(ptr: nil, len: 0)
-        var requestID: UInt64 = 0
-        let status = path.withCString { pathPtr in
-            kestrel_remote_fs_stat(ws, pathPtr, &frame, &requestID)
-        }
-        let frameData = CoreTaskRunner.takeData(&frame)
-        try check(status)
-        return (frameData, requestID)
+        let id = allocID()
+        return try build(Request.fsStat(id: id, path: path))
     }
 
-    /// Builds an `FsWatch` subscription frame; the returned id is
-    /// echoed by every `fs_watch` event until cancelled or the
-    /// daemon ends it with `exit`/`error`.
-    func fsWatch(path: String, recursive: Bool) throws -> (frame: Data, id: UInt64) {
-        let ws = try requireHandle()
-        var frame = KestrelString(ptr: nil, len: 0)
-        var requestID: UInt64 = 0
-        let status = path.withCString { pathPtr in
-            kestrel_remote_fs_watch(ws, pathPtr, recursive ? 1 : 0, &frame, &requestID)
-        }
-        let frameData = CoreTaskRunner.takeData(&frame)
-        try check(status)
-        return (frameData, requestID)
+    /// Builds an `FsWatch` subscription frame.
+    func fsWatch(
+        path: String, recursive: Bool
+    ) throws -> (frame: Data, id: UInt64) {
+        let id = allocID()
+        return try build(
+            Request.fsWatch(id: id, path: path, recursive: recursive),
+            kind: .watch)
     }
 
-    /// Builds a host-side `Search` frame. `maxResults < 0` is
-    /// unbounded; hits stream as `searchHit` events until
-    /// `exit`/`error`.
+    /// Builds a host-side `Search` frame.
     func search(
         root: String, pattern: String, regex: Bool, caseSensitive: Bool,
         glob: String?, maxResults: Int64
     ) throws -> (frame: Data, id: UInt64) {
-        let ws = try requireHandle()
-        var frame = KestrelString(ptr: nil, len: 0)
-        var requestID: UInt64 = 0
-        let status: KestrelStatus = root.withCString { rootPtr in
-            pattern.withCString { patternPtr in
-                if let glob {
-                    return glob.withCString { globPtr in
-                        kestrel_remote_search(
-                            ws, rootPtr, patternPtr, regex ? 1 : 0,
-                            caseSensitive ? 1 : 0, globPtr, maxResults,
-                            &frame, &requestID)
-                    }
-                }
-                return kestrel_remote_search(
-                    ws, rootPtr, patternPtr, regex ? 1 : 0,
-                    caseSensitive ? 1 : 0, nil, maxResults,
-                    &frame, &requestID)
-            }
+        guard maxResults >= -1 else {
+            throw failure("max_results must be -1 (unbounded) or >= 0")
         }
-        let frameData = CoreTaskRunner.takeData(&frame)
-        try check(status)
-        return (frameData, requestID)
+        let id = allocID()
+        return try build(
+            Request.search(
+                id: id, root: root, pattern: pattern, regex: regex,
+                caseSensitive: caseSensitive, glob: glob,
+                maxResults: maxResults >= 0 ? UInt64(maxResults) : nil),
+            kind: .search)
     }
 
-    /// Builds a `Cancel` frame targeting `targetID` (a watch,
-    /// search, LSP session, or any in-flight op). The cancel
-    /// carries its own fresh id, answered by an `ack` event.
+    /// Builds a `Cancel` frame targeting `targetID`.
     func cancel(targetID: UInt64) throws -> (frame: Data, id: UInt64) {
-        let ws = try requireHandle()
-        var frame = KestrelString(ptr: nil, len: 0)
-        var requestID: UInt64 = 0
-        let status = kestrel_remote_cancel(ws, targetID, &frame, &requestID)
-        let frameData = CoreTaskRunner.takeData(&frame)
-        try check(status)
-        return (frameData, requestID)
+        let id = allocID()
+        return try build(
+            Request.cancel(id: id, target: targetID), allowWhenFull: true)
     }
 
-    /// Builds an `LspSpawn` frame. The allocated id (returned) is
-    /// the session id for `lspData`/`lspClose` and the `lspData`
-    /// events.
+    /// Builds an `LspSpawn` frame.
     func lspSpawn(
         program: String, args: [String], cwd: String?, env: [String: String]?
     ) throws -> (frame: Data, id: UInt64) {
-        let ws = try requireHandle()
-        var frame = KestrelString(ptr: nil, len: 0)
-        var requestID: UInt64 = 0
-        let argsJSON = Self.jsonString(args)
-        let envJSON = env.map { Self.jsonString($0) }
-        let status: KestrelStatus = program.withCString { programPtr in
-            argsJSON.withCString { argsPtr in
-                if let envJSON {
-                    return envJSON.withCString { envPtr in
-                        if let cwd {
-                            return cwd.withCString { cwdPtr in
-                                kestrel_remote_lsp_spawn(
-                                    ws, programPtr, argsPtr, cwdPtr, envPtr,
-                                    &frame, &requestID)
-                            }
-                        }
-                        return kestrel_remote_lsp_spawn(
-                            ws, programPtr, argsPtr, nil, envPtr,
-                            &frame, &requestID)
-                    }
-                }
-                if let cwd {
-                    return cwd.withCString { cwdPtr in
-                        kestrel_remote_lsp_spawn(
-                            ws, programPtr, argsPtr, cwdPtr, nil,
-                            &frame, &requestID)
-                    }
-                }
-                return kestrel_remote_lsp_spawn(
-                    ws, programPtr, argsPtr, nil, nil,
-                    &frame, &requestID)
-            }
+        guard !program.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw failure("program is empty")
         }
-        let frameData = CoreTaskRunner.takeData(&frame)
-        try check(status)
-        return (frameData, requestID)
+        let entries: [EnvEntry] = (env ?? [:]).keys.sorted().map { key in
+            EnvEntry(key: key, value: env?[key] ?? "")
+        }
+        let id = allocID()
+        return try build(
+            Request.lspSpawn(
+                id: id, program: program, args: args, cwd: cwd, env: entries),
+            kind: .lsp)
     }
 
-    /// Builds an `LspData` frame writing `data` to the server
-    /// session's stdin. Throws when `sessionID` is not pending.
+    /// Builds an `LspData` frame writing `data` to the server session's stdin.
     func lspData(sessionID: UInt64, data: String) throws -> Data {
-        let ws = try requireHandle()
-        var frame = KestrelString(ptr: nil, len: 0)
-        let status = data.withCString { dataPtr in
-            kestrel_remote_lsp_data(ws, sessionID, dataPtr, &frame)
+        guard pending[sessionID] == .lsp else {
+            throw failure("no pending LSP session \(sessionID)")
         }
-        let frameData = CoreTaskRunner.takeData(&frame)
-        try check(status)
-        return frameData
+        let frame = try encode(Request.lspData(id: sessionID, data: data))
+        lastError = ""
+        return frame
     }
 
     /// Builds an `LspClose` frame ending the session.
     func lspClose(sessionID: UInt64) throws -> Data {
-        let ws = try requireHandle()
-        var frame = KestrelString(ptr: nil, len: 0)
-        let status = kestrel_remote_lsp_close(ws, sessionID, &frame)
-        let frameData = CoreTaskRunner.takeData(&frame)
-        try check(status)
-        return frameData
+        guard pending[sessionID] == .lsp else {
+            throw failure("no pending LSP session \(sessionID)")
+        }
+        let frame = try encode(Request.lspClose(id: sessionID))
+        lastError = ""
+        return frame
     }
 
     // MARK: - Feeding daemon frames
 
     /// Feeds exactly one daemon frame (prefix included) and drains
-    /// the events it queued. Frames for unknown ids are ignored by
-    /// the core and yield no events. Malformed input throws (the
-    /// workspace is untouched).
+    /// the events it queued. Frames for unknown ids are ignored.
+    /// Malformed input throws (the workspace is untouched).
     func feed(frame: Data) throws -> [CoreRemoteEvent] {
-        let ws = try requireHandle()
-        var effectsOut = KestrelString(ptr: nil, len: 0)
-        let status: KestrelStatus = frame.withUnsafeBytes { raw in
-            let bytes = raw.bindMemory(to: UInt8.self).baseAddress
-            return kestrel_remote_feed_frame(ws, bytes, frame.count, &effectsOut)
+        guard !frame.isEmpty else {
+            throw failure("frame bytes are empty")
         }
-        _ = CoreTaskRunner.takeData(&effectsOut)
-        try check(status)
+        var decoder = FrameDecoder<Response>()
+        decoder.append(frame)
+        let response: Response
+        do {
+            guard let decoded = try decoder.nextFrame() else {
+                throw failure("incomplete frame")
+            }
+            response = decoded
+        } catch let error as CoreRemoteWorkspaceError {
+            throw error
+        } catch {
+            throw failure("\(error)")
+        }
+        guard decoder.bufferedByteCount == 0 else {
+            throw failure("frame has trailing bytes; pass exactly one frame")
+        }
 
+        let id = response.id
+        guard pending[id] != nil else {
+            lastError = ""
+            return []
+        }
+        let event = map(response)
+        queuedEvents.append(event)
+        if response.isTerminal {
+            pending.removeValue(forKey: id)
+        }
+        lastError = ""
         var events: [CoreRemoteEvent] = []
-        while let event = try nextEvent() {
-            events.append(event)
+        while let next = try nextEvent() {
+            events.append(next)
         }
         return events
     }
 
     /// Pops the oldest queued event, or `nil` when drained.
-    /// Undecodable events (unknown kinds from a newer core) are
-    /// skipped so one odd event cannot wedge the queue.
     func nextEvent() throws -> CoreRemoteEvent? {
-        let ws = try requireHandle()
-        while true {
-            var out = KestrelString(ptr: nil, len: 0)
-            let status = kestrel_remote_next_event(ws, &out)
-            if status.rawValue == Self.statusNoEvent {
-                _ = CoreTaskRunner.takeData(&out)
-                return nil
-            }
-            let data = CoreTaskRunner.takeData(&out)
-            try check(status)
-            guard let json = CoreTaskRunner.jsonObject(data),
-                  let kind = json["kind"] as? String,
-                  let event = Self.event(kind: kind, json: json) else {
-                continue
-            }
-            return event
-        }
+        guard !queuedEvents.isEmpty else { return nil }
+        return queuedEvents.removeFirst()
     }
 
     /// Pending-request snapshot (counts and id lists by kind).
     func status() throws -> CoreRemoteStatus {
-        let ws = try requireHandle()
-        var out = KestrelString(ptr: nil, len: 0)
-        let status = kestrel_remote_status(ws, &out)
-        let data = CoreTaskRunner.takeData(&out)
-        try check(status)
-        let json = CoreTaskRunner.jsonObject(data) ?? [:]
-        func ids(_ key: String) -> [UInt64] {
-            ((json[key] as? [Any]) ?? []).map { CoreTaskRunner.uint64($0) }
+        func ids(_ kind: PendingKind) -> [UInt64] {
+            pending.filter { $0.value == kind }.map(\.key).sorted()
         }
         return CoreRemoteStatus(
-            pendingCount: CoreTaskRunner.int(json["pending_count"]),
-            nextID: CoreTaskRunner.uint64(json["next_id"]),
-            watchIDs: ids("watch_ids"),
-            searchIDs: ids("search_ids"),
-            lspIDs: ids("lsp_ids"),
-            queuedEvents: CoreTaskRunner.int(json["queued_events"]))
+            pendingCount: pending.count,
+            nextID: nextID,
+            watchIDs: ids(.watch),
+            searchIDs: ids(.search),
+            lspIDs: ids(.lsp),
+            queuedEvents: queuedEvents.count)
     }
 
     // MARK: - Event mapping
 
-    private static func event(kind: String, json: [String: Any]) -> CoreRemoteEvent? {
-        let id = CoreTaskRunner.uint64(json["id"])
-        switch kind {
-        case "pong":
+    private func map(_ response: Response) -> CoreRemoteEvent {
+        switch response {
+        case .pong(let id, let `protocol`, let version, let capabilities):
             return .pong(
-                id: id,
-                protocolVersion: UInt32(CoreTaskRunner.int(json["protocol"])),
-                version: json["version"] as? String ?? "",
-                capabilities: remoteCapabilities(json["capabilities"] as? [String: Any] ?? [:]))
-        case "ack":
+                id: id, protocolVersion: `protocol`, version: version,
+                capabilities: RemoteCapabilities(
+                    exec: capabilities.exec, pty: capabilities.pty,
+                    lsp: capabilities.lsp, fsRead: capabilities.fsRead,
+                    fsWrite: capabilities.fsWrite, fsWatch: capabilities.fsWatch,
+                    search: capabilities.search, fsMutate: capabilities.fsMutate))
+        case .ack(let id):
             return .ack(id: id)
-        case "fs_read":
-            return .fsRead(
-                id: id,
-                path: json["path"] as? String ?? "",
-                data: json["data"] as? String ?? "",
-                eof: json["eof"] as? Bool ?? false)
-        case "fs_list":
-            let entries = ((json["entries"] as? [Any]) ?? []).compactMap { raw -> RemoteFsEntry? in
-                guard let object = raw as? [String: Any] else { return nil }
-                return RemoteFsEntry(
-                    name: object["name"] as? String ?? "",
-                    path: object["path"] as? String ?? "",
-                    kind: RemoteFsKind(wireValue: object["kind"] as? String ?? "other"),
-                    size: optionalUInt64(object["size"]),
-                    modifiedUnixSecs: optionalInt64(object["modified_unix_secs"]))
-            }
-            return .fsList(id: id, path: json["path"] as? String ?? "", entries: entries)
-        case "fs_stat":
-            guard let stat = json["stat"] as? [String: Any] else { return nil }
-            return .fsStat(id: id, stat: RemoteFsStat(
-                path: stat["path"] as? String ?? "",
-                kind: RemoteFsKind(wireValue: stat["kind"] as? String ?? "other"),
-                size: optionalUInt64(stat["size"]),
-                modifiedUnixSecs: optionalInt64(stat["modified_unix_secs"]),
-                readonly: stat["readonly"] as? Bool ?? false))
-        case "fs_watch":
-            guard let watch = json["event"] as? [String: Any],
-                  let mapped = watchEvent(watch) else { return nil }
-            return .fsWatch(id: id, event: mapped)
-        case "search_hit":
-            guard let hit = json["hit"] as? [String: Any] else { return nil }
-            return .searchHit(id: id, hit: RemoteSearchHit(
-                path: hit["path"] as? String ?? "",
-                line: CoreTaskRunner.uint64(hit["line"]),
-                column: optionalUInt64(hit["column"]),
-                text: hit["text"] as? String ?? ""))
-        case "lsp_spawned":
-            return .lspSpawned(id: id)
-        case "lsp_data":
-            return .lspData(id: id, data: json["data"] as? String ?? "")
-        case "exit":
-            return .exit(id: id, code: Int32(CoreTaskRunner.int(json["code"])))
-        case "error":
-            return .error(
-                id: id,
-                code: RemoteErrorCode(wireValue: json["code"] as? String ?? "internal"),
-                message: json["message"] as? String ?? "")
-        case "output":
+        case .output(let id, let stream, let data):
             return .output(
-                id: id,
-                stream: (json["stream"] as? String) == "stderr" ? .stderr : .stdout,
-                data: json["data"] as? String ?? "")
-        case "pty_opened":
+                id: id, stream: stream == .stderr ? .stderr : .stdout, data: data)
+        case .exit(let id, let code):
+            return .exit(id: id, code: code)
+        case .error(let id, let code, let message):
+            return .error(
+                id: id, code: RemoteErrorCode(wireValue: code.rawValue), message: message)
+        case .ptyOpened(let id):
             return .ptyOpened(id: id)
-        case "pty_output":
-            return .ptyOutput(id: id, data: json["data"] as? String ?? "")
-        default:
-            return nil
+        case .ptyOutput(let id, let data):
+            return .ptyOutput(id: id, data: data)
+        case .lspSpawned(let id):
+            return .lspSpawned(id: id)
+        case .lspData(let id, let data):
+            return .lspData(id: id, data: data)
+        case .fsReadResult(let id, let path, let data, let eof):
+            return .fsRead(id: id, path: path, data: data, eof: eof)
+        case .fsListResult(let id, let path, let entries):
+            return .fsList(id: id, path: path, entries: entries.map { entry in
+                RemoteFsEntry(
+                    name: entry.name, path: entry.path,
+                    kind: RemoteFsKind(wireValue: entry.kind.rawValue),
+                    size: entry.size,
+                    modifiedUnixSecs: entry.modifiedUnixSecs)
+            })
+        case .fsStatResult(let id, let stat):
+            return .fsStat(id: id, stat: RemoteFsStat(
+                path: stat.path,
+                kind: RemoteFsKind(wireValue: stat.kind.rawValue),
+                size: stat.size,
+                modifiedUnixSecs: stat.modifiedUnixSecs,
+                readonly: stat.readonly))
+        case .fsWatchEvent(let id, let event):
+            return .fsWatch(id: id, event: Self.watchEvent(event))
+        case .searchResult(let id, let hit):
+            return .searchHit(id: id, hit: RemoteSearchHit(
+                path: hit.path, line: hit.line, column: hit.column, text: hit.text))
         }
     }
 
-    private static func watchEvent(_ json: [String: Any]) -> RemoteWatchEvent? {
-        switch json["type"] as? String {
-        case "created":
-            return .created(path: json["path"] as? String ?? "")
-        case "modified":
-            return .modified(path: json["path"] as? String ?? "")
-        case "removed":
-            return .removed(path: json["path"] as? String ?? "")
-        case "renamed":
-            return .renamed(
-                from: json["from"] as? String ?? "",
-                to: json["to"] as? String ?? "")
-        default:
-            return nil
+    private static func watchEvent(_ event: KestrelRemoteProto.WatchEvent) -> RemoteWatchEvent {
+        switch event {
+        case .created(let path): return .created(path: path)
+        case .modified(let path): return .modified(path: path)
+        case .removed(let path): return .removed(path: path)
+        case .renamed(let from, let to): return .renamed(from: from, to: to)
         }
-    }
-
-    private static func remoteCapabilities(_ json: [String: Any]) -> RemoteCapabilities {
-        func flag(_ key: String) -> Bool { json[key] as? Bool ?? false }
-        return RemoteCapabilities(
-            exec: flag("exec"), pty: flag("pty"), lsp: flag("lsp"),
-            fsRead: flag("fs_read"), fsWrite: flag("fs_write"),
-            fsWatch: flag("fs_watch"), search: flag("search"),
-            fsMutate: flag("fs_mutate"))
-    }
-
-    private static func optionalUInt64(_ value: Any?) -> UInt64? {
-        guard let value, !(value is NSNull) else { return nil }
-        return CoreTaskRunner.uint64(value)
-    }
-
-    private static func optionalInt64(_ value: Any?) -> Int64? {
-        guard let value, !(value is NSNull) else { return nil }
-        return Int64(CoreTaskRunner.int(value))
-    }
-
-    private static func jsonString<T: Encodable>(_ value: T) -> String {
-        guard let data = try? JSONEncoder().encode(value),
-              let text = String(data: data, encoding: .utf8) else { return "[]" }
-        return text
     }
 }
 
