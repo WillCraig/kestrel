@@ -24,17 +24,18 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelLsp | lsp | 108 (137 src tests) | 137 | green | transport/client lifecycle, diagnostics anchor/version/pull resultIds, completion/filter/snippets, navigation normalization, registry launch plans, remote plumbing; 2 external java_jdtls integration journeys deferred |
 | KestrelRemoteProto | remote-proto | 25 | 30 | green | ordered JSON model, v1/v2 messages, framing, capabilities, 36 golden fixtures + fuzz corpus byte-identical |
 | KestrelSSH | (russh usage) | — | 59 | green | pure CryptoKit/Security SSH-2: X25519 KEX, Ed25519/ECDSA host keys + RSA verify, AES-GCM, Ed25519/ECDSA auth, OpenSSH identity import, known_hosts plain/hashed/learn(0600), channels/exec/stream/stderr tail/timeouts; ChaCha20-Poly1305/classic DH/encrypted keys/RSA user auth/rekey flagged |
-| KestrelRemote | remote | 228 | 114 | amber | pure port: token/roots/cli/host/backoff/channel/known_hosts/bootstrap/exec-pty-lsp decoders/fs confinement; SSH transport + host/pty/lsp managers/daemon I/O slices pending |
+| KestrelRemote | remote | 228 | 148 | green | pure port plus stateful daemon managers (Exec/PTY/LSP/Fs+watch/Search/v2 mutations, 11 tests) and SSH integration (SshClientConnection, DaemonChannel framed I/O, bootstrap/upload/version pairing, verifier bridge, backoff retries, 23 tests); scripted session/channel fakes stand in for the in-process russh fake server; SSH algorithm gaps (ChaCha20-Poly1305/classic DH/encrypted keys/RSA user auth/rekey/keepalives) flagged |
 | KestrelTasks | tasks | 144 | 142 | green | spec/defaults/run plans/AoC helpers, TaskRunner pure state machine, problem matcher chunk-split invariance + toolchain matchers, JUnit XML/Gradle results, run-on-save; 2 cross-module AoC e2e slices deferred |
 | KestrelGit | git | 183 | 191 | green | loose+packed delta object store, index v2/v3/v4, diff/gutter, ignore, status/stage/commit/amend/branch/log; local integration fixtures (loose/packed) green; remote transport seam pure planning only (I/O deferred S9) |
 | KestrelTerminal | terminal | 30 | 48 | green | VT parser/SGR/cursor/scroll/alt screen, styled grid/scrollback/reflow/links, lossy UTF-8 + output batching (incl. 15 daemon decoder/batcher tests) |
-| KestrelRemoteDaemon | remote binary | (included above) | 0 | amber | macOS-only package builds; CLI --version/--help/--stdio/--root/--require-token, frame loop, Hello/token auth + roots gate + Cancel wired via KestrelRemote; stateful Exec/PTY/LSP/Fs/Search managers pending (answers notImplemented) |
+| KestrelRemoteDaemon | remote binary | (included above) | 4 | green | macOS-only package builds; CLI --version/--help/--stdio/--root/--require-token, frame loop, token/roots/capability/protocol gates, stateful Exec/PTY/LSP/Fs+watch/Search managers, v2 mutations, Cancel and EOF bounded shutdown; 4 binary stdio integration tests (CLI/token/root/session journeys) |
 | App shell (`Tests/KestrelTests`) | capi + shell | 247 + 836 Swift | 836 existing | green (main) | C ABI migration/cutover lands with S4 (Metal/UIKit shell) and S11 removal |
 
 ## Package verification
 
-- `swift test --package-path Packages/KestrelEngine` on `9a1622d`: **1,807 XCTest methods passed,
+- `swift test --package-path Packages/KestrelEngine` on `f09953e`: **1,841 XCTest methods passed,
   0 failures** across 19 test targets, plus 599 Vim corpus cases replayed inside `KestrelVimTests`.
+- `swift test --package-path Packages/KestrelRemoteDaemon`: 4 daemon binary stdio integration tests pass.
 - `swift test --package-path Packages/KestrelEngine --target KestrelEngineBench` builds in release;
   measured `frame_encode_60_rows` p50 ≈ 0.48 ms (KDL1 60 rows, budget 0.5 ms on this Mac).
 - `xcodebuild build -project Kestrel.xcodeproj -scheme Kestrel -destination generic/platform=iOS
@@ -72,6 +73,14 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 - **S9**: terminal emulator ported green; pure-Swift git engine (object store/index/diff/status/
   stage/commit/branch/log/ignore) ported green with local fixtures; remote git transport planning
   only.
+- **S8 completion**: stateful Swift daemon managers (Exec process groups/stdio/timeouts/cancel,
+  PTY forkpty + batching/backpressure/resize/close, LSP pipes/graceful close, DaemonFs v1 read/
+  write/list/stat + v2 copy/rename/createDir/remove symlink/readonly guards, watch with lexical
+  path translation, Search via KestrelSearch) wired into `kestrel-remote` with token/roots/
+  capability/protocol gates and bounded EOF shutdown; KestrelSSH integrated into KestrelRemote
+  (SshClientConnection, DaemonChannel with 16 KiB stderr diagnostics/deadlines, bootstrap upload/
+  version pairing/roots/auth token, host-key verifier bridge with 120 s fail-closed prompt, backoff
+  retry loop); 34 new XCTest methods plus 4 daemon binary integration tests.
 - **Pending next slices**: S4 (native Metal editor surface + UIKit shell host migration/cutover,
   delete shadow C bridges), remaining S8 daemon managers (Exec/PTY/LSP/Fs/Search/watch) + SSH/Wire
   integration into KestrelRemote, S9 git remote fetch/pull/push over SSH/HTTPS, S10 benchmark
