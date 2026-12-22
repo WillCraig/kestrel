@@ -421,3 +421,168 @@ final class EditorCoreTests: XCTestCase {
 private extension String.Index {
     func utf8Offset(in s: String) -> Int { s[..<self].utf8.count }
 }
+
+final class DisplayFrameTests: XCTestCase {
+    private func foldLines(_ text: String, _ startRow: Int, _ endRow: Int) -> FoldRange {
+        var starts = [0]
+        var idx = 0
+        for b in text.utf8 {
+            idx += 1
+            if b == 0x0A { starts.append(idx) }
+        }
+        let sb = starts[startRow]
+        let nextStart = endRow + 1 < starts.count ? starts[endRow + 1] : text.utf8.count
+        let eb = (nextStart > sb && Array(text.utf8)[nextStart - 1] == 0x0A) ? nextStart - 1 : nextStart
+        return FoldRange(startByte: sb, endByte: eb, startRow: 0, endRow: 0)
+    }
+
+    // frame.rs::frame_info_pre_frame_shape_and_encode_frame_records_it
+    func testFrameInfoPreFrameAndEncode() throws {
+        let editor = Editor.fromText("a\nb")
+        XCTAssertNil(editor.lastFrameInfo)
+        let pre = FrameInfo()
+        XCTAssertEqual(pre.firstRow, 0); XCTAssertEqual(pre.rowCount, 0)
+        XCTAssertEqual(pre.totalDisplayRows, 0); XCTAssertEqual(pre.totalLogicalLines, 0)
+        XCTAssertNil(pre.firstLogicalLine); XCTAssertNil(pre.lastLogicalLine)
+        XCTAssertEqual(pre.anchoredFirstRow, 0); XCTAssertTrue(pre.rows.isEmpty)
+        let blob = try editor.encodeFrame(Viewport(0, 2, 300))
+        XCTAssertFalse(blob.isEmpty)
+        let info = editor.lastFrameInfo!
+        XCTAssertEqual(info.totalLogicalLines, 2)
+        XCTAssertEqual(info.totalDisplayRows, 2)
+        XCTAssertEqual(info.rowCount, 2)
+        XCTAssertEqual(info.firstLogicalLine, 0)
+        XCTAssertEqual(info.lastLogicalLine, 1)
+        XCTAssertEqual(info.anchoredFirstRow, 0)
+        XCTAssertEqual(info.rows.count, 2)
+        let _ = editor.frame(Viewport(99, 3, 300))
+        let past = editor.lastFrameInfo!
+        XCTAssertEqual(past.firstRow, 2)
+        XCTAssertEqual(past.rowCount, 0)
+        XCTAssertNil(past.firstLogicalLine)
+        XCTAssertNil(past.lastLogicalLine)
+        XCTAssertEqual(past.anchoredFirstRow, 2)
+    }
+
+    // frame.rs::unwrapped_display_queries_round_trip_with_nested_and_disjoint_folds
+    func testUnwrappedDisplayQueriesWithFolds() {
+        let text = (0..<20).map { "line \($0)" }.joined(separator: "\n")
+        let editor = Editor.fromText(text)
+        editor.setFoldRanges([foldLines(text, 0, 9), foldLines(text, 2, 5), foldLines(text, 12, 14)])
+        editor.applyFoldAction(.close, line: 0)
+        editor.applyFoldAction(.close, line: 12)
+        let width: Float = 400
+        XCTAssertEqual(editor.foldState.hiddenLines, [1..<10, 13..<15])
+        let total = editor.displayRowCount(widthPoints: width)
+        XCTAssertEqual(total, 20 - 9 - 2)
+        var visible: [Int] = []
+        for row in 0..<total {
+            let line = editor.logicalLineForDisplayRow(row, widthPoints: width)!
+            XCTAssertFalse(editor.foldState.hiddenLines.contains { $0.contains(line) })
+            XCTAssertEqual(editor.displayRowForLogicalLine(line, widthPoints: width), row)
+            visible.append(line)
+        }
+        XCTAssertEqual(visible, [0, 10, 11, 12, 15, 16, 17, 18, 19])
+        XCTAssertEqual(editor.displayRowForLogicalLine(5, widthPoints: width), 0)
+        XCTAssertEqual(editor.displayRowForLogicalLine(14, widthPoints: width), 3)
+        XCTAssertNil(editor.logicalLineForDisplayRow(total, widthPoints: width))
+        XCTAssertNil(editor.displayRowForLogicalLine(20, widthPoints: width))
+    }
+
+    // frame.rs::viewport_logical_lines_maps_display_rows_to_logical_range
+    func testViewportLogicalLines() {
+        let text = (0..<12).map { "L\($0)\n" }.joined()
+        let editor = Editor.fromText(text)
+        editor.setFoldRanges([foldLines(text, 2, 6)])
+        editor.applyFoldAction(.close, line: 2)
+        XCTAssertEqual(editor.viewportLogicalLines(Viewport(1, 4, 400)), 1..<9)
+        XCTAssertEqual(editor.viewportLogicalLines(Viewport(99, 4, 400)), 0..<0)
+        XCTAssertEqual(editor.viewportLogicalLines(Viewport(0, 0, 400)), 0..<0)
+    }
+
+    // frame.rs::anchored_first_row_tracks_heading_logical_line_across_fold_change
+    func testAnchoredFirstRow() {
+        let text = (0..<10).map { "L\($0)" }.joined(separator: "\n")
+        let editor = Editor.fromText(text)
+        editor.setFoldRanges([foldLines(text, 0, 3)])
+        _ = editor.frame(Viewport(3, 2, 400))
+        XCTAssertEqual(editor.lastFrameInfo?.firstLogicalLine, 3)
+        editor.applyFoldAction(.close, line: 0)
+        _ = editor.frame(Viewport(3, 2, 400))
+        let info = editor.lastFrameInfo!
+        XCTAssertEqual(info.firstLogicalLine, 6)
+        XCTAssertEqual(info.anchoredFirstRow, 0)
+        XCTAssertEqual(info.totalDisplayRows, 7)
+        let editor2 = Editor.fromText(text)
+        editor2.setFoldRanges([foldLines(text, 0, 3)])
+        _ = editor2.frame(Viewport(5, 2, 400))
+        XCTAssertEqual(editor2.lastFrameInfo?.firstLogicalLine, 5)
+        editor2.applyFoldAction(.close, line: 0)
+        _ = editor2.frame(Viewport(5, 2, 400))
+        XCTAssertEqual(editor2.lastFrameInfo?.anchoredFirstRow, 2)
+        XCTAssertEqual(editor2.displayRowForLogicalLine(5, widthPoints: 400), 2)
+    }
+
+    // frame.rs::fold_spanning_viewport_with_crlf_and_unicode_header
+    func testFoldSpanningViewportUnicode() throws {
+        let text = "fn café() {\r\n    QQQQ中();\r\n    QQQQ文();\r\n}\r\nTAIL();"
+        let editor = Editor.fromText(text)
+        editor.setFoldRanges([foldLines(text, 0, 2)])
+        editor.applyFoldAction(.close, line: 0)
+        let frame = editor.frameWithTheme(Viewport(0, 8, 320), theme: .default)
+        XCTAssertNoThrow(try encode(frame))
+        let glyphs: [UInt32] = frame.primitives.flatMap { p -> [UInt32] in
+            if case let .glyphRun(_, _, _, gs) = p { return gs.map { $0.glyphID } }
+            return []
+        }
+        XCTAssertFalse(glyphs.contains(UInt32(0x4E2D)))
+        XCTAssertFalse(glyphs.contains(UInt32(0x6587)))
+        XCTAssertTrue(glyphs.contains(UInt32(0x54)))
+        XCTAssertTrue(glyphs.contains(UInt32(0xE9)))
+        XCTAssertEqual(editor.lastFrameInfo?.rows.map { $0.logicalLine }, [0, 3, 4])
+        _ = editor.frameWithTheme(Viewport(1, 4, 320), theme: .default)
+        XCTAssertEqual(editor.lastFrameInfo?.rows.map { $0.logicalLine }, [3, 4])
+    }
+
+    // frame.rs::wrapped_rows_show_continuations_and_locate_caret
+    func testWrappedRowsAndCaret() throws {
+        let config = EditorConfig(wrapEnabled: true)
+        let editor = Editor.withConfig(Buffer.fromText("aaa bbb ccc ddd\ne"), config)
+        let frame = editor.frame(Viewport(0, 3, 140))
+        XCTAssertNoThrow(try encode(frame))
+        let textRuns = frame.primitives.filter {
+            if case let .glyphRun(_, _, rgba, _) = $0 { return rgba == FrameTheme.default.foreground }
+            return false
+        }.count
+        XCTAssertGreaterThanOrEqual(textRuns, 3)
+        _ = try editor.handle(.setSelections(SelectionSet([.cursor(13)])))
+        let frame2 = editor.frame(Viewport(0, 3, 140))
+        let carets = frame2.primitives.compactMap { p -> Float? in
+            if case let .caret(_, y, _, _) = p { return y }
+            return nil
+        }
+        XCTAssertEqual(carets.count, 1)
+        XCTAssertGreaterThan(carets[0], 0)
+    }
+
+    // frame.rs::wrap_map_stays_in_sync_through_edits
+    func testWrapMapStaysInSync() throws {
+        let config = EditorConfig(wrapEnabled: true)
+        let editor = Editor.withConfig(Buffer.fromText("aaa bbb ccc ddd\neee fff ggg\nh"), config)
+        let vp = Viewport(0, 6, 140)
+        _ = editor.frame(vp)
+        _ = try editor.handle(.setSelections(SelectionSet([.cursor(4)])))
+        _ = try editor.handle(.insertText("xxxxxxxxxx "))
+        _ = try editor.handle(.insertNewline)
+        _ = try editor.handle(.insertText("mid line here"))
+        _ = try editor.handle(.backspace)
+        _ = try editor.handle(.undo)
+        _ = try editor.handle(.undo)
+        let frame = editor.frame(vp)
+        let fresh = Editor.withConfig(Buffer.fromText(editor.buffer.text), config)
+        _ = try fresh.handle(.setSelections(editor.selections))
+        XCTAssertEqual(frame, fresh.frame(vp))
+    }
+
+    // frame.rs::only_visible_lines_are_shaped_on_a_huge_file already covered in EditorCoreTests
+}
