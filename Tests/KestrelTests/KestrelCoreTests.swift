@@ -84,11 +84,11 @@ final class KestrelCoreTests: XCTestCase {
     func testLinkedCoreFoldABIHidesRowsAndReportsFrameInfo() throws {
         let text = "func a() {\n    one()\n    two()\n}"
         let editor = KestrelEditor.Editor.fromText(text)
-        let lineCount = editor.buffer.lineCount
-        let endByte = 2 + 1 < lineCount
-            ? editor.buffer.lineStartByte(2 + 1)
-            : editor.buffer.lenBytes
-        // Manual fold over logical lines 0..=2 (0-based inclusive).
+        // Native `Editor.setFoldRanges` derives start/end rows from the
+        // byte range (`lineOfChar`), so the manual rows 0..=2 fold uses a
+        // byte range whose end sits on logical line 2 (hiding lines 1–2
+        // under the header at line 0, matching the old row API).
+        let endByte = editor.buffer.lineStartByte(2)
         editor.setFoldRanges([
             KestrelSyntax.FoldRange(
                 startByte: 0, endByte: endByte, startRow: 0, endRow: 2),
