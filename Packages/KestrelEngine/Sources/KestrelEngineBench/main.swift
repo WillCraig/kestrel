@@ -5,6 +5,7 @@ import Foundation
 import KestrelBuffer
 import KestrelEditor
 import KestrelSearch
+import KestrelRender
 import KestrelText
 
 struct Options {
