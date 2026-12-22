@@ -29,7 +29,7 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelGit | git | 183 | 191 | green | loose+packed delta object store, index v2/v3/v4, diff/gutter, ignore, status/stage/commit/amend/branch/log; local integration fixtures (loose/packed) green; remote transport seam pure planning only (I/O deferred S9) |
 | KestrelTerminal | terminal | 30 | 48 | green | VT parser/SGR/cursor/scroll/alt screen, styled grid/scrollback/reflow/links, lossy UTF-8 + output batching (incl. 15 daemon decoder/batcher tests) |
 | KestrelRemoteDaemon | remote binary | (included above) | 4 | green | macOS-only package builds; CLI --version/--help/--stdio/--root/--require-token, frame loop, token/roots/capability/protocol gates, stateful Exec/PTY/LSP/Fs+watch/Search managers, v2 mutations, Cancel and EOF bounded shutdown; 4 binary stdio integration tests (CLI/token/root/session journeys) |
-| App shell (`Tests/KestrelTests`) | capi + shell | 247 + 836 Swift | 836 existing | green (main) | full C ABI migration/cutover lands with S4 (Metal/UIKit shell) and S11 removal; app target links local KestrelBuffer/Project/Editor/Syntax/Theme/Tasks/Vim/RemoteProto/Remote/SSH products. Swift-engine paths: CoreRecoveryStore, CoreFindEngine, CoreExternalClassifier, CoreTaskProblems, SyntaxHighlighter, EditorFoldController, VimBridge, CoreTaskRunner, CoreRemoteWorkspace, live SSH daemon carrier, KestrelCore. #147 ported the four oracle suites to Swift APIs (82/82 focused simulator tests green); KestrelEditorHandle has no callers, but its file still houses the native CoreExternalClassifier used by EditorWindowModel and must be split before deletion. Shell still uses SwiftUI + MetalEditorRepresentable |
+| App shell (`Tests/KestrelTests`) | capi + shell | 247 + 836 Swift | 836 existing | green (main) | full C ABI migration/cutover lands with S4 (Metal/UIKit shell) and S11 removal; app target links local KestrelBuffer/Project/Editor/Syntax/Theme/Tasks/Vim/RemoteProto/Remote/SSH products. Swift-engine paths: CoreRecoveryStore, CoreFindEngine, CoreExternalClassifier, CoreTaskProblems, SyntaxHighlighter, EditorFoldController, VimBridge, CoreTaskRunner, CoreRemoteWorkspace, live SSH daemon carrier, KestrelCore. #147 ported the four oracle suites to Swift APIs (82/82 focused simulator tests green); KestrelEditorHandle has no callers, but its file still houses the native CoreExternalClassifier used by EditorWindowModel and must be split before deletion. #145 adds the unwired direct Metal renderer foundation (17 renderer tests; 853 integration app tests green, 1 skip). Shell still uses SwiftUI + MetalEditorRepresentable |
 
 ## Package verification
 
@@ -107,6 +107,13 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   assertions; 82/82 focused simulator tests passed and the generic iOS device build succeeded.
   `KestrelEditorHandle` no longer has callers; `CoreExternalClassifier` must move out of its source
   file before that file or the XCFramework can be retired under S11.
+- **S4 direct-frame renderer foundation (#145)**: added build-time Metal shaders, direct
+  `EncodedFrame` vertex encoding, nonblocking triple-buffer acquisition, retained backing/damage and
+  blit-failure recovery, numeric font-handle atlas keys, and 17 focused renderer tests including
+  live/failure/resize/backpressure/scissor coverage. Verified 853 app simulator tests (1 existing
+  skip), serial UI 3/3, and generic iOS device build. Production view/document wiring, CoreText
+  frames, atlas GPU synchronization/reset behavior, reusable rasterization, broader font identity,
+  and remaining per-frame encoder/closure allocations are explicit cutover follow-ups.
 - **Pending next slices**: S4 native Metal editor surface + UIKit shell host cutover and
   CoreExternalClassifier cleanup, S9 git remote fetch/pull/push over SSH/HTTPS, S8 SSH
   algorithm/e2e polish, S10 benchmark report + Swift 6 strict mode flip, S11 Rust/XCFramework/C ABI

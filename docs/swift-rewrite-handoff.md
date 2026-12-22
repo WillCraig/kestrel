@@ -15,9 +15,14 @@ stateful daemon/SSH integrations, and the app-shell bridge cutover.
 | [#142](https://github.com/WillCraig/kestrel/pull/142) | S8 stateful Swift daemon managers + `KestrelSSH` integration into `KestrelRemote`; first S4 bridge migrations (`CoreRecoveryStore`, `CoreFindEngine`, `CoreExternalClassifier`, `CoreTaskProblems`). |
 | [#143](https://github.com/WillCraig/kestrel/pull/143) | Remaining S4 shadow-bridge cutover: `SyntaxHighlighter`, `EditorFoldController`, `VimBridge`, `CoreTaskRunner`, `CoreRemoteWorkspace`, live SSH daemon carrier, `KestrelCore`. |
 
-Integration increment: [#147](https://github.com/WillCraig/kestrel/pull/147) ported the four
-remaining C-ABI oracle test suites to native Swift APIs (82/82 focused simulator tests passed;
-device build succeeded).
+Integration increments:
+- [#147](https://github.com/WillCraig/kestrel/pull/147) ported the four remaining C-ABI oracle test
+  suites to native Swift APIs (82/82 focused simulator tests passed; device build succeeded).
+- [#145](https://github.com/WillCraig/kestrel/pull/145) added the unwired direct-frame Metal
+  renderer foundation: build-time shaders, direct `EncodedFrame` vertices, nonblocking triple-buffer
+  ring, retained damage/blit recovery, glyph atlas, and 17 focused renderer tests. Production view/
+  document wiring, CoreText frame integration, atlas/rasterizer allocation and synchronization work,
+  and the full UIKit cutover remain open.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
@@ -107,6 +112,9 @@ Latest recorded results:
   71, Remote workspace/client 45, SSH carrier 18, CoreRemoteWorkspace 8.
 - #147 native oracle migration: **82/82 focused simulator tests passed** (Find 35, Core 7,
   Syntax 28, Unsaved Changes 12), 0 failures; generic iOS device build succeeded.
+- #145 direct renderer: **853 app simulator tests passed, 1 existing skip, 0 failures**, including
+  **17/17** direct-renderer tests; serial UI rerun **3/3 passed** and generic iOS device build
+  succeeded.
 - App simulator `KestrelUITests`: **3/3 passed** (Folds, Smoke, Scratchpad journey).
 - App device build (`generic/platform=iOS`, `CODE_SIGNING_ALLOWED=NO`): succeeds.
 - `scripts/check-vendored-licenses.sh`: passes.
