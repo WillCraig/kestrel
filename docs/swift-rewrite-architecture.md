@@ -1225,9 +1225,10 @@ mkdir -p ~/.kestrel/bin && cp .build/release/kestrel-remote ~/.kestrel/bin/ && c
   `Closes #N` when an issue exists. Commit and push early/often (WIP commits welcome);
   keep worktrees clean and pushed; do not leave uncommitted work; delete branches after
   merge; never commit Xcode projects, `Info.plist`, build artifacts, or secrets; lock heavy
-  local gates; check free disk (<20 GiB free → no parallel heavy builds); agents never
-  settle/archive threads automatically (Will or the coordinator does). Every report ends
-  with the hygiene line: branch | commit | pushed | PR | worktree path + safe-to-remove.
+  local gates; check free disk (<20 GiB free → no parallel heavy builds). **Nobody settles,
+  archives, snoozes, or hides T3 threads except Will himself** — not on completion, not after
+  a report, not as cleanup, not as coordinator; finished threads stay visible. Every report
+  ends with the hygiene line: branch | commit | pushed | PR | worktree path + safe-to-remove.
 - **Execution thread start (S1)**: read this document; confirm clean `main` and
   `rewrite/swift-core`; create/refresh the package skeleton under `Packages/KestrelEngine`
   (targets stubs with `NotImplemented` errors), `KestrelTestSupport`, fixture/resource
@@ -1248,8 +1249,9 @@ mkdir -p ~/.kestrel/bin && cp .build/release/kestrel-remote ~/.kestrel/bin/ && c
   local gate (§12.3) is authoritative; rerun it on combined `main` after each merge.
 - Parallel agents work in separate git worktrees per module; each owns a disjoint path and
   branch, tests first, commits+pushed WIP early. The coordinator resolves cross-module
-  conflicts, keeps the architecture doc/ledger updated, and never lets an agent settle
-  threads. Never run two heavy local gates at once (use the lock); check disk before builds.
+  conflicts, keeps the architecture doc/ledger updated, and never settles/archives/hides any
+  thread (only Will does). Never run two heavy local gates at once (use the lock); check
+  disk before builds.
 - Security-sensitive slices (SSH, remote protocol, recovery, fs atomic writes) get explicit
   review gates: golden/wire fixtures, adversarial/fuzz inputs, host-key/token tests, and
   failure-path checks before merging.
