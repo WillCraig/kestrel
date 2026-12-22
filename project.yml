@@ -82,11 +82,25 @@ targets:
       # Native Swift engine modules adopted slice by slice (S4 onward);
       # the legacy C ABI stays linked until S11 removes Rust.
       - package: KestrelEngine
+        product: KestrelBuffer
+      - package: KestrelEngine
         product: KestrelProject
       - package: KestrelEngine
         product: KestrelEditor
       - package: KestrelEngine
+        product: KestrelSyntax
+      - package: KestrelEngine
+        product: KestrelTheme
+      - package: KestrelEngine
         product: KestrelTasks
+      - package: KestrelEngine
+        product: KestrelVim
+      - package: KestrelEngine
+        product: KestrelRemoteProto
+      - package: KestrelEngine
+        product: KestrelRemote
+      - package: KestrelEngine
+        product: KestrelSSH
       # App Intents (issue #72): linking the framework is what makes
       # the build's App Intents metadata extraction discover
       # `KestrelShortcuts` for Shortcuts / Siri / Spotlight.

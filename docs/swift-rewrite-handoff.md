@@ -24,15 +24,23 @@ flagged gaps live in [`swift-rewrite-test-ledger.md`](swift-rewrite-test-ledger.
     16 KiB stderr diagnostics, bootstrap upload/version pairing/roots/auth token, host-key
     verifier bridge with 120 s fail-closed prompt, backoff retry loop). 34 new XCTests in
     `KestrelRemoteTests`; 4 binary stdio integration tests in `KestrelRemoteDaemonTests`.
-  - **S4 partial (bridge migrations)**: app target links local `KestrelProject`, `KestrelEditor`
-    and `KestrelTasks` products. `CoreRecoveryStore` now uses `KestrelProject.RecoveryStore`,
-    `CoreFindEngine` uses `KestrelEditor` find/replace, `CoreExternalClassifier` uses
-    `KestrelEditor.Editor` dirty/external tracking, `CoreTaskProblems` uses
-    `KestrelTasks.parseProblems`; `LocalFs(root: "/")` now serves absolute paths (recovery C ABI
-    parity). Remaining shadow C-ABI oracles (`KestrelEditorHandle` consumers, `VimBridge`,
-    `CoreRemoteWorkspace`, `CoreTaskRunner`) and the UIKit/Metal shell cutover remain.
+  - **S4 partial (bridge migrations)**: app target links local `KestrelBuffer`, `KestrelProject`,
+    `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`, `KestrelTasks`, `KestrelVim`,
+    `KestrelRemoteProto`, `KestrelRemote` and `KestrelSSH` products. `CoreRecoveryStore` uses
+    `KestrelProject.RecoveryStore`, `CoreFindEngine` uses `KestrelEditor` find/replace,
+    `CoreExternalClassifier` uses `KestrelEditor.Editor` dirty/external tracking, `CoreTaskProblems`
+    uses `KestrelTasks.parseProblems`; `LocalFs(root: "/")` now serves absolute paths (recovery C
+    ABI parity). **S4 shadow bridge cutover (this branch)**: `SyntaxHighlighter` runs on
+    `KestrelSyntax` + `KestrelTheme`; `EditorFoldController` runs on a native
+    `KestrelEditor.Editor` fold buffer with `KestrelSyntax` fold ranges; `VimBridge` runs on
+    `KestrelVim.VimState` (with upstream core-parity fixes for pending-mark/typed-count status,
+    jump/change lists, page counts and Insert `<C-o>` resume); `CoreTaskRunner` runs on
+    `KestrelTasks.TaskRunner`; `CoreRemoteWorkspace` runs on `KestrelRemoteProto` framing/types;
+    the live SSH daemon carrier runs on `KestrelSSH`/`KestrelRemote`; `KestrelCore` runs on
+    `KestrelBuffer.Buffer`. Remaining shadow C-ABI oracle: `KestrelEditorHandle` (tests only)
+    plus the UIKit/Metal shell cutover (native editor surface/renderer/widget chrome).
   - Verification at this handoff:
-    - `swift test --package-path Packages/KestrelEngine`: **1,842 XCTest methods passed, 0
+    - `swift test --package-path Packages/KestrelEngine`: **1,844 XCTest methods passed, 0
       failures** across 19 test targets, plus 599/599 Vim corpus replay cases in
       `KestrelVimTests`.
     - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 binary stdio integration tests
@@ -41,8 +49,9 @@ flagged gaps live in [`swift-rewrite-test-ledger.md`](swift-rewrite-test-ledger.
     - App device build: `xcodebuild build -project Kestrel.xcodeproj -scheme Kestrel -destination
       generic/platform=iOS CODE_SIGNING_ALLOWED=NO`: exit 0 with the Swift engine products linked.
     - App simulator unit tests (after `KESTREL_CORE_SIM_ONLY=1 scripts/build-core-xcframework.sh`):
-      **836 XCTests passed, 1 existing skip, 0 failures**; serial UI smoke/accessibility suite:
-      **3/3 XCUITests passed**.
+      **836 XCTests passed, 1 existing skip, 0 failures** (focused bridge suites: Vim 79,
+      Syntax 28, Folds 37, Theme 34, TaskRunner/CoreTaskRunner 71, Remote workspace/client 45,
+      SSH carrier 18); serial UI smoke/accessibility suite: **3/3 XCUITests passed**.
     - `scripts/check-vendored-licenses.sh`: passes.
 - Environment/tooling: see architecture doc §12.1. CI is paused; local gates are authoritative
   (`shlock -f /tmp/kestrel-shell-gate.lock -p $$` for heavy runs). `gh` is authenticated as

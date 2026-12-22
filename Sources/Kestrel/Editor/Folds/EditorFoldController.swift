@@ -1,26 +1,23 @@
 import Foundation
+import KestrelBuffer
+import KestrelEditor
+import KestrelSyntax
 
-/// Per-document bridge to the core-owned fold authority (issue #741
-/// shell slice S).
+/// Per-document fold controller backed by the native Swift editor engine
+/// (issue #741 shell slice S; migrated off the C-ABI shadow handle).
 ///
-/// The shell does not own fold state or hide lines itself. A dedicated
-/// `KestrelEditorHandle` mirrors the document text, installs the
-/// document's language (so core's slice-8 syntax fold refresh installs
-/// fold ranges), receives `z…` fold effects from the Vim bridge via
-/// `kestrel_editor_fold_action`, and answers display-row mapping
-/// queries. `map` is only a cached mirror of those core answers for
-/// the unwrapped Metal renderer; every change re-queries core.
+/// A dedicated `KestrelEditor.Editor` owns the buffer, fold state, fold
+/// actions (`close`/`open`/`toggle`/`close_all`/`open_all`/`update`/
+/// `open_at_cursor`/…) and display-row mapping. Syntax fold ranges come
+/// from the vendored `KestrelSyntax` tree-sitter grammar for the document
+/// language; edits are applied through the editor so the fold edit/remap
+/// contract opens covering closed folds and keeps unaffected closed folds
+/// anchored across typing and undo.
 ///
-/// A dedicated handle (rather than the syntax highlighter's shadow
-/// editor) is deliberate: the highlighter relies on the positional
-/// glyph ↔ logical-line zip of an unfolded `kestrel_frame` window, and
-/// closing folds on that same handle would hide rows from that oracle.
-/// Both handles are seeded from the same Swift-owned document text.
-///
-/// Main-thread use only, like `KestrelEditorHandle` and the view.
+/// Main-thread use only, like the Metal editor view.
 final class EditorFoldController {
-    /// The shell renders unwrapped horizontal-scroll lines, so asking
-    /// core for display-row queries at a huge width keeps soft-wrap off
+    /// The shell renders unwrapped horizontal-scroll lines, so asking the
+    /// editor for display-row queries at a huge width keeps soft-wrap off
     /// and display rows correspond to folded logical lines.
     static let widthPoints: Float = 100_000
 
@@ -28,46 +25,38 @@ final class EditorFoldController {
     /// this size folds are unavailable and the map stays the identity.
     static let maximumBytes = SyntaxHighlighter.maximumHighlightBytes
 
-    /// Cached core display-row mapping.
+    private static let registry = LanguageRegistry.builtin()
+
+    /// Cached editor display-row mapping.
     private(set) var map = FoldDisplayMap(logicalLineCount: 1)
 
-    private var editor: KestrelEditorHandle?
+    private var editor: KestrelEditor.Editor?
+    private var parser: Parser?
+    private var folder: Folder?
     private var installedText: String?
     private var installedFilename: String?
 
-    /// Background incremental parses (after an edit) commit when a frame
-    /// is requested; poll for a short settle window while frames render.
-    private var pollDeadline: UInt64 = 0
-    private var lastTickUptime: UInt64 = 0
-    private let tickIntervalNanoseconds: UInt64 = 50_000_000
-    private let reparseSettleNanoseconds: UInt64 = 500_000_000
-
-    /// Last display-row count observed from core; the full row walk is
-    /// rebuilt only when this count or the logical line count changes
-    /// (or a fold range install forces it), so typing on a visible line
-    /// of a large folded document stays O(1) FFI calls, not O(rows).
+    /// Last display-row count observed from the editor; the full row walk
+    /// is rebuilt only when this count or the logical line count changes
+    /// (or a fold action install forces it).
     private var cachedDisplayRowCount: Int?
-    /// Number of full display-row mappings rebuilt from core (diagnostic
-    /// for the folded large-document perf regression test).
+    /// Number of full display-row mappings rebuilt from the editor
+    /// (diagnostic for the folded large-document perf regression test).
     private(set) var fullMapRebuildCount = 0
 
-    /// Whether a live core fold authority is attached.
-    var isActive: Bool { editor?.isOpen == true }
-    /// Core buffer text (tests / diagnostics).
-    var currentText: String? { editor?.text }
+    /// Whether a live fold authority is attached.
+    var isActive: Bool { editor != nil }
+    /// Editor buffer text (tests / diagnostics).
+    var currentText: String? { installedText }
     /// Whether the current display map hides at least one line.
     var hasClosedFolds: Bool { map.hasFolds }
 
-    deinit {
-        editor?.close()
-    }
-
     // MARK: - Text / language synchronization
 
-    /// Synchronizes the core fold authority with `text` and `filename`
-    /// (the document's language designator) and refreshes the cached
-    /// display map. Returns true when the shell-visible mapping changed
-    /// (caller should invalidate layout caches and redraw fully).
+    /// Synchronizes the fold authority with `text` and `filename` and
+    /// refreshes the cached display map. Returns true when the shell-visible
+    /// mapping changed (caller should invalidate layout caches and redraw
+    /// fully).
     @discardableResult
     func synchronize(text: String, filename: String?) -> Bool {
         guard text.utf8.count <= Self.maximumBytes else {
@@ -78,111 +67,77 @@ final class EditorFoldController {
 
         if editor == nil || installedFilename != filename {
             rebuild(text: text, filename: filename)
-            return rebuildMapFromCoreIfNeeded(force: true)
+            return rebuildMapIfNeeded(force: true)
         }
 
         var textChanged = false
         var mappingChanged = false
-        if installedText != text {
-            // Core's edit-opens-fold rule (docs/vim-folds.md §3.4) opens
-            // any closed fold touched by an edit hunk before applying it.
-            // `syncText` installs the diff range as a selection first,
-            // and core's selection snap would map a hidden endpoint to
-            // the fold header, so open covering folds explicitly before
-            // the incremental sync (the shell-visible equivalent of
-            // core's pre-apply edit check).
-            if let editor, editor.isOpen, map.hasFolds, let oldText = installedText,
-               let diff = VimTextDiff.edit(old: oldText, new: text) {
-                let startLine = Self.lineIndex(
-                    forCharIndex: diff.range.lowerBound, in: oldText)
-                let endIndex = max(diff.range.lowerBound, diff.range.upperBound - 1)
-                let endLine = Self.lineIndex(forCharIndex: endIndex, in: oldText)
-                let lastLine = min(max(startLine, endLine),
-                                   FoldDisplayMap.logicalLineCount(in: oldText) - 1)
-                var opened = false
-                if startLine <= lastLine {
-                    for line in startLine...lastLine where map.isHidden(line) {
-                        if editor.foldAction("open_at_cursor", line: line, count: nil) {
-                            opened = true
-                        }
-                    }
+        if installedText != text, let editor, let oldText = installedText {
+            let diff = VimTextDiff.edit(old: oldText, new: text)
+            if let diff {
+                let oldMap = UTF16OffsetMap(oldText)
+                let startChar = editor.buffer.utf16ToChar(
+                    oldMap.utf16Offset(forCharIndex: diff.range.lowerBound))
+                let endChar = editor.buffer.utf16ToChar(
+                    oldMap.utf16Offset(forCharIndex: diff.range.upperBound))
+                let clampedStart = max(0, min(startChar, editor.buffer.lenChars))
+                let clampedEnd = max(clampedStart, min(endChar, editor.buffer.lenChars))
+                let cursor = SelectionSet([Selection(anchor: clampedStart, head: clampedStart)])
+                do {
+                    _ = try editor.applyReplaceRange(
+                        clampedStart..<clampedEnd, diff.insertion,
+                        selectionsAfter: cursor, groupableTyping: false)
+                } catch {
+                    rebuild(text: text, filename: filename)
+                    return rebuildMapIfNeeded(force: true)
                 }
-                if opened {
-                    _ = editor.frame(
-                        firstRow: 0, rowCount: 1, widthPoints: Self.widthPoints)
-                    if rebuildMapFromCoreIfNeeded(force: true) {
-                        mappingChanged = true
-                    }
-                }
+                installedText = text
+                textChanged = true
+                refreshFoldRanges(editor: editor, text: text)
             }
-            guard let editor, editor.isOpen,
-                  editor.syncText(from: installedText ?? "", to: text)
-            else {
-                // A refused incremental sync falls back to a clean
-                // reseed of the same document (fold state is in-memory;
-                // the core handle's contract clears it on reseed).
-                rebuild(text: text, filename: filename)
-                return rebuildMapFromCoreIfNeeded(force: true)
-            }
-            installedText = text
-            textChanged = true
-            let now = DispatchTime.now().uptimeNanoseconds
-            pollDeadline = now + reparseSettleNanoseconds
-            // A frame call runs core's syntax refresh lifecycle: it may
-            // install/update fold ranges from the committed tree.
-            _ = editor.frame(
-                firstRow: 0, rowCount: 1, widthPoints: Self.widthPoints)
         }
-        if textChanged, rebuildMapFromCoreIfNeeded() {
+        if textChanged, rebuildMapIfNeeded() {
             mappingChanged = true
         }
         return mappingChanged
     }
 
-    /// Polls a pending incremental syntax parse while the display link
-    /// is rendering frames after an edit. Cheap in steady state.
+    /// Polls a pending incremental syntax parse while the display link is
+    /// rendering frames after an edit. Parsing is synchronous now, so this
+    /// is a cheap no-op kept for the display-link loop.
     @discardableResult
     func tick(text: String, filename: String?) -> Bool {
-        guard let editor, editor.isOpen,
-              installedText == text, installedFilename == filename
-        else { return false }
-        let now = DispatchTime.now().uptimeNanoseconds
-        guard now < pollDeadline,
-              now &- lastTickUptime >= tickIntervalNanoseconds
-        else { return false }
-        lastTickUptime = now
-        _ = editor.frame(firstRow: 0, rowCount: 1, widthPoints: Self.widthPoints)
-        return rebuildMapFromCoreIfNeeded()
+        guard installedText == text, installedFilename == filename else { return false }
+        return false
     }
 
-    /// Re-reads the mapping from core (used after a fold action or a
-    /// frame refresh). Returns true when the shell-visible map changed.
+    /// Re-reads the mapping from the editor (after a fold action or frame
+    /// refresh). Returns true when the shell-visible map changed.
     @discardableResult
     func refreshMap() -> Bool {
-        rebuildMapFromCoreIfNeeded(force: true)
+        rebuildMapIfNeeded(force: true)
     }
 
     // MARK: - Fold commands
 
     /// Applies one core `FoldAction` spelling at 0-based logical line
-    /// `line` (`kestrel_editor_fold_action`). Returns true when the
-    /// display mapping changed and a redraw is needed.
+    /// `line`. Returns true when the display mapping changed and a redraw
+    /// is needed.
     @discardableResult
     func applyFoldAction(_ action: String, line: Int, count: Int? = nil) -> Bool {
-        guard let editor, editor.isOpen else { return false }
-        guard editor.foldAction(action, line: line, count: count) else {
+        guard let editor, let foldAction = KestrelEditor.FoldAction(rawValue: action) else {
             return false
         }
-        // Fold actions are rare; always re-walk core's authoritative
-        // display rows because a fold action can swap hidden ranges
-        // while keeping the visible row count identical (e.g. zx after
-        // a manual open: rows [0,1,2,...] become [0,4,5,...] with the
-        // same count). Typing/ticks keep the cheap count-compare path.
-        return rebuildMapFromCoreIfNeeded(force: true)
+        let beforeVersion = editor.foldState.version
+        editor.applyFoldAction(foldAction, line: line, count: count)
+        guard editor.foldState.version != beforeVersion else { return false }
+        // Fold actions are rare; always re-walk display rows because a fold
+        // action can swap hidden ranges while keeping the visible row count
+        // identical (e.g. zx after a manual open).
+        return rebuildMapIfNeeded(force: true)
     }
 
-    /// Opens every closed fold covering `line` (core `zv` /
-    /// `open_at_cursor`).
+    /// Opens every closed fold covering `line` (`zv` / `open_at_cursor`).
     @discardableResult
     func revealLine(_ line: Int) -> Bool {
         applyFoldAction("open_at_cursor", line: line)
@@ -191,15 +146,28 @@ final class EditorFoldController {
     /// Programmatic manual ranges (tests / future gutter affordances).
     @discardableResult
     func setFoldRanges(startRows: [Int], endRows: [Int]) -> Bool {
-        guard let editor, editor.isOpen,
-              editor.setFoldRanges(startRows: startRows, endRows: endRows)
-        else { return false }
-        _ = editor.frame(firstRow: 0, rowCount: 1, widthPoints: Self.widthPoints)
-        return rebuildMapFromCoreIfNeeded(force: true)
+        guard let editor, startRows.count == endRows.count else { return false }
+        if startRows.isEmpty {
+            editor.setFoldRanges([])
+            return rebuildMapIfNeeded(force: true)
+        }
+        var ranges: [FoldRange] = []
+        let lineCount = editor.buffer.lineCount
+        for (startRow, endRow) in zip(startRows, endRows) {
+            guard startRow >= 0, endRow >= startRow, endRow < lineCount else { return false }
+            let startByte = editor.buffer.lineStartByte(startRow)
+            let endByte = endRow + 1 < lineCount
+                ? editor.buffer.lineStartByte(endRow + 1)
+                : editor.buffer.lenBytes
+            ranges.append(FoldRange(
+                startByte: startByte, endByte: endByte, startRow: startRow, endRow: endRow))
+        }
+        editor.setFoldRanges(ranges)
+        return rebuildMapIfNeeded(force: true)
     }
 
-    /// Replaces the shadow buffer text without altering fold state for
-    /// incremental edits (snapshot tests and edit-sync paths).
+    /// Replaces the buffer text via synchronization (snapshot tests and
+    /// edit-sync paths).
     @discardableResult
     func replaceText(_ text: String, filename: String?) -> Bool {
         synchronize(text: text, filename: filename)
@@ -220,29 +188,66 @@ final class EditorFoldController {
     // MARK: - Internals
 
     private func teardown() {
-        editor?.close()
         editor = nil
+        parser = nil
+        folder = nil
         installedText = nil
         installedFilename = nil
-        pollDeadline = 0
         cachedDisplayRowCount = nil
+    }
+
+    private static func languageForDesignator(_ filename: String?) -> Language? {
+        guard let raw = filename, !raw.isEmpty else { return nil }
+        if let language = Language.fromPath(raw) { return language }
+        let ext = (raw as NSString).pathExtension
+        if !ext.isEmpty, let language = Language.fromExtension(ext) { return language }
+        if raw.hasPrefix("."), let language = Language.fromExtension(String(raw.dropFirst())) {
+            return language
+        }
+        if let language = Language.fromExtension(raw) { return language }
+        let lowered = raw.lowercased()
+        for language in Language.all where language.name.lowercased() == lowered {
+            return language
+        }
+        return nil
     }
 
     private func rebuild(text: String, filename: String?) {
         teardown()
-        let handle = KestrelEditorHandle(text: text)
-        guard handle.isOpen else {
-            installedText = text
-            installedFilename = filename
-            return
+        let buffer = Buffer(text: text)
+        let editor = KestrelEditor.Editor(buffer: buffer)
+        editor.setWrapEnabled(false)
+        if let language = Self.languageForDesignator(filename),
+           let definition = Self.registry.get(language)
+        {
+            parser = try? definition.parser()
+            folder = try? definition.folder()
+            installSyntaxFolds(editor: editor, text: text)
         }
-        editor = handle
+        self.editor = editor
         installedText = text
         installedFilename = filename
-        _ = handle.setLanguage(filename ?? "")
-        // The first frame triggers core's initial syntax parse and its
-        // slice-8 fold-range refresh.
-        _ = handle.frame(firstRow: 0, rowCount: 1, widthPoints: Self.widthPoints)
+    }
+
+    private func installSyntaxFolds(editor: KestrelEditor.Editor, text: String) {
+        guard let parser, let folder else {
+            editor.setFoldRanges([])
+            return
+        }
+        let bytes = Array(text.utf8)
+        guard let tree = try? parser.parse(bytes) else {
+            editor.setFoldRanges([])
+            return
+        }
+        editor.setFoldRanges(folder.foldRanges(tree, bytes))
+    }
+
+    private func refreshFoldRanges(editor: KestrelEditor.Editor, text: String) {
+        if parser == nil || folder == nil {
+            editor.setFoldRanges([])
+            return
+        }
+        installSyntaxFolds(editor: editor, text: text)
     }
 
     private func updateMap(_ newMap: FoldDisplayMap) -> Bool {
@@ -251,32 +256,17 @@ final class EditorFoldController {
         return true
     }
 
-    private static func lineIndex(forCharIndex index: Int, in text: String) -> Int {
-        let clamped = max(0, index)
-        var line = 0
-        var chars = 0
-        for character in text {
-            if chars >= clamped { break }
-            if character == "\n" || character == "\r" || character == "\r\n" {
-                line += 1
-            }
-            chars += 1
-        }
-        return line
-    }
-
-    /// Refreshes the cached display-row map from core when the visible
-    /// row count or logical line count changed (or `force`). Core remains
-    /// the fold authority; the Swift map is only its cached answers.
+    /// Refreshes the cached display-row map when the visible row count or
+    /// logical line count changed (or `force`).
     @discardableResult
-    private func rebuildMapFromCoreIfNeeded(force: Bool = false) -> Bool {
+    private func rebuildMapIfNeeded(force: Bool = false) -> Bool {
         let logicalCount = FoldDisplayMap.logicalLineCount(in: installedText ?? "")
-        guard let editor, editor.isOpen else {
+        guard let editor else {
             cachedDisplayRowCount = logicalCount
             return updateMap(FoldDisplayMap(logicalLineCount: logicalCount))
         }
         let width = Self.widthPoints
-        let displayCount = editor.displayRowCount(widthPoints: width) ?? logicalCount
+        let displayCount = editor.displayRowCount(widthPoints: width)
         if !force,
            map.logicalLineCount == logicalCount,
            cachedDisplayRowCount == displayCount {
@@ -290,9 +280,8 @@ final class EditorFoldController {
         var logicalLines: [Int] = []
         logicalLines.reserveCapacity(displayCount)
         for row in 0..<displayCount {
-            guard let line = editor.logicalLine(
-                forDisplayRow: row, widthPoints: width),
-                line >= 0, line < logicalCount
+            guard let line = editor.logicalLineForDisplayRow(row, widthPoints: width),
+                  line >= 0, line < logicalCount
             else {
                 return updateMap(FoldDisplayMap(logicalLineCount: logicalCount))
             }

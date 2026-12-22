@@ -831,6 +831,26 @@ final class ExModuleTests: XCTestCase {
     }
 
     // core/crates/vim/src/ex.rs::tests::buffer_delete_parses_count_name_force_and_abbreviations
+    // State status accessors mirror the C status JSON fields.
+    func testPendingMarkAndTypedCountAccessors() {
+        let s = VimState("one two")
+        XCTAssertNil(s.pendingMarkValue())
+        s.feed("'")
+        XCTAssertEqual(s.pendingMarkValue(), "'")
+        s.feed("<Esc>")
+        XCTAssertNil(s.pendingMarkValue())
+        s.feed("`")
+        XCTAssertEqual(s.pendingMarkValue(), "`")
+        let s2 = VimState("a b c")
+        s2.feed("2")
+        XCTAssertEqual(s2.typedCount(), 2)
+        s2.feed("d")
+        XCTAssertNil(s2.typedCount(), "pre-operator count moved into the op context")
+        XCTAssertEqual(s2.pendingOperatorValue(), .delete)
+        s2.feed("<Esc>")
+        XCTAssertNil(s2.pendingOperatorValue())
+    }
+
     func testBufferDeleteParse() {
         XCTAssertEqual(try! parseEx(":bd"), .bufferDelete(range: nil, name: nil, force: false))
         XCTAssertEqual(try! parseEx(":2bd"), .bufferDelete(range: AddressRange(start: LineExpr(base: .absolute(2)), end: LineExpr(base: .absolute(2))), name: nil, force: false))

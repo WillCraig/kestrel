@@ -334,6 +334,22 @@ private func parseTaskSpec(_ value: Any) throws -> TaskSpec {
     return TaskSpec(label: label, command: command, args: args, cwd: cwd, env: env, group: group)
 }
 
+/// Parses one `TaskSpec` JSON object (a single entry, without the
+/// tasks-file wrapper or array). Used by the live task runner bridge.
+public func parseTaskSpecJSON(_ json: String) throws -> TaskSpec {
+    let byteCount = json.utf8.count
+    if byteCount > MAX_TASKS_FILE_BYTES {
+        throw ParseError.tooLarge(byteCount)
+    }
+    let root: Any
+    do {
+        root = try JSONSerialization.jsonObject(with: Data(json.utf8), options: [.fragmentsAllowed])
+    } catch {
+        throw ParseError.json(error.localizedDescription)
+    }
+    return try parseTaskSpec(root)
+}
+
 /// Parses a `.kestrel/tasks.json` document.
 public func parseTasksFile(_ json: String) throws -> TasksFile {
     let byteCount = json.utf8.count

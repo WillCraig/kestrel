@@ -1603,14 +1603,14 @@ extension VimState {
     func doPage(_ down: Bool) {
         let cnt = count ?? 1
         count = nil
-        let lines = max(1, satAdd((pageLines / 2) * min(cnt, 1_000_000), 1))
+        let lines = max(1, multiplyCounts(max(1, pageLines / 2), cnt) ?? Int.max)
         pageMotion(down, lines)
     }
 
     func doPageFull(_ down: Bool) {
         let cnt = count ?? 1
         count = nil
-        let lines = max(1, satAdd(pageLines * min(cnt, 1_000_000), 1))
+        let lines = max(1, multiplyCounts(pageLines, cnt) ?? Int.max)
         pageMotion(down, lines)
     }
 
@@ -1646,44 +1646,31 @@ extension VimState {
     }
 
     func doJumpList(_ step: Int) {
-        // Simplified jump list navigation.
-        guard !jumpList.isEmpty else { return }
+        let cnt = count ?? 1
         count = nil
-        let target: Int
-        if step < 0 {
-            let idx = jumpIndex ?? jumpList.count
-            let newIdx = max(0, idx - 1)
-            jumpIndex = newIdx
-            target = jumpList[newIdx]
-        } else {
-            guard let idx = jumpIndex else { return }
-            let newIdx = min(jumpList.count - 1, idx + 1)
-            jumpIndex = newIdx >= jumpList.count - 1 ? nil : newIdx
-            target = jumpList[newIdx]
+        for _ in 0..<cnt {
+            let before = cursor
+            if VimState.stepPosition(
+                &jumpList, &jumpIndex, &cursor,
+                backward: step < 0, textLen: chars.count
+            ) {
+                setContextMarkAt(before)
+            }
         }
-        cursor = min(max(0, target), chars.count)
-        syncGoal()
         clampCursor()
+        syncGoal()
     }
 
     func doChangeList(_ backward: Bool) {
-        guard !changeList.isEmpty else { return }
+        let cnt = count ?? 1
         count = nil
-        let target: Int
-        if backward {
-            let idx = changeIndex ?? changeList.count
-            let newIdx = max(0, idx - 1)
-            changeIndex = newIdx
-            target = changeList[newIdx]
-        } else {
-            guard let idx = changeIndex else { return }
-            let newIdx = min(changeList.count - 1, idx + 1)
-            changeIndex = newIdx >= changeList.count - 1 ? nil : newIdx
-            target = changeList[newIdx]
+        for _ in 0..<cnt {
+            _ = VimState.stepPosition(
+                &changeList, &changeIndex, &cursor,
+                backward: backward, textLen: chars.count)
         }
-        cursor = min(max(0, target), chars.count)
-        syncGoal()
         clampCursor()
+        syncGoal()
     }
 
     func playMacro(_ reg: Unicode.Scalar) {

@@ -337,7 +337,10 @@ public final class VimState {
     public func easymotionPending() -> Bool { pendingEasymotion != nil }
     public func easymotionLabels() -> [EasymotionCandidate] { pendingEasymotion?.candidates ?? [] }
 
-    public func setPageLines(_ n: Int) { pageLines = max(1, n) }
+    public func setPageLines(_ n: Int) {
+        pageLines = max(2, n)
+        motionCtx.pageLines = pageLines
+    }
     public func pageLinesValue() -> Int { pageLines }
     public func setViewportTop(_ line: Int) {
         let last = max(0, lineRanges(chars).count - 1)
@@ -411,8 +414,14 @@ public final class VimState {
     public func showMode() -> Bool { options.showmode }
     public func showCmd() -> Bool { options.showcmd }
     public func pendingOperatorValue() -> Operator? { pendingOperator?.op }
-    public func pendingMarkValue() -> Character? { pendingSetMark ? "\u{0}" : nil }
-    public func typedCount() -> Int? { count }
+    public func pendingMarkValue() -> Character? {
+        pendingMark.map { $0.exact ? "`" : "'" }
+    }
+    public func typedCount() -> Int? {
+        let value = count ?? opCount
+        guard let value, value > 0 else { return nil }
+        return value
+    }
     public func searchInput() -> (SearchDirection, String)? {
         pendingSearch.map { ($0.dir, $0.buf) }
     }
@@ -572,8 +581,7 @@ public final class VimState {
             || pendingSneak != nil || pendingReplace || pendingCtrlW || pendingZ || pendingGS
             || pendingG || pendingBracket != nil || pendingRegisterName || pendingMacro != nil
             || pendingFind != nil || pendingTextobj != nil || pendingSearch != nil
-            || pendingEx != nil || count != nil || !mappingBuffer.isEmpty || pendingMark != nil
-            || pendingSetMark || pendingZZ
+            || pendingEx != nil || count != nil || !mappingBuffer.isEmpty
         if !busy {
             insertNormalOnce = false
             mode = .insert
@@ -2444,9 +2452,50 @@ public final class VimState {
     }
 
     func recordJump(_ pos: Int) {
-        jumpList.append(pos)
-        if jumpList.count > 100 { jumpList.removeFirst() }
-        jumpIndex = nil
+        Self.recordPosition(&jumpList, &jumpIndex, pos)
+    }
+
+    static func recordPosition(_ list: inout [Int], _ index: inout Int?, _ pos: Int) {
+        if let idx = index {
+            if list.count > idx + 1 {
+                list.removeSubrange((idx + 1)...)
+            }
+            index = nil
+            if list.indices.contains(idx), list[idx] == pos {
+                return
+            }
+        }
+        if list.last != pos {
+            list.append(pos)
+            if list.count > 100 { list.removeFirst() }
+        }
+    }
+
+    static func stepPosition(
+        _ list: inout [Int], _ index: inout Int?, _ cursor: inout Int,
+        backward: Bool, textLen: Int
+    ) -> Bool {
+        if backward {
+            if list.isEmpty { return false }
+            if index == nil {
+                list.append(cursor)
+                if list.count > 100 { list.removeFirst() }
+            }
+            let idx = index ?? (list.count - 1)
+            if idx == 0 {
+                index = 0
+                return false
+            }
+            index = idx - 1
+            cursor = min(list[idx - 1], textLen)
+            return true
+        } else {
+            guard let idx = index else { return false }
+            if idx + 1 >= list.count { return false }
+            index = idx + 1
+            cursor = min(list[idx + 1], textLen)
+            return true
+        }
     }
 
     func setContextMark() {
@@ -2460,9 +2509,7 @@ public final class VimState {
     }
 
     func recordChange(_ pos: Int) {
-        changeList.append(pos)
-        if changeList.count > 100 { changeList.removeFirst() }
-        changeIndex = nil
+        Self.recordPosition(&changeList, &changeIndex, pos)
     }
 
     func isMarkName(_ c: Unicode.Scalar) -> Bool {
