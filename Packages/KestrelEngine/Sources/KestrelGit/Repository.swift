@@ -784,6 +784,7 @@ func parseTagTargetOid(tagOid: String, data: Data) throws -> String {
     }
     var sawType = false
     var sawTag = false
+    var sawTagger = false
     for line in lines.dropFirst() {
         if line.hasPrefix(" ") || line.hasPrefix("\t") {
             throw GitError.object("tag \(tagOid) has an unexpected continuation header")
@@ -793,8 +794,10 @@ func parseTagTargetOid(tagOid: String, data: Data) throws -> String {
         }
         let key = String(line[..<space])
         let value = String(line[line.index(after: space)...])
-        guard !value.isEmpty else {
-            throw GitError.object("tag \(tagOid) has an empty \(key) header value")
+        guard isValidGitHeaderKey(key), !value.isEmpty,
+              !value.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
+        else {
+            throw GitError.object("tag \(tagOid) has a malformed header field \(key)")
         }
         switch key {
         case "object":
@@ -812,6 +815,14 @@ func parseTagTargetOid(tagOid: String, data: Data) throws -> String {
                 throw GitError.object("tag \(tagOid) has duplicate tag headers")
             }
             sawTag = true
+        case "tagger":
+            guard !sawTagger else {
+                throw GitError.object("tag \(tagOid) has duplicate tagger headers")
+            }
+            guard parseGitSignature(value) != nil else {
+                throw GitError.object("tag \(tagOid) has a malformed tagger identity")
+            }
+            sawTagger = true
         default:
             break
         }

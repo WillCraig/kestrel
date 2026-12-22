@@ -207,6 +207,66 @@ final class RemoteProtocolFoundationTests: XCTestCase {
         )
     }
 
+    func testAdvertisementCapsAllCategoriesAndAccumulatesDerivedBytes() throws {
+        let oid = String(repeating: "a", count: 40)
+        let serviceHeader = try encodePktLine("# service=git-upload-pack\n") + flushPktLine
+
+        let capsLine = try encodePktLine("\(oid) HEAD\0cap1 cap2 cap3\n")
+        let capsBody = serviceHeader + capsLine + flushPktLine
+        let capLimits = AdvertisementLimits(
+            maxRefs: 10, maxDerivedBytes: 4096, maxCapabilities: 2, maxSymrefs: 8)
+        XCTAssertThrowsError(
+            try parseSmartHTTPAdvertisement(
+                capsBody, expectedService: "git-upload-pack", limits: capLimits)
+        ) { error in
+            XCTAssertTrue(String(describing: error).contains("capability"), "\(error)")
+        }
+
+        let symrefLine = try encodePktLine(
+            "\(oid) HEAD\0symref=HEAD:refs/heads/a symref=refs/heads/a:refs/heads/b\n")
+        let symrefBody = serviceHeader + symrefLine + flushPktLine
+        let symrefLimits = AdvertisementLimits(
+            maxRefs: 10, maxDerivedBytes: 4096, maxCapabilities: 8, maxSymrefs: 1)
+        XCTAssertThrowsError(
+            try parseSmartHTTPAdvertisement(
+                symrefBody, expectedService: "git-upload-pack", limits: symrefLimits)
+        ) { error in
+            XCTAssertTrue(String(describing: error).contains("symref"), "\(error)")
+        }
+
+        let peeledA = try encodePktLine("\(oid) refs/tags/a^{}\n")
+        let peeledB = try encodePktLine("\(oid) refs/tags/b^{}\n")
+        let peeledC = try encodePktLine("\(oid) refs/tags/c^{}\n")
+        let peeledBody = serviceHeader + peeledA + peeledB + peeledC + flushPktLine
+        let peeledLimits = AdvertisementLimits(
+            maxRefs: 2, maxDerivedBytes: 4096, maxCapabilities: 8, maxSymrefs: 8)
+        XCTAssertThrowsError(
+            try parseSmartHTTPAdvertisement(
+                peeledBody, expectedService: "git-upload-pack", limits: peeledLimits)
+        ) { error in
+            XCTAssertTrue(String(describing: error).contains("peeled"), "\(error)")
+        }
+
+        let line = "\(oid) refs/heads/a\n"
+        let lineByteCount = line.utf8.count + 4
+        let lineA = try encodePktLine(line)
+        let lineB = try encodePktLine(line.replacingOccurrences(of: "/a", with: "/b"))
+        let accumulationBody = serviceHeader + lineA + lineB + flushPktLine
+        let accumulationLimits = AdvertisementLimits(
+            maxRefs: 10,
+            maxDerivedBytes: lineByteCount + 4,
+            maxCapabilities: 8,
+            maxSymrefs: 8)
+        XCTAssertThrowsError(
+            try parseSmartHTTPAdvertisement(
+                accumulationBody,
+                expectedService: "git-upload-pack",
+                limits: accumulationLimits)
+        ) { error in
+            XCTAssertTrue(String(describing: error).contains("derived bytes"), "\(error)")
+        }
+    }
+
     func testParseUploadPackResponseEnforcesRetainedLineCapsAndBoundedCallbacks() throws {
         // More ack lines than the retained cap.
         var ackBody: [UInt8] = []

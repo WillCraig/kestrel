@@ -246,6 +246,13 @@ public struct PushUpdate: Equatable, Sendable {
     }
 }
 
+/// Git's default fetch refspecs are forced (`+`).
+///
+/// Parity decision: forced updates intentionally bypass commit/fast-forward
+/// validation and may point refs at any existing object, including
+/// non-commit (tag/tree/blob) or malformed objects, matching Git `+`
+/// refspec semantics. Non-force refspecs strictly require a valid commit
+/// tip and fast-forward ancestry. Do not tighten forced behavior silently.
 public let defaultFetchRefspecStrings: [String] = [
     "+refs/heads/*:refs/remotes/origin/*",
     "+refs/tags/*:refs/tags/*",

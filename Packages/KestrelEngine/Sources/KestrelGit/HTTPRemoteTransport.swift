@@ -180,7 +180,19 @@ private final class SameOriginRedirectPolicy: NSObject, URLSessionTaskDelegate, 
             completionHandler(nil)
             return
         }
-        completionHandler(request)
+        var safeRequest = request
+        if var components = URLComponents(url: target, resolvingAgainstBaseURL: false),
+           components.user != nil || components.password != nil
+        {
+            components.user = nil
+            components.password = nil
+            guard let sanitized = components.url else {
+                completionHandler(nil)
+                return
+            }
+            safeRequest.url = sanitized
+        }
+        completionHandler(safeRequest)
     }
 }
 
@@ -514,8 +526,10 @@ private func applyFetchUpdates(
             }
         }
         // Forced refspec updates intentionally skip the commit/fast-forward
-        // check (matching Git `+` refspecs, including tag/object targets),
-        // but still require the target object and transactional CAS update.
+        // check (matching Git `+` refspecs and the forced default fetch
+        // refspecs), so non-commit and malformed objects may be written
+        // deliberately; the target object and transactional CAS update are
+        // still required. Non-force updates remain strictly validated above.
     }
     let requests = planned.map {
         RefUpdateRequest(

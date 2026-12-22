@@ -264,6 +264,32 @@ final class FetchHardeningTests: XCTestCase {
             outcome.refs.first { $0.localRef == "refs/remotes/origin/main" }?.newOid,
             blob)
         XCTAssertEqual(handle.resolveRef("refs/remotes/origin/main"), blob)
+
+        // Deliberate Git `+` parity: forced updates also accept malformed
+        // objects that non-force updates reject. Keep this behavior explicit.
+        let malformed = try handle.objectStore.writeCommit(Data("not a commit\n".utf8))
+        let malformedAd = try hardeningAdvertisement(["\(malformed) refs/heads/main"])
+        let malformedServer = try TestHTTPServer { request in
+            if request.method == "GET" {
+                return TestHTTPServer.Response(
+                    status: 200,
+                    headers: ["Content-Type": "application/x-git-upload-pack-advertisement"],
+                    body: malformedAd)
+            }
+            return TestHTTPServer.Response(status: 500)
+        }
+        defer { malformedServer.stop() }
+        repo.gitOk([
+            "config", "remote.origin.url",
+            "http://127.0.0.1:\(malformedServer.port)/origin.git",
+        ])
+        let malformedOutcome = try handle.fetch(
+            remote: .named("origin"),
+            options: RemoteOptions(cancel: CancelToken()))
+        XCTAssertEqual(
+            malformedOutcome.refs.first { $0.localRef == "refs/remotes/origin/main" }?.newOid,
+            malformed)
+        XCTAssertEqual(handle.resolveRef("refs/remotes/origin/main"), malformed)
     }
 
     func testObjectStoreRejectsNonHexTraversalIDsAndTagTargets() throws {
@@ -301,6 +327,32 @@ final class FetchHardeningTests: XCTestCase {
         let malformedTagOid = try handle.objectStore.writeObject(
             type: "tag", data: malformedTag)
         XCTAssertThrowsError(try handle.peelToCommit(malformedTagOid))
+
+        let treeOid = try handle.objectStore.writeTree(Data())
+        let validCommit = "tree \(treeOid)\nauthor A <a@example.com> 1700000000 +0000\ncommitter A <a@example.com> 1700000000 +0000\n\nmsg\n"
+        let commitOid = try handle.objectStore.writeCommit(Data(validCommit.utf8))
+        let validTagBody = "object \(commitOid)\ntype commit\ntag v1\ntagger T <t@example.com> 1700000000 +0000\nextra-header value\n\nmessage\n"
+        let validTagOid = try handle.objectStore.writeObject(
+            type: "tag", data: Data(validTagBody.utf8))
+        let validChainBody = "object \(validTagOid)\ntype tag\ntag chain\ntagger T <t@example.com> 1700000000 +0000\n\nchain\n"
+        let validChainOid = try handle.objectStore.writeObject(
+            type: "tag", data: Data(validChainBody.utf8))
+        XCTAssertEqual(try handle.peelToCommit(validChainOid), commitOid)
+        XCTAssertEqual(try handle.peelToTree(validChainOid), treeOid)
+
+        let badTags = [
+            "object \(commitOid)\ntype commit\ntag v1\nbad\tkey value\n\nmsg\n",
+            "object \(commitOid)\ntype commit\ntag v1\nbad\u{0}key value\n\nmsg\n",
+            "object \(commitOid)\ntype commit\ntag v1\ntagger T <t@example.com> 1700000000\n\nmsg\n",
+            "object \(commitOid)\ntype commit\ntag v1\ntagger T <t@example.com> 1700000000 +0000 extra\n\nmsg\n",
+            "object \(commitOid)\ntype commit\ntag v1\ntagger T\u{0} <t@example.com> 1700000000 +0000\n\nmsg\n",
+            "object \(commitOid)\ntype commit\ntag v1\ntagger T <t@example.com> 1700000000 +0000\u{0}\n\nmsg\n",
+        ]
+        for body in badTags {
+            let oid = try handle.objectStore.writeObject(
+                type: "tag", data: Data(body.utf8))
+            XCTAssertThrowsError(try handle.peelToCommit(oid), body)
+        }
     }
 
     func testFetchNonForceRejectsMalformedCommitHeadersAndAcceptsRichHeaders() throws {
@@ -333,6 +385,30 @@ final class FetchHardeningTests: XCTestCase {
             (
                 "continuation junk",
                 "tree \(treeOid)\n junk\nauthor \(validIdentity)\ncommitter \(validIdentity)\n\nmsg\n"
+            ),
+            (
+                "missing timezone",
+                "tree \(treeOid)\nauthor A <a@example.com> 1700000000\ncommitter \(validIdentity)\n\nmsg\n"
+            ),
+            (
+                "trailing identity junk",
+                "tree \(treeOid)\nauthor A <a@example.com> 1700000000 +0000 extra\ncommitter \(validIdentity)\n\nmsg\n"
+            ),
+            (
+                "malformed timezone",
+                "tree \(treeOid)\nauthor A <a@example.com> 1700000000 +000\ncommitter \(validIdentity)\n\nmsg\n"
+            ),
+            (
+                "missing identity separator",
+                "tree \(treeOid)\nauthor A <a@example.com>1700000000 +0000\ncommitter \(validIdentity)\n\nmsg\n"
+            ),
+            (
+                "NUL in author name",
+                "tree \(treeOid)\nauthor A\u{0}B <a@example.com> 1700000000 +0000\ncommitter \(validIdentity)\n\nmsg\n"
+            ),
+            (
+                "control in author email",
+                "tree \(treeOid)\nauthor A <a@ex\u{7f}ample.com> 1700000000 +0000\ncommitter \(validIdentity)\n\nmsg\n"
             ),
         ]
 
@@ -471,7 +547,7 @@ final class FetchHardeningTests: XCTestCase {
                     status: 302,
                     headers: [
                         "Location":
-                            "http://user:topsecret@127.0.0.1:\(secretBox.portValue())/redirected/info/refs?service=git-upload-pack"
+                            "http://redirectuser:redirectsecret@127.0.0.1:\(secretBox.portValue())/redirected/info/refs?service=git-upload-pack"
                     ])
             }
             return TestHTTPServer.Response(status: 404, body: Array("missing".utf8))
@@ -480,10 +556,13 @@ final class FetchHardeningTests: XCTestCase {
         secretBox.setPort(failing.port)
         XCTAssertThrowsError(
             try handle.fetch(
-                remote: .url("http://user:topsecret@127.0.0.1:\(failing.port)/origin.git"),
+                remote: .url("http://127.0.0.1:\(failing.port)/origin.git"),
                 options: RemoteOptions(cancel: CancelToken()))
         ) { error in
-            XCTAssertFalse(String(describing: error).contains("topsecret"), "\(error)")
+            let description = String(describing: error)
+            XCTAssertFalse(description.contains("redirectsecret"), description)
+            XCTAssertFalse(description.contains("redirectuser:"), description)
+            XCTAssertFalse(description.contains("topsecret"), description)
         }
     }
 

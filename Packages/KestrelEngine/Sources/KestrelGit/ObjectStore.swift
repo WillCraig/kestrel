@@ -282,35 +282,93 @@ public final class GitObjectStore: @unchecked Sendable {
                 }
                 baseByte = bytes[position]
             }
-            let delta = try inflatePackEntry(
-                pack: pack,
-                dataStart: offset + UInt64(position + 1),
-                expectedSize: size)
-            return try Self.deltaTargetSize(delta)
+            return try readPackedDeltaTargetSize(
+                pack, dataStart: offset + UInt64(position + 1))
         case 7:
             guard position + 20 <= bytes.count else {
                 throw GitError.object("truncated ref-delta at \(offset)")
             }
-            let delta = try inflatePackEntry(
-                pack: pack,
-                dataStart: offset + UInt64(position + 20),
-                expectedSize: size)
-            return try Self.deltaTargetSize(delta)
+            return try readPackedDeltaTargetSize(
+                pack, dataStart: offset + UInt64(position + 20))
         default:
             throw GitError.object("pack entry at \(offset) has unknown type \(typeCode)")
         }
     }
 
-    private static func deltaTargetSize(_ delta: Data) throws -> Int {
-        let bytes = [UInt8](delta)
+    /// Streams only enough of a packed delta zlib stream to read the two
+    /// delta-header varints. Never copies the pack tail, never allocates the
+    /// entry's declared inflated size, and never hydrates the full delta.
+    private func readPackedDeltaTargetSize(
+        _ pack: PackIndex,
+        dataStart: UInt64
+    ) throws -> Int {
+        let inputLimit = 4_096
+        let headerLimit = 20
+        return try pack.withBytes(at: dataStart, maxCount: inputLimit) { input, count in
+            guard count > 0 else {
+                throw GitError.object("truncated delta header at \(dataStart)")
+            }
+            var stream = z_stream()
+            let initStatus = inflateInit_(
+                &stream, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
+            guard initStatus == Z_OK else {
+                throw GitError.object("zlib init failed (\(initStatus))")
+            }
+            defer { inflateEnd(&stream) }
+            stream.next_in = UnsafeMutablePointer<Bytef>(mutating: input)
+            stream.avail_in = uInt(count)
+            var header: [UInt8] = []
+            header.reserveCapacity(headerLimit)
+            var output = [UInt8](repeating: 0, count: headerLimit)
+            while true {
+                let beforeIn = stream.avail_in
+                let status: Int32 = output.withUnsafeMutableBufferPointer { outPtr in
+                    stream.next_out = outPtr.baseAddress!
+                    stream.avail_out = uInt(headerLimit)
+                    return inflate(&stream, Z_NO_FLUSH)
+                }
+                let written = headerLimit - Int(stream.avail_out)
+                if written > 0 {
+                    let remaining = headerLimit - header.count
+                    if remaining > 0 {
+                        header.append(contentsOf: output[0..<min(written, remaining)])
+                    }
+                    if let target = try Self.parseDeltaHeaderTargetSize(header) {
+                        return target
+                    }
+                    if header.count >= headerLimit {
+                        throw GitError.object(
+                            "packed delta header at \(dataStart) exceeds varint limits")
+                    }
+                }
+                switch status {
+                case Z_STREAM_END:
+                    throw GitError.object(
+                        "truncated packed delta header at \(dataStart)")
+                case Z_OK, Z_BUF_ERROR:
+                    if stream.avail_in == 0 {
+                        throw GitError.object(
+                            "truncated packed delta header at \(dataStart)")
+                    }
+                    if written == 0 && stream.avail_in == beforeIn {
+                        throw GitError.object(
+                            "packed delta header zlib stream made no progress at \(dataStart)")
+                    }
+                default:
+                    throw GitError.object(
+                        "packed delta header at \(dataStart) has invalid zlib status \(status)")
+                }
+            }
+        }
+    }
+
+    private static func parseDeltaHeaderTargetSize(_ bytes: [UInt8]) throws -> Int? {
         var position = 0
-        func readVarint() throws -> Int {
+        func readVarint() throws -> Int? {
             var value: UInt64 = 0
             var shift = 0
             while true {
-                guard position < bytes.count else {
-                    throw GitError.object("truncated delta header")
-                }
+                if position >= bytes.count { return nil }
                 let byte = bytes[position]
                 position += 1
                 let payload = UInt64(byte & 0x7F)
@@ -329,7 +387,7 @@ public final class GitObjectStore: @unchecked Sendable {
             }
             return Int(value)
         }
-        _ = try readVarint()
+        guard let _ = try readVarint() else { return nil }
         return try readVarint()
     }
 
@@ -724,5 +782,28 @@ private final class PackIndex {
         let end = min(packData.count, start + count)
         if end <= start { return [] }
         return [UInt8](packData[start..<end])
+    }
+
+    /// Borrows a bounded slice of mapped pack bytes without copying the pack
+    /// tail or allocating based on an attacker-declared entry size.
+    func withBytes<R>(
+        at offset: UInt64,
+        maxCount: Int,
+        _ body: (UnsafePointer<UInt8>, Int) throws -> R
+    ) throws -> R {
+        guard offset <= UInt64(packData.count), maxCount > 0 else {
+            throw GitError.object("pack offset \(offset) is out of range")
+        }
+        let start = Int(offset)
+        guard start < packData.count else {
+            throw GitError.object("pack offset \(offset) is out of range")
+        }
+        let length = min(maxCount, packData.count - start)
+        return try packData.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
+                throw GitError.object("pack bytes at \(offset) are unavailable")
+            }
+            return try body(base.advanced(by: start), length)
+        }
     }
 }

@@ -114,6 +114,41 @@ private func makeStore(_ label: String) -> (GitObjectStore, String) {
     return (GitObjectStore(objectsDir: dir), dir)
 }
 
+private func writePackWithIndexV2(
+    pack: [UInt8],
+    entries: [(oid: String, offset: UInt64)],
+    storeDir: String,
+    name: String
+) throws {
+    let packDir = storeDir + "/pack"
+    try FileManager.default.createDirectory(atPath: packDir, withIntermediateDirectories: true)
+    let sorted = entries.sorted { $0.oid < $1.oid }
+    let oidBytes = sorted.map { GitHash.hexToBytes($0.oid)! }
+    var index: [UInt8] = [0xff, 0x74, 0x4f, 0x63, 0, 0, 0, 2]
+    func appendBE32(_ value: UInt32) {
+        index.append(UInt8((value >> 24) & 0xff))
+        index.append(UInt8((value >> 16) & 0xff))
+        index.append(UInt8((value >> 8) & 0xff))
+        index.append(UInt8(value & 0xff))
+    }
+    var cumulative = 0
+    for bucket in 0..<256 {
+        while cumulative < oidBytes.count, Int(oidBytes[cumulative][0]) <= bucket {
+            cumulative += 1
+        }
+        appendBE32(UInt32(cumulative))
+    }
+    for bytes in oidBytes { index.append(contentsOf: bytes) }
+    index.append(contentsOf: [UInt8](repeating: 0, count: sorted.count * 4))
+    for entry in sorted {
+        appendBE32(UInt32(truncatingIfNeeded: entry.offset))
+    }
+    index.append(contentsOf: pack.suffix(20))
+    index.append(contentsOf: GitHash.sha1(index))
+    try Data(pack).write(to: URL(fileURLWithPath: packDir + "/" + name + ".pack"))
+    try Data(index).write(to: URL(fileURLWithPath: packDir + "/" + name + ".idx"))
+}
+
 final class PackIngestTests: XCTestCase {
     // core/crates/git/src/transport.rs (gix pack receive/storage behavior)
     func testIngestPackStoresBaseObjectsAndRejectsBadChecksumAndTruncation() throws {
@@ -660,5 +695,212 @@ final class PackIngestTests: XCTestCase {
         XCTAssertThrowsError(
             try ingestPack(overPack, into: overStore, limits: validLimits)
         )
+    }
+
+    func testPackedDeltaExternalBaseUsesBoundedInspectionAndLimits() throws {
+        // Local packed OFS_DELTA object as a thin-pack external base.
+        let storeDir = makeTempDir("packed-delta-base")
+        defer { try? FileManager.default.removeItem(atPath: storeDir) }
+        let baseBytes = [UInt8](repeating: 0x61, count: 100)
+        let baseTarget = Array(baseBytes.prefix(50))
+        let builder = TestPackBuilder()
+        let base = builder.addBase(typeCode: 3, data: baseBytes)
+        let deltaOffset = builder.addOfsDelta(
+            baseOffset: base.offset,
+            delta: copyPrefixDelta(baseSize: baseBytes.count, size: baseTarget.count))
+        let pack = builder.finish()
+        let deltaBaseOid = GitHash.objectID(type: "blob", bytes: baseTarget)
+        try writePackWithIndexV2(
+            pack: pack,
+            entries: [(base.oid, base.offset), (deltaBaseOid, deltaOffset)],
+            storeDir: storeDir,
+            name: "pack-packed-base")
+        let store = GitObjectStore(objectsDir: storeDir)
+        XCTAssertTrue(store.hasObject(deltaBaseOid))
+        XCTAssertEqual(try store.objectSize(deltaBaseOid), baseTarget.count)
+        XCTAssertEqual(try store.objectSize(base.oid), baseBytes.count)
+        XCTAssertEqual(Array(try store.readObject(deltaBaseOid).data), baseTarget)
+
+        let targetBytes = Array("0123456789".utf8)
+        let targetOid = GitHash.objectID(type: "blob", bytes: targetBytes)
+        let thinBuilder = TestPackBuilder()
+        thinBuilder.addRefDelta(
+            baseOid: deltaBaseOid,
+            delta: insertDelta(baseSize: baseTarget.count, target: targetBytes))
+        let thinPack = thinBuilder.finish()
+
+        let tooSmall = PackIngestLimits(
+            maxPackBytes: 10_000,
+            maxObjectSize: 40,
+            maxTotalEntryBytes: 1_000,
+            maxTotalResolvedBytes: 1_000,
+            maxObjectCount: 10,
+            maxDeltaDepth: 10,
+            maxDeltaExpansion: 128)
+        XCTAssertThrowsError(
+            try ingestPack(thinPack, into: store, limits: tooSmall)
+        ) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("external base"), message)
+            XCTAssertTrue(message.contains("exceed") || message.contains("limit"), message)
+        }
+        XCTAssertFalse(store.hasObject(targetOid))
+
+        let validLimits = PackIngestLimits(
+            maxPackBytes: 10_000,
+            maxObjectSize: 60,
+            maxTotalEntryBytes: 1_000,
+            maxTotalResolvedBytes: 100,
+            maxObjectCount: 10,
+            maxDeltaDepth: 10,
+            maxDeltaExpansion: 128)
+        let summary = try ingestPack(thinPack, into: store, limits: validLimits)
+        XCTAssertEqual(summary.deltaCount, 1)
+        XCTAssertEqual(Array(try store.readObject(targetOid).data), targetBytes)
+
+        // A packed delta entry with a huge declared inflated size must only
+        // stream the two header varints for size inspection, not preallocate
+        // the declared size or hydrate the full delta stream.
+        let hugeDir = makeTempDir("packed-delta-huge-declared")
+        defer { try? FileManager.default.removeItem(atPath: hugeDir) }
+        var raw = Array("PACK".utf8) + [0, 0, 0, 2, 0, 0, 0, 1]
+        let entryOffset = UInt64(raw.count)
+        writePackHeader(typeCode: 7, size: UInt64(packMaxObjectSize), into: &raw)
+        raw.append(contentsOf: [UInt8](repeating: 0, count: 20))
+        raw.append(contentsOf: GitZlib.deflate(deltaVarint(100) + deltaVarint(7)))
+        let hugePack = raw + GitHash.sha1(raw)
+        let hugeOid = GitHash.objectID(type: "blob", bytes: [0x7a])
+        try writePackWithIndexV2(
+            pack: hugePack,
+            entries: [(hugeOid, entryOffset)],
+            storeDir: hugeDir,
+            name: "pack-huge-declared")
+        let hugeStore = GitObjectStore(objectsDir: hugeDir)
+        let inspectStart = Date()
+        XCTAssertEqual(try hugeStore.objectSize(hugeOid), 7)
+        XCTAssertLessThan(Date().timeIntervalSince(inspectStart), 1.0)
+    }
+
+    func testAlternateStoreThinExternalBaseEnforcesCapsAndWorks() throws {
+        let primaryDir = makeTempDir("thin-alt-primary")
+        let alternateDir = makeTempDir("thin-alt-objects")
+        defer {
+            try? FileManager.default.removeItem(atPath: primaryDir)
+            try? FileManager.default.removeItem(atPath: alternateDir)
+        }
+        let alternateStore = GitObjectStore(objectsDir: alternateDir)
+        let base60 = [UInt8](repeating: 0x62, count: 60)
+        let base60Oid = try alternateStore.writeBlob(base60)
+        let infoDir = primaryDir + "/info"
+        try FileManager.default.createDirectory(atPath: infoDir, withIntermediateDirectories: true)
+        try Data((alternateDir + "\n").utf8).write(
+            to: URL(fileURLWithPath: infoDir + "/alternates"))
+        let primaryStore = GitObjectStore(objectsDir: primaryDir)
+        XCTAssertTrue(primaryStore.hasObject(base60Oid))
+
+        let targetBytes = Array("alternate-thin".utf8)
+        let targetOid = GitHash.objectID(type: "blob", bytes: targetBytes)
+        let builder = TestPackBuilder()
+        builder.addRefDelta(
+            baseOid: base60Oid,
+            delta: insertDelta(baseSize: base60.count, target: targetBytes))
+        let thinPack = builder.finish()
+        let validLimits = PackIngestLimits(
+            maxPackBytes: 10_000,
+            maxObjectSize: 100,
+            maxTotalEntryBytes: 1_000,
+            maxTotalResolvedBytes: 100,
+            maxObjectCount: 10,
+            maxDeltaDepth: 10,
+            maxDeltaExpansion: 128)
+        _ = try ingestPack(thinPack, into: primaryStore, limits: validLimits)
+        XCTAssertEqual(Array(try primaryStore.readObject(targetOid).data), targetBytes)
+
+        let oversized = [UInt8](repeating: 0x63, count: 256)
+        let oversizedOid = try alternateStore.writeBlob(oversized)
+        let largeBuilder = TestPackBuilder()
+        largeBuilder.addRefDelta(
+            baseOid: oversizedOid,
+            delta: copyPrefixDelta(baseSize: oversized.count, size: 4))
+        let largePack = largeBuilder.finish()
+        let (rejectStore, rejectDir) = makeStore("thin-alt-reject")
+        defer { try? FileManager.default.removeItem(atPath: rejectDir) }
+        let rejectInfo = rejectDir + "/info"
+        try FileManager.default.createDirectory(atPath: rejectInfo, withIntermediateDirectories: true)
+        try Data((alternateDir + "\n").utf8).write(
+            to: URL(fileURLWithPath: rejectInfo + "/alternates"))
+        let rejectPrimary = GitObjectStore(objectsDir: rejectDir)
+        let limits40 = PackIngestLimits(
+            maxPackBytes: 10_000,
+            maxObjectSize: 40,
+            maxTotalEntryBytes: 1_000,
+            maxTotalResolvedBytes: 1_000,
+            maxObjectCount: 10,
+            maxDeltaDepth: 10,
+            maxDeltaExpansion: 128)
+        XCTAssertThrowsError(
+            try ingestPack(largePack, into: rejectPrimary, limits: limits40)
+        ) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("external base"), message)
+        }
+        _ = rejectStore
+    }
+
+    func testRepeatedExternalThinBaseIsChargedOnce() throws {
+        let (store, dir) = makeStore("thin-repeat-base")
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let base60 = [UInt8](repeating: 0x64, count: 60)
+        _ = try store.writeBlob(base60)
+        let baseOid = GitHash.objectID(type: "blob", bytes: base60)
+        let targetA = Array("12345678901234567890".utf8)
+        let targetB = Array("abcdefghijklmnopqrst".utf8)
+        let builder = TestPackBuilder()
+        builder.addRefDelta(
+            baseOid: baseOid, delta: insertDelta(baseSize: 60, target: targetA))
+        builder.addRefDelta(
+            baseOid: baseOid, delta: insertDelta(baseSize: 60, target: targetB))
+        let pack = builder.finish()
+        let limits = PackIngestLimits(
+            maxPackBytes: 10_000,
+            maxObjectSize: 100,
+            maxTotalEntryBytes: 1_000,
+            maxTotalResolvedBytes: 100,
+            maxObjectCount: 10,
+            maxDeltaDepth: 10,
+            maxDeltaExpansion: 128)
+        let summary = try ingestPack(pack, into: store, limits: limits)
+        XCTAssertEqual(summary.deltaCount, 2)
+        XCTAssertEqual(
+            Array(try store.readObject(GitHash.objectID(type: "blob", bytes: targetA)).data),
+            targetA)
+        XCTAssertEqual(
+            Array(try store.readObject(GitHash.objectID(type: "blob", bytes: targetB)).data),
+            targetB)
+    }
+
+    func testHexOidValidationUsesUTF8BytesNotGraphemeCount() {
+        let combining = String(repeating: "a", count: 39) + "a\u{0301}"
+        XCTAssertEqual(combining.count, 40)
+        XCTAssertNotEqual(combining.utf8.count, 40)
+        XCTAssertFalse(GitHash.isHexOid(combining))
+        XCTAssertNil(GitHash.hexToBytes(combining))
+        XCTAssertNil(GitHash.hexToData(combining))
+
+        let (store, dir) = makeStore("hex-utf8")
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        XCTAssertFalse(store.hasObject(combining))
+        XCTAssertThrowsError(try store.readObject(combining))
+
+        XCTAssertFalse(GitHash.isHexOid(String(repeating: "a", count: 39)))
+        XCTAssertFalse(GitHash.isHexOid(String(repeating: "a", count: 41)))
+        XCTAssertFalse(GitHash.isHexOid(String(repeating: "é", count: 40)))
+        XCTAssertFalse(GitHash.isHexOid(String(repeating: "g", count: 40)))
+        XCTAssertTrue(GitHash.isHexOid(String(repeating: "a", count: 40)))
+        XCTAssertTrue(GitHash.isHexOid(String(repeating: "A", count: 40)))
     }
 }

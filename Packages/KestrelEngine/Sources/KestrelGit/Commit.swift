@@ -163,6 +163,55 @@ func resolveCommitMessage(_ options: CommitOptions, fallback: String?) throws ->
     throw GitError.emptyCommitMessage
 }
 
+func isValidGitHeaderKey(_ key: String) -> Bool {
+    !key.isEmpty && key.unicodeScalars.allSatisfy {
+        $0.isASCII && (
+            ($0.value >= 48 && $0.value <= 57)
+                || ($0.value >= 65 && $0.value <= 90)
+                || ($0.value >= 97 && $0.value <= 122)
+                || $0 == "-")
+    }
+}
+
+func parseGitSignature(_ value: String) -> (Identity, String)? {
+    guard let open = value.firstIndex(of: "<"),
+          let close = value[value.index(after: open)...].firstIndex(of: ">")
+    else { return nil }
+    let rawName = String(value[..<open])
+    let email = String(value[value.index(after: open)..<close])
+    for scalar in rawName.unicodeScalars {
+        if scalar.value < 0x20 || scalar.value == 0x7F || scalar == "<" || scalar == ">" {
+            return nil
+        }
+    }
+    for scalar in email.unicodeScalars {
+        if scalar.value < 0x20 || scalar.value == 0x7F
+            || scalar == "<" || scalar == ">" || scalar == " "
+        {
+            return nil
+        }
+    }
+    let name = trimEndWhitespace(rawName)
+    guard !name.isEmpty, !email.isEmpty else { return nil }
+    let rest = String(value[value.index(after: close)...])
+    guard rest.first == " " else { return nil }
+    let tokens = rest.split(whereSeparator: { $0 == " " || $0 == "\t" })
+    guard tokens.count == 2 else { return nil }
+    let timestamp = String(tokens[0])
+    let timezone = String(tokens[1])
+    guard !timestamp.isEmpty,
+          timestamp.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) else { return nil }
+    let timezoneBytes = Array(timezone.utf8)
+    guard timezoneBytes.count == 5,
+          timezoneBytes[0] == 43 || timezoneBytes[0] == 45,
+          timezoneBytes[1...4].allSatisfy({ $0 >= 48 && $0 <= 57 }),
+          let hours = Int(String(decoding: timezoneBytes[1...2], as: UTF8.self)),
+          let minutes = Int(String(decoding: timezoneBytes[3...4], as: UTF8.self)),
+          hours <= 23, minutes <= 59
+    else { return nil }
+    return (Identity(name: name, email: email), "\(timestamp) \(timezone)")
+}
+
 func decodeCommit(oid: String, data: Data) throws -> DecodedCommit {
     let text = String(decoding: data, as: UTF8.self)
     guard let separator = text.range(of: "\n\n") else {
@@ -184,22 +233,6 @@ func decodeCommit(oid: String, data: Data) throws -> DecodedCommit {
     var committer: (identity: Identity, time: String)?
     var previousKey: String?
 
-    func parseSignature(_ value: String) -> (Identity, String)? {
-        guard let open = value.firstIndex(of: "<"),
-              let close = value[value.index(after: open)...].firstIndex(of: ">")
-        else { return nil }
-        let name = trimEndWhitespace(String(value[..<open]))
-        let email = String(value[value.index(after: open)..<close])
-        let rest = String(value[value.index(after: close)...])
-            .trimmingCharacters(in: .whitespaces)
-        guard !name.isEmpty, !email.isEmpty, !rest.isEmpty else { return nil }
-        let timeParts = rest.split(whereSeparator: { $0 == " " || $0 == "\t" })
-        guard let first = timeParts.first,
-              !first.isEmpty,
-              first.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
-        return (Identity(name: name, email: email), rest)
-    }
-
     for (index, rawLine) in lines.enumerated() {
         if rawLine.hasPrefix(" ") {
             guard index > 0, let previousKey else {
@@ -216,13 +249,7 @@ func decodeCommit(oid: String, data: Data) throws -> DecodedCommit {
         }
         let key = String(rawLine[..<space])
         let value = String(rawLine[rawLine.index(after: space)...])
-        guard key.unicodeScalars.allSatisfy({
-            $0.isASCII && (
-                ($0.value >= 48 && $0.value <= 57)
-                    || ($0.value >= 65 && $0.value <= 90)
-                    || ($0.value >= 97 && $0.value <= 122)
-                    || $0 == "-")
-        }), !value.isEmpty else {
+        guard isValidGitHeaderKey(key), !value.isEmpty else {
             throw GitError.object("commit \(oid) has a malformed header field \(key)")
         }
         previousKey = key
@@ -244,7 +271,7 @@ func decodeCommit(oid: String, data: Data) throws -> DecodedCommit {
             guard author == nil else {
                 throw GitError.object("commit \(oid) has duplicate author headers")
             }
-            guard let parsed = parseSignature(value) else {
+            guard let parsed = parseGitSignature(value) else {
                 throw GitError.object("commit \(oid) has a malformed author identity")
             }
             author = parsed
@@ -252,7 +279,7 @@ func decodeCommit(oid: String, data: Data) throws -> DecodedCommit {
             guard committer == nil else {
                 throw GitError.object("commit \(oid) has duplicate committer headers")
             }
-            guard let parsed = parseSignature(value) else {
+            guard let parsed = parseGitSignature(value) else {
                 throw GitError.object("commit \(oid) has a malformed committer identity")
             }
             committer = parsed
