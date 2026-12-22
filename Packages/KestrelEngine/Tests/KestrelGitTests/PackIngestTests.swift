@@ -412,4 +412,161 @@ final class PackIngestTests: XCTestCase {
         XCTAssertEqual(
             Array(try GitObjectStore.applyDelta(base: Data(), delta: Data(empty))), [])
     }
+
+    func testApplyDeltaEnforcesExpansionLimit() throws {
+        let base = [UInt8](repeating: 0x61, count: 255)
+        // Four 2-byte copy commands each replicate the 255-byte base.
+        var delta = deltaVarint(base.count) + deltaVarint(1020)
+        for _ in 0..<4 {
+            delta += [0x80 | 0x10, 0xff]
+        }
+        let expanded = try GitObjectStore.applyDelta(
+            base: Data(base), delta: Data(delta), maxTargetSize: 4096, maxExpansion: 128)
+        XCTAssertEqual(expanded.count, 1020)
+
+        XCTAssertThrowsError(
+            try GitObjectStore.applyDelta(
+                base: Data(base), delta: Data(delta), maxTargetSize: 4096, maxExpansion: 1)
+        ) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("expansion"), message)
+        }
+    }
+
+    func testIngestPackBoundsClaimedSizesTotalsDepthAndPackBytes() throws {
+        // A huge claimed entry size with a tiny compressed stream must not
+        // preallocate the claimed size and must still be rejected quickly.
+        var raw = Array("PACK".utf8) + [0, 0, 0, 2, 0, 0, 0, 1]
+        writePackHeader(typeCode: 3, size: UInt64(packMaxObjectSize), into: &raw)
+        raw.append(contentsOf: GitZlib.deflate(Array("a".utf8)))
+        let claimedPack = raw + GitHash.sha1(raw)
+        let (claimedStore, claimedDir) = makeStore("claimed-size")
+        defer { try? FileManager.default.removeItem(atPath: claimedDir) }
+        let claimedStart = Date()
+        XCTAssertThrowsError(try ingestPack(claimedPack, into: claimedStore)) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("inflate"), message)
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(claimedStart), 1.0)
+
+        let smallLimits = PackIngestLimits(
+            maxPackBytes: 10_000,
+            maxObjectSize: 100,
+            maxTotalEntryBytes: 100,
+            maxTotalResolvedBytes: 1_000,
+            maxObjectCount: 10,
+            maxDeltaDepth: 10,
+            maxDeltaExpansion: 128)
+        let entryBuilder = TestPackBuilder()
+        entryBuilder.addBase(typeCode: 3, data: [UInt8](repeating: 0x61, count: 60))
+        entryBuilder.addBase(typeCode: 3, data: [UInt8](repeating: 0x62, count: 60))
+        let entryPack = entryBuilder.finish()
+        let (entryStore, entryDir) = makeStore("total-entry")
+        defer { try? FileManager.default.removeItem(atPath: entryDir) }
+        XCTAssertThrowsError(
+            try ingestPack(entryPack, into: entryStore, limits: smallLimits)
+        ) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("entry") || message.contains("total"), message)
+        }
+
+        let resolvedLimits = PackIngestLimits(
+            maxPackBytes: 10_000,
+            maxObjectSize: 100,
+            maxTotalEntryBytes: 1_000,
+            maxTotalResolvedBytes: 100,
+            maxObjectCount: 10,
+            maxDeltaDepth: 10,
+            maxDeltaExpansion: 128)
+        let resolvedBuilder = TestPackBuilder()
+        let base = resolvedBuilder.addBase(
+            typeCode: 3, data: [UInt8](repeating: 0x61, count: 60))
+        resolvedBuilder.addRefDelta(
+            baseOid: base.oid,
+            delta: insertDelta(
+                baseSize: 60, target: [UInt8](repeating: 0x62, count: 60)))
+        let resolvedPack = resolvedBuilder.finish()
+        let (resolvedStore, resolvedDir) = makeStore("total-resolved")
+        defer { try? FileManager.default.removeItem(atPath: resolvedDir) }
+        XCTAssertThrowsError(
+            try ingestPack(resolvedPack, into: resolvedStore, limits: resolvedLimits)
+        ) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("resolved") || message.contains("total"), message)
+        }
+
+        let depthBuilder = TestPackBuilder()
+        let depthBase = depthBuilder.addBase(typeCode: 3, data: Array("aaaa".utf8))
+        let oid1 = GitHash.objectID(type: "blob", bytes: Array("bbbb".utf8))
+        depthBuilder.addRefDelta(
+            baseOid: depthBase.oid,
+            delta: insertDelta(baseSize: 4, target: Array("bbbb".utf8)))
+        let oid2 = GitHash.objectID(type: "blob", bytes: Array("cccc".utf8))
+        depthBuilder.addRefDelta(
+            baseOid: oid1,
+            delta: insertDelta(baseSize: 4, target: Array("cccc".utf8)))
+        let oid3 = GitHash.objectID(type: "blob", bytes: Array("dddd".utf8))
+        depthBuilder.addRefDelta(
+            baseOid: oid2,
+            delta: insertDelta(baseSize: 4, target: Array("dddd".utf8)))
+        let depthPack = depthBuilder.finish()
+        let depthTwo = PackIngestLimits(
+            maxPackBytes: 10_000,
+            maxObjectSize: 100,
+            maxTotalEntryBytes: 1_000,
+            maxTotalResolvedBytes: 1_000,
+            maxObjectCount: 10,
+            maxDeltaDepth: 2,
+            maxDeltaExpansion: 128)
+        let (depthStore, depthDir) = makeStore("delta-depth")
+        defer { try? FileManager.default.removeItem(atPath: depthDir) }
+        XCTAssertThrowsError(
+            try ingestPack(depthPack, into: depthStore, limits: depthTwo)
+        ) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("depth"), message)
+        }
+
+        let depthThree = PackIngestLimits(
+            maxPackBytes: 10_000,
+            maxObjectSize: 100,
+            maxTotalEntryBytes: 1_000,
+            maxTotalResolvedBytes: 1_000,
+            maxObjectCount: 10,
+            maxDeltaDepth: 3,
+            maxDeltaExpansion: 128)
+        let (depthOKStore, depthOKDir) = makeStore("delta-depth-ok")
+        defer { try? FileManager.default.removeItem(atPath: depthOKDir) }
+        _ = try ingestPack(depthPack, into: depthOKStore, limits: depthThree)
+        XCTAssertEqual(Array(try depthOKStore.readObject(oid3).data), Array("dddd".utf8))
+
+        let packLimit = PackIngestLimits(
+            maxPackBytes: 20,
+            maxObjectSize: 100,
+            maxTotalEntryBytes: 100,
+            maxTotalResolvedBytes: 100,
+            maxObjectCount: 10,
+            maxDeltaDepth: 10,
+            maxDeltaExpansion: 128)
+        let (packStore, packDir) = makeStore("pack-bytes")
+        defer { try? FileManager.default.removeItem(atPath: packDir) }
+        XCTAssertThrowsError(
+            try ingestPack(entryPack, into: packStore, limits: packLimit)
+        ) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("packfile") || message.contains("exceeds"), message)
+        }
+    }
 }

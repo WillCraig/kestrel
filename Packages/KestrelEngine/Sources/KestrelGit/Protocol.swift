@@ -68,8 +68,26 @@ public struct PktLineParser: Sendable {
 
     public var consumedCount: Int { offset }
 
+    public var remainingCount: Int {
+        offset >= buffer.count ? 0 : buffer.count - offset
+    }
+
     public var remainingBytes: [UInt8] {
-        offset >= buffer.count ? [] : Array(buffer[offset...])
+        Array(remainingSlice)
+    }
+
+    public var remainingSlice: ArraySlice<UInt8> {
+        offset >= buffer.count ? buffer[buffer.endIndex...] : buffer[offset...]
+    }
+
+    /// Checks a small prefix without copying the remaining buffer.
+    public func remainingStartsWith(_ prefix: [UInt8]) -> Bool {
+        let count = remainingCount
+        guard prefix.count <= count else { return false }
+        for index in 0..<prefix.count where buffer[offset + index] != prefix[index] {
+            return false
+        }
+        return true
     }
 
     private static func hexValue(_ byte: UInt8) -> UInt8? {
@@ -246,6 +264,10 @@ private func parseAdvertisementBody(_ parser: inout PktLineParser) throws -> Ref
 /// Parses a raw v0/v1 ref advertisement (pkt-line payloads terminated by
 /// a flush-pkt), as emitted by `git-upload-pack --advertise-refs`.
 public func parseRefAdvertisement(_ bytes: [UInt8]) throws -> RefAdvertisement {
+    guard bytes.count <= packMaxResponseBytes else {
+        throw GitError.object(
+            "ref advertisement size \(bytes.count) exceeds the supported limit of \(packMaxResponseBytes) bytes")
+    }
     var parser = PktLineParser(bytes)
     return try parseAdvertisementBody(&parser)
 }
@@ -256,6 +278,10 @@ public func parseSmartHTTPAdvertisement(
     _ bytes: [UInt8],
     expectedService: String
 ) throws -> RefAdvertisement {
+    guard bytes.count <= packMaxResponseBytes else {
+        throw GitError.object(
+            "smart HTTP response size \(bytes.count) exceeds the supported limit of \(packMaxResponseBytes) bytes")
+    }
     var parser = PktLineParser(bytes)
     guard case .data(let headerPayload) = try parser.nextRequired() else {
         throw GitError.object("smart HTTP response is missing the service header")
@@ -374,8 +400,32 @@ public func parseUploadPackResponse(
     cancel: CancelToken? = nil,
     onProgress: ((String) -> Void)? = nil
 ) throws -> UploadPackResponse {
+    try parseUploadPackResponse(
+        bytes,
+        maxResponseBytes: packMaxResponseBytes,
+        maxPackBytes: packMaxPackBytes,
+        cancel: cancel,
+        onProgress: onProgress)
+}
+
+func parseUploadPackResponse(
+    _ bytes: [UInt8],
+    maxResponseBytes: Int,
+    maxPackBytes: Int,
+    cancel: CancelToken? = nil,
+    onProgress: ((String) -> Void)? = nil
+) throws -> UploadPackResponse {
     try cancel?.check()
-    if bytes.starts(with: Array("PACK".utf8)) {
+    guard bytes.count <= maxResponseBytes else {
+        throw GitError.object(
+            "upload-pack response size \(bytes.count) exceeds the supported limit of \(maxResponseBytes) bytes")
+    }
+    let packMagic = Array("PACK".utf8)
+    if bytes.starts(with: packMagic) {
+        guard bytes.count <= maxPackBytes else {
+            throw GitError.object(
+                "packfile size \(bytes.count) exceeds the supported limit of \(maxPackBytes) bytes")
+        }
         return UploadPackResponse(pack: bytes)
     }
 
@@ -388,10 +438,13 @@ public func parseUploadPackResponse(
 
     while !finished {
         try cancel?.check()
-        let remaining = parser.remainingBytes
-        if remaining.isEmpty { break }
-        if !sawSideband && remaining.starts(with: Array("PACK".utf8)) {
-            pack.append(contentsOf: remaining)
+        if parser.remainingCount == 0 { break }
+        if !sawSideband && parser.remainingStartsWith(packMagic) {
+            guard parser.remainingCount <= maxPackBytes - pack.count else {
+                throw GitError.object(
+                    "packfile size exceeds the supported limit of \(maxPackBytes) bytes")
+            }
+            pack.append(contentsOf: parser.remainingSlice)
             finished = true
             break
         }
@@ -408,8 +461,12 @@ public func parseUploadPackResponse(
         case .flush:
             if sawSideband {
                 finished = true
-            } else if parser.remainingBytes.starts(with: Array("PACK".utf8)) {
-                pack.append(contentsOf: parser.remainingBytes)
+            } else if parser.remainingStartsWith(packMagic) {
+                guard parser.remainingCount <= maxPackBytes - pack.count else {
+                    throw GitError.object(
+                        "packfile size exceeds the supported limit of \(maxPackBytes) bytes")
+                }
+                pack.append(contentsOf: parser.remainingSlice)
                 finished = true
             } else {
                 finished = true
@@ -422,6 +479,11 @@ public func parseUploadPackResponse(
                 let body = Array(payload.dropFirst())
                 switch band {
                 case 1:
+                    guard pack.count <= maxPackBytes,
+                          body.count <= maxPackBytes - pack.count else {
+                        throw GitError.object(
+                            "packfile size exceeds the supported limit of \(maxPackBytes) bytes")
+                    }
                     pack.append(contentsOf: body)
                 case 2:
                     let lines = progressLines(from: body)

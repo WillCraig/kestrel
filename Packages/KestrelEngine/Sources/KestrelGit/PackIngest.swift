@@ -21,7 +21,55 @@ public struct PackIngestSummary: Equatable, Sendable {
     }
 }
 
-let packMaxObjectSize = 1 << 30
+let packMaxPackBytes = 128 << 20
+let packMaxResponseBytes = 160 << 20
+let packMaxObjectSize = 64 << 20
+let packMaxTotalEntryBytes = 128 << 20
+let packMaxTotalResolvedBytes = 128 << 20
+let packMaxObjectCount = 200_000
+let packMaxDeltaDepth = 64
+let packMaxDeltaExpansion = 128
+private let inflateChunkSize = 64 << 10
+
+/// Configurable resource bounds for pack ingestion. Defaults match the
+/// fetch transport limits (object/entry/total caps, delta depth/expansion,
+/// pack size and object count).
+public struct PackIngestLimits: Equatable, Sendable {
+    public var maxPackBytes: Int
+    public var maxObjectSize: Int
+    public var maxTotalEntryBytes: Int
+    public var maxTotalResolvedBytes: Int
+    public var maxObjectCount: Int
+    public var maxDeltaDepth: Int
+    public var maxDeltaExpansion: Int
+
+    public init(
+        maxPackBytes: Int,
+        maxObjectSize: Int,
+        maxTotalEntryBytes: Int,
+        maxTotalResolvedBytes: Int,
+        maxObjectCount: Int,
+        maxDeltaDepth: Int,
+        maxDeltaExpansion: Int
+    ) {
+        self.maxPackBytes = maxPackBytes
+        self.maxObjectSize = maxObjectSize
+        self.maxTotalEntryBytes = maxTotalEntryBytes
+        self.maxTotalResolvedBytes = maxTotalResolvedBytes
+        self.maxObjectCount = maxObjectCount
+        self.maxDeltaDepth = maxDeltaDepth
+        self.maxDeltaExpansion = maxDeltaExpansion
+    }
+
+    public static let `default` = PackIngestLimits(
+        maxPackBytes: packMaxPackBytes,
+        maxObjectSize: packMaxObjectSize,
+        maxTotalEntryBytes: packMaxTotalEntryBytes,
+        maxTotalResolvedBytes: packMaxTotalResolvedBytes,
+        maxObjectCount: packMaxObjectCount,
+        maxDeltaDepth: packMaxDeltaDepth,
+        maxDeltaExpansion: packMaxDeltaExpansion)
+}
 
 private enum PackEntryKind {
     case base(type: String)
@@ -43,15 +91,18 @@ private struct ZlibInflateResult {
 private func inflateZlibStream(
     _ bytes: [UInt8],
     from start: Int,
-    expectedSize: Int
+    limit: Int,
+    expectedSize: Int,
+    maxObjectSize: Int,
+    cancel: CancelToken?
 ) throws -> ZlibInflateResult {
-    guard start >= 0, start < bytes.count else {
+    guard start >= 0, limit <= bytes.count, start < limit else {
         throw GitError.object("truncated pack entry: missing zlib stream")
     }
-    guard expectedSize >= 0, expectedSize <= packMaxObjectSize else {
+    guard expectedSize >= 0, expectedSize <= maxObjectSize else {
         throw GitError.object("pack entry size \(expectedSize) exceeds the supported limit")
     }
-    let available = bytes.count - start
+    let available = limit - start
     guard available <= Int(UInt32.max) else {
         throw GitError.object("pack entry input exceeds zlib's 32-bit limit")
     }
@@ -63,20 +114,58 @@ private func inflateZlibStream(
     }
     defer { inflateEnd(&stream) }
 
-    let capacity = expectedSize + 1
-    var output = [UInt8](repeating: 0, count: capacity)
-    let status: Int32 = bytes.withUnsafeBufferPointer { inputPtr in
-        output.withUnsafeMutableBufferPointer { outputPtr in
-            stream.next_in = UnsafeMutablePointer<Bytef>(mutating: inputPtr.baseAddress! + start)
-            stream.avail_in = uInt(available)
-            stream.next_out = outputPtr.baseAddress!
-            stream.avail_out = uInt(capacity)
-            return inflate(&stream, Z_FINISH)
+    // Do not preallocate the untrusted claimed size: grow in bounded chunks
+    // and reject as soon as the stream exceeds the expected output.
+    let chunkCapacity = min(inflateChunkSize, max(expectedSize + 1, 1))
+    var output = [UInt8]()
+    output.reserveCapacity(min(expectedSize, inflateChunkSize))
+    var chunk = [UInt8](repeating: 0, count: chunkCapacity)
+    let chunkLength = chunk.count
+    var finished = false
+
+    try bytes.withUnsafeBufferPointer { inputPtr in
+        guard let base = inputPtr.baseAddress else {
+            throw GitError.object("truncated pack entry: missing zlib stream")
+        }
+        stream.next_in = UnsafeMutablePointer<Bytef>(mutating: base + start)
+        stream.avail_in = uInt(available)
+        while !finished {
+            try cancel?.check()
+            let beforeIn = stream.avail_in
+            let status: Int32 = chunk.withUnsafeMutableBufferPointer { outPtr in
+                stream.next_out = outPtr.baseAddress!
+                stream.avail_out = uInt(chunkLength)
+                return inflate(&stream, Z_NO_FLUSH)
+            }
+            let written = chunkLength - Int(stream.avail_out)
+            if written > 0 {
+                guard output.count <= expectedSize,
+                      written <= expectedSize - output.count
+                else {
+                    throw GitError.object(
+                        "pack entry inflates beyond expected \(expectedSize) bytes")
+                }
+                output.append(contentsOf: chunk[0..<written])
+            }
+            switch status {
+            case Z_STREAM_END:
+                finished = true
+            case Z_OK:
+                if stream.avail_in == 0 {
+                    throw GitError.object("pack entry zlib stream is truncated")
+                }
+                if written == 0 && stream.avail_in == beforeIn {
+                    throw GitError.object("pack entry zlib stream made no progress")
+                }
+            case Z_BUF_ERROR:
+                throw GitError.object("pack entry zlib stream is truncated")
+            default:
+                throw GitError.object(
+                    "pack entry does not inflate to \(expectedSize) bytes (zlib status \(status))")
+            }
         }
     }
-    guard status == Z_STREAM_END else {
-        throw GitError.object("pack entry does not inflate to \(expectedSize) bytes (zlib status \(status))")
-    }
+
     guard Int(stream.total_out) == expectedSize else {
         throw GitError.object(
             "pack entry inflated to \(stream.total_out) bytes, expected \(expectedSize)")
@@ -85,7 +174,7 @@ private func inflateZlibStream(
     guard consumed > 0 else {
         throw GitError.object("pack entry zlib stream consumed no bytes")
     }
-    return ZlibInflateResult(data: Data(output[0..<expectedSize]), consumed: consumed)
+    return ZlibInflateResult(data: Data(output), consumed: consumed)
 }
 
 private func readPackTypeName(_ code: UInt8) -> String? {
@@ -105,9 +194,14 @@ public func ingestPack(
     _ pack: [UInt8],
     into store: GitObjectStore,
     cancel: CancelToken? = nil,
+    limits: PackIngestLimits = .default,
     progress: ((ProgressEvent) -> Void)? = nil
 ) throws -> PackIngestSummary {
     try cancel?.check()
+    guard pack.count <= limits.maxPackBytes else {
+        throw GitError.object(
+            "packfile size \(pack.count) exceeds the supported limit of \(limits.maxPackBytes) bytes")
+    }
     guard pack.count >= 32 else {
         throw GitError.object("packfile is too short")
     }
@@ -122,6 +216,10 @@ public func ingestPack(
     let count = Int(
         (UInt32(pack[8]) << 24) | (UInt32(pack[9]) << 16)
             | (UInt32(pack[10]) << 8) | UInt32(pack[11]))
+    guard count <= limits.maxObjectCount else {
+        throw GitError.object(
+            "packfile object count \(count) exceeds the supported limit of \(limits.maxObjectCount)")
+    }
     let trailerStart = pack.count - 20
     let expectedTrailer = Array(pack[trailerStart...])
     let actualTrailer = GitHash.sha1(Array(pack[0..<trailerStart]))
@@ -136,6 +234,7 @@ public func ingestPack(
     entries.reserveCapacity(count)
     var offset = 12
     let maximum = UInt64(count)
+    var totalEntryBytes = 0
     progress?(ProgressEvent(phase: "receiving pack", current: 0, maximum: maximum))
 
     for index in 0..<count {
@@ -161,7 +260,7 @@ public func ingestPack(
             size |= Int(byte & 0x7f) << shift
             shift += 7
         }
-        guard size >= 0, size <= packMaxObjectSize else {
+        guard size >= 0, size <= limits.maxObjectSize else {
             throw GitError.object("pack entry size \(size) exceeds the supported limit")
         }
 
@@ -206,7 +305,19 @@ public func ingestPack(
             throw GitError.object("pack entry at \(entryOffset) has unknown type \(typeCode)")
         }
 
-        let inflated = try inflateZlibStream(pack, from: offset, expectedSize: size)
+        let inflated = try inflateZlibStream(
+            pack,
+            from: offset,
+            limit: trailerStart,
+            expectedSize: size,
+            maxObjectSize: limits.maxObjectSize,
+            cancel: cancel)
+        guard totalEntryBytes <= limits.maxTotalEntryBytes,
+              inflated.data.count <= limits.maxTotalEntryBytes - totalEntryBytes else {
+            throw GitError.object(
+                "packfile total inflated entry size exceeds the supported limit of \(limits.maxTotalEntryBytes) bytes")
+        }
+        totalEntryBytes += inflated.data.count
         offset += inflated.consumed
         entries.append(RawPackEntry(offset: entryOffset, kind: kind, data: inflated.data))
         progress?(ProgressEvent(phase: "receiving pack", current: UInt64(index + 1), maximum: maximum))
@@ -219,17 +330,28 @@ public func ingestPack(
     var resolved: [GitObject?] = [GitObject?](repeating: nil, count: entries.count)
     var oidByIndex: [String?] = [String?](repeating: nil, count: entries.count)
     var resolvedByOid: [String: GitObject] = [:]
+    var depthByIndex = [Int](repeating: 0, count: entries.count)
+    var depthByOid: [String: Int] = [:]
     var deltaCount = 0
     var resolvedCount = 0
+    var totalResolvedBytes = 0
 
     for (index, entry) in entries.enumerated() {
         offsetToIndex[entry.offset] = index
         if case .base(let type) = entry.kind {
+            guard totalResolvedBytes <= limits.maxTotalResolvedBytes,
+                  entry.data.count <= limits.maxTotalResolvedBytes - totalResolvedBytes else {
+                throw GitError.object(
+                    "packfile total resolved object size exceeds the supported limit of \(limits.maxTotalResolvedBytes) bytes")
+            }
+            totalResolvedBytes += entry.data.count
             let object = GitObject(type: type, data: entry.data)
             let oid = GitHash.objectID(type: type, data: entry.data)
             resolved[index] = object
             oidByIndex[index] = oid
             resolvedByOid[oid] = object
+            depthByIndex[index] = 0
+            depthByOid[oid] = 0
             resolvedCount += 1
         } else {
             deltaCount += 1
@@ -247,6 +369,7 @@ public func ingestPack(
                 try cancel?.check()
                 let entry = entries[index]
                 let base: GitObject
+                let baseDepth: Int
                 switch entry.kind {
                 case .base:
                     continue
@@ -255,30 +378,51 @@ public func ingestPack(
                         continue
                     }
                     base = candidate
+                    baseDepth = depthByIndex[baseIndex]
                 case .refDelta(let baseOid):
                     if let candidate = resolvedByOid[baseOid] {
                         base = candidate
+                        baseDepth = depthByOid[baseOid] ?? 0
                     } else if store.hasObject(baseOid) {
                         do {
                             base = try store.readObject(baseOid)
                         } catch {
                             throw GitError.object("ref-delta base \(baseOid) unreadable: \(error)")
                         }
+                        baseDepth = 0
                     } else {
                         continue
                     }
                 }
+                let depth = baseDepth + 1
+                guard depth <= limits.maxDeltaDepth else {
+                    throw GitError.object(
+                        "delta at offset \(entry.offset) exceeds the maximum depth of \(limits.maxDeltaDepth)")
+                }
                 let deltaData: Data
                 do {
-                    deltaData = try GitObjectStore.applyDelta(base: base.data, delta: entry.data)
+                    deltaData = try GitObjectStore.applyDelta(
+                        base: base.data,
+                        delta: entry.data,
+                        maxTargetSize: limits.maxObjectSize,
+                        maxExpansion: limits.maxDeltaExpansion,
+                        cancel: cancel)
                 } catch {
                     throw GitError.object("delta at offset \(entry.offset): \(error)")
                 }
+                guard totalResolvedBytes <= limits.maxTotalResolvedBytes,
+                      deltaData.count <= limits.maxTotalResolvedBytes - totalResolvedBytes else {
+                    throw GitError.object(
+                        "packfile total resolved object size exceeds the supported limit of \(limits.maxTotalResolvedBytes) bytes")
+                }
+                totalResolvedBytes += deltaData.count
                 let object = GitObject(type: base.type, data: deltaData)
                 let oid = GitHash.objectID(type: base.type, data: deltaData)
                 resolved[index] = object
                 oidByIndex[index] = oid
                 resolvedByOid[oid] = object
+                depthByIndex[index] = depth
+                depthByOid[oid] = depth
                 resolvedCount += 1
                 resolvedDeltas += 1
                 madeProgress = true

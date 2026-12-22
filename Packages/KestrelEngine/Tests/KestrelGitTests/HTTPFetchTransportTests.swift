@@ -273,6 +273,9 @@ final class HTTPFetchTransportTests: XCTestCase {
         XCTAssertTrue(
             progress.recorded.contains { $0.phase == "receiving pack" && $0.maximum != nil },
             "expected pack progress counts: \(progress.recorded)")
+        XCTAssertTrue(
+            progress.recorded.contains { $0.phase == "resolving deltas" && ($0.maximum ?? 0) > 0 },
+            "expected real fixture upload-pack to emit a non-zero delta pack: \(progress.recorded)")
 
         let requests = server.requests
         XCTAssertEqual(requests.count, 2)

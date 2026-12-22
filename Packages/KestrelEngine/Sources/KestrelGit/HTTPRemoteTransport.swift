@@ -113,12 +113,75 @@ private func validateSmartHTTPBaseURL(_ raw: String) throws -> String {
           let host = components.host, !host.isEmpty
     else {
         throw GitError.object(
-            "remote transport for \(raw) is not implemented in this fetch foundation (only smart HTTP(S) fetch is supported)")
+            "remote transport for \(redactedURLString(raw)) is not implemented in this fetch foundation (only smart HTTP(S) fetch is supported)")
     }
     guard components.query == nil, components.fragment == nil else {
-        throw GitError.object("invalid smart HTTP remote URL: \(raw)")
+        throw GitError.object("invalid smart HTTP remote URL: \(redactedURLString(raw))")
     }
     return trimmed
+}
+
+private func redactedURLString(_ raw: String) -> String {
+    if let url = URL(string: raw) {
+        return redactedURLString(url)
+    }
+    // Best-effort fallback for malformed URLs containing userinfo.
+    if let schemeRange = raw.range(of: "://") {
+        let afterScheme = raw[schemeRange.upperBound...]
+        if let at = afterScheme.firstIndex(of: "@") {
+            return String(raw[..<schemeRange.upperBound])
+                + String(afterScheme[afterScheme.index(after: at)...])
+        }
+    }
+    return raw
+}
+
+private func redactedURLString(_ url: URL) -> String {
+    guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+        return "<redacted-url>"
+    }
+    components.user = nil
+    components.password = nil
+    return components.string ?? "<redacted-url>"
+}
+
+private struct HTTPOrigin: Equatable {
+    let scheme: String
+    let host: String
+    let port: Int?
+
+    init?(url: URL) {
+        guard let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(), !host.isEmpty else {
+            return nil
+        }
+        let defaultPort = scheme == "https" ? 443 : (scheme == "http" ? 80 : nil)
+        self.scheme = scheme
+        self.host = host
+        self.port = url.port ?? defaultPort
+    }
+}
+
+private final class SameOriginRedirectPolicy: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let origin: HTTPOrigin?
+
+    init(originURL: URL) {
+        self.origin = HTTPOrigin(url: originURL)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let origin, let target = request.url, HTTPOrigin(url: target) == origin else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
 }
 
 // MARK: - HTTP request helper
@@ -165,7 +228,11 @@ private final class SmartHTTPClient {
         configuration.timeoutIntervalForResource = timeout
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.urlCache = nil
-        let session = URLSession(configuration: configuration)
+        let redirectPolicy = SameOriginRedirectPolicy(originURL: request.url ?? URL(string: "http://invalid")!)
+        let session = URLSession(
+            configuration: configuration,
+            delegate: redirectPolicy,
+            delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 
         let box = HTTPResultBox()
@@ -189,7 +256,21 @@ private final class SmartHTTPClient {
             if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
                 throw GitError.cancelled
             }
-            throw GitError.object("HTTP request failed: \(error.localizedDescription)")
+            let safeURL = request.url.map(redactedURLString) ?? "<url>"
+            var detail = error.localizedDescription
+            if let rawURL = request.url {
+                detail = detail.replacingOccurrences(of: rawURL.absoluteString, with: safeURL)
+                if let components = URLComponents(url: rawURL, resolvingAgainstBaseURL: false) {
+                    if let user = components.user, !user.isEmpty {
+                        detail = detail.replacingOccurrences(of: user, with: "***")
+                    }
+                    if let password = components.password, !password.isEmpty {
+                        detail = detail.replacingOccurrences(of: password, with: "***")
+                    }
+                }
+            }
+            throw GitError.object(
+                "HTTP request to \(safeURL) failed: \(detail)")
         }
         guard let response else {
             throw GitError.object("HTTP request returned no response")
@@ -204,27 +285,41 @@ private final class SmartHTTPClient {
         expectedContentType: String,
         cancel: CancelToken
     ) throws -> [UInt8] {
+        let safeURL = redactedURLString(url)
         guard response.statusCode == 200 else {
             if response.statusCode == 401 || response.statusCode == 403 {
                 throw GitError.object(
-                    "remote returned HTTP \(response.statusCode) for \(url) (HTTP authentication is not implemented in this fetch foundation)")
+                    "remote returned HTTP \(response.statusCode) for \(safeURL) (HTTP authentication is not implemented in this fetch foundation)")
             }
-            throw GitError.object("remote returned HTTP \(response.statusCode) for \(url)")
+            throw GitError.object(
+                "remote returned HTTP \(response.statusCode) for \(safeURL)")
         }
-        if let contentType = response.value(forHTTPHeaderField: "Content-Type") {
-            let lower = contentType.lowercased()
-            guard lower.hasPrefix(expectedContentType.lowercased()) else {
-                throw GitError.object(
-                    "unexpected content type \"\(contentType)\" for \(url) (expected \(expectedContentType))")
-            }
+        guard let contentType = response.value(forHTTPHeaderField: "Content-Type") else {
+            throw GitError.object(
+                "missing content type for \(safeURL) (expected \(expectedContentType))")
+        }
+        let mediaType = contentType
+            .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
+            .first
+            .map(String.init)?
+            .trimmingCharacters(in: .whitespaces)
+            .lowercased() ?? ""
+        guard mediaType == expectedContentType.lowercased() else {
+            throw GitError.object(
+                "unexpected content type \"\(contentType)\" for \(safeURL) (expected \(expectedContentType))")
         }
         try cancel.check()
+        guard data.count <= packMaxResponseBytes else {
+            throw GitError.object(
+                "HTTP response size \(data.count) exceeds the supported limit of \(packMaxResponseBytes) bytes")
+        }
         return [UInt8](data)
     }
 
     func fetchAdvertisement(baseURL: String, cancel: CancelToken) throws -> RefAdvertisement {
         guard let url = URL(string: baseURL + "/info/refs?service=git-upload-pack") else {
-            throw GitError.object("invalid smart HTTP discovery URL for \(baseURL)")
+            throw GitError.object(
+                "invalid smart HTTP discovery URL for \(redactedURLString(baseURL))")
         }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
@@ -244,7 +339,8 @@ private final class SmartHTTPClient {
 
     func postUploadPack(baseURL: String, body: [UInt8], cancel: CancelToken) throws -> [UInt8] {
         guard let url = URL(string: baseURL + "/git-upload-pack") else {
-            throw GitError.object("invalid smart HTTP upload-pack URL for \(baseURL)")
+            throw GitError.object(
+                "invalid smart HTTP upload-pack URL for \(redactedURLString(baseURL))")
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -266,6 +362,7 @@ private final class SmartHTTPClient {
 // MARK: - Fetch planning and ref updates
 
 private struct PlannedFetchUpdate {
+    var remoteRef: String
     var localRef: String
     var oldOid: String?
     var newOid: String
@@ -298,6 +395,7 @@ private func planFetchUpdates(
             let oldOid = repository.resolveRef(localRef)
             if oldOid == newOid { continue }
             byLocalRef[localRef] = PlannedFetchUpdate(
+                remoteRef: remoteRef,
                 localRef: localRef, oldOid: oldOid, newOid: newOid, force: spec.force)
         }
     }
@@ -327,6 +425,58 @@ private func collectFetchHaves(repository: Repository) -> [String] {
     return Array(oids.sorted().prefix(1024))
 }
 
+private func fetchCommitOid(
+    repository: Repository,
+    oid: String,
+    for localRef: String
+) throws -> String {
+    let commitOid: String
+    do {
+        commitOid = try repository.peelToCommit(oid)
+    } catch {
+        throw GitError.object(
+            "fetch refused non-force update to \(localRef): \(oid) is not a commit (\(error))")
+    }
+    do {
+        _ = try repository.commitInfo(commitOid)
+    } catch {
+        throw GitError.object(
+            "fetch refused non-force update to \(localRef): \(oid) is malformed (\(error))")
+    }
+    return commitOid
+}
+
+/// Strict fetch-only ancestry check: both endpoints must peel to valid
+/// commits and the full ancestor walk fails closed on missing/malformed
+/// commit objects (unlike push arbitration's fail-open helper).
+private func fetchCommitIsAncestor(
+    repository: Repository,
+    ancestorOid: String,
+    descendantOid: String,
+    localRef: String
+) throws -> Bool {
+    let ancestor = try fetchCommitOid(repository: repository, oid: ancestorOid, for: localRef)
+    let descendant = try fetchCommitOid(repository: repository, oid: descendantOid, for: localRef)
+    if ancestor == descendant { return true }
+    var visited = Set<String>()
+    var stack = [descendant]
+    while let current = stack.popLast() {
+        if !visited.insert(current).inserted { continue }
+        if current == ancestor { return true }
+        let details: CommitDetails
+        do {
+            details = try repository.commitInfo(current)
+        } catch {
+            throw GitError.object(
+                "fetch fast-forward check for \(localRef) failed on missing/malformed commit \(current): \(error)")
+        }
+        for parent in details.parents where !visited.contains(parent) {
+            stack.append(parent)
+        }
+    }
+    return false
+}
+
 private func applyFetchUpdates(
     repository: Repository,
     planned: [PlannedFetchUpdate],
@@ -334,6 +484,10 @@ private func applyFetchUpdates(
 ) throws -> [FetchedRefUpdate] {
     for update in planned {
         try cancel.check()
+        guard Repository.isValidRefFullName(update.remoteRef) else {
+            throw GitError.invalidRefName(
+                "refusing to use invalid advertised ref name \"\(update.remoteRef)\"")
+        }
         guard Repository.isValidRefFullName(update.localRef) else {
             throw GitError.invalidRefName(
                 "refusing to update invalid local ref \"\(update.localRef)\"")
@@ -342,22 +496,39 @@ private func applyFetchUpdates(
             throw GitError.object(
                 "fetch did not receive object \(update.newOid) for \(update.localRef)")
         }
-        if !update.force, let oldOid = update.oldOid, oldOid != update.newOid {
-            if !isAncestorOf(repo: repository, ancestor: oldOid, descendant: update.newOid) {
-                throw GitError.object(
-                    "fetch would require a non-fast-forward update to \(update.localRef)")
+        if !update.force {
+            // Non-force fetch updates must land on a valid commit and be a
+            // fast-forward of a valid commit old tip.
+            _ = try fetchCommitOid(
+                repository: repository, oid: update.newOid, for: update.localRef)
+            if let oldOid = update.oldOid, oldOid != update.newOid {
+                let isAncestor = try fetchCommitIsAncestor(
+                    repository: repository,
+                    ancestorOid: oldOid,
+                    descendantOid: update.newOid,
+                    localRef: update.localRef)
+                guard isAncestor else {
+                    throw GitError.object(
+                        "fetch would require a non-fast-forward update to \(update.localRef)")
+                }
             }
         }
+        // Forced refspec updates intentionally skip the commit/fast-forward
+        // check (matching Git `+` refspecs, including tag/object targets),
+        // but still require the target object and transactional CAS update.
     }
-    var result: [FetchedRefUpdate] = []
-    for update in planned {
-        try cancel.check()
-        try repository.writeRefFile(update.localRef, hex: update.newOid)
-        result.append(
-            FetchedRefUpdate(
-                localRef: update.localRef, oldOid: update.oldOid, newOid: update.newOid))
+    let requests = planned.map {
+        RefUpdateRequest(
+            localRef: $0.localRef, oldOid: $0.oldOid, newOid: $0.newOid)
     }
-    return result
+    // Reflog/FETCH_HEAD/remote-HEAD parity is intentionally a follow-up;
+    // this foundation commits ref updates transactionally with locks + CAS.
+    try cancel.check()
+    try repository.applyRefUpdatesTransactionally(requests)
+    return planned.map {
+        FetchedRefUpdate(
+            localRef: $0.localRef, oldOid: $0.oldOid, newOid: $0.newOid)
+    }
 }
 
 // MARK: - Smart HTTP transport

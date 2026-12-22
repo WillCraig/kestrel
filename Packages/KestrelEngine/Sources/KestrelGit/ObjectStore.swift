@@ -347,6 +347,22 @@ public final class GitObjectStore: @unchecked Sendable {
 
     /// Applies a git delta (copy/insert program) to `base`.
     public static func applyDelta(base: Data, delta: Data) throws -> Data {
+        try applyDelta(
+            base: base,
+            delta: delta,
+            maxTargetSize: packMaxObjectSize,
+            maxExpansion: packMaxDeltaExpansion,
+            cancel: nil)
+    }
+
+    static func applyDelta(
+        base: Data,
+        delta: Data,
+        maxTargetSize: Int,
+        maxExpansion: Int,
+        cancel: CancelToken? = nil
+    ) throws -> Data {
+        try cancel?.check()
         let baseBytes = [UInt8](base)
         let deltaBytes = [UInt8](delta)
         var position = 0
@@ -380,13 +396,21 @@ public final class GitObjectStore: @unchecked Sendable {
         guard sourceSize == baseBytes.count else {
             throw GitError.object("delta base is \(baseBytes.count) bytes, delta expects \(sourceSize)")
         }
-        guard targetSize <= packMaxObjectSize else {
+        guard targetSize <= maxTargetSize else {
             throw GitError.object(
-                "delta target size \(targetSize) exceeds the supported limit of \(packMaxObjectSize) bytes")
+                "delta target size \(targetSize) exceeds the supported limit of \(maxTargetSize) bytes")
+        }
+        let expansionFactor = UInt64(max(maxExpansion, 1))
+        let unit = UInt64(baseBytes.count) &+ UInt64(deltaBytes.count)
+        let (budget, overflow) = unit.multipliedReportingOverflow(by: expansionFactor)
+        if overflow || UInt64(targetSize) > budget {
+            throw GitError.object(
+                "delta target size \(targetSize) exceeds the allowed expansion limit (\(maxExpansion)x of base plus delta bytes)")
         }
         var out = [UInt8]()
         out.reserveCapacity(targetSize)
         while position < deltaBytes.count {
+            try cancel?.check()
             let command = deltaBytes[position]
             position += 1
             if command & 0x80 != 0 {

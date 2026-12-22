@@ -1,0 +1,424 @@
+import XCTest
+import Foundation
+@testable import KestrelGit
+
+private func hardeningAdvertisement(_ lines: [String]) throws -> [UInt8] {
+    var bytes = try encodePktLine("# service=git-upload-pack\n") + flushPktLine
+    for line in lines {
+        bytes.append(contentsOf: try encodePktLine(line + "\n"))
+    }
+    bytes.append(contentsOf: flushPktLine)
+    return bytes
+}
+
+private final class ErrorBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Error?
+
+    func set(_ error: Error?) {
+        lock.lock()
+        value = error
+        lock.unlock()
+    }
+
+    func get() -> Error? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
+/// Adversarial coverage for ref transactions, symlink-safe ref writes,
+/// fast-forward validation, redirect/content-type checks and in-flight cancel.
+final class FetchHardeningTests: XCTestCase {
+    private func makeTwoCommitRepo(_ label: String) throws -> (TestRepo, Repository, String, String) {
+        let repo = TestRepo(label: label)
+        repo.write("a.txt", "one\n")
+        repo.commitAll("first")
+        let first = repo.gitOut(["rev-parse", "HEAD"])
+        repo.write("a.txt", "two\n")
+        repo.commitAll("second")
+        let second = repo.gitOut(["rev-parse", "HEAD"])
+        let handle = try Repository.open(repo.dir, remoteTransport: SmartHTTPRemoteTransport())
+        return (repo, handle, first, second)
+    }
+
+    func testSymlinkedParentComponentsAreRejectedForRefWritesAndFetch() throws {
+        let (repo, handle, first, _) = try makeTwoCommitRepo("symlink-refs")
+        let outside = repo.dir + "/outside-refs"
+        try FileManager.default.createDirectory(atPath: outside, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: repo.dir + "/.git/refs/remotes", withDestinationPath: outside)
+
+        XCTAssertThrowsError(
+            try handle.writeRefFile("refs/remotes/origin/main", hex: first)
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: outside + "/origin/main"),
+            "writeRefFile must not follow symlinked ref parents")
+
+        let advertisement = try hardeningAdvertisement(["\(first) refs/heads/main"])
+        let server = try TestHTTPServer { request in
+            if request.method == "GET" {
+                return TestHTTPServer.Response(
+                    status: 200,
+                    headers: ["Content-Type": "application/x-git-upload-pack-advertisement"],
+                    body: advertisement)
+            }
+            return TestHTTPServer.Response(status: 500)
+        }
+        defer { server.stop() }
+        XCTAssertThrowsError(
+            try handle.fetch(
+                remote: .url("http://127.0.0.1:\(server.port)/origin.git"),
+                options: RemoteOptions(cancel: CancelToken()))
+        )
+        XCTAssertEqual(server.requests.map(\.method), ["GET"])
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: outside + "/origin/main"),
+            "fetch must not write refs through symlinked parent components")
+        XCTAssertNil(handle.resolveRef("refs/remotes/origin/main"))
+    }
+
+    func testRefTransactionRejectsConcurrentChangeAndExistingLock() throws {
+        let (repo, handle, first, second) = try makeTwoCommitRepo("txn-cas")
+        try handle.writeRefFile("refs/remotes/origin/main", hex: second)
+
+        // Expected old OID is stale: a concurrent writer moved the ref first.
+        XCTAssertThrowsError(
+            try handle.applyRefUpdatesTransactionally([
+                RefUpdateRequest(
+                    localRef: "refs/remotes/origin/main", oldOid: first, newOid: second)
+            ])
+        ) { error in
+            guard case GitError.refEdit(let message) = error else {
+                return XCTFail("expected GitError.refEdit, got \(error)")
+            }
+            XCTAssertTrue(message.contains("changed"), message)
+        }
+        XCTAssertEqual(handle.resolveRef("refs/remotes/origin/main"), second)
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: repo.dir + "/.git/refs/remotes/origin/main.lock"))
+
+        // Matching expected old OID commits successfully.
+        try handle.applyRefUpdatesTransactionally([
+            RefUpdateRequest(
+                localRef: "refs/remotes/origin/main", oldOid: second, newOid: first)
+        ])
+        XCTAssertEqual(handle.resolveRef("refs/remotes/origin/main"), first)
+
+        // A pre-existing lock on one ref fails before any rename in the set.
+        let originDir = repo.dir + "/.git/refs/remotes/origin"
+        try FileManager.default.createDirectory(atPath: originDir, withIntermediateDirectories: true)
+        let existingLock = originDir + "/z.lock"
+        try Data("locked\n".utf8).write(to: URL(fileURLWithPath: existingLock))
+        XCTAssertThrowsError(
+            try handle.applyRefUpdatesTransactionally([
+                RefUpdateRequest(
+                    localRef: "refs/remotes/origin/a", oldOid: nil, newOid: first),
+                RefUpdateRequest(
+                    localRef: "refs/remotes/origin/z", oldOid: nil, newOid: first),
+            ])
+        )
+        XCTAssertNil(handle.resolveRef("refs/remotes/origin/a"))
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: originDir + "/a.lock"))
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: existingLock),
+            "pre-existing lock must not be removed by a failed transaction")
+    }
+
+    func testFetchLateRenameFailureRollsBackEarlierRefAndCleansLocks() throws {
+        let (repo, handle, first, second) = try makeTwoCommitRepo("txn-rollback")
+        try handle.writeRefFile("refs/remotes/origin/a-ok", hex: first)
+        let blocked = repo.dir + "/.git/refs/remotes/origin/z-blocked"
+        try FileManager.default.createDirectory(atPath: blocked, withIntermediateDirectories: true)
+
+        let advertisement = try hardeningAdvertisement([
+            "\(second) refs/heads/a-ok",
+            "\(second) refs/heads/z-blocked",
+        ])
+        let server = try TestHTTPServer { request in
+            if request.method == "GET" {
+                return TestHTTPServer.Response(
+                    status: 200,
+                    headers: ["Content-Type": "application/x-git-upload-pack-advertisement"],
+                    body: advertisement)
+            }
+            return TestHTTPServer.Response(status: 500)
+        }
+        defer { server.stop() }
+
+        XCTAssertThrowsError(
+            try handle.fetch(
+                remote: .url("http://127.0.0.1:\(server.port)/origin.git"),
+                options: RemoteOptions(cancel: CancelToken()))
+        ) { error in
+            guard case GitError.refEdit(let message) = error else {
+                return XCTFail("expected GitError.refEdit, got \(error)")
+            }
+            XCTAssertTrue(message.contains("rolled back") || message.contains("rollback"), message)
+        }
+        XCTAssertEqual(handle.resolveRef("refs/remotes/origin/a-ok"), first)
+        XCTAssertNil(handle.resolveRef("refs/remotes/origin/z-blocked"))
+        let originDir = repo.dir + "/.git/refs/remotes/origin"
+        XCTAssertFalse(FileManager.default.fileExists(atPath: originDir + "/a-ok.lock"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: originDir + "/z-blocked.lock"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: blocked))
+    }
+
+    func testFetchNonForceRejectsNonCommitAndMalformedCommitUpdates() throws {
+        let repo = TestRepo(label: "ff-noncommit")
+        let handle = try Repository.open(
+            repo.dir, remoteTransport: SmartHTTPRemoteTransport())
+        let blob = try handle.objectStore.writeBlob(Array("blob data\n".utf8))
+        let malformedCommit = try handle.objectStore.writeObject(
+            type: "commit", data: Data("not a valid commit\n".utf8))
+
+        for oid in [blob, malformedCommit] {
+            let advertisement = try hardeningAdvertisement(["\(oid) refs/heads/main"])
+            let server = try TestHTTPServer { request in
+                if request.method == "GET" {
+                    return TestHTTPServer.Response(
+                        status: 200,
+                        headers: ["Content-Type": "application/x-git-upload-pack-advertisement"],
+                        body: advertisement)
+                }
+                return TestHTTPServer.Response(status: 500)
+            }
+            defer { server.stop() }
+            let url = "http://127.0.0.1:\(server.port)/origin.git"
+            repo.gitOk(["config", "remote.origin.url", url])
+            repo.gitOk([
+                "config", "remote.origin.fetch",
+                "refs/heads/*:refs/remotes/origin/*",
+            ])
+            XCTAssertThrowsError(
+                try handle.fetch(
+                    remote: .named("origin"),
+                    options: RemoteOptions(cancel: CancelToken()))
+            )
+            XCTAssertNil(
+                handle.resolveRef("refs/remotes/origin/main"),
+                "non-force update to object \(oid) must not write a ref")
+            XCTAssertEqual(server.requests.map(\.method), ["GET"])
+        }
+    }
+
+    func testFetchForcedRefspecAllowsNonCommitObjectDeliberately() throws {
+        let repo = TestRepo(label: "forced-noncommit")
+        let handle = try Repository.open(
+            repo.dir, remoteTransport: SmartHTTPRemoteTransport())
+        let blob = try handle.objectStore.writeBlob(Array("forced blob\n".utf8))
+        let advertisement = try hardeningAdvertisement(["\(blob) refs/heads/main"])
+        let server = try TestHTTPServer { request in
+            if request.method == "GET" {
+                return TestHTTPServer.Response(
+                    status: 200,
+                    headers: ["Content-Type": "application/x-git-upload-pack-advertisement"],
+                    body: advertisement)
+            }
+            return TestHTTPServer.Response(status: 500)
+        }
+        defer { server.stop() }
+        repo.gitOk(["config", "remote.origin.url", "http://127.0.0.1:\(server.port)/origin.git"])
+        repo.gitOk([
+            "config", "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ])
+        let outcome = try handle.fetch(
+            remote: .named("origin"),
+            options: RemoteOptions(cancel: CancelToken()))
+        XCTAssertEqual(
+            outcome.refs.first { $0.localRef == "refs/remotes/origin/main" }?.newOid,
+            blob)
+        XCTAssertEqual(handle.resolveRef("refs/remotes/origin/main"), blob)
+    }
+
+    func testFetchNonForceRejectsRewindAndAcceptsFastForward() throws {
+        let (repo, handle, first, second) = try makeTwoCommitRepo("ff-rewind")
+        let config = repo.dir + "/.git/config"
+        var text = try String(contentsOfFile: config, encoding: .utf8)
+        text += "\n[remote \"origin\"]\n\tfetch = refs/heads/*:refs/remotes/origin/*\n"
+        try text.write(toFile: config, atomically: true, encoding: .utf8)
+        try handle.writeRefFile("refs/remotes/origin/main", hex: second)
+
+        let rewindAd = try hardeningAdvertisement(["\(first) refs/heads/main"])
+        let rewindServer = try TestHTTPServer { request in
+            if request.method == "GET" {
+                return TestHTTPServer.Response(
+                    status: 200,
+                    headers: ["Content-Type": "application/x-git-upload-pack-advertisement"],
+                    body: rewindAd)
+            }
+            return TestHTTPServer.Response(status: 500)
+        }
+        defer { rewindServer.stop() }
+        let rewindURL = "http://127.0.0.1:\(rewindServer.port)/origin.git"
+        repo.gitOk(["config", "remote.origin.url", rewindURL])
+        XCTAssertThrowsError(
+            try handle.fetch(
+                remote: .named("origin"),
+                options: RemoteOptions(cancel: CancelToken()))
+        ) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("fast-forward"), message)
+        }
+        XCTAssertEqual(handle.resolveRef("refs/remotes/origin/main"), second)
+
+        // Moving forward from first -> second with a non-force refspec succeeds.
+        try handle.writeRefFile("refs/remotes/origin/main", hex: first)
+        let forwardAd = try hardeningAdvertisement(["\(second) refs/heads/main"])
+        let forwardServer = try TestHTTPServer { request in
+            if request.method == "GET" {
+                return TestHTTPServer.Response(
+                    status: 200,
+                    headers: ["Content-Type": "application/x-git-upload-pack-advertisement"],
+                    body: forwardAd)
+            }
+            return TestHTTPServer.Response(status: 500)
+        }
+        defer { forwardServer.stop() }
+        repo.gitOk([
+            "config", "remote.origin.url",
+            "http://127.0.0.1:\(forwardServer.port)/origin.git",
+        ])
+        _ = try handle.fetch(
+            remote: .named("origin"),
+            options: RemoteOptions(cancel: CancelToken()))
+        XCTAssertEqual(handle.resolveRef("refs/remotes/origin/main"), second)
+    }
+
+    func testFetchRequiresExactContentTypeWithParametersAllowed() throws {
+        let repo = TestRepo(label: "content-type")
+        repo.write("a.txt", "one\n")
+        repo.commitAll("first")
+        let first = repo.gitOut(["rev-parse", "HEAD"])
+        let advertisement = try hardeningAdvertisement(["\(first) refs/heads/main"])
+        let handle = try Repository.open(
+            repo.dir, remoteTransport: SmartHTTPRemoteTransport())
+        let options = RemoteOptions(cancel: CancelToken())
+
+        let wrong = try TestHTTPServer { _ in
+            TestHTTPServer.Response(
+                status: 200,
+                headers: ["Content-Type": "application/x-git-upload-pack-advertisement-evil"],
+                body: advertisement)
+        }
+        defer { wrong.stop() }
+        XCTAssertThrowsError(
+            try handle.fetch(
+                remote: .url("http://127.0.0.1:\(wrong.port)/origin.git"), options: options)
+        ) { error in
+            XCTAssertTrue(String(describing: error).contains("content type"), "\(error)")
+        }
+        XCTAssertEqual(wrong.requests.count, 1)
+
+        let missing = try TestHTTPServer { _ in
+            TestHTTPServer.Response(status: 200, body: advertisement)
+        }
+        defer { missing.stop() }
+        XCTAssertThrowsError(
+            try handle.fetch(
+                remote: .url("http://127.0.0.1:\(missing.port)/origin.git"), options: options)
+        ) { error in
+            XCTAssertTrue(String(describing: error).contains("content type"), "\(error)")
+        }
+
+        let params = try TestHTTPServer { _ in
+            TestHTTPServer.Response(
+                status: 200,
+                headers: ["Content-Type": "application/x-git-upload-pack-advertisement; charset=utf-8"],
+                body: advertisement)
+        }
+        defer { params.stop() }
+        let outcome = try handle.fetch(
+            remote: .url("http://127.0.0.1:\(params.port)/origin.git"), options: options)
+        XCTAssertEqual(outcome.refs.filter { $0.localRef == "refs/remotes/origin/main" }.count, 1)
+        XCTAssertEqual(handle.resolveRef("refs/remotes/origin/main"), first)
+    }
+
+    func testFetchRedactsURLUserinfoInErrors() throws {
+        let repo = TestRepo(label: "userinfo")
+        let server = try TestHTTPServer { _ in
+            TestHTTPServer.Response(status: 404, body: Array("missing".utf8))
+        }
+        defer { server.stop() }
+        let handle = try Repository.open(
+            repo.dir, remoteTransport: SmartHTTPRemoteTransport())
+        XCTAssertThrowsError(
+            try handle.fetch(
+                remote: .url("http://user:supersecret@127.0.0.1:\(server.port)/origin.git"),
+                options: RemoteOptions(cancel: CancelToken()))
+        ) { error in
+            let text = String(describing: error)
+            XCTAssertFalse(text.contains("supersecret"), text)
+            XCTAssertFalse(text.contains("user:"), text)
+        }
+    }
+
+    func testFetchRejectsCrossOriginRedirects() throws {
+        let repo = TestRepo(label: "redirect")
+        let target = try TestHTTPServer { _ in
+            TestHTTPServer.Response(status: 200, body: Array("unexpected".utf8))
+        }
+        defer { target.stop() }
+        let redirect = try TestHTTPServer { _ in
+            TestHTTPServer.Response(
+                status: 302,
+                headers: [
+                    "Location":
+                        "http://127.0.0.1:\(target.port)/origin.git/info/refs?service=git-upload-pack"
+                ])
+        }
+        defer { redirect.stop() }
+        let handle = try Repository.open(
+            repo.dir, remoteTransport: SmartHTTPRemoteTransport())
+        XCTAssertThrowsError(
+            try handle.fetch(
+                remote: .url("http://127.0.0.1:\(redirect.port)/origin.git"),
+                options: RemoteOptions(cancel: CancelToken()))
+        )
+        XCTAssertEqual(redirect.requests.count, 1)
+        XCTAssertTrue(target.requests.isEmpty, "cross-origin redirect must not be followed")
+    }
+
+    func testFetchCancellationIsEffectiveWhileRequestIsInFlight() throws {
+        let repo = TestRepo(label: "inflight-cancel")
+        let server = try TestHTTPServer { _ in
+            Thread.sleep(forTimeInterval: 0.8)
+            return TestHTTPServer.Response(status: 500)
+        }
+        defer { server.stop() }
+        let handle = try Repository.open(
+            repo.dir, remoteTransport: SmartHTTPRemoteTransport(timeout: 10))
+        let cancel = CancelToken()
+        let box = ErrorBox()
+        let done = expectation(description: "fetch finished")
+        DispatchQueue.global().async {
+            do {
+                _ = try handle.fetch(
+                    remote: .url("http://127.0.0.1:\(server.port)/origin.git"),
+                    options: RemoteOptions(cancel: cancel))
+                box.set(nil)
+            } catch {
+                box.set(error)
+            }
+            done.fulfill()
+        }
+        let deadline = Date().addingTimeInterval(2)
+        while server.requests.isEmpty && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(server.requests.count, 1, "request should be in flight before cancel")
+        let cancelStart = Date()
+        cancel.cancel()
+        wait(for: [done], timeout: 2)
+        let elapsed = Date().timeIntervalSince(cancelStart)
+        XCTAssertLessThan(elapsed, 0.5, "in-flight cancellation took \(elapsed)s")
+        XCTAssertEqual(box.get() as? GitError, .cancelled)
+    }
+}

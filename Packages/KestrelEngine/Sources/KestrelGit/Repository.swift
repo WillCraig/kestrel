@@ -627,6 +627,15 @@ public final class Repository: @unchecked Sendable {
                 "refusing to write ref \"\(fullName)\" outside the git directory")
         }
         do {
+            try refuseSymlinkedParentPath(workDir: commonDir.path, rel: fullName)
+        } catch {
+            throw GitError.invalidRefName(
+                "refusing to write ref \(fullName) through non-normal/symlinked path: \(error)")
+        }
+        if lstatIsSymlink(url.path) {
+            throw GitError.invalidRefName("refusing to write symlinked ref \(fullName)")
+        }
+        do {
             let parent = url.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
             try writeAtomic(url.path, bytes: Array("\(hex)\n".utf8))

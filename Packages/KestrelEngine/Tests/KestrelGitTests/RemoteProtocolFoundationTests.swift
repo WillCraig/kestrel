@@ -177,6 +177,36 @@ final class RemoteProtocolFoundationTests: XCTestCase {
         XCTAssertThrowsError(try parseUploadPackResponse(errLine))
     }
 
+    func testParseUploadPackResponseSupportsLargeMultiPacketSideband() throws {
+        let packetCount = 20_000
+        let chunk = [UInt8](repeating: 0x5a, count: 16)
+        var body: [UInt8] = []
+        var expectedPack: [UInt8] = []
+        for _ in 0..<packetCount {
+            body.append(contentsOf: try encodePktLine([1] + chunk))
+            expectedPack.append(contentsOf: chunk)
+        }
+        body.append(contentsOf: flushPktLine)
+        let start = Date()
+        let response = try parseUploadPackResponse(body)
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertEqual(response.pack, expectedPack)
+        XCTAssertLessThan(elapsed, 2.0, "large sideband parse took \(elapsed)s")
+    }
+
+    func testParseUploadPackResponseEnforcesResponseAndPackCaps() throws {
+        let sideband = try encodePktLine([1] + Array("PACK".utf8)) + flushPktLine
+        XCTAssertThrowsError(
+            try parseUploadPackResponse(
+                sideband, maxResponseBytes: 4, maxPackBytes: 1024)
+        )
+        let rawPack = Array("PACK1234".utf8)
+        XCTAssertThrowsError(
+            try parseUploadPackResponse(
+                rawPack, maxResponseBytes: 1024, maxPackBytes: 4)
+        )
+    }
+
     func testParseUploadPackResponseHonoursCancellation() throws {
         let cancel = CancelToken()
         cancel.cancel()
