@@ -4,6 +4,7 @@ import KestrelBuffer
 import KestrelRender
 import KestrelText
 import KestrelSyntax
+import KestrelTheme
 
 final class EditorCoreTests: XCTestCase {
     private func cursors(_ e: Editor) -> [Int] {
@@ -585,4 +586,25 @@ final class DisplayFrameTests: XCTestCase {
     }
 
     // frame.rs::only_visible_lines_are_shaped_on_a_huge_file already covered in EditorCoreTests
+}
+
+final class EditorSyntaxIntegrationTests: XCTestCase {
+    func testAutoIndentWithLanguage() throws {
+        let editor = Editor.fromText("fn main() {")
+        _ = try editor.handle(.setSelections(SelectionSet([.cursor(editor.buffer.lenChars)])))
+        editor.setIndentLanguage(.rust)
+        XCTAssertEqual(editor.indentLanguage, .rust)
+        _ = try editor.handle(.insertNewline)
+        XCTAssertEqual(editor.buffer.text, "fn main() {\n    ")
+    }
+
+    func testSetSyntaxHighlightsMapsBytesAndTheme() {
+        let editor = Editor.fromText("fn main() {}\n")
+        editor.setSyntaxHighlights([KestrelSyntax.HighlightSpan(startByte: 0, endByte: 2, scope: .keyword)],
+                                   theme: Theme.kestrelNight())
+        XCTAssertEqual(editor.highlights.count, 1)
+        XCTAssertEqual(editor.highlights[0].range, 0..<2)
+        let frame = editor.frame(Viewport(0, 1, 400))
+        XCTAssertFalse(frame.primitives.isEmpty)
+    }
 }

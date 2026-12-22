@@ -3,6 +3,7 @@ import Foundation
 import KestrelBuffer
 import KestrelSyntax
 import KestrelText
+import KestrelTheme
 
 public typealias EditorUndoTree = UndoTree<Transaction, SelectionSet>
 public let DEFAULT_EDITOR_FONT_SIZE: Float = 14.0
@@ -66,6 +67,7 @@ public final class Editor {
     private var movedSinceEdit = false
     public var foldState: FoldState
     var display = DisplayState()
+    private var indentLanguageValue: (Language, IndentOptions)?
     private var textCache: (UInt64, String)?
     private let startTime = Date()
 
@@ -234,6 +236,16 @@ public final class Editor {
             return try applyEdit({ buf, sels in try EditEngine.deleteForward(&buf, selections: sels) },
                                  groupable: true, span: plannedSpan(.deleteForward))
         case .insertNewline:
+            if let (language, options) = indentLanguageValue {
+                let snapshot = buffer.text
+                let byteOfChar = byteOffsets(of: snapshot)
+                return try applyEdit({ buf, sels in
+                    try EditEngine.insertNewline(buffer: &buf, selections: sels) { ctx in
+                        let byte = ctx.offset < byteOfChar.count ? byteOfChar[ctx.offset] : snapshot.utf8.count
+                        return suggestIndent(source: snapshot, byteOffset: byte, language: language, options: options)
+                    }
+                }, groupable: false, span: plannedSpan(.replace))
+            }
             return try applyEdit({ buf, sels in try EditEngine.insertNewline(&buf, selections: sels) },
                                  groupable: false, span: plannedSpan(.replace))
         case let .move(motion):
@@ -281,6 +293,47 @@ public final class Editor {
         return try applyEdit({ buf, sels in
             try EditEngine.replaceHunks(&buf, hunks: hunks, before: sels, after: selectionsAfter)
         }, groupable: groupableTyping, span: (lo, hi))
+    }
+
+
+    public func setIndentLanguage(_ language: Language?) {
+        indentLanguageValue = language.map { ($0, IndentOptions.forLanguage($0)) }
+    }
+
+    public func setIndentOptions(_ language: Language, _ options: IndentOptions) {
+        indentLanguageValue = (language, options)
+    }
+
+    public var indentLanguage: Language? { indentLanguageValue?.0 }
+
+    private func byteOffsets(of text: String) -> [Int] {
+        var out: [Int] = [0]
+        out.reserveCapacity(text.unicodeScalars.count + 1)
+        var off = 0
+        for sc in text.unicodeScalars { off += sc.utf8.count; out.append(off) }
+        return out
+    }
+
+    /// Installs syntax highlight byte spans mapped to char offsets + theme colours.
+    public func setSyntaxHighlights(_ spans: [KestrelSyntax.HighlightSpan], theme: Theme) {
+        let paint: [HighlightSpan] = spans.compactMap { s in
+            guard s.scope != .none, !s.isEmpty else { return nil }
+            let range = buffer.byteToChar(s.startByte)..<buffer.byteToChar(s.endByte)
+            guard range.lowerBound < range.upperBound else { return nil }
+            let fg = theme.styleFor(s.scope.captureName).foreground
+            let rgba = (UInt32(fg.r) << 24) | (UInt32(fg.g) << 16) | (UInt32(fg.b) << 8) | UInt32(fg.a)
+            return HighlightSpan(range: range, rgba: rgba)
+        }
+        updateHighlights(paint)
+    }
+
+    private func updateHighlights(_ spans: [HighlightSpan]) {
+        var s = spans
+        s.sort { a, b in
+            if a.range.lowerBound != b.range.lowerBound { return a.range.lowerBound < b.range.lowerBound }
+            return a.range.upperBound < b.range.upperBound
+        }
+        storedHighlights = s
     }
 
     // MARK: Find/replace on the editor
