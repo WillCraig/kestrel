@@ -15,11 +15,17 @@ stateful daemon/SSH integrations, and the app-shell bridge cutover.
 | [#142](https://github.com/WillCraig/kestrel/pull/142) | S8 stateful Swift daemon managers + `KestrelSSH` integration into `KestrelRemote`; first S4 bridge migrations (`CoreRecoveryStore`, `CoreFindEngine`, `CoreExternalClassifier`, `CoreTaskProblems`). |
 | [#143](https://github.com/WillCraig/kestrel/pull/143) | Remaining S4 shadow-bridge cutover: `SyntaxHighlighter`, `EditorFoldController`, `VimBridge`, `CoreTaskRunner`, `CoreRemoteWorkspace`, live SSH daemon carrier, `KestrelCore`. |
 
+Integration increment: [#147](https://github.com/WillCraig/kestrel/pull/147) ported the four
+remaining C-ABI oracle test suites to native Swift APIs (82/82 focused simulator tests passed;
+device build succeeded).
+
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
 `KestrelTasks`, `KestrelVim`, `KestrelRemoteProto`, `KestrelRemote`, `KestrelSSH`.
-It still links `Frameworks/KestrelCore.xcframework` only because the remaining
-`KestrelEditorHandle` test oracle uses the Rust C ABI; no production shell path depends on it.
+It still links `Frameworks/KestrelCore.xcframework` pending S11. The C-ABI
+`KestrelEditorHandle` no longer has callers, but its source file also contains the native
+`CoreExternalClassifier` used by `EditorWindowModel`; relocate that wrapper before deleting the file
+or dropping the dependency.
 
 ## What runs on the Swift engine now
 
@@ -60,10 +66,11 @@ Migrated paths now own Swift-engine state instead of C-ABI handles:
 - `Remote/SSHRemoteFrameChannel.swift` live carrier → `KestrelSSH`/`KestrelRemote`.
 - `Bridge/KestrelCore.swift` → `KestrelBuffer.Buffer` (inspector version string is `0.1.0-swift`).
 
-The only remaining shadow C-ABI oracle is `Bridge/KestrelEditorHandle.swift`, referenced only by
-`FindReplaceTests`, `KestrelCoreTests`, `SyntaxHighlightTests`, and `UnsavedChangesTests`. The
-production editor surface is still the existing SwiftUI + `MetalEditorRepresentable` shell, not
-the architecture §6 native UIKit/Metal surface.
+No test suite still uses `KestrelEditorHandle` after #147. Its source file remains because it also
+contains the native `CoreExternalClassifier`, which `EditorWindowModel` still calls. Keep the file
+and XCFramework until that wrapper is relocated and S11 is approved. The production editor surface
+is still the existing SwiftUI + `MetalEditorRepresentable` shell, not the architecture §6 native
+UIKit/Metal surface.
 
 ## Verification at this handoff
 
@@ -98,6 +105,8 @@ Latest recorded results:
 - App simulator `KestrelTests`: **836 passed, 1 existing skip, 0 failures**.
   Focused bridge suites all green: Vim 79, Syntax 28, Folds 37, Theme 34, TaskRunner/CoreTaskRunner
   71, Remote workspace/client 45, SSH carrier 18, CoreRemoteWorkspace 8.
+- #147 native oracle migration: **82/82 focused simulator tests passed** (Find 35, Core 7,
+  Syntax 28, Unsaved Changes 12), 0 failures; generic iOS device build succeeded.
 - App simulator `KestrelUITests`: **3/3 passed** (Folds, Smoke, Scratchpad journey).
 - App device build (`generic/platform=iOS`, `CODE_SIGNING_ALLOWED=NO`): succeeds.
 - `scripts/check-vendored-licenses.sh`: passes.
@@ -144,9 +153,9 @@ The bridge layer is done; the production surface still follows the old shell.
 - Preserve persisted keys/settings migration: `kestrel.editorSettings.v1`, `kestrel.vim.enabled`,
   vimrc bookmarks, recents, scene restoration, scratchpad session, and shell limits in
   architecture §6.7/§7.3.
-- Port the four C-ABI oracle test files off `KestrelEditorHandle` onto the Swift APIs with the
-  same assertions, then delete `Bridge/KestrelEditorHandle.swift` and the
-  `Frameworks/KestrelCore.xcframework` dependency from `project.yml` once S11 is approved.
+- The four C-ABI oracle test files are ported onto Swift APIs (#147). Move the native
+  `CoreExternalClassifier` out of `Bridge/KestrelEditorHandle.swift` before retiring that file; any
+  Rust/XCFramework/C-ABI deletion still requires S11 approval.
 
 ### 2. S9 — git remote transport + Shell Source Control parity (D5 gate before S11)
 
