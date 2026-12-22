@@ -313,7 +313,7 @@ Package gates at base (reference counts): `swift test --package-path Packages/Ke
 1,844 XCTest methods + 599 Vim corpus cases; `swift test --package-path
 Packages/KestrelRemoteDaemon` → 4 tests. #146’s reviewed-head full gate is **1,900 XCTests green**
 (247 Git tests); #149’s combined gate was 1,865. The combined #146+integration gate on `50a1918`
-is **1,921 XCTests green**.
+was 1,921 XCTests; the combined gate through #150 on `7678f90` is **1,945 XCTests green**.
 
 **C-ABI oracle migration is already complete (PR #147, merged into `rewrite/swift-core-next` at
 `6522db2`).** `FindReplaceTests`, `KestrelCoreTests`, `SyntaxHighlightTests`, and

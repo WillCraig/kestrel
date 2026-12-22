@@ -132,7 +132,9 @@ Latest recorded results:
 - Combined integration engine gate on `50a1918` (with #145/#147/#148/#149/#146 merged):
   **1,921 XCTest methods passed, 0 failures** across 19 targets, plus the Vim corpus.
 - #150 clean full engine gate at reviewed head: **1,889 XCTest methods passed, 0 failures** across
-  19 targets (KestrelEditor 145); combined integration gate follows merge.
+  19 targets (KestrelEditor 145).
+- Combined integration gate on `7678f90` (all merged slices through #150):
+  **1,945 XCTest methods passed, 0 failures** across 19 targets, plus the Vim corpus.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 binary stdio integration tests pass
   (CLI/startup errors, token gate, session journey, capability/protocol gates, EOF shutdown).
 - App simulator `KestrelTests`: **836 passed, 1 existing skip, 0 failures**.
