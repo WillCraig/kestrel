@@ -20,7 +20,7 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelSearch | search | 93 | 0 | pending | |
 | KestrelProject | project | 79 | 0 | pending | |
 | KestrelRegex | (regex subset) | — | 40 | green | linear-time PikeVM compiled bytecode, Rust dialect subset, Unicode classes/scripts/case folding, replacement templates, fuzz/non-backtracking sweeps; unsupported lookaround/backrefs rejected |
-| KestrelVim | vim | 616 | 0 | pending | ideavimrc resource copied |
+| KestrelVim | vim | 616 | 288 (+599 corpus) | amber | full key/mode/motion/operator/visual/text-object/search/ex/register/options/keymap/plugins/easymotion/sneak/surround/commentary/which-key/ideavimrc/state port; 599/599 corpus replay green. Flagged gaps: surround tags, fold-hidden motion/remap bridge, advanced :s/:g/:normal/echo, marks edit-adjust, smart indent, editor transaction bridge, remaining Rust integration/property tests |
 | KestrelLsp | lsp | 108 | 137 | green | 137 src tests ported: JSON-RPC transport/client lifecycle, diagnostics anchor/version/pull resultIds, completion/filter/snippets, navigation normalization, registry launch plans, remote plumbing; 2 external java_jdtls integration journeys deferred |
 | KestrelRemoteProto | remote-proto | 25 | 0 | pending | |
 | KestrelSSH | (russh usage) | — | 0 | pending | |
