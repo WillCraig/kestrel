@@ -17,6 +17,7 @@ let package = Package(
                 .product(name: "KestrelRemoteProto", package: "KestrelEngine"),
                 .product(name: "KestrelSearch", package: "KestrelEngine"),
                 .product(name: "KestrelBuffer", package: "KestrelEngine"),
+                .product(name: "KestrelRemote", package: "KestrelEngine"),
             ],
             path: "Sources/kestrel-remote"
         )
