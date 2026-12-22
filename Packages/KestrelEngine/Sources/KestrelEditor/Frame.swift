@@ -182,6 +182,11 @@ private func clipToPrefix(_ line: String, _ maxChars: Int) -> String {
 /// statically with no `any Shaper` existential in the per-row loop.
 private protocol FrameLineSource {
     var charAdvance: Float { get }
+    var isCoreText: Bool { get }
+    var fontKey: FontKey { get }
+    var fontIdentity: UInt64 { get }
+    var pointSize: Float { get }
+    var ctFont: CTFont? { get }
     func metrics() -> FontMetrics
     func layout(_ line: String) -> LaidOutLine
 }
@@ -192,6 +197,12 @@ private struct MonospaceFrameSource: FrameLineSource {
     let font: FontKey
     let fontSize: Float
     let charAdvance: Float
+
+    var isCoreText: Bool { false }
+    var fontKey: FontKey { font }
+    var fontIdentity: UInt64 { 0 }
+    var pointSize: Float { fontSize }
+    var ctFont: CTFont? { nil }
 
     init(shaper: MonospaceShaper, cache: LayoutCache, fontSize: Float) {
         self.shaper = shaper
@@ -221,10 +232,15 @@ private struct CoreTextFrameSource: FrameLineSource {
     let shaper: CoreTextMonospaceShaper
     let font: CTFont
     let fontKey: FontKey
+    let fontIdentity: UInt64
     let fontSize: Float
     let charAdvance: Float
     let metricsValue: FontMetrics
     let cache: LayoutCache
+
+    var isCoreText: Bool { true }
+    var pointSize: Float { fontSize }
+    var ctFont: CTFont? { font }
 
     func metrics() -> FontMetrics {
         metricsValue
@@ -258,11 +274,10 @@ extension Editor {
 
     public func clearHighlights() { storedHighlights.removeAll() }
 
-    /// Default Monospace advance. Production cutover follow-up: display/
-    /// hit-test helpers and this public gutter width still use the default
-    /// shaper's metric; CoreText frames use the supplied CTFont advance.
+    /// Default Monospace advance until a frame renders; afterwards the last
+    /// rendered frame's active context advance (CoreText or Monospace).
     public var gutterWidth: Float {
-        gutterWidth(charAdvance: charAdvance)
+        gutterWidth(charAdvance: activeLayoutContext.charAdvance)
     }
 
     private func gutterWidth(charAdvance: Float) -> Float {
@@ -318,6 +333,7 @@ extension Editor {
             shaper: shaper,
             font: font,
             fontKey: fontKey,
+            fontIdentity: CoreTextMonospaceShaper.fontIdentity(for: font),
             fontSize: fontInfo.fontSize,
             charAdvance: fontInfo.advance,
             metricsValue: fontInfo.fontMetrics,
@@ -367,6 +383,25 @@ extension Editor {
         display.lastFrameAnchorLine = info.firstLogicalLine
         display.lastFrameFoldVersion = currentFoldVersion
         display.lastFrameInfo = info
+        // Record the active layout context for display/hit-test/gutter
+        // helpers after this frame. This is bookkeeping only: it does not
+        // alter frame primitives, so the default Monospace path stays
+        // byte-identical.
+        lastFrameLayoutContextStorage = EditorLayoutContext(
+            isCoreText: source.isCoreText,
+            fontKey: source.fontKey,
+            fontIdentity: source.fontIdentity,
+            fontSize: source.pointSize,
+            charAdvance: advance,
+            tabWidth: max(1, config.tabWidth),
+            ascent: metrics.ascent,
+            descent: metrics.descent,
+            lineHeight: lineHeight,
+            viewportWidth: width,
+            viewportRowCount: sanitized.rowCount,
+            gutterWidth: gutterW,
+            textWidth: textWidth)
+        activeLayoutFontStorage = source.ctFont
 
         let rowCount = sanitized.rowCount
         let frameHeight = Float(rowCount) * lineHeight
