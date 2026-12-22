@@ -14,17 +14,36 @@ flagged gaps live in [`swift-rewrite-test-ledger.md`](swift-rewrite-test-ledger.
     `scripts/swift-rewrite-bench-gate.sh`, `scripts/check-vendored-licenses.sh`.
   - `project.yml` declares the local `KestrelEngine` package; the app target still builds with the
     Rust XCFramework/C ABI (old shell) and does not import the Swift engine yet.
-- Verification at handoff:
-  - `swift test --package-path Packages/KestrelEngine`: **1,807 XCTest methods passed, 0 failures**
-    across 19 test targets, plus 599/599 Vim corpus replay cases in `KestrelVimTests`.
-  - `xcodebuild build -project Kestrel.xcodeproj -scheme Kestrel -destination generic/platform=iOS
-    CODE_SIGNING_ALLOWED=NO`: exit 0 (device build; simulator UI/unit gate not run because the
-    checked-in `Frameworks/KestrelCore.xcframework` has only the `ios-arm64` slice; rebuild a
-    simulator slice with `KESTREL_CORE_SIM_ONLY=1 scripts/build-core-xcframework.sh` before
-    simulator app tests).
-  - `scripts/check-vendored-licenses.sh`: passes.
-  - `KestrelEngineBench` release build works; `frame_encode_60_rows` p50 ≈ 0.48 ms on this Mac
-    (KDL1 60-row budget 0.5 ms; device/startup budgets are S10).
+- Post-PR #140 progress on `rewrite/swift-core-s4` (2026-12-22):
+  - **S8 complete**: stateful Swift daemon managers (`Exec` process groups/stdin/stdio/timeout/
+    cancel, PTY forkpty/batching/backpressure/resize/close, LSP pipes/graceful close, `DaemonFs`
+    v1 read/write/list/stat + v2 copy/rename/createDir/remove symlink/readonly guards, polling
+    watch with lexical path translation, Search via `KestrelSearch`) wired into `kestrel-remote`
+    with token/roots/capability/protocol gates and bounded EOF shutdown. `KestrelSSH` integrated
+    into `KestrelRemote` (`SshClientConnection`, `DaemonChannel` framed I/O with deadlines and
+    16 KiB stderr diagnostics, bootstrap upload/version pairing/roots/auth token, host-key
+    verifier bridge with 120 s fail-closed prompt, backoff retry loop). 34 new XCTests in
+    `KestrelRemoteTests`; 4 binary stdio integration tests in `KestrelRemoteDaemonTests`.
+  - **S4 partial (bridge migrations)**: app target links local `KestrelProject`, `KestrelEditor`
+    and `KestrelTasks` products. `CoreRecoveryStore` now uses `KestrelProject.RecoveryStore`,
+    `CoreFindEngine` uses `KestrelEditor` find/replace, `CoreExternalClassifier` uses
+    `KestrelEditor.Editor` dirty/external tracking, `CoreTaskProblems` uses
+    `KestrelTasks.parseProblems`; `LocalFs(root: "/")` now serves absolute paths (recovery C ABI
+    parity). Remaining shadow C-ABI oracles (`KestrelEditorHandle` consumers, `VimBridge`,
+    `CoreRemoteWorkspace`, `CoreTaskRunner`) and the UIKit/Metal shell cutover remain.
+  - Verification at this handoff:
+    - `swift test --package-path Packages/KestrelEngine`: **1,842 XCTest methods passed, 0
+      failures** across 19 test targets, plus 599/599 Vim corpus replay cases in
+      `KestrelVimTests`.
+    - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 binary stdio integration tests
+      pass (CLI/startup errors, token gate, Exec/Fs/Search/Watch/v2/PTY/LSP, capability/protocol
+      gates, roots confinement, EOF shutdown).
+    - App device build: `xcodebuild build -project Kestrel.xcodeproj -scheme Kestrel -destination
+      generic/platform=iOS CODE_SIGNING_ALLOWED=NO`: exit 0 with the Swift engine products linked.
+    - App simulator unit tests (after `KESTREL_CORE_SIM_ONLY=1 scripts/build-core-xcframework.sh`):
+      **836 XCTests passed, 1 existing skip, 0 failures**; serial UI smoke/accessibility suite:
+      **3/3 XCUITests passed**.
+    - `scripts/check-vendored-licenses.sh`: passes.
 - Environment/tooling: see architecture doc §12.1. CI is paused; local gates are authoritative
   (`shlock -f /tmp/kestrel-shell-gate.lock -p $$` for heavy runs). `gh` is authenticated as
   `WillCraig`. Never commit generated `Kestrel.xcodeproj` / `Info.plist`.
@@ -46,7 +65,9 @@ still C-ABI-backed.
 
 ### 1. S4 — native Metal editor surface + UIKit shell cutover (largest remaining slice)
 
-Architecture §6 / §6.7. No app code has been migrated yet. Needed:
+Architecture §6 / §6.7. Partially started: recovery/find/external-classifier/problems bridges
+now run on Swift engine modules and the app links `KestrelProject`/`KestrelEditor`/`KestrelTasks`
+(see Current state). Remaining:
 
 - New `MetalEditorView` (`UIView` + `CAMetalLayer`) backed directly by `KestrelEditor.Editor`;
   implement `UITextInput`/`UIKeyInput`/`UITextInputTraits` over the cached UTF-16↔char bridge,
@@ -74,23 +95,18 @@ Architecture §6 / §6.7. No app code has been migrated yet. Needed:
   vimrc bookmarks, recents, scene restoration, scratchpad session) and shell limits listed in
   architecture §6.7/§7.3.
 
-### 2. S8 remaining — stateful daemon handlers + SSH/wire integration
+### 2. S8 remaining — SSH gaps and wire/daemon integration polish
 
-- Implement daemon stateful managers in `KestrelRemote` / `KestrelRemoteDaemon`: `Exec`
-  process groups/kill/stdio with bounded queues + 2 ms/16 KiB batching where PTY; real PTY with
-  lossy UTF-8 hold; `LspSpawn` pipes; `Fs*` v1 + v2 mutations (`FsMutate` gated on protocol ≥2),
-  watch events; `Search` delegated to `KestrelSearch` project search; `Cancel` acks; EOF kills
-  children and waits ≤5 s. Wire them into `Packages/KestrelRemoteDaemon/Sources/kestrel-remote/main.swift`
-  in place of the stateless `notImplemented` fallback; keep token gate first and root confinement
-  on every path.
-- Integrate `KestrelSSH` into `KestrelRemote` transport/channels (`ClientTransport`,
-  `ClientKnownHosts`, `ClientBootstrap`, `ClientChannel` currently have pure equivalents); wire
-  SSH exec of `kestrel-remote --stdio`, bootstrap upload/version pairing, host-key prompt 120 s
-  fail-closed, 15 s connect timeout, bounded 16 KiB stderr tail. Port the fake-server remote
-  `client/tests.rs` journeys (currently deferred).
-- SSH gaps if needed by the shell: ChaCha20-Poly1305 / classic DH group KEX, encrypted OpenSSH
-  private keys (bcrypt_pbkdf/CBC), RSA user auth (RSA host verify already supported), rekeying,
-  keepalives. Keep algorithm set narrow and security tests/golden vectors green.
+- Stateful daemon managers, `kestrel-remote` wiring, token/roots/capability/protocol gates and
+  `KestrelSSH` client transport/bootstrap/`DaemonChannel` integration are complete (see above).
+  Remaining S8 gaps:
+  - SSH algorithm coverage if needed by the shell: ChaCha20-Poly1305 / classic DH group KEX,
+    encrypted OpenSSH private keys (bcrypt_pbkdf/CBC), RSA user auth (RSA host verify already
+    supported), rekeying, keepalives. Keep algorithm set narrow and security tests/golden vectors
+    green.
+  - Real-sshd / in-process fake-server end-to-end journeys beyond the scripted session/channel
+    fakes now covering transport/bootstrap/channel/daemon paths; daemon watch currently polls a
+    25 ms snapshot diff instead of FSEvents.
 
 ### 3. S9 remaining — git remote transport + shell parity
 

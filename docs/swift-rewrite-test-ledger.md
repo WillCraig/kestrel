@@ -33,9 +33,13 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 
 ## Package verification
 
-- `swift test --package-path Packages/KestrelEngine` on `f09953e`: **1,841 XCTest methods passed,
-  0 failures** across 19 test targets, plus 599 Vim corpus cases replayed inside `KestrelVimTests`.
+- `swift test --package-path Packages/KestrelEngine` on `c28ddfa` (+ LocalFs root regression):
+  **1,842 XCTest methods passed, 0 failures** across 19 test targets, plus 599 Vim corpus cases
+  replayed inside `KestrelVimTests`.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 daemon binary stdio integration tests pass.
+- App simulator unit tests (`KestrelTests`): **836 tests passed, 1 existing skip, 0 failures**;
+  serial `KestrelUITests`: **3/3 passed** (Folds, Smoke, Scratchpad journey). Device build
+  (`generic/platform=iOS`, CODE_SIGNING_ALLOWED=NO) succeeds with the Swift engine products linked.
 - `swift test --package-path Packages/KestrelEngine --target KestrelEngineBench` builds in release;
   measured `frame_encode_60_rows` p50 ≈ 0.48 ms (KDL1 60 rows, budget 0.5 ms on this Mac).
 - `xcodebuild build -project Kestrel.xcodeproj -scheme Kestrel -destination generic/platform=iOS
