@@ -323,11 +323,16 @@ public struct KnownHostsVerifier: HostKeyVerifier {
     private let callback: HostKeyCallback?
     private let learnOnTrust: Bool
 
+    /// Bound on the unknown-host prompt. Expiry rejects (fail-closed) and
+    /// never learns the key. `.zero` waits unbounded.
+    public let promptTimeout: Duration
+
     /// Strict verifier: unknown hosts are rejected, nothing is learned.
     public init(strictPath path: String) {
         self.path = path
         self.callback = nil
         self.learnOnTrust = false
+        self.promptTimeout = .seconds(120)
     }
 
     /// Verifier that consults `callback` for unknown hosts and, on trust,
@@ -336,13 +341,18 @@ public struct KnownHostsVerifier: HostKeyVerifier {
         self.path = path
         self.callback = callback
         self.learnOnTrust = true
+        self.promptTimeout = .seconds(120)
     }
 
     /// Like `init(path:callback:)` but never writes the file.
-    public init(path: String, callback: HostKeyCallback, learnOnTrust: Bool) {
+    public init(
+        path: String, callback: HostKeyCallback, learnOnTrust: Bool,
+        promptTimeout: Duration = .seconds(120)
+    ) {
         self.path = path
         self.callback = callback
         self.learnOnTrust = learnOnTrust
+        self.promptTimeout = promptTimeout
     }
 
     /// `~/.ssh/known_hosts` for the current user.
@@ -370,8 +380,9 @@ public struct KnownHostsVerifier: HostKeyVerifier {
             return true
         case .unknown:
             guard let callback else { return false }
-            if !callback.confirmUnknownHost(
-                host: host, port: port, fingerprint: canonical.fingerprint)
+            if !confirmWithTimeout(
+                callback: callback, host: host, port: port,
+                fingerprint: canonical.fingerprint)
             {
                 return false
             }
@@ -384,6 +395,35 @@ public struct KnownHostsVerifier: HostKeyVerifier {
             throw RemoteClientError.hostKeyChanged(
                 fingerprint: canonical.fingerprint, line: line)
         }
+    }
+}
+
+extension KnownHostsVerifier {
+    /// Invokes the unknown-host callback under `promptTimeout`. A timed-out
+    /// prompt returns false without learning the key.
+    fileprivate func confirmWithTimeout(
+        callback: HostKeyCallback, host: String, port: UInt16, fingerprint: String
+    ) -> Bool {
+        let components = promptTimeout.components
+        let seconds =
+            Double(components.seconds) + Double(components.attoseconds) / 1_000_000_000_000_000_000.0
+        if seconds <= 0 {
+            return callback.confirmUnknownHost(host: host, port: port, fingerprint: fingerprint)
+        }
+        final class ResultBox: @unchecked Sendable {
+            var accepted = false
+        }
+        let box = ResultBox()
+        let semaphore = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            box.accepted = callback.confirmUnknownHost(
+                host: host, port: port, fingerprint: fingerprint)
+            semaphore.signal()
+        }
+        guard semaphore.wait(timeout: .now() + seconds) == .success else {
+            return false
+        }
+        return box.accepted
     }
 }
 
