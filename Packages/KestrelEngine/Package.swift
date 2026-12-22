@@ -39,7 +39,7 @@ let package = Package(
         .target(name: "KestrelRender", dependencies: ["KestrelText", "KestrelTheme"], path: "Sources/KestrelRender", swiftSettings: swiftSettings),
         .target(name: "KestrelRegex", path: "Sources/KestrelRegex", swiftSettings: swiftSettings),
         .target(name: "KestrelSyntax", dependencies: ["KestrelBuffer"], path: "Sources/KestrelSyntax", swiftSettings: swiftSettings),
-        .target(name: "KestrelEditor", dependencies: ["KestrelBuffer", "KestrelText", "KestrelRender", "KestrelTheme", "KestrelSyntax"], path: "Sources/KestrelEditor", swiftSettings: swiftSettings),
+        .target(name: "KestrelEditor", dependencies: ["KestrelBuffer", "KestrelText", "KestrelRender", "KestrelTheme", "KestrelSyntax", "KestrelRegex"], path: "Sources/KestrelEditor", swiftSettings: swiftSettings),
         .target(name: "KestrelCommands", dependencies: ["KestrelSearch", "KestrelSettings"], path: "Sources/KestrelCommands", resources: [.copy("Resources")], swiftSettings: swiftSettings),
         .target(name: "KestrelProject", dependencies: ["KestrelBuffer"], path: "Sources/KestrelProject", swiftSettings: swiftSettings),
         .target(name: "KestrelSearch", dependencies: ["KestrelBuffer", "KestrelRegex", "KestrelProject"], path: "Sources/KestrelSearch", swiftSettings: swiftSettings),
