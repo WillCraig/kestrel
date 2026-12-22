@@ -11,7 +11,7 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 |---|---|---:|---:|---|---|
 | KestrelBuffer | buffer | 89 | 44 | green | index/anchor/load/lib + deterministic property sweeps ported; chunk-directory COW storage (persistent B+ tree optimization tracked) |
 | KestrelTheme | theme | 62 | 64 | green | color/model/defaults/builtins/core suites; JSON loader/validator/cascade/contrast audit; resources byte-identical |
-| KestrelText | text | 87 | 0 | in progress | width/wrap/layout/CoreText shaper porting |
+| KestrelText | text | 87 | 91 | green | width model, greedy wrap + incremental WrapMap splice, layout/cache/shaper invars, CoreTextMonospaceShaper |
 | KestrelRender | render | 10 | 9 | green | DisplayList + KDL1 v1 codec canonical/damage/malformed/mutation property tests |
 | KestrelEditor | editor | 240 | 98 | green | selections, multi-cursor transactions, branching undo tree, folds, movement, dirty tracking, find/replace, Editor command surface, composed display map, KDL1 frame builder with wraps/folds/highlights; syntax auto-indent hook pending S5 |
 | KestrelSyntax | syntax | 124 | 0 | pending | tree-sitter vendoring not started |
