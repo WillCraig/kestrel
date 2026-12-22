@@ -20,21 +20,21 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelRegex | (regex subset) | — | 40 | green | linear-time PikeVM compiled bytecode, Rust dialect subset, Unicode classes/scripts/case folding, replacement templates, fuzz/non-backtracking sweeps |
 | KestrelEditor | editor | 240 | 107 | green | selections, multi-cursor transactions, branching undo tree, folds, movement, dirty tracking, find/replace, Editor command surface, composed display map, KDL1 frame builder with wraps/folds/highlights, syntax auto-indent + theme-resolved syntax highlights; remaining property/fold integration tests flagged |
 | KestrelSyntax | syntax | 124 | 129 | green | vendored tree-sitter 0.25.10 + 8 MIT grammars (PROVENANCE/licenses), queries byte-identical, registry/scopes/highlighter/folds/indent/brackets/outline/edit config/Blood fallback/incremental scheduler/viewport cache |
-| KestrelVim | vim | 616 | 288 (+599 corpus) | amber | full key/mode/motion/operator/visual/text-object/search/ex/register/options/keymap/plugins/easymotion/sneak/surround/commentary/which-key/ideavimrc/state port; 599/599 corpus replay green. Flagged gaps: surround tags, fold-hidden motion/remap bridge, advanced :s/:g/:normal/echo, marks edit-adjust, smart indent, editor transaction bridge, remaining Rust integration/property tests |
+| KestrelVim | vim | 616 | 289 (+599 corpus) | amber | full key/mode/motion/operator/visual/text-object/search/ex/register/options/keymap/plugins/easymotion/sneak/surround/commentary/which-key/ideavimrc/state port; 599/599 corpus replay green. Flagged gaps: surround tags, fold-hidden motion/remap bridge, advanced :s/:g/:normal/echo, marks edit-adjust, smart indent, editor transaction bridge, remaining Rust integration/property tests |
 | KestrelLsp | lsp | 108 (137 src tests) | 137 | green | transport/client lifecycle, diagnostics anchor/version/pull resultIds, completion/filter/snippets, navigation normalization, registry launch plans, remote plumbing; 2 external java_jdtls integration journeys deferred |
 | KestrelRemoteProto | remote-proto | 25 | 30 | green | ordered JSON model, v1/v2 messages, framing, capabilities, 36 golden fixtures + fuzz corpus byte-identical |
 | KestrelSSH | (russh usage) | — | 59 | green | pure CryptoKit/Security SSH-2: X25519 KEX, Ed25519/ECDSA host keys + RSA verify, AES-GCM, Ed25519/ECDSA auth, OpenSSH identity import, known_hosts plain/hashed/learn(0600), channels/exec/stream/stderr tail/timeouts; ChaCha20-Poly1305/classic DH/encrypted keys/RSA user auth/rekey flagged |
 | KestrelRemote | remote | 228 | 148 | green | pure port plus stateful daemon managers (Exec/PTY/LSP/Fs+watch/Search/v2 mutations, 11 tests) and SSH integration (SshClientConnection, DaemonChannel framed I/O, bootstrap/upload/version pairing, verifier bridge, backoff retries, 23 tests); scripted session/channel fakes stand in for the in-process russh fake server; SSH algorithm gaps (ChaCha20-Poly1305/classic DH/encrypted keys/RSA user auth/rekey/keepalives) flagged |
-| KestrelTasks | tasks | 144 | 142 | green | spec/defaults/run plans/AoC helpers, TaskRunner pure state machine, problem matcher chunk-split invariance + toolchain matchers, JUnit XML/Gradle results, run-on-save; 2 cross-module AoC e2e slices deferred |
+| KestrelTasks | tasks | 144 | 143 | green | spec/defaults/run plans/AoC helpers, TaskRunner pure state machine, problem matcher chunk-split invariance + toolchain matchers, JUnit XML/Gradle results, run-on-save; 2 cross-module AoC e2e slices deferred |
 | KestrelGit | git | 183 | 191 | green | loose+packed delta object store, index v2/v3/v4, diff/gutter, ignore, status/stage/commit/amend/branch/log; local integration fixtures (loose/packed) green; remote transport seam pure planning only (I/O deferred S9) |
 | KestrelTerminal | terminal | 30 | 48 | green | VT parser/SGR/cursor/scroll/alt screen, styled grid/scrollback/reflow/links, lossy UTF-8 + output batching (incl. 15 daemon decoder/batcher tests) |
 | KestrelRemoteDaemon | remote binary | (included above) | 4 | green | macOS-only package builds; CLI --version/--help/--stdio/--root/--require-token, frame loop, token/roots/capability/protocol gates, stateful Exec/PTY/LSP/Fs+watch/Search managers, v2 mutations, Cancel and EOF bounded shutdown; 4 binary stdio integration tests (CLI/token/root/session journeys) |
-| App shell (`Tests/KestrelTests`) | capi + shell | 247 + 836 Swift | 836 existing | green (main) | full C ABI migration/cutover lands with S4 (Metal/UIKit shell) and S11 removal; app target now links local KestrelProject/KestrelEditor/KestrelTasks products and CoreRecoveryStore, CoreFindEngine, CoreExternalClassifier and CoreTaskProblems run on the Swift engine (no C handle in those paths) |
+| App shell (`Tests/KestrelTests`) | capi + shell | 247 + 836 Swift | 836 existing | green (main) | full C ABI migration/cutover lands with S4 (Metal/UIKit shell) and S11 removal; app target links local KestrelBuffer/Project/Editor/Syntax/Theme/Tasks/Vim/RemoteProto/Remote/SSH products. Swift-engine paths: CoreRecoveryStore, CoreFindEngine, CoreExternalClassifier, CoreTaskProblems, SyntaxHighlighter, EditorFoldController, VimBridge, CoreTaskRunner, CoreRemoteWorkspace, live SSH daemon carrier, KestrelCore. Remaining shadow oracle: KestrelEditorHandle (tests only); shell still uses SwiftUI + MetalEditorRepresentable |
 
 ## Package verification
 
-- `swift test --package-path Packages/KestrelEngine` on `c28ddfa` (+ LocalFs root regression):
-  **1,842 XCTest methods passed, 0 failures** across 19 test targets, plus 599 Vim corpus cases
+- `swift test --package-path Packages/KestrelEngine` on `ad8eef3` (+ LocalFs root regression):
+  **1,844 XCTest methods passed, 0 failures** across 19 test targets, plus 599 Vim corpus cases
   replayed inside `KestrelVimTests`.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 daemon binary stdio integration tests pass.
 - App simulator unit tests (`KestrelTests`): **836 tests passed, 1 existing skip, 0 failures**;
@@ -85,13 +85,19 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   (SshClientConnection, DaemonChannel with 16 KiB stderr diagnostics/deadlines, bootstrap upload/
   version pairing/roots/auth token, host-key verifier bridge with 120 s fail-closed prompt, backoff
   retry loop); 34 new XCTest methods plus 4 daemon binary integration tests.
-- **S4 (partial, bridge migrations)**: app target links the local `KestrelProject`, `KestrelEditor`
-  and `KestrelTasks` package products; `CoreRecoveryStore` now uses `KestrelProject.RecoveryStore`
-  (same on-disk v1-v3 recovery format), `CoreFindEngine` uses `KestrelEditor` find/replace,
-  `CoreExternalClassifier` uses `KestrelEditor.Editor` dirty/external-change tracking, and
-  `CoreTaskProblems` uses `KestrelTasks.parseProblems`; remaining shadow C-ABI oracles
-  (KestrelEditorHandle, VimBridge, CoreRemoteWorkspace, CoreTaskRunner) and the Metal/UIKit shell
-  cutover are still pending.
+- **S4 (partial, bridge migrations)**: app target links local `KestrelProject`, `KestrelEditor`,
+  `KestrelTasks` (and `KestrelBuffer`/`KestrelSyntax`/`KestrelTheme`/`KestrelVim`/
+  `KestrelRemoteProto`/`KestrelRemote`/`KestrelSSH`). `CoreRecoveryStore` → `KestrelProject.RecoveryStore`
+  (same on-disk v1-v3 recovery format), `CoreFindEngine` → `KestrelEditor` find/replace,
+  `CoreExternalClassifier` → `KestrelEditor.Editor` dirty/external tracking, `CoreTaskProblems` →
+  `KestrelTasks.parseProblems`. Follow-up bridge slice: `SyntaxHighlighter` → `KestrelSyntax` +
+  `KestrelTheme`; `EditorFoldController` → native `KestrelEditor.Editor` + `KestrelSyntax` folds;
+  `VimBridge` → `KestrelVim.VimState` (also fixed `KestrelVim` pending-mark/typed-count accessors,
+  jump/change-list stepping, page-line counts and Insert `<C-o>` resume to match pinned core);
+  `CoreTaskRunner` → `KestrelTasks.TaskRunner` (adds public `parseTaskSpecJSON`); `CoreRemoteWorkspace`
+  → `KestrelRemoteProto`; live SSH carrier → `KestrelSSH`/`KestrelRemote`; `KestrelCore` →
+  `KestrelBuffer.Buffer`. Remaining shadow C-ABI oracle: `KestrelEditorHandle` (tests only) and
+  the Metal/UIKit shell cutover.
 - **Pending next slices**: S4 (native Metal editor surface + UIKit shell host migration/cutover,
   delete shadow C bridges), remaining S8 daemon managers (Exec/PTY/LSP/Fs/Search/watch) + SSH/Wire
   integration into KestrelRemote, S9 git remote fetch/pull/push over SSH/HTTPS, S10 benchmark
