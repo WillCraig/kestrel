@@ -29,7 +29,7 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelGit | git | 183 | 191 | green | loose+packed delta object store, index v2/v3/v4, diff/gutter, ignore, status/stage/commit/amend/branch/log; local integration fixtures (loose/packed) green; remote transport seam pure planning only (I/O deferred S9) |
 | KestrelTerminal | terminal | 30 | 48 | green | VT parser/SGR/cursor/scroll/alt screen, styled grid/scrollback/reflow/links, lossy UTF-8 + output batching (incl. 15 daemon decoder/batcher tests) |
 | KestrelRemoteDaemon | remote binary | (included above) | 4 | green | macOS-only package builds; CLI --version/--help/--stdio/--root/--require-token, frame loop, token/roots/capability/protocol gates, stateful Exec/PTY/LSP/Fs+watch/Search managers, v2 mutations, Cancel and EOF bounded shutdown; 4 binary stdio integration tests (CLI/token/root/session journeys) |
-| App shell (`Tests/KestrelTests`) | capi + shell | 247 + 836 Swift | 836 existing | green (main) | C ABI migration/cutover lands with S4 (Metal/UIKit shell) and S11 removal |
+| App shell (`Tests/KestrelTests`) | capi + shell | 247 + 836 Swift | 836 existing | green (main) | full C ABI migration/cutover lands with S4 (Metal/UIKit shell) and S11 removal; app target now links local KestrelProject/KestrelEditor/KestrelTasks products and CoreRecoveryStore, CoreFindEngine, CoreExternalClassifier and CoreTaskProblems run on the Swift engine (no C handle in those paths) |
 
 ## Package verification
 
@@ -81,6 +81,13 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   (SshClientConnection, DaemonChannel with 16 KiB stderr diagnostics/deadlines, bootstrap upload/
   version pairing/roots/auth token, host-key verifier bridge with 120 s fail-closed prompt, backoff
   retry loop); 34 new XCTest methods plus 4 daemon binary integration tests.
+- **S4 (partial, bridge migrations)**: app target links the local `KestrelProject`, `KestrelEditor`
+  and `KestrelTasks` package products; `CoreRecoveryStore` now uses `KestrelProject.RecoveryStore`
+  (same on-disk v1-v3 recovery format), `CoreFindEngine` uses `KestrelEditor` find/replace,
+  `CoreExternalClassifier` uses `KestrelEditor.Editor` dirty/external-change tracking, and
+  `CoreTaskProblems` uses `KestrelTasks.parseProblems`; remaining shadow C-ABI oracles
+  (KestrelEditorHandle, VimBridge, CoreRemoteWorkspace, CoreTaskRunner) and the Metal/UIKit shell
+  cutover are still pending.
 - **Pending next slices**: S4 (native Metal editor surface + UIKit shell host migration/cutover,
   delete shadow C bridges), remaining S8 daemon managers (Exec/PTY/LSP/Fs/Search/watch) + SSH/Wire
   integration into KestrelRemote, S9 git remote fetch/pull/push over SSH/HTTPS, S10 benchmark

@@ -1,5 +1,6 @@
 import Foundation
 import KestrelCore
+import KestrelEditor
 
 /// Swift bridge to the kestrel-core editor-handle C ABI: document
 /// open/close and frame production (`kestrel_editor_open`,
@@ -645,12 +646,22 @@ enum CoreExternalClassifier {
         bufferText: String,
         diskBytes: [UInt8]?
     ) -> ExternalChangeVerdict? {
-        let handle = KestrelEditorHandle(bytes: [UInt8](savedText.utf8))
-        guard handle.isOpen,
-              handle.selectAll(),
-              handle.pasteBytes([UInt8](bufferText.utf8)),
-              let verdict = handle.checkExternalChange(diskBytes: diskBytes)
-        else { return nil }
-        return ExternalChangeVerdict(verdict)
+        let editor = KestrelEditor.Editor.fromText(savedText)
+        let all = KestrelEditor.SelectionSet([
+            KestrelEditor.Selection(anchor: 0, head: editor.buffer.lenChars)
+        ])
+        do {
+            _ = try editor.handle(.setSelections(all))
+            _ = try editor.handle(.paste(bufferText))
+        } catch {
+            return nil
+        }
+        switch editor.checkExternalChange(diskBytes: diskBytes) {
+        case .unchanged: return .unchanged
+        case .externalOnly: return .externalOnly
+        case .localOnly: return .localOnly
+        case .conflict: return .conflict
+        case .deleted: return .deleted
+        }
     }
 }

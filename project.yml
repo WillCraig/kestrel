@@ -79,6 +79,14 @@ targets:
       # after cloning). Static library — linked into the app, not embedded.
       - framework: Frameworks/KestrelCore.xcframework
         embed: false
+      # Native Swift engine modules adopted slice by slice (S4 onward);
+      # the legacy C ABI stays linked until S11 removes Rust.
+      - package: KestrelEngine
+        product: KestrelProject
+      - package: KestrelEngine
+        product: KestrelEditor
+      - package: KestrelEngine
+        product: KestrelTasks
       # App Intents (issue #72): linking the framework is what makes
       # the build's App Intents metadata extraction discover
       # `KestrelShortcuts` for Shortcuts / Siri / Spotlight.

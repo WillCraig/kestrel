@@ -537,7 +537,7 @@ public final class LocalFs: Fs {
         }
         if cur.isEmpty { cur = "/" }
         let rootNorm = root == "/" ? "/" : root
-        if cur != rootNorm && !cur.hasPrefix(rootNorm + "/") {
+        if rootNorm != "/" && cur != rootNorm && !cur.hasPrefix(rootNorm + "/") {
             throw FsError(kind: .outsideRoot, path: path, message: "path escapes the filesystem root")
         }
         return cur
