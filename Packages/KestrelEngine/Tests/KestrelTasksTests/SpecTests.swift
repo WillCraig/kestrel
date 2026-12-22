@@ -97,6 +97,19 @@ final class SpecTests: XCTestCase {
     }
 
     // core/crates/tasks/src/spec.rs::parse_bare_array_and_defaults
+    func testParseSingleTaskSpecJSON() throws {
+        let spec = try parseTaskSpecJSON(
+            #"{"label":"Rust: Build","command":"cargo","args":["build"],"cwd":"sub","env":{"A":"1"},"group":"build"}"#)
+        XCTAssertEqual(spec.label, "Rust: Build")
+        XCTAssertEqual(spec.command, "cargo")
+        XCTAssertEqual(spec.args, ["build"])
+        XCTAssertEqual(spec.cwd, "sub")
+        XCTAssertEqual(spec.env, ["A": "1"])
+        XCTAssertEqual(spec.group, .build)
+        XCTAssertThrowsError(try parseTaskSpecJSON(#"{"label":"Broken"}"#))
+        XCTAssertThrowsError(try parseTaskSpecJSON("not json"))
+    }
+
     func testParseBareArrayAndDefaults() throws {
         let f = try parseTasksFile("[{\"label\": \"Hi\", \"command\": \"echo\"}]")
         XCTAssertEqual(f.version, TASKS_FILE_VERSION)

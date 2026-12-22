@@ -1,316 +1,236 @@
 import Foundation
 import KestrelCore
+import KestrelRemoteProto
+import KestrelTasks
 
-/// Swift bridge to the remote-task C ABI in kestrel-core
-/// (`kestrel_task_runner_*`, `crates/capi/src/tasks.rs`, core #201,
-/// shipped in PR #235 and extended by #237).
+/// Native Swift remote-task runner (migrated off the `kestrel_task_runner_*`
+/// C ABI).
 ///
-/// The core runner is a pure frame state machine — it performs no
-/// I/O. `start`/`rerunLast`/`cancel` hand back daemon frame bytes
-/// (4-byte big-endian length + JSON, the `kestrel-remote-proto`
-/// wire format) for the shell to send verbatim;
-/// `feed(frame:)` consumes one daemon response frame and returns
-/// the streamed events (output chunks, newly matched problems,
-/// the finished summary) plus any next-step frame a plan compile
-/// step produced. Variable expansion (`$FILE`/`$ROOT`/`$LINE`),
-/// cwd resolution, problem matching and run summaries all happen
-/// in the core; this type owns only handle lifetime, `KestrelString`
-/// byte copies and JSON mapping.
+/// Wraps `KestrelTasks.TaskRunner`: a pure frame state machine that turns a
+/// task spec / run plan into a daemon `Exec` request, consumes daemon
+/// response frames, matches problems with the `KestrelTasks` matchers, and
+/// produces run summaries. Frame bytes are encoded/decoded through
+/// `KestrelRemoteProto`; this bridge only maps task types and streamed events
+/// onto the shell's panel models.
 ///
-/// Not thread-safe (like every core handle): drive one runner from
-/// one thread/queue. `CapiExecTransport` serialises calls on its
-/// session queue.
-///
-/// Every `KestrelString` out-parameter is copied into Swift-owned
-/// storage and released exactly once with `kestrel_string_free`
-/// (freeing a zeroed out is a core-supported no-op).
+/// Not thread-safe (like every runner): drive one runner from one
+/// thread/queue. `CapiExecTransport` serialises calls on its session queue.
 final class CoreTaskRunner {
-    private var handle: OpaquePointer?
+    private var runner = TaskRunner()
+    private var pendingEvents: [CoreTaskEvent] = []
+    private var lastError = ""
 
-    init() {
-        handle = kestrel_task_runner_new()
-    }
+    init() {}
 
-    deinit {
-        if let handle {
-            _ = kestrel_task_runner_close(handle)
-        }
-    }
+    var isValid: Bool { true }
 
-    var isValid: Bool { handle != nil }
-
-    // MARK: - Status codes
+    // MARK: - Status codes (kept for bridge callers/tests)
 
     /// `KestrelStatus::Ok` as a raw value.
     static let statusOk: UInt32 = 0
     /// `KestrelStatus::NoEvent` as a raw value (poll queue drained).
     static let statusNoEvent: UInt32 = 7
 
-    private func requireHandle() throws -> OpaquePointer {
-        guard let handle else { throw CoreTaskRunnerError.nullHandle }
-        return handle
+    /// Best-effort last error (empty after a successful call or when no
+    /// error has occurred). Never throws.
+    func lastErrorMessage() -> String { lastError }
+
+    private func recordFailure(_ message: String) -> CoreTaskRunnerError {
+        lastError = message
+        return .core(statusRaw: 1, message: message)
     }
 
-    private func check(_ status: KestrelStatus) throws {
-        if status.rawValue == Self.statusOk { return }
-        throw CoreTaskRunnerError.core(
-            statusRaw: status.rawValue, message: lastErrorMessage())
-    }
-
-    /// Best-effort last core error for this handle (empty when the
-    /// handle is gone or the getter itself fails). Never throws.
-    func lastErrorMessage() -> String {
-        guard let handle else { return "" }
-        var out = KestrelString(ptr: nil, len: 0)
-        let status = kestrel_task_runner_last_error(handle, &out)
-        // Free on the non-Ok path too (S5): a failed getter can
-        // still have filled `out`; freeing the zeroed string is a
-        // core-supported no-op, matching every other helper here.
-        guard status.rawValue == Self.statusOk else {
-            _ = kestrel_string_free(&out)
-            return ""
+    private func encodeFrame(_ request: Request) throws -> Data {
+        do {
+            return Data(try tryEncode(request))
+        } catch {
+            throw recordFailure(String(describing: error))
         }
-        return Self.takeString(&out)
     }
 
     // MARK: - Run control
 
     /// Starts a task from its spec JSON and returns the `Exec`
     /// frame to send plus the frame's request id.
-    ///
-    /// `specJSON` is one `TaskSpec` object (`label`/`command`
-    /// required). `root` is the workspace root on the daemon host
-    /// (relative `cwd` resolves against it, `$ROOT` expands to it);
-    /// `file`/`line` feed `$FILE`/`$LINE` (pass `nil`/`-1` for
-    /// none). Throws `CoreTaskRunnerError` with the core's
-    /// message on failure (empty command, a run already in flight,
-    /// malformed spec JSON, …) and leaves the runner untouched.
     func start(
         specJSON: String,
         root: String,
         file: String?,
         line: Int
     ) throws -> (frame: Data, id: UInt64) {
-        let runner = try requireHandle()
-        var frame = KestrelString(ptr: nil, len: 0)
-        var requestID: UInt64 = 0
-        let status: KestrelStatus = specJSON.withCString { specPtr in
-            root.withCString { rootPtr in
-                if let file {
-                    return file.withCString { filePtr in
-                        kestrel_task_runner_start_task(
-                            runner, specPtr, rootPtr, filePtr,
-                            Int32(line), kestrelNowMs(), &frame, &requestID)
-                    }
-                }
-                return kestrel_task_runner_start_task(
-                    runner, specPtr, rootPtr, nil,
-                    Int32(line), kestrelNowMs(), &frame, &requestID)
-            }
+        let spec: KestrelTasks.TaskSpec
+        do {
+            spec = try parseTaskSpecJSON(specJSON)
+        } catch {
+            throw recordFailure(String(describing: error))
         }
-        let frameData = Self.takeData(&frame)
-        try check(status)
-        return (frameData, requestID)
+        let ctx = KestrelTasks.TaskContext(
+            file: file, root: root,
+            line: line >= 0 ? UInt32(clamping: line) : nil)
+        let task = spec.expand(ctx)
+        do {
+            let request = try runner.startTask(task, root: root, nowMs: kestrelNowMs())
+            let frame = try encodeFrame(request)
+            lastError = ""
+            return (frame, request.id)
+        } catch let error as RunnerError {
+            throw recordFailure(error.description)
+        } catch {
+            throw recordFailure(String(describing: error))
+        }
     }
 
     /// Starts a run plan and returns the first step's `Exec`
     /// frame to send plus the frame's request id.
-    ///
-    /// `planJSON` is one serialized `RunPlan`
-    /// (`{"compile":{…}|null,"run":{…}}`, steps in `RunConfig`
-    /// shape: `label`/`program`/`args` required, `cwd`/`env`/
-    /// `stdin_file`/`timeout_ms` optional). Unlike `start`, the
-    /// plan path carries stdin and the per-step deadline into the
-    /// `Exec` frame: `stdin` is the puzzle-input contents the
-    /// shell read from the run step's `stdin_file`, and it must
-    /// be non-nil exactly when the plan names one (the core
-    /// refuses missing/unexpected stdin and leaves the runner
-    /// untouched). A compile step runs first; the run step's
-    /// `Exec` frame arrives as `feed(frame:)`'s `nextFrame` when
-    /// the compile exits 0. Throws `CoreTaskRunnerError` with the
-    /// core's message on failure.
     func startPlan(
         planJSON: String,
         stdin: String?
     ) throws -> (frame: Data, id: UInt64) {
-        let runner = try requireHandle()
-        var frame = KestrelString(ptr: nil, len: 0)
-        var requestID: UInt64 = 0
-        let status: KestrelStatus = planJSON.withCString { planPtr in
-            if let stdin {
-                return stdin.withCString { stdinPtr in
-                    kestrel_task_runner_start_plan(
-                        runner, planPtr, stdinPtr,
-                        kestrelNowMs(), &frame, &requestID)
-                }
-            }
-            return kestrel_task_runner_start_plan(
-                runner, planPtr, nil,
-                kestrelNowMs(), &frame, &requestID)
+        let plan: RunPlan
+        do {
+            plan = try JSONDecoder().decode(RunPlan.self, from: Data(planJSON.utf8))
+        } catch {
+            throw recordFailure("invalid run plan JSON: \(error)")
         }
-        let frameData = Self.takeData(&frame)
-        try check(status)
-        return (frameData, requestID)
+        do {
+            let request = try runner.startPlan(plan, stdin: stdin, nowMs: kestrelNowMs())
+            let frame = try encodeFrame(request)
+            lastError = ""
+            return (frame, request.id)
+        } catch let error as RunnerError {
+            throw recordFailure(error.description)
+        } catch {
+            throw recordFailure(String(describing: error))
+        }
     }
 
     /// Re-issues the last started run with a fresh request id.
-    /// Returns `nil` when nothing has run yet (core answers `Ok`
-    /// with an empty frame and a zeroed id).
     func rerunLast() throws -> (frame: Data, id: UInt64)? {
-        let runner = try requireHandle()
-        var frame = KestrelString(ptr: nil, len: 0)
-        var requestID: UInt64 = 0
-        let status = kestrel_task_runner_rerun_last(
-            runner, kestrelNowMs(), &frame, &requestID)
-        let frameData = Self.takeData(&frame)
-        try check(status)
-        if frameData.isEmpty || requestID == 0 { return nil }
-        return (frameData, requestID)
+        do {
+            guard let request = try runner.rerunLast(kestrelNowMs()) else {
+                lastError = ""
+                return nil
+            }
+            let frame = try encodeFrame(request)
+            lastError = ""
+            return (frame, request.id)
+        } catch let error as RunnerError {
+            throw recordFailure(error.description)
+        } catch {
+            throw recordFailure(String(describing: error))
+        }
     }
 
     /// Builds the `Cancel` frame for the active run. Returns `nil`
-    /// when idle. The run finishes when the daemon's terminal
-    /// frame for the exec is fed back through `feed(frame:)`.
+    /// when idle.
     func cancel() throws -> (frame: Data, id: UInt64)? {
-        let runner = try requireHandle()
-        var frame = KestrelString(ptr: nil, len: 0)
-        var requestID: UInt64 = 0
-        let status = kestrel_task_runner_cancel(runner, &frame, &requestID)
-        let frameData = Self.takeData(&frame)
-        try check(status)
-        if frameData.isEmpty { return nil }
-        return (frameData, requestID)
+        guard let request = runner.cancel() else {
+            lastError = ""
+            return nil
+        }
+        let frame = try encodeFrame(request)
+        lastError = ""
+        return (frame, request.id)
     }
 
     /// Feeds exactly one daemon frame (prefix included) to the
-    /// runner and drains the events it queued (output chunks,
-    /// newly matched problems, `next_step`, `finished`).
-    ///
-    /// Frames for a foreign id, `Ack`s and frames while idle are
-    /// reported as `FeedResult.outcome == .ignored`, never an
-    /// error. Malformed input throws (the runner is untouched).
-    /// On `.next` (a plan step succeeded) `nextFrame` carries the
-    /// run step's `Exec` frame to send.
+    /// runner and drains the events it produced.
     func feed(frame: Data) throws -> CoreTaskFeedResult {
-        let runner = try requireHandle()
-        var frameOut = KestrelString(ptr: nil, len: 0)
-        var effectsOut = KestrelString(ptr: nil, len: 0)
-        let status: KestrelStatus = frame.withUnsafeBytes { raw in
-            let bytes = raw.bindMemory(to: UInt8.self).baseAddress
-            return kestrel_task_runner_feed_frame(
-                runner, bytes, frame.count, kestrelNowMs(),
-                &frameOut, &effectsOut)
+        guard !frame.isEmpty else {
+            throw recordFailure("frame bytes are empty")
         }
-        let nextFrame = Self.takeData(&frameOut)
-        let effectsData = Self.takeData(&effectsOut)
-        try check(status)
-
-        var outcome: CoreTaskFeedResult.Outcome = .ignored
-        var summary: CoreRunSummary?
-        if let effects = Self.jsonObject(effectsData),
-           let name = effects["outcome"] as? String {
-            switch name {
-            case "consumed": outcome = .consumed
-            case "next": outcome = .next
-            case "finished": outcome = .finished
-            default: outcome = .ignored
+        var decoder = FrameDecoder<Response>()
+        decoder.append(frame)
+        let response: Response
+        do {
+            guard let decoded = try decoder.nextFrame() else {
+                throw recordFailure("incomplete frame")
             }
-            if let summaryJSON = effects["summary"] as? [String: Any] {
-                summary = CoreRunSummary(json: summaryJSON)
-            }
+            response = decoded
+        } catch let error as CoreTaskRunnerError {
+            throw error
+        } catch {
+            throw recordFailure(String(describing: error))
+        }
+        guard decoder.bufferedByteCount == 0 else {
+            throw recordFailure("frame has trailing bytes; pass exactly one frame")
         }
 
-        // Drain every queued event (output/problem/finished).
+        let beforeCount = runner.problems.count
+        let outcome = runner.apply(response, nowMs: kestrelNowMs())
         var events: [CoreTaskEvent] = []
-        while let event = try nextEvent() {
-            events.append(event)
+        var summary: CoreRunSummary?
+        var nextFrame: Data?
+        var resultOutcome: CoreTaskFeedResult.Outcome = .ignored
+
+        if outcome != .ignored {
+            if case .output(_, let stream, let data) = response {
+                events.append(.output(
+                    stream: stream == .stderr ? .stderr : .stdout, data: data))
+            }
+            let afterProblems = runner.problems
+            if afterProblems.count > beforeCount {
+                for problem in afterProblems[beforeCount...] {
+                    events.append(.problem(TaskProblem.kestrel(problem)))
+                }
+            }
         }
+        switch outcome {
+        case .ignored:
+            resultOutcome = .ignored
+        case .consumed:
+            resultOutcome = .consumed
+        case .next(let request):
+            resultOutcome = .next
+            events.append(.nextStep(id: request.id))
+            nextFrame = try encodeFrame(request)
+        case .finished(let runSummary):
+            resultOutcome = .finished
+            let mapped = CoreRunSummary(summary: runSummary)
+            summary = mapped
+            events.append(.finished(mapped))
+        }
+        pendingEvents.append(contentsOf: events)
+        var drained: [CoreTaskEvent] = []
+        while let event = try nextEvent() {
+            drained.append(event)
+        }
+        lastError = ""
         return CoreTaskFeedResult(
-            outcome: outcome,
+            outcome: resultOutcome,
             summary: summary,
-            nextFrame: nextFrame.isEmpty ? nil : nextFrame,
-            events: events)
+            nextFrame: nextFrame,
+            events: drained)
     }
 
     /// Pops the oldest queued event, or `nil` when drained.
     func nextEvent() throws -> CoreTaskEvent? {
-        let runner = try requireHandle()
-        var out = KestrelString(ptr: nil, len: 0)
-        let status = kestrel_task_runner_next_event(runner, &out)
-        if status.rawValue == Self.statusNoEvent {
-            Self.takeData(&out) // zeroed; free is a no-op, keeps pairing obvious
-            return nil
-        }
-        let data = Self.takeData(&out)
-        try check(status)
-        guard let json = Self.jsonObject(data),
-              let kind = json["kind"] as? String else { return nil }
-        switch kind {
-        case "output":
-            let streamName = json["stream"] as? String ?? "stdout"
-            let text = json["data"] as? String ?? ""
-            return .output(
-                stream: streamName == "stderr" ? .stderr : .stdout,
-                data: text)
-        case "problem":
-            guard let problemJSON = json["problem"] as? [String: Any] else {
-                return nil
-            }
-            return .problem(TaskProblem.coreJSON(problemJSON))
-        case "next_step":
-            return .nextStep(id: Self.uint64(json["id"]))
-        case "finished":
-            guard let summaryJSON = json["summary"] as? [String: Any],
-                  let parsed = CoreRunSummary(json: summaryJSON) else {
-                return nil
-            }
-            return .finished(parsed)
-        default:
-            return nil
-        }
+        guard !pendingEvents.isEmpty else { return nil }
+        return pendingEvents.removeFirst()
     }
 
     // MARK: - State accessors
 
-    /// Problems matched so far (active run, or the last finished
-    /// run's retained problems).
+    /// Problems matched so far (active run, or the last finished run's
+    /// retained problems).
     func problems() throws -> [TaskProblem] {
-        let runner = try requireHandle()
-        var out = KestrelString(ptr: nil, len: 0)
-        let status = kestrel_task_runner_problems(runner, &out)
-        let data = Self.takeData(&out)
-        try check(status)
-        guard let array = Self.jsonArray(data) else { return [] }
-        return array.compactMap { ($0 as? [String: Any]).map(TaskProblem.coreJSON) }
+        runner.problems.map(TaskProblem.kestrel)
     }
 
-    /// The last finished run's summary, or `nil` when no run has
-    /// finished (core answers JSON `null`).
+    /// The last finished run's summary, or `nil` when no run has finished.
     func lastSummary() throws -> CoreRunSummary? {
-        let runner = try requireHandle()
-        var out = KestrelString(ptr: nil, len: 0)
-        let status = kestrel_task_runner_last_summary(runner, &out)
-        let data = Self.takeData(&out)
-        try check(status)
-        guard let json = Self.jsonObject(data) else { return nil }
-        return CoreRunSummary(json: json)
+        runner.lastSummary.map(CoreRunSummary.init(summary:))
     }
 
-    /// Runner status snapshot (running?, active id, problem and
-    /// queued-event counts).
+    /// Runner status snapshot (running?, active id, problem and queued-event
+    /// counts).
     func status() throws -> CoreTaskRunnerStatus {
-        let runner = try requireHandle()
-        var out = KestrelString(ptr: nil, len: 0)
-        let status = kestrel_task_runner_status(runner, &out)
-        let data = Self.takeData(&out)
-        try check(status)
-        let json = Self.jsonObject(data) ?? [:]
-        return CoreTaskRunnerStatus(
-            running: json["running"] as? Bool ?? false,
-            activeID: Self.uint64(json["active_id"]),
-            hasLast: json["has_last"] as? Bool ?? false,
-            problemCount: Self.int(json["problem_count"]),
-            queuedEvents: Self.int(json["queued_events"]))
+        CoreTaskRunnerStatus(
+            running: runner.isRunning,
+            activeID: runner.activeId,
+            hasLast: runner.lastSummary != nil,
+            problemCount: runner.problems.count,
+            queuedEvents: pendingEvents.count)
     }
 
     // MARK: - KestrelString plumbing
@@ -363,6 +283,48 @@ final class CoreTaskRunner {
 /// core ABI expects; uptime-based, so it never runs backwards).
 func kestrelNowMs() -> UInt64 {
     DispatchTime.now().uptimeNanoseconds / 1_000_000
+}
+
+extension CoreRunSummary {
+    /// Maps one `KestrelTasks.RunSummary` onto the panel summary.
+    init(summary: RunSummary) {
+        let mappedOutcome: TaskRunOutcome
+        switch summary.outcome {
+        case .exited(let code):
+            mappedOutcome = .exited(code)
+        case .failed(let code, let message):
+            mappedOutcome = .failed(code: code.asString, message: message)
+        }
+        self.init(
+            label: summary.label,
+            outcome: mappedOutcome,
+            exitCode: summary.exitCode(),
+            succeeded: summary.succeeded(),
+            elapsedMs: summary.elapsedMs,
+            lineCount: summary.lineCount,
+            problems: summary.problems.map(TaskProblem.kestrel))
+    }
+}
+
+extension TaskProblem {
+    /// Maps one `KestrelTasks.Problem` onto the panel model.
+    static func kestrel(_ problem: KestrelTasks.Problem) -> TaskProblem {
+        let severity = ProblemSeverity(rawValue: problem.severity.rawValue) ?? .error
+        let kind = MatcherKind(rawValue: problem.kind.rawValue) ?? .clang
+        let frames = problem.context.compactMap {
+            ProblemStackFrame.parseJavaFrameLine($0.trimmingCharacters(in: .whitespaces))
+        }
+        return TaskProblem(
+            severity: severity,
+            message: problem.message,
+            file: problem.file,
+            line: problem.line.map(Int.init),
+            column: problem.col.map(Int.init),
+            code: problem.code,
+            kind: kind,
+            context: problem.context,
+            stackFrames: frames)
+    }
 }
 
 /// Failures from `CoreTaskRunner` calls. `message` is the core's

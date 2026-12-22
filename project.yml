@@ -93,6 +93,8 @@ targets:
         product: KestrelTasks
       - package: KestrelEngine
         product: KestrelVim
+      - package: KestrelEngine
+        product: KestrelRemoteProto
       # App Intents (issue #72): linking the framework is what makes
       # the build's App Intents metadata extraction discover
       # `KestrelShortcuts` for Shortcuts / Siri / Spotlight.
