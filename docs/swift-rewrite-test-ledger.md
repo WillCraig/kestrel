@@ -9,17 +9,17 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 
 | Swift module | Rust crate | Rust tests | Swift tests ported | Status | Notes / gaps |
 |---|---|---:|---:|---|---|
-| KestrelBuffer | buffer | 89 | 76 | green | index/anchor/load/lib + randomized property checks ported; chunk rope uses chunk-directory COW (tree/arena ABI contract preserved; persistent B+ tree optimization tracked) |
-| KestrelTheme | theme | 62 | 0 | pending | resources copied (`kestrel-*.json`) |
-| KestrelText | text | 87 | 0 | pending | |
-| KestrelRender | render | 10 | 0 | pending | |
-| KestrelEditor | editor | 240 | 0 | pending | |
+| KestrelBuffer | buffer | 89 | 44 | green | index/anchor/load/lib + deterministic property sweeps ported; chunk-directory COW storage (persistent B+ tree optimization tracked) |
+| KestrelTheme | theme | 62 | 64 | green | color/model/defaults/builtins/core suites; JSON loader/validator/cascade/contrast audit; resources byte-identical |
+| KestrelText | text | 87 | 0 | in progress | width/wrap/layout/CoreText shaper porting |
+| KestrelRender | render | 10 | 9 | green | DisplayList + KDL1 v1 codec canonical/damage/malformed/mutation property tests |
+| KestrelEditor | editor | 240 | 52 | amber | selections, multi-cursor transactions, branching undo tree, folds, movement, dirty tracking ported; view/frame/find/display pending |
 | KestrelSyntax | syntax | 124 | 0 | pending | tree-sitter vendoring not started |
-| KestrelCommands | commands | 103 | 0 | pending | keymap resources copied |
-| KestrelSettings | settings | 84 | 0 | pending | |
+| KestrelCommands | commands | 103 | 0 | in progress | keymap resources copied |
+| KestrelSettings | settings | 84 | 84 | green | JSONC span parser/edits, layers/null-clear, validation, schema; all Rust tests ported |
 | KestrelSearch | search | 93 | 0 | pending | |
 | KestrelProject | project | 79 | 0 | pending | |
-| KestrelRegex | (regex subset) | — | 0 | pending | |
+| KestrelRegex | (regex subset) | — | 0 | in progress | linear-time PikeVM dialect subset port in progress |
 | KestrelVim | vim | 616 | 0 | pending | ideavimrc resource copied |
 | KestrelLsp | lsp | 108 | 0 | pending | |
 | KestrelRemoteProto | remote-proto | 25 | 0 | pending | |
@@ -27,7 +27,7 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelRemote | remote | 228 | 0 | pending | |
 | KestrelTasks | tasks | 144 | 0 | pending | |
 | KestrelGit | git | 183 | 0 | pending | |
-| KestrelTerminal | terminal | 30 | 0 | pending | |
+| KestrelTerminal | terminal | 30 | 0 | in progress | VT/grid port in progress |
 | KestrelRemoteDaemon | remote binary | (included above) | 0 | pending | macOS-only package scaffold |
 | App shell (`Tests/KestrelTests`) | capi + shell | 247 + 836 Swift | 836 existing | green (main) | C ABI migration lands with each module cutover |
 

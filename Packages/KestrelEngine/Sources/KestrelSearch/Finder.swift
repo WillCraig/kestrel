@@ -1,5 +1,6 @@
 // Ported from core/crates/search/src/finder.rs
 import Foundation
+import KestrelProject
 
 public struct FinderConfig: Equatable, Sendable {
     public var openBoost: Int32
@@ -84,6 +85,12 @@ public struct FinderIndex {
         var index = FinderIndex(config: config, capacity: paths.count)
         index.addAll(paths)
         self = index
+    }
+
+    /// Builds an index from a worktree scan: files and symlinks only.
+    public init(fileTree: FileTree, config: FinderConfig = .default) {
+        self.init(config: config)
+        _ = syncWithFileTree(fileTree)
     }
 
     public var len: Int { entries.count }
@@ -188,6 +195,13 @@ public struct FinderIndex {
         var added = 0
         for p in paths where add(p) { added += 1 }
         return SyncReport(added: added, removed: removed)
+    }
+
+    public mutating func syncWithFileTree(_ tree: FileTree) -> SyncReport {
+        let paths = tree.allEntries
+            .filter { $0.kind == .file || $0.kind == .symlink }
+            .map { $0.path }
+        return syncWithPaths(paths)
     }
 
     public mutating func clear() {
