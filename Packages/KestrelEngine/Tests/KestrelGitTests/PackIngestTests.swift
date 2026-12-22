@@ -1,0 +1,299 @@
+import XCTest
+import Foundation
+@testable import KestrelGit
+
+/// Test-only packfile builder for delta-resolution and receive-pack tests.
+/// Production transport never uses this builder; it only ingests packs.
+private final class TestPackBuilder {
+    private var bytes: [UInt8] = Array("PACK".utf8) + [0, 0, 0, 2, 0, 0, 0, 0]
+    private var count: UInt32 = 0
+
+    var currentOffset: UInt64 { UInt64(bytes.count) }
+
+    @discardableResult
+    func addBase(typeCode: UInt8, data: [UInt8]) -> (offset: UInt64, oid: String) {
+        let offset = currentOffset
+        writePackHeader(typeCode: typeCode, size: UInt64(data.count), into: &bytes)
+        bytes.append(contentsOf: GitZlib.deflate(data))
+        count += 1
+        let typeName: String
+        switch typeCode {
+        case 1: typeName = "commit"
+        case 2: typeName = "tree"
+        case 3: typeName = "blob"
+        case 4: typeName = "tag"
+        default: fatalError("bad base type code")
+        }
+        return (offset, GitHash.objectID(type: typeName, bytes: data))
+    }
+
+    @discardableResult
+    func addOfsDelta(baseOffset: UInt64, delta: [UInt8]) -> UInt64 {
+        let offset = currentOffset
+        writePackHeader(typeCode: 6, size: UInt64(delta.count), into: &bytes)
+        let distance = offset - baseOffset
+        var n = distance
+        var encoded: [UInt8] = [UInt8(n & 0x7f)]
+        n >>= 7
+        while n > 0 {
+            n -= 1
+            encoded.insert(UInt8((n & 0x7f) | 0x80), at: 0)
+            n >>= 7
+        }
+        bytes.append(contentsOf: encoded)
+        bytes.append(contentsOf: GitZlib.deflate(delta))
+        count += 1
+        return offset
+    }
+
+    @discardableResult
+    func addRawOfsDelta(encodedOffset: [UInt8], delta: [UInt8]) -> UInt64 {
+        let offset = currentOffset
+        writePackHeader(typeCode: 6, size: UInt64(delta.count), into: &bytes)
+        bytes.append(contentsOf: encodedOffset)
+        bytes.append(contentsOf: GitZlib.deflate(delta))
+        count += 1
+        return offset
+    }
+
+    @discardableResult
+    func addRefDelta(baseOid: String, delta: [UInt8]) -> UInt64 {
+        let offset = currentOffset
+        writePackHeader(typeCode: 7, size: UInt64(delta.count), into: &bytes)
+        bytes.append(contentsOf: GitHash.hexToBytes(baseOid)!)
+        bytes.append(contentsOf: GitZlib.deflate(delta))
+        count += 1
+        return offset
+    }
+
+    func finish(corruptChecksum: Bool = false) -> [UInt8] {
+        bytes[8] = UInt8((count >> 24) & 0xff)
+        bytes[9] = UInt8((count >> 16) & 0xff)
+        bytes[10] = UInt8((count >> 8) & 0xff)
+        bytes[11] = UInt8(count & 0xff)
+        var out = bytes
+        var trailer = GitHash.sha1(bytes)
+        if corruptChecksum { trailer[0] ^= 0xff }
+        out.append(contentsOf: trailer)
+        return out
+    }
+}
+
+private func deltaVarint(_ value: Int) -> [UInt8] {
+    var v = value
+    var out: [UInt8] = []
+    repeat {
+        var byte = UInt8(v & 0x7f)
+        v >>= 7
+        if v > 0 { byte |= 0x80 }
+        out.append(byte)
+    } while v > 0
+    return out
+}
+
+private func insertDelta(baseSize: Int, target: [UInt8]) -> [UInt8] {
+    var out = deltaVarint(baseSize) + deltaVarint(target.count)
+    var index = 0
+    while index < target.count {
+        let chunk = Array(target[index..<min(target.count, index + 127)])
+        out.append(UInt8(chunk.count))
+        out.append(contentsOf: chunk)
+        index += chunk.count
+    }
+    return out
+}
+
+/// Copies the first `size` bytes of the base (size must be 1...255).
+private func copyPrefixDelta(baseSize: Int, size: Int) -> [UInt8] {
+    deltaVarint(baseSize) + deltaVarint(size) + [0x80 | 0x10, UInt8(size)]
+}
+
+private func makeStore(_ label: String) -> (GitObjectStore, String) {
+    let dir = makeTempDir("pack-ingest-\(label)")
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    return (GitObjectStore(objectsDir: dir), dir)
+}
+
+final class PackIngestTests: XCTestCase {
+    // core/crates/git/src/transport.rs (gix pack receive/storage behavior)
+    func testIngestPackStoresBaseObjectsAndRejectsBadChecksumAndTruncation() throws {
+        let builder = TestPackBuilder()
+        let blob = Array("hello pack\n".utf8)
+        let blobResult = builder.addBase(typeCode: 3, data: blob)
+        let commit = Array("tree 0000000000000000000000000000000000000000\n\nauthor T <t@example.com> 0 +0000\ncommitter T <t@example.com> 0 +0000\n\nmsg\n".utf8)
+        let commitResult = builder.addBase(typeCode: 1, data: commit)
+        let pack = builder.finish()
+
+        let (store, dir) = makeStore("base")
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let summary = try ingestPack(pack, into: store)
+        XCTAssertEqual(summary.objectCount, 2)
+        XCTAssertEqual(summary.resolvedCount, 2)
+        XCTAssertEqual(summary.deltaCount, 0)
+        XCTAssertEqual(summary.bytes, pack.count)
+
+        let storedBlob = try store.readObject(blobResult.oid)
+        XCTAssertEqual(storedBlob.type, "blob")
+        XCTAssertEqual(Array(storedBlob.data), blob)
+        let storedCommit = try store.readObject(commitResult.oid)
+        XCTAssertEqual(storedCommit.type, "commit")
+        XCTAssertEqual(Array(storedCommit.data), commit)
+
+        let (cleanStore, cleanDir) = makeStore("corrupt")
+        defer { try? FileManager.default.removeItem(atPath: cleanDir) }
+        let badPack = builder.finish(corruptChecksum: true)
+        XCTAssertThrowsError(try ingestPack(badPack, into: cleanStore)) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("checksum"), message)
+        }
+        XCTAssertFalse(cleanStore.hasObject(blobResult.oid))
+
+        XCTAssertThrowsError(try ingestPack(Array(pack.dropLast(5)), into: cleanStore))
+        XCTAssertThrowsError(try ingestPack(Array("NOPE".utf8) + Array(pack.dropFirst(4)), into: cleanStore))
+        let trailingBody = Array(pack.dropLast(20)) + [0x00]
+        let trailingPack = trailingBody + GitHash.sha1(trailingBody)
+        XCTAssertThrowsError(try ingestPack(trailingPack, into: cleanStore))
+    }
+
+    // core/crates/git/src/transport.rs (gix pack-receive delta chain resolution)
+    func testIngestPackResolvesOfsAndRefDeltasAndChains() throws {
+        let base = Array("hello world\n".utf8)
+        let builder = TestPackBuilder()
+        let baseResult = builder.addBase(typeCode: 3, data: base)
+        let copyDelta = copyPrefixDelta(baseSize: base.count, size: 5)
+        let copyOffset = builder.addOfsDelta(baseOffset: baseResult.offset, delta: copyDelta)
+        _ = copyOffset
+        let copyOid = GitHash.objectID(type: "blob", bytes: Array("hello".utf8))
+        let copyBase = Array("hello".utf8)
+        let insertDeltaBytes = insertDelta(baseSize: copyBase.count, target: Array("hello, kestrel!\n".utf8))
+        builder.addRefDelta(baseOid: copyOid, delta: insertDeltaBytes)
+        let finalOid = GitHash.objectID(type: "blob", bytes: Array("hello, kestrel!\n".utf8))
+        let pack = builder.finish()
+
+        let (store, dir) = makeStore("deltas")
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let summary = try ingestPack(pack, into: store)
+        XCTAssertEqual(summary.objectCount, 3)
+        XCTAssertEqual(summary.resolvedCount, 3)
+        XCTAssertEqual(summary.deltaCount, 2)
+        XCTAssertEqual(Array(try store.readObject(copyOid).data), Array("hello".utf8))
+        XCTAssertEqual(Array(try store.readObject(finalOid).data), Array("hello, kestrel!\n".utf8))
+    }
+
+    // core/crates/git/src/transport.rs (thin-pack REF_DELTA base from local object store)
+    func testIngestPackResolvesThinRefDeltaFromExistingStoreAndForwardBase() throws {
+        let base = Array("shared base object contents\n".utf8)
+        let baseOid = GitHash.objectID(type: "blob", bytes: base)
+        let delta = insertDelta(baseSize: base.count, target: Array("thin pack result\n".utf8))
+        let targetOid = GitHash.objectID(type: "blob", bytes: Array("thin pack result\n".utf8))
+
+        // Thin pack: the REF_DELTA base is only in the local object store.
+        let thinBuilder = TestPackBuilder()
+        thinBuilder.addRefDelta(baseOid: baseOid, delta: delta)
+        let thinPack = thinBuilder.finish()
+        let (thinStore, thinDir) = makeStore("thin")
+        defer { try? FileManager.default.removeItem(atPath: thinDir) }
+        _ = try thinStore.writeBlob(base)
+        let thinSummary = try ingestPack(thinPack, into: thinStore)
+        XCTAssertEqual(thinSummary.deltaCount, 1)
+        XCTAssertEqual(Array(try thinStore.readObject(targetOid).data), Array("thin pack result\n".utf8))
+
+        // Forward reference: the REF_DELTA appears before its base in the pack.
+        let forwardBuilder = TestPackBuilder()
+        forwardBuilder.addRefDelta(baseOid: baseOid, delta: delta)
+        forwardBuilder.addBase(typeCode: 3, data: base)
+        let forwardPack = forwardBuilder.finish()
+        let (forwardStore, forwardDir) = makeStore("forward")
+        defer { try? FileManager.default.removeItem(atPath: forwardDir) }
+        let forwardSummary = try ingestPack(forwardPack, into: forwardStore)
+        XCTAssertEqual(forwardSummary.resolvedCount, 2)
+        XCTAssertEqual(forwardSummary.deltaCount, 1)
+        XCTAssertEqual(Array(try forwardStore.readObject(targetOid).data), Array("thin pack result\n".utf8))
+    }
+
+    // core/crates/git/src/transport.rs (malformed pack/delta rejection)
+    func testIngestPackRejectsMissingDeltaBaseAndMalformedDeltas() throws {
+        let missingBase = GitHash.objectID(type: "blob", bytes: Array("absent".utf8))
+        let delta = insertDelta(baseSize: 6, target: Array("new".utf8))
+        let builder = TestPackBuilder()
+        builder.addRefDelta(baseOid: missingBase, delta: delta)
+        let pack = builder.finish()
+        let (store, dir) = makeStore("missing-base")
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        XCTAssertThrowsError(try ingestPack(pack, into: store)) { error in
+            guard case GitError.object(let message) = error else {
+                return XCTFail("expected GitError.object, got \(error)")
+            }
+            XCTAssertTrue(message.contains("delta base") || message.contains("base"), message)
+        }
+
+        let badOfsBuilder = TestPackBuilder()
+        let baseResult = badOfsBuilder.addBase(typeCode: 3, data: Array("base".utf8))
+        _ = baseResult
+        // 0x80 0x7f encodes a distance of 255, which is beyond the pack start.
+        badOfsBuilder.addRawOfsDelta(encodedOffset: [0x80, 0x7f], delta: delta)
+        let badOfsPack = badOfsBuilder.finish()
+        let (badOfsStore, badOfsDir) = makeStore("bad-ofs")
+        defer { try? FileManager.default.removeItem(atPath: badOfsDir) }
+        XCTAssertThrowsError(try ingestPack(badOfsPack, into: badOfsStore))
+
+        let badDeltaBuilder = TestPackBuilder()
+        let base = badDeltaBuilder.addBase(typeCode: 3, data: Array("base".utf8))
+        let malformedDelta: [UInt8] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80]
+        badDeltaBuilder.addOfsDelta(baseOffset: base.offset, delta: malformedDelta)
+        let badDeltaPack = badDeltaBuilder.finish()
+        let (badStore, badDir) = makeStore("malformed-delta")
+        defer { try? FileManager.default.removeItem(atPath: badDir) }
+        XCTAssertThrowsError(try ingestPack(badDeltaPack, into: badStore))
+
+        // Truncated compressed stream: remove the last byte before the trailer
+        // and recompute the trailer so checksum validation passes.
+        let truncBuilder = TestPackBuilder()
+        truncBuilder.addBase(typeCode: 3, data: Array("payload payload payload".utf8))
+        var truncPack = truncBuilder.finish()
+        var truncBody = Array(truncPack.dropLast(20))
+        truncBody.removeLast()
+        truncPack = truncBody + GitHash.sha1(truncBody)
+        let (truncStore, truncDir) = makeStore("truncated-entry")
+        defer { try? FileManager.default.removeItem(atPath: truncDir) }
+        XCTAssertThrowsError(try ingestPack(truncPack, into: truncStore))
+    }
+
+    // core/crates/git/src/transport.rs (cancel/progress hooks during pack receipt)
+    func testIngestPackHonoursCancellationAndReportsProgress() throws {
+        let builder = TestPackBuilder()
+        let base = builder.addBase(typeCode: 3, data: Array("base blob".utf8))
+        builder.addRefDelta(
+            baseOid: base.oid,
+            delta: insertDelta(baseSize: 9, target: Array("derived blob".utf8)))
+        let pack = builder.finish()
+
+        let (store, dir) = makeStore("progress")
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        var events: [ProgressEvent] = []
+        _ = try ingestPack(pack, into: store) { events.append($0) }
+        XCTAssertTrue(events.contains { $0.phase == "receiving pack" && $0.maximum == 2 })
+        XCTAssertTrue(events.contains { $0.phase == "resolving deltas" && $0.maximum == 1 })
+
+        let cancelled = CancelToken()
+        cancelled.cancel()
+        let (cancelStore, cancelDir) = makeStore("cancelled")
+        defer { try? FileManager.default.removeItem(atPath: cancelDir) }
+        XCTAssertThrowsError(try ingestPack(pack, into: cancelStore, cancel: cancelled)) { error in
+            XCTAssertEqual(error as? GitError, .cancelled)
+        }
+
+        let midCancel = CancelToken()
+        let (midStore, midDir) = makeStore("mid-cancel")
+        defer { try? FileManager.default.removeItem(atPath: midDir) }
+        XCTAssertThrowsError(
+            try ingestPack(pack, into: midStore, cancel: midCancel) { event in
+                if event.phase == "receiving pack" { midCancel.cancel() }
+            }
+        ) { error in
+            XCTAssertEqual(error as? GitError, .cancelled)
+        }
+    }
+}
