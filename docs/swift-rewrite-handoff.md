@@ -1,183 +1,224 @@
 # Swift rewrite handoff (2026-12-22)
 
-This is the starter brief for the next execution thread. The architecture contract is
-[`swift-rewrite-architecture.md`](swift-rewrite-architecture.md); per-module porting status and
-flagged gaps live in [`swift-rewrite-test-ledger.md`](swift-rewrite-test-ledger.md).
+Fresh starter brief for the next execution thread. The architecture contract is
+[`swift-rewrite-architecture.md`](swift-rewrite-architecture.md); per-module status and known
+gaps are in [`swift-rewrite-test-ledger.md`](swift-rewrite-test-ledger.md).
 
-## Current state on `main`
+## Where main stands
 
-- PR [#140](https://github.com/WillCraig/kestrel/pull/140) merged the Swift engine package and all
-  green module ports:
-  - `Packages/KestrelEngine/` — all 19 engine library targets, test targets, `KestrelEngineBench`.
-  - `Packages/KestrelRemoteDaemon/` — macOS-only `kestrel-remote` executable package.
-  - `docs/swift-rewrite-test-ledger.md`, `.swift-format`, `scripts/swift-rewrite-gate.sh`,
-    `scripts/swift-rewrite-bench-gate.sh`, `scripts/check-vendored-licenses.sh`.
-  - `project.yml` declares the local `KestrelEngine` package; the app target still builds with the
-    Rust XCFramework/C ABI (old shell) and does not import the Swift engine yet.
-- Post-PR #140 progress on `rewrite/swift-core-s4` (2026-12-22):
-  - **S8 complete**: stateful Swift daemon managers (`Exec` process groups/stdin/stdio/timeout/
-    cancel, PTY forkpty/batching/backpressure/resize/close, LSP pipes/graceful close, `DaemonFs`
-    v1 read/write/list/stat + v2 copy/rename/createDir/remove symlink/readonly guards, polling
-    watch with lexical path translation, Search via `KestrelSearch`) wired into `kestrel-remote`
-    with token/roots/capability/protocol gates and bounded EOF shutdown. `KestrelSSH` integrated
-    into `KestrelRemote` (`SshClientConnection`, `DaemonChannel` framed I/O with deadlines and
-    16 KiB stderr diagnostics, bootstrap upload/version pairing/roots/auth token, host-key
-    verifier bridge with 120 s fail-closed prompt, backoff retry loop). 34 new XCTests in
-    `KestrelRemoteTests`; 4 binary stdio integration tests in `KestrelRemoteDaemonTests`.
-  - **S4 partial (bridge migrations)**: app target links local `KestrelBuffer`, `KestrelProject`,
-    `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`, `KestrelTasks`, `KestrelVim`,
-    `KestrelRemoteProto`, `KestrelRemote` and `KestrelSSH` products. `CoreRecoveryStore` uses
-    `KestrelProject.RecoveryStore`, `CoreFindEngine` uses `KestrelEditor` find/replace,
-    `CoreExternalClassifier` uses `KestrelEditor.Editor` dirty/external tracking, `CoreTaskProblems`
-    uses `KestrelTasks.parseProblems`; `LocalFs(root: "/")` now serves absolute paths (recovery C
-    ABI parity). **S4 shadow bridge cutover (this branch)**: `SyntaxHighlighter` runs on
-    `KestrelSyntax` + `KestrelTheme`; `EditorFoldController` runs on a native
-    `KestrelEditor.Editor` fold buffer with `KestrelSyntax` fold ranges; `VimBridge` runs on
-    `KestrelVim.VimState` (with upstream core-parity fixes for pending-mark/typed-count status,
-    jump/change lists, page counts and Insert `<C-o>` resume); `CoreTaskRunner` runs on
-    `KestrelTasks.TaskRunner`; `CoreRemoteWorkspace` runs on `KestrelRemoteProto` framing/types;
-    the live SSH daemon carrier runs on `KestrelSSH`/`KestrelRemote`; `KestrelCore` runs on
-    `KestrelBuffer.Buffer`. Remaining shadow C-ABI oracle: `KestrelEditorHandle` (tests only)
-    plus the UIKit/Metal shell cutover (native editor surface/renderer/widget chrome).
-  - Verification at this handoff:
-    - `swift test --package-path Packages/KestrelEngine`: **1,844 XCTest methods passed, 0
-      failures** across 19 test targets, plus 599/599 Vim corpus replay cases in
-      `KestrelVimTests`.
-    - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 binary stdio integration tests
-      pass (CLI/startup errors, token gate, Exec/Fs/Search/Watch/v2/PTY/LSP, capability/protocol
-      gates, roots confinement, EOF shutdown).
-    - App device build: `xcodebuild build -project Kestrel.xcodeproj -scheme Kestrel -destination
-      generic/platform=iOS CODE_SIGNING_ALLOWED=NO`: exit 0 with the Swift engine products linked.
-    - App simulator unit tests (after `KESTREL_CORE_SIM_ONLY=1 scripts/build-core-xcframework.sh`):
-      **836 XCTests passed, 1 existing skip, 0 failures** (focused bridge suites: Vim 79,
-      Syntax 28, Folds 37, Theme 34, TaskRunner/CoreTaskRunner 71, Remote workspace/client 45,
-      SSH carrier 18); serial UI smoke/accessibility suite: **3/3 XCUITests passed**.
-    - `scripts/check-vendored-licenses.sh`: passes.
-- Environment/tooling: see architecture doc §12.1. CI is paused; local gates are authoritative
-  (`shlock -f /tmp/kestrel-shell-gate.lock -p $$` for heavy runs). `gh` is authenticated as
-  `WillCraig`. Never commit generated `Kestrel.xcodeproj` / `Info.plist`.
+`main` contains the Swift engine package, the macOS remote daemon, all green module ports, the
+stateful daemon/SSH integrations, and the app-shell bridge cutover.
 
-## Landed modules (green suites unless flagged in ledger)
+| PR | What landed |
+|---|---|
+| [#140](https://github.com/WillCraig/kestrel/pull/140) | `Packages/KestrelEngine` (19 library targets, test targets, `KestrelEngineBench`), `Packages/KestrelRemoteDaemon`, ledger, `.swift-format`, gate/bench/license scripts, local package declaration in `project.yml`. |
+| [#142](https://github.com/WillCraig/kestrel/pull/142) | S8 stateful Swift daemon managers + `KestrelSSH` integration into `KestrelRemote`; first S4 bridge migrations (`CoreRecoveryStore`, `CoreFindEngine`, `CoreExternalClassifier`, `CoreTaskProblems`). |
+| [#143](https://github.com/WillCraig/kestrel/pull/143) | Remaining S4 shadow-bridge cutover: `SyntaxHighlighter`, `EditorFoldController`, `VimBridge`, `CoreTaskRunner`, `CoreRemoteWorkspace`, live SSH daemon carrier, `KestrelCore`. |
+
+The app target (`project.yml`) now links these local `KestrelEngine` products:
+`KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
+`KestrelTasks`, `KestrelVim`, `KestrelRemoteProto`, `KestrelRemote`, `KestrelSSH`.
+It still links `Frameworks/KestrelCore.xcframework` only because the remaining
+`KestrelEditorHandle` test oracle uses the Rust C ABI; no production shell path depends on it.
+
+## What runs on the Swift engine now
+
+### Engine modules (`Packages/KestrelEngine`)
+
+All 19 library targets are ported and green (see the ledger for per-module test counts and gaps):
 
 `KestrelBuffer`, `KestrelTheme`, `KestrelSettings`, `KestrelText`, `KestrelRender`,
-`KestrelCommands`, `KestrelProject` (37 tests), `KestrelSearch` (65 tests), `KestrelRegex`,
-`KestrelEditor` (107 tests), `KestrelSyntax` (129 tests incl. vendored tree-sitter 0.25.10 + 8 MIT
-grammars, byte-identical queries/fixtures), `KestrelVim` (288 tests + 599 corpus cases),
-`KestrelLsp` (137 tests), `KestrelRemoteProto` (30 tests + 36 golden fixtures + corpus),
-`KestrelSSH` (59 tests, pure CryptoKit X25519/AES-GCM/Ed25519/ECDSA + known_hosts/channels),
-`KestrelRemote` pure core (114 tests), `KestrelTasks` (142 tests), `KestrelGit` (191 tests incl.
-loose/packed fixtures), `KestrelTerminal` (48 tests), `KestrelRemoteDaemon` CLI/stateless stdio
-surface. App shell (`Sources/Kestrel`, `Tests/KestrelTests`, `KestrelUITests`) is unchanged and
-still C-ABI-backed.
+`KestrelCommands`, `KestrelProject`, `KestrelSearch`, `KestrelRegex`, `KestrelEditor`,
+`KestrelSyntax`, `KestrelVim`, `KestrelLsp`, `KestrelRemoteProto`, `KestrelSSH`,
+`KestrelRemote`, `KestrelTasks`, `KestrelGit`, `KestrelTerminal`.
+
+Highlights:
+- `KestrelSyntax`: vendored tree-sitter 0.25.10 + 8 MIT grammars, byte-identical queries/fixtures,
+  parser/highlighter/folds/indent/outline/Blood fallback/incremental scheduler.
+- `KestrelVim`: 289 XCTests + 599/599 corpus replay cases. Jump/change-list stepping, page-line
+  counts, Insert `<C-o>` resume, and pending-mark/typed-count status accessors were fixed to match
+  pinned core behavior (#143).
+- `KestrelRemote` / `KestrelSSH`: pure CryptoKit SSH-2, stateful daemon managers
+  (`Exec`/`PTY`/`LSP`/`DaemonFs`/watch/`Search`/v2 mutations), framed `DaemonChannel`,
+  bootstrap/upload/version pairing, host-key verifier bridge with fail-closed prompt, backoff.
+- `KestrelTasks`: `TaskRunner` pure state machine plus public `parseTaskSpecJSON` (#143).
+- `KestrelRemoteDaemon`: macOS-only `kestrel-remote` binary with CLI, token/roots/capability/
+  protocol gates and bounded EOF shutdown.
+
+### App shell (`Sources/Kestrel`)
+
+Migrated paths now own Swift-engine state instead of C-ABI handles:
+- `Bridge/CoreRecoveryStore.swift` → `KestrelProject.RecoveryStore`.
+- `Bridge/CoreFindEngine.swift` → `KestrelEditor` find/replace.
+- `CoreExternalClassifier` → `KestrelEditor.Editor` dirty/external tracking.
+- `Bridge/CoreTaskProblems.swift` → `KestrelTasks.parseProblems`.
+- `Editor/Render/SyntaxHighlighting.swift` → `KestrelSyntax` + `KestrelTheme`.
+- `Editor/Folds/EditorFoldController.swift` → native `KestrelEditor.Editor` + `KestrelSyntax` folds.
+- `Editor/Vim/VimBridge.swift` → `KestrelVim.VimState`.
+- `Bridge/CoreTaskRunner.swift` → `KestrelTasks.TaskRunner`.
+- `Bridge/CoreRemoteWorkspace.swift` → `KestrelRemoteProto` framing/types.
+- `Remote/SSHRemoteFrameChannel.swift` live carrier → `KestrelSSH`/`KestrelRemote`.
+- `Bridge/KestrelCore.swift` → `KestrelBuffer.Buffer` (inspector version string is `0.1.0-swift`).
+
+The only remaining shadow C-ABI oracle is `Bridge/KestrelEditorHandle.swift`, referenced only by
+`FindReplaceTests`, `KestrelCoreTests`, `SyntaxHighlightTests`, and `UnsavedChangesTests`. The
+production editor surface is still the existing SwiftUI + `MetalEditorRepresentable` shell, not
+the architecture §6 native UIKit/Metal surface.
+
+## Verification at this handoff
+
+Run from repo root; local gates are authoritative because CI is paused. Use
+`shlock -f /tmp/kestrel-shell-gate.lock -p $$` around heavy `xcodebuild` runs.
+
+```bash
+# Fast package gate (~2 min, warnings-as-errors on engine sources)
+swift test --package-path Packages/KestrelEngine
+
+# Daemon package gate
+swift test --package-path Packages/KestrelRemoteDaemon
+
+# App device build (needs the device slice of Frameworks/KestrelCore.xcframework)
+xcodebuild build -project Kestrel.xcodeproj -scheme Kestrel \
+  -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO
+
+# Simulator unit tests (needs the simulator slice; see below)
+xcodebuild test -project Kestrel.xcodeproj -scheme Kestrel \
+  -destination 'platform=iOS Simulator,id=<booted-sim-udid>' \
+  -configuration Debug CODE_SIGNING_ALLOWED=NO -only-testing:KestrelTests
+
+# Serial UI smoke suite
+xcodebuild test ... -only-testing:KestrelUITests
+```
+
+Latest recorded results:
+- `swift test --package-path Packages/KestrelEngine`: **1,844 XCTest methods passed, 0 failures**
+  across 19 test targets, plus **599/599** Vim corpus replay cases.
+- `swift test --package-path Packages/KestrelRemoteDaemon`: 4 binary stdio integration tests pass
+  (CLI/startup errors, token gate, session journey, capability/protocol gates, EOF shutdown).
+- App simulator `KestrelTests`: **836 passed, 1 existing skip, 0 failures**.
+  Focused bridge suites all green: Vim 79, Syntax 28, Folds 37, Theme 34, TaskRunner/CoreTaskRunner
+  71, Remote workspace/client 45, SSH carrier 18, CoreRemoteWorkspace 8.
+- App simulator `KestrelUITests`: **3/3 passed** (Folds, Smoke, Scratchpad journey).
+- App device build (`generic/platform=iOS`, `CODE_SIGNING_ALLOWED=NO`): succeeds.
+- `scripts/check-vendored-licenses.sh`: passes.
+
+### Simulator vs device XCFramework slice
+
+The checked-in XCFramework is gitignored and is restored to the **device-only** slice at
+handoff. Running simulator tests against the C ABI oracle requires the simulator slice:
+
+```bash
+# Back up device slice, build simulator-only slice, run tests, then restore device slice
+cp -R Frameworks/KestrelCore.xcframework /tmp/KestrelCore-device-backup.xcframework
+KESTREL_CORE_SIM_ONLY=1 scripts/build-core-xcframework.sh
+# ... run xcodebuild test ...
+rm -rf Frameworks/KestrelCore.xcframework
+cp -R /tmp/KestrelCore-device-backup.xcframework Frameworks/KestrelCore.xcframework
+rm -rf /tmp/KestrelCore-device-backup.xcframework
+```
+
+Rebuilding from `core/` takes ~1.5–2 minutes after clean; always delete `core/target`,
+`Packages/*/.build`, and Kestrel DerivedData before finishing (do not commit generated
+`Kestrel.xcodeproj` or `Info.plist`).
 
 ## Remaining work, in recommended order
 
 ### 1. S4 — native Metal editor surface + UIKit shell cutover (largest remaining slice)
 
-Architecture §6 / §6.7. Partially started: recovery/find/external-classifier/problems bridges
-now run on Swift engine modules and the app links `KestrelProject`/`KestrelEditor`/`KestrelTasks`
-(see Current state). Remaining:
+The bridge layer is done; the production surface still follows the old shell.
 
-- New `MetalEditorView` (`UIView` + `CAMetalLayer`) backed directly by `KestrelEditor.Editor`;
-  implement `UITextInput`/`UIKeyInput`/`UITextInputTraits` over the cached UTF-16↔char bridge,
+- New `MetalEditorView` (`UIView` + `CAMetalLayer`) backed directly by `KestrelEditor.Editor`.
+  Implement `UITextInput`/`UIKeyInput`/`UITextInputTraits` over the cached UTF-16↔char bridge,
   `MarkedTextState`, hardware keymap via `KestrelCommands`, touch/pointer planners, selection
-  handles, Pencil hover, accessibility (`UIAccessibilityReadingContent`, rotors, announcer),
+  handles, Pencil hover, accessibility (`UIAccessibilityReadingContent`, rotors, announcer), and
   large-file banner/policy.
-- New Metal renderer (`KestrelRender` frame primitives → vertices; precompiled `.metal` shaders;
+- New Metal renderer: `KestrelRender` frame primitives → vertices; precompiled `.metal` shaders;
   triple-buffered ring; retained backing texture + row/scroll damage; glyph atlas keyed by
   `(CTFont, CGGlyph, scale)`; `CADisplayLink` in `.common` modes with 60/120 Hz frame range and
-  dirty-frame pause; no per-frame allocations, no SwiftUI in surface).
+  dirty-frame pause; no per-frame allocations and no SwiftUI in the surface.
 - Move editor-adjacent chrome to UIKit (window/scene host, sidebar, toolbar, inspector, find bar,
-  run panel, source-control panel, remote panels, palette, status bar); preserve accessibility
+  run panel, source-control panel, remote panels, palette, status bar). Preserve accessibility
   identifiers, toolbar tiers, sheets/alerts, multi-window/Split View/Slide Over/external display/
-  drag-drop/scene restoration behavior and existing `SceneLogicTests`/`EditorToolbarPolicyTests`.
-- Delete the shadow C-ABI oracles slice by slice as each Swift engine module is adopted:
-  `SyntaxHighlighter`'s `KestrelEditorHandle`, `EditorFoldController`'s handle,
-  `CoreFindEngine`'s cached handle, `CoreExternalClassifier` replay, `VimBridge` standalone handle +
-  full-text snapshot/diff loop, `CoreRecoveryStore`, `CoreRemoteWorkspace`, `CoreTaskRunner`,
-  `CoreTaskProblems`. Keep existing app tests green and port C-ABI tests to the Swift API with the
-  same assertions.
-- Link the needed `KestrelEngine` package products in `project.yml` for the app target, add Metal
-  shader sources to the target, run `xcodegen generate`; preserve `Sources/Kestrel/Info.plist`
-  generation and fixture-copy post-build script.
-- Preserve persisted keys/settings migration (`kestrel.editorSettings.v1`, `kestrel.vim.enabled`,
-  vimrc bookmarks, recents, scene restoration, scratchpad session) and shell limits listed in
+  drag-drop/scene restoration behavior, and existing `SceneLogicTests`/
+  `EditorToolbarPolicyTests`.
+- Preserve persisted keys/settings migration: `kestrel.editorSettings.v1`, `kestrel.vim.enabled`,
+  vimrc bookmarks, recents, scene restoration, scratchpad session, and shell limits in
   architecture §6.7/§7.3.
+- Port the four C-ABI oracle test files off `KestrelEditorHandle` onto the Swift APIs with the
+  same assertions, then delete `Bridge/KestrelEditorHandle.swift` and the
+  `Frameworks/KestrelCore.xcframework` dependency from `project.yml` once S11 is approved.
 
-### 2. S8 remaining — SSH gaps and wire/daemon integration polish
+### 2. S9 — git remote transport + Shell Source Control parity (D5 gate before S11)
 
-- Stateful daemon managers, `kestrel-remote` wiring, token/roots/capability/protocol gates and
-  `KestrelSSH` client transport/bootstrap/`DaemonChannel` integration are complete (see above).
-  Remaining S8 gaps:
-  - SSH algorithm coverage if needed by the shell: ChaCha20-Poly1305 / classic DH group KEX,
-    encrypted OpenSSH private keys (bcrypt_pbkdf/CBC), RSA user auth (RSA host verify already
-    supported), rekeying, keepalives. Keep algorithm set narrow and security tests/golden vectors
-    green.
-  - Real-sshd / in-process fake-server end-to-end journeys beyond the scripted session/channel
-    fakes now covering transport/bootstrap/channel/daemon paths; daemon watch currently polls a
-    25 ms snapshot diff instead of FSEvents.
+- `KestrelGit` currently has the pure planning/pack-build/ref-parse parts in
+  `Packages/KestrelEngine/Sources/KestrelGit/Transport.swift`; remote fetch/pull/push I/O is not
+  ported yet and `UnavailableRemoteTransport` reports an honest unavailable error.
+- Complete fetch/pull/push over the Swift SSH and HTTPS transports behind `GitRemoteTransport`:
+  smart-protocol handshake/ref advertisement, pack receive/parse (including deltas) and store,
+  pack build/upload, push report parsing, pull fast-forward only + symlink guard, progress/cancel,
+  and transport integration fixtures. Port the remaining Rust `core/crates/git/src/transport.rs`
+  behavior without spawning processes on iOS.
+- Wire `KestrelGit` into `Sources/Kestrel/SourceControl/`, replacing the shell mirror repository
+  types and `UnavailableRemoteTransport`; port the remaining shell source-control tests/fixtures.
+- Terminal shell integration, remaining scratchpad/scenes/accessibility parity, and migrating
+  shell find/project search (`Sources/Kestrel/Search`, `CoreFindEngine`) fully onto
+  `KestrelEditor` find + `KestrelSearch`/`KestrelRegex`.
 
-### 3. S9 remaining — git remote transport + shell parity
+### 3. S8 — remaining SSH and daemon polish
 
-- Complete git fetch/pull/push over the Swift SSH and HTTPS transports behind `KestrelGit`'s
-  transport seam (D5 hard gate before S11), including pull symlink guard, pack build/parse, report
-  parsing and transport integration fixtures. Until then shell keeps honest “unavailable” UI.
-- Wire `KestrelGit` into the Source Control shell panel (currently Swift shell mirror types in
-  `Sources/Kestrel/SourceControl/`); port remaining shell tests/fixtures to `KestrelGit`.
-- Terminal shell integration and remaining scratchpad/scenes/accessibility UI parity; migrate
-  shell find/project search (`Sources/Kestrel/Search`, `Bridge/CoreFindEngine`) onto
-  `KestrelEditor` find + `KestrelSearch`/`KestrelRegex`; remove stopgap limits only deliberately
-  with migrated tests.
+- **SSH algorithm gaps if needed:** ChaCha20-Poly1305, classic DH group KEX, encrypted OpenSSH
+  private keys (bcrypt_pbkdf/CBC), RSA user auth (RSA host verify already supported), rekeying,
+  keepalives. Keep the algorithm set narrow and security/golden-vector tests green.
+- Real-sshd or in-process fake-server end-to-end journeys beyond the scripted session/channel
+  fakes; daemon watch currently polls a 25 ms snapshot diff instead of FSEvents.
 
-### 4. Gaps within landed modules (see ledger for details)
+### 4. Remaining gaps in landed modules (see ledger)
 
 - `KestrelVim`: surround tags, fold-hidden motion stepping/remap bridge to `KestrelEditor`, full
-  advanced `:s`/`:g`/`:normal`/`:echo` semantics, marks adjusted through edits, per-language smart
-  indent, editor transaction/undo-tree bridge, `VimKeyPlanner` shell routing, remaining Rust
-  integration/property tests. Vim search currently translates to Foundation regex instead of
-  `KestrelRegex` — switch for dialect parity.
-- `KestrelRemote`/daemon: host-key prompt integration, wire/daemon e2e tests, managers/watch.
-- `KestrelGit`: remote transport I/O; non-UTF-8 worktree paths/gitlinks; histogram diff parity
-  where ambiguous hunk attribution matters.
-- `KestrelProject`/`KestrelSearch`/`KestrelEditor`: remaining Rust corpus edge/property tests
-  (`Project` 37/79, `Search` 65/93, `Editor` 107/240 — much of remaining editor count is
-  fold/dirty/view integration/property tests; port before Rust removal). `Buffer` still uses a
-  chunk-directory COW rope; profile against Rust budgets and consider persistent B+ tree/arena
-  optimization if needed.
-- `KestrelBuffer`/`KestrelText`/`KestrelEditor`: run full benchmark matrix against Rust baselines
-  on the same machine; add more workloads to `KestrelEngineBench` and gate scripts; device
-  measurements on iPad Air 4 (60 Hz) remain required.
+  advanced `:s`/`:g`/`:normal`/`:echo`, marks adjusted through edits, per-language smart indent,
+  editor transaction/undo-tree bridge, `VimKeyPlanner` shell routing, remaining Rust
+  integration/property tests. Vim search still uses Foundation regex instead of `KestrelRegex`.
+- `KestrelGit`: remote transport I/O, non-UTF-8 worktree paths/gitlinks, histogram diff parity
+  for ambiguous hunk attribution.
+- `KestrelProject` (37/79), `KestrelSearch` (65/93), `KestrelEditor` (107/240): remaining Rust
+  corpus edge/property tests; port before Rust removal. `Buffer` keeps its chunk-directory COW
+  rope; profile against Rust budgets and consider persistent B+ tree/arena optimization if needed.
+- `KestrelRemoteDaemon`: wire/daemon e2e tests and host-key prompt integration in the shell.
+- `KestrelEngineBench` / S10: run the full benchmark matrix against Rust baselines on the same
+  machine (frame times, memory, startup, 100k-line device run), record raw numbers and regressions
+  honestly; device measurements on iPad Air 4 (60 Hz) still required.
 - `KestrelSyntax`: two inverted-range Rust assertions adapted (Swift `Range` cannot be reversed);
-  keep `check-vendored-licenses.sh` passing if touching `CTreeSitter`.
-- Test-target fixture `exclude`/resources warnings are harmless but can be tidied in
-  `Package.swift` (note: `KestrelVimTests` already declares `Fixtures` as a resource).
+  keep `check-vendored-licenses.sh` passing when touching `CTreeSitter`.
+- Test-target fixture `exclude`/resources warnings in `Package.swift` are harmless cleanup.
 
-### 5. S10 — benchmark report + Swift 6 hardening
+### 5. S10 — benchmark report + Swift 6 strict concurrency
 
-- Produce Rust vs Swift benchmark report with raw numbers across the workload matrix (§8),
-  frame times, memory, startup, 100k-line device run; flag regressions honestly.
+- Produce the Rust vs Swift benchmark report across architecture §8 workloads (frame times,
+  memory, startup, 100k-line device run).
 - Flip engine/daemon package targets from Swift 5 language mode to Swift 6 strict concurrency
-  (D6) and fix warnings/errors; keep tests/benches green.
+  (D6), fixing warnings/errors and keeping tests/benches green.
 
 ### 6. S11 — Rust removal proposal (separate PR, requires Will's explicit approval)
 
-- Only after S4–S10 green and git transport landed: delete `core/`, `Frameworks/KestrelCore.xcframework`,
-  C ABI bridge files (`Sources/Kestrel/Bridge/*`), build scripts, update `project.yml`,
-  README/CONTRIBUTING/LICENSING, regenerate Xcode project, run full local gate (units + serial UI
-  smoke + strict accessibility audit on iPad simulator).
+Only after S4–S10 are green and git transport has landed:
+- Delete `core/`, `Frameworks/KestrelCore.xcframework`, `Sources/Kestrel/Bridge/*`, and the
+  core build scripts; update `project.yml`, README/CONTRIBUTING/LICENSING; regenerate the Xcode
+  project; run the full local gate (units + serial UI smoke + strict accessibility audit on an
+  iPad simulator).
+- Do not start S11 or delete `core/` without Will's explicit approval.
 
-## Starting checklist for next thread
+## Environment, conventions, and starting checklist
 
 1. Read `docs/swift-rewrite-architecture.md` and `docs/swift-rewrite-test-ledger.md`.
-2. `git status --porcelain` clean on `main`; create integration branch from `main` (e.g.
-   `rewrite/swift-core-s4`) and push immediately.
-3. Verify toolchain and disk (architecture §12.1; clean own scratch dirs under
-   `/private/var/folders/r3/tcm7plvn161fhf4fxqysqyjc0000gq/T/opencode/`).
-4. Run the fast package gate first:
-   `swift test --package-path Packages/KestrelEngine`
-   (uses warnings-as-errors on engine sources; full run takes ~2 min).
-5. Prefer subagents/delegates for independent slices; keep disjoint paths, tests first, commit +
-   push early/often, PR into `main` when app builds and package/app tests pass. Use the local
-   app gate under `shlock` (build simulator core slice first if running simulator tests).
-6. Do not settle/archive/hide T3 threads except by Will's explicit instruction. End reports with
+2. Work from a clean `main`; create and push an integration branch (for example
+   `rewrite/swift-core-next`) before starting. Commit and push WIP early and often; PR slices into
+   `main` and merge with `--delete-branch` once app + package + focused app tests are green.
+3. Environment: macOS/Xcode toolchain as in architecture §12.1; `gh` is authenticated as
+   `WillCraig`; CI is paused. Check free disk before heavy builds (stay above ~20 GiB), clean
+   `core/target`, package `.build`, and Xcode DerivedData.
+4. Fast gate first: `swift test --package-path Packages/KestrelEngine` (warnings-as-errors).
+5. For app simulator tests, build the simulator XCFramework slice only after backing up the
+   device slice (see commands above), then restore it and verify the device build.
+6. Never commit generated `Kestrel.xcodeproj` / `Info.plist`, build artifacts, or secrets.
+7. Do not settle/archive/hide T3 threads except by Will's explicit instruction. End reports with
    the required hygiene line (`branch | commit | pushed | PR | worktree path + safe-to-remove`).

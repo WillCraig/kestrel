@@ -43,8 +43,7 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 - `swift test --package-path Packages/KestrelEngine --target KestrelEngineBench` builds in release;
   measured `frame_encode_60_rows` p50 ≈ 0.48 ms (KDL1 60 rows, budget 0.5 ms on this Mac).
 - `xcodebuild build -project Kestrel.xcodeproj -scheme Kestrel -destination generic/platform=iOS
-  CODE_SIGNING_ALLOWED=NO` succeeds (app target unchanged; local `KestrelEngine` package declared in
-  `project.yml`).
+  CODE_SIGNING_ALLOWED=NO` succeeds with the Swift engine products linked in `project.yml`.
 - `scripts/check-vendored-licenses.sh` passes.
 
 ## Fixtures / resources copied
@@ -98,7 +97,12 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   → `KestrelRemoteProto`; live SSH carrier → `KestrelSSH`/`KestrelRemote`; `KestrelCore` →
   `KestrelBuffer.Buffer`. Remaining shadow C-ABI oracle: `KestrelEditorHandle` (tests only) and
   the Metal/UIKit shell cutover.
-- **Pending next slices**: S4 (native Metal editor surface + UIKit shell host migration/cutover,
-  delete shadow C bridges), remaining S8 daemon managers (Exec/PTY/LSP/Fs/Search/watch) + SSH/Wire
-  integration into KestrelRemote, S9 git remote fetch/pull/push over SSH/HTTPS, S10 benchmark
-  report + Swift 6 strict mode flip, S11 Rust/XCFramework/C ABI removal with Will's approval.
+- **S4 bridge migration merge (#143)**: merged the remaining Swift-engine bridge cutover into
+  `main` (SyntaxHighlighter, EditorFoldController, VimBridge, CoreTaskRunner, CoreRemoteWorkspace,
+  live SSH carrier, KestrelCore); verified 1,844 engine XCTests, 836 app unit tests (1 skip), 3/3 UI
+  tests, device build, and vendored licenses. Fresh handover written in
+  `docs/swift-rewrite-handoff.md`.
+- **Pending next slices**: S4 native Metal editor surface + UIKit shell host cutover and
+  KestrelEditorHandle oracle migration, S9 git remote fetch/pull/push over SSH/HTTPS, S8 SSH
+  algorithm/e2e polish, S10 benchmark report + Swift 6 strict mode flip, S11 Rust/XCFramework/C ABI
+  removal with Will's approval.
