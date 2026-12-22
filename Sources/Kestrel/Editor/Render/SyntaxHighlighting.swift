@@ -1,4 +1,6 @@
 import Foundation
+import KestrelSyntax
+import KestrelTheme
 
 /// One run of highlighted glyphs in a document: a `Character` range
 /// (the same unit the view's caret and `EditorFrameBuilder` use)
@@ -225,48 +227,50 @@ public enum CoreHighlightExtractor {
     }
 }
 
-/// Owns the shadow kestrel-core editor that produces highlight
-/// spans for the visible window (issue #39).
+/// Produces syntax highlight spans for the visible window using the
+/// native Swift `KestrelSyntax` tree-sitter engine and `KestrelTheme`
+/// scope colors (issue #39; migration to the Swift engine).
 ///
-/// The shell still owns the document text; this type mirrors it
-/// into a core editor handle (the `KestrelEditorHandle` bridge) seeded
-/// with the same text, installs the document's language there via
-/// `kestrel_editor_set_language`, and decodes the colours out of
-/// `kestrel_frame` blobs for exactly the rows being painted.
-/// Text edits sync incrementally into the live shadow editor
-/// (one diff-scoped insert, wave-2C S3): the language stays
-/// installed and core applies an incremental reparse on the next
-/// frame (its `kestrel_editor_set_language` contract) instead of
-/// the shell closing/reopening the editor and reinstalling the
-/// language — a whole-document reseed per keystroke. A filename
-/// change (document switch) still reinstalls from scratch, and
-/// very large documents skip highlighting entirely (see
-/// `maximumHighlightBytes`, mirroring `LargeFilePolicy`'s
-/// large-file degradation). `spans(...)` runs once per rendered
-/// frame, so several keystrokes between frames coalesce into the
-/// one diff from the last installed text to the current text.
+/// The shell still owns the displayed document text; this highlighter
+/// parses the text into a tree-sitter tree, resolves the highlight query
+/// captures to `Scope`s, maps the Kestrel Night scope colors through the
+/// active app theme (`SyntaxPalette.color(forCoreRGBA:theme:)`), and
+/// converts UTF-8 byte spans to the shell's `Character` ranges clipped to
+/// the requested logical-line window. Very large documents skip
+/// highlighting entirely (see `maximumHighlightBytes`, mirroring
+/// `LargeFilePolicy`'s large-file degradation).
 ///
-/// Results are memoized per (text, filename, first row, row count):
-/// the display link asks once per rendered frame, and an unchanged
-/// window reuses the last decode instead of re-requesting a frame.
+/// Results are memoized per (text, filename, first line, row count,
+/// theme): the display link asks once per rendered frame, and an unchanged
+/// window reuses the last decode.
 ///
-/// Not thread-safe: main-thread use only, like the bridge.
+/// Not thread-safe: main-thread use only, like the Metal editor view.
 public final class SyntaxHighlighter {
     /// Documents larger than this get no syntax colours — the
-    /// wrong tool past this size even with incremental sync
-    /// (see `LargeFilePolicy`); the find bar applies the same cap
-    /// (`FindReplaceViewModel.maximumFindBytes`).
+    /// wrong tool past this size (see `LargeFilePolicy`); the find bar
+    /// applies the same cap (`FindReplaceViewModel.maximumFindBytes`).
     public static let maximumHighlightBytes = 512 * 1024
 
-    /// Frame width requested from core: effectively unwrapped, so
-    /// display rows are logical lines and the extractor's
-    /// positional zip is well-defined.
-    private static let windowWidthPoints: Float = 100_000
+    private static let registry = LanguageRegistry.builtin()
 
-    private var editor: KestrelEditorHandle?
-    private var installedText: String?
-    private var installedFilename: String?
-    private var languageInstalled = false
+    /// Packed `0xRRGGBBAA` Kestrel Night color for each scope, resolved
+    /// once from the built-in theme JSON.
+    private static let scopeColors: [Scope: UInt32] = {
+        let theme = KestrelTheme.Theme.kestrelNight()
+        var map: [Scope: UInt32] = [:]
+        for scope in Scope.all {
+            let fg = theme.foregroundFor(scope.captureName)
+            map[scope] = (UInt32(fg.r) << 24) | (UInt32(fg.g) << 16)
+                | (UInt32(fg.b) << 8) | UInt32(fg.a)
+        }
+        return map
+    }()
+
+    private static let plainForegroundRGBA: UInt32 = {
+        let fg = KestrelTheme.Theme.kestrelNight().ui.foreground
+        return (UInt32(fg.r) << 24) | (UInt32(fg.g) << 16)
+            | (UInt32(fg.b) << 8) | UInt32(fg.a)
+    }()
 
     private struct CacheKey: Equatable {
         var firstLine: Int
@@ -277,54 +281,46 @@ public final class SyntaxHighlighter {
         var theme: EditorFrameBuilder.Theme
     }
 
+    private var installedText: String?
+    private var installedFilename: String?
+    private var language: Language?
+    private var parser: Parser?
+    private var highlighter: Highlighter?
+    private var tree: SyntaxTree?
+    private var sourceBytes: [UInt8] = []
+    private var fallbackSpans: [KestrelSyntax.HighlightSpan]?
     private var cachedKey: CacheKey?
     private var cachedSpans: [SyntaxHighlightSpan] = []
-    /// Whether `cachedSpans` was decoded from a fetch made after
-    /// the post-edit reparse-settle window (below); only settled
-    /// entries may be served from cache.
     private var cachedWhileSettled = false
-    /// Uptime (ns) of the last successful incremental sync; 0
-    /// before the first. Core reparses edits in the background
-    /// (issue #411: frames serve the edit-invalidated cache while
-    /// the job is pending), so for `reparseSettleNanoseconds`
-    /// after a sync every `spans` call re-requests the core frame
-    /// (each request polls the job) instead of serving the cache;
-    /// the first fetch after the window polls once more and only
-    /// then pins. Internal for tests.
+
+    /// Kept for test/source compatibility with the previous background
+    /// reparse model; the native highlighter parses synchronously.
     var lastSyncUptimeNanoseconds: UInt64 = 0
-    var reparseSettleNanoseconds: UInt64 = 250_000_000
+    var reparseSettleNanoseconds: UInt64 = 0
 
     public init() {}
 
-    deinit {
-        editor?.close()
-    }
-
-    /// Drops the shadow editor and its cache (document switch).
-    /// The next `spans(...)` call reinstalls from scratch.
+    /// Drops the parsed tree and cache (document switch / reset).
     public func invalidate() {
-        editor?.close()
-        editor = nil
         installedText = nil
         installedFilename = nil
-        languageInstalled = false
+        language = nil
+        parser = nil
+        highlighter = nil
+        tree = nil
+        sourceBytes = []
+        fallbackSpans = nil
         cachedKey = nil
         cachedSpans = []
         cachedWhileSettled = false
         lastSyncUptimeNanoseconds = 0
     }
 
-    /// Highlight spans for `rowCount` logical lines of `text`
-    /// starting at `firstLine`, for the document at `filename`
-    /// (path, extension, or display name — anything
-    /// `kestrel_editor_set_language` accepts). The language call
-    /// runs unconditionally on every (re)install — a missing
-    /// filename installs `""`, which core #498 clears to plain
-    /// text — so switching documents can never inherit the
-    /// previous document's language. Empty when the language has
-    /// no grammar, the document is oversized, or core reports an
-    /// error: the caller paints the plain foreground, exactly as
-    /// before highlighting existed.
+    /// Highlight spans for `rowCount` logical lines of `text` starting at
+    /// `firstLine`, for the document at `filename` (path, extension, or
+    /// language designator). Empty when the language has no grammar, the
+    /// document is oversized, or parsing fails: the caller paints the
+    /// plain foreground.
     public func spans(
         text: String, filename: String?, firstLine: Int, rowCount: Int,
         theme: EditorFrameBuilder.Theme = .kestrelNight,
@@ -335,73 +331,191 @@ public final class SyntaxHighlighter {
         else { return [] }
 
         if installedFilename != filename {
-            // Document switch: install the new document's language
-            // from scratch (the previous language must not leak).
-            install(text: text, filename: filename)
-        } else if installedText != text {
-            // Same document, edited (wave-2C S3): sync the diff
-            // into the live shadow editor; only a failed sync
-            // falls back to a full reinstall.
-            syncIncremental(text: text)
+            installState(filename: filename)
+            guard language != nil else { return [] }
         }
-        guard languageInstalled, let editor else { return [] }
+        guard let language else { return [] }
 
-        let now = DispatchTime.now().uptimeNanoseconds
-        let reparsePending = lastSyncUptimeNanoseconds > 0
-            && now &- lastSyncUptimeNanoseconds < reparseSettleNanoseconds
+        if installedText != text {
+            installedText = text
+            sourceBytes = Array(text.utf8)
+            fallbackSpans = nil
+            tree = nil
+            if language == .blood {
+                fallbackSpans = Self.registry.fallbackHighlight(language, sourceBytes)
+            } else if let parser {
+                tree = try? parser.parse(sourceBytes)
+            }
+            cachedKey = nil
+            cachedSpans = []
+            cachedWhileSettled = false
+            lastSyncUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
+        }
         let key = CacheKey(firstLine: firstLine, rowCount: rowCount, theme: theme)
-        if !reparsePending, cachedWhileSettled, cachedKey == key {
+        if cachedWhileSettled, cachedKey == key {
             return cachedSpans
         }
-        guard let frameBytes = editor.frame(
-            firstRow: firstLine, rowCount: rowCount,
-            widthPoints: Self.windowWidthPoints)
-        else { return [] }
-        let result = CoreHighlightExtractor.spans(
-            frameBytes: frameBytes, text: text, firstLine: firstLine,
-            theme: theme, lines: lines)
+
+        let lines = lines ?? EditorFrameBuilder().splitLines(text)
+        guard !lines.isEmpty else {
+            cachedKey = key; cachedSpans = []; cachedWhileSettled = true
+            return []
+        }
+        let clampedFirst = min(max(firstLine, 0), lines.count - 1)
+        let clampedLast = min(clampedFirst + rowCount, lines.count) - 1
+        let raw: [KestrelSyntax.HighlightSpan]
+        if let fallbackSpans {
+            raw = fallbackSpans
+        } else if let tree, let highlighter {
+            let starts = Self.lineStartByteOffsets(text)
+            let startByte = clampedFirst < starts.count ? starts[clampedFirst] : sourceBytes.count
+            let lastLineLength = lines[clampedLast].text.utf8.count
+            let endByte = min(
+                (clampedLast < starts.count ? starts[clampedLast] : sourceBytes.count)
+                    + lastLineLength, sourceBytes.count)
+            raw = startByte < endByte
+                ? highlighter.highlight(tree, sourceBytes, startByte..<endByte)
+                : []
+        } else {
+            raw = []
+        }
+        let result = Self.convertSpans(
+            raw, text: text, lines: lines, firstLine: clampedFirst,
+            lastLine: clampedLast, theme: theme)
         cachedKey = key
         cachedSpans = result
-        cachedWhileSettled = !reparsePending
+        cachedWhileSettled = true
         return result
     }
 
-    /// Applies the edit from the installed text to `text` to the
-    /// live shadow editor without reinstalling its language
-    /// (wave-2C S3). Falls back to a full `install` when there is
-    /// no live editor yet or the incremental insert fails.
-    private func syncIncremental(text: String) {
-        guard let editor, editor.isOpen, let old = installedText,
-              editor.syncText(from: old, to: text)
-        else {
-            install(text: text, filename: installedFilename)
+    private func installState(filename: String?) {
+        installedFilename = filename
+        installedText = nil
+        tree = nil
+        sourceBytes = []
+        fallbackSpans = nil
+        cachedKey = nil
+        cachedSpans = []
+        cachedWhileSettled = false
+        language = Self.languageForDesignator(filename)
+        parser = nil
+        highlighter = nil
+        guard let lang = language else { return }
+        if lang == .blood {
+            // Blood uses the lexical fallback highlighter; no tree-sitter
+            // grammar ships while its compiler is not public.
+            if Self.registry.fallbackHighlight(lang, []) == nil {
+                language = nil
+            }
             return
         }
-        installedText = text
-        cachedKey = nil
-        cachedSpans = []
-        cachedWhileSettled = false
-        lastSyncUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
+        guard let definition = Self.registry.get(lang),
+              let parser = try? definition.parser(),
+              let highlighter = try? definition.highlighter()
+        else {
+            language = nil
+            return
+        }
+        self.parser = parser
+        self.highlighter = highlighter
     }
 
-    /// (Re)seeds the shadow editor with `text` and installs
-    /// `filename`'s language, unconditionally (issue #54): a nil
-    /// or empty filename passes `""`, which core #498 clears to
-    /// plain text and reports Ok; path/dotted designators with no
-    /// grammar (`data.json`, `.txt`) likewise clear and report Ok.
-    /// Only a bare unknown designator (`json`, `bogus`) reports
-    /// false — remembered here so it is not retried per frame,
-    /// with spans staying empty (plain foreground) either way.
-    private func install(text: String, filename: String?) {
-        editor?.close()
-        let fresh = KestrelEditorHandle(text: text)
-        languageInstalled = fresh.isOpen && fresh.setLanguage(filename ?? "")
-        editor = fresh
-        installedText = text
-        installedFilename = filename
-        cachedKey = nil
-        cachedSpans = []
-        cachedWhileSettled = false
-        lastSyncUptimeNanoseconds = 0
+    private static func languageForDesignator(_ filename: String?) -> Language? {
+        guard let raw = filename, !raw.isEmpty else { return nil }
+        if let language = Language.fromPath(raw) { return language }
+        let ext = (raw as NSString).pathExtension
+        if !ext.isEmpty, let language = Language.fromExtension(ext) { return language }
+        if raw.hasPrefix("."), let language = Language.fromExtension(String(raw.dropFirst())) {
+            return language
+        }
+        if let language = Language.fromExtension(raw) { return language }
+        let lowered = raw.lowercased()
+        for language in Language.all where language.name.lowercased() == lowered {
+            return language
+        }
+        return nil
+    }
+
+    /// UTF-8 byte offset of each logical line start, matching
+    /// `EditorFrameBuilder.splitLines` line breaks (`\n`, `\r\n`, `\r`).
+    private static func lineStartByteOffsets(_ text: String) -> [Int] {
+        var offsets: [Int] = [0]
+        var byteOffset = 0
+        for character in text {
+            byteOffset += character.utf8.count
+            if character == "\n" || character == "\r" || character == "\r\n" {
+                offsets.append(byteOffset)
+            }
+        }
+        return offsets
+    }
+
+    private static func characterIndex(
+        forByte byte: Int, lines: [EditorFrameBuilder.TextLine], lineStarts: [Int],
+        firstLine: Int, lastLine: Int
+    ) -> Int {
+        var lo = firstLine
+        var hi = lastLine
+        var chosen = firstLine
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if lineStarts[mid] <= byte {
+                chosen = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        let line = lines[chosen]
+        let lineByteStart = lineStarts[chosen]
+        let limit = lineByteStart + line.text.utf8.count
+        let clamped = max(lineByteStart, min(byte, limit))
+        if clamped >= limit {
+            return line.startCharIndex + line.text.count
+        }
+        let relative = clamped - lineByteStart
+        var consumed = 0
+        var chars = 0
+        for character in line.text {
+            if consumed + character.utf8.count > relative { break }
+            consumed += character.utf8.count
+            chars += 1
+        }
+        return line.startCharIndex + chars
+    }
+
+    private static func convertSpans(
+        _ raw: [KestrelSyntax.HighlightSpan], text: String,
+        lines: [EditorFrameBuilder.TextLine], firstLine: Int, lastLine: Int,
+        theme: EditorFrameBuilder.Theme
+    ) -> [SyntaxHighlightSpan] {
+        guard !raw.isEmpty else { return [] }
+        let lineStarts = lineStartByteOffsets(text)
+        guard lineStarts.count > lastLine else { return [] }
+        var result: [SyntaxHighlightSpan] = []
+        for span in raw {
+            if span.scope == .none { continue }
+            guard let rawColor = scopeColors[span.scope] else { continue }
+            if rawColor == plainForegroundRGBA { continue }
+            let color = SyntaxPalette.color(forCoreRGBA: rawColor, theme: theme)
+            let startByte = max(span.startByte, lineStarts[firstLine])
+            let lastLineEnd = lineStarts[lastLine] + lines[lastLine].text.utf8.count
+            let endByte = min(span.endByte, lastLineEnd)
+            guard startByte < endByte else { continue }
+            let startChar = characterIndex(
+                forByte: startByte, lines: lines, lineStarts: lineStarts,
+                firstLine: firstLine, lastLine: lastLine)
+            let endChar = characterIndex(
+                forByte: endByte, lines: lines, lineStarts: lineStarts,
+                firstLine: firstLine, lastLine: lastLine)
+            guard startChar < endChar else { continue }
+            if let last = result.last, last.rgba == color,
+               last.range.upperBound == startChar {
+                result[result.count - 1].range = last.range.lowerBound..<endChar
+            } else {
+                result.append(SyntaxHighlightSpan(range: startChar..<endChar, rgba: color))
+            }
+        }
+        return result
     }
 }

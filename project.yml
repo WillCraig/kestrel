@@ -86,7 +86,13 @@ targets:
       - package: KestrelEngine
         product: KestrelEditor
       - package: KestrelEngine
+        product: KestrelSyntax
+      - package: KestrelEngine
+        product: KestrelTheme
+      - package: KestrelEngine
         product: KestrelTasks
+      - package: KestrelEngine
+        product: KestrelVim
       # App Intents (issue #72): linking the framework is what makes
       # the build's App Intents metadata extraction discover
       # `KestrelShortcuts` for Shortcuts / Siri / Spotlight.

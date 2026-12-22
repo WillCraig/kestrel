@@ -411,8 +411,14 @@ public final class VimState {
     public func showMode() -> Bool { options.showmode }
     public func showCmd() -> Bool { options.showcmd }
     public func pendingOperatorValue() -> Operator? { pendingOperator?.op }
-    public func pendingMarkValue() -> Character? { pendingSetMark ? "\u{0}" : nil }
-    public func typedCount() -> Int? { count }
+    public func pendingMarkValue() -> Character? {
+        pendingMark.map { $0.exact ? "`" : "'" }
+    }
+    public func typedCount() -> Int? {
+        let value = count ?? opCount
+        guard let value, value > 0 else { return nil }
+        return value
+    }
     public func searchInput() -> (SearchDirection, String)? {
         pendingSearch.map { ($0.dir, $0.buf) }
     }
