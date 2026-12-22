@@ -347,8 +347,8 @@ public struct FileTree: Equatable {
         entries[idx] = e
     }
 
-    private mutating func snapshotAndRemove(relDir: String) -> (ids: [EntryId], oldMap: [String: EntryId], parentId: EntryId?) {
-        guard let rootId = byPath[relDir] else { return ([], [:], nil) }
+    private mutating func snapshotAndRemove(relDir: String) -> (ids: [EntryId], oldMap: [String: EntryId], oldEntries: [String: FileEntry], parentId: EntryId?) {
+        guard let rootId = byPath[relDir] else { return ([], [:], [:], nil) }
         let parentId = get(rootId)?.parent
         var subtree = [rootId]
         var stack = children(rootId)
@@ -357,14 +357,15 @@ public struct FileTree: Equatable {
             stack.append(contentsOf: children(id))
         }
         var oldMap: [String: EntryId] = [:]
-        for id in subtree { if let e = get(id) { oldMap[e.path] = id } }
+        var oldEntries: [String: FileEntry] = [:]
+        for id in subtree { if let e = get(id) { oldMap[e.path] = id; oldEntries[e.path] = e } }
         for id in subtree { entries[Int(id.rawValue - 1)] = nil }
         for p in oldMap.keys { byPath.removeValue(forKey: p) }
         if let pid = parentId, let idx = Int(exactly: pid.rawValue - 1), var p = entries[idx] {
             p.children.removeAll { $0 == rootId }
             entries[idx] = p
         }
-        return (subtree, oldMap, parentId)
+        return (subtree, oldMap, oldEntries, parentId)
     }
 
     private mutating func removeSubtree(_ relDir: String) -> RescanReport {
@@ -382,6 +383,7 @@ public struct FileTree: Equatable {
         allRaw.sort { $0.path < $1.path }
         let removed = snapshotAndRemove(relDir: relDir)
         let oldMap = removed.oldMap
+        let oldEntries = removed.oldEntries
         var added = 0, updated = 0, unchanged = 0
         var newPaths = Set<String>()
         var newIds: [EntryId] = []
@@ -398,7 +400,7 @@ public struct FileTree: Equatable {
                 continue
             }
             let id = oldMap[entry.path] ?? allocateId()
-            if let oldId = oldMap[entry.path], let old = get(oldId) {
+            if let old = oldEntries[entry.path] {
                 let same = old.kind == entry.kind && old.isSymlink == entry.isSymlink
                     && old.size == entry.size && old.modified == entry.modified
                 if same { unchanged += 1 } else { updated += 1 }
@@ -478,7 +480,7 @@ private func collectWalk(root: String, rel: String, options: ScanOptions,
     }
     addIgnores(at: root, relDir: rel)
     func walk(_ absoluteDir: String, _ relDir: String, depth: Int) {
-        if let maxDepth = options.maxDepth, depth > maxDepth { return }
+        if let maxDepth = options.maxDepth, depth >= maxDepth { return }
         let beforeRules = rules.count
         if !relDir.isEmpty || absoluteDir != root {
             addIgnores(at: absoluteDir, relDir: relDir)
