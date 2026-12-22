@@ -1,16 +1,23 @@
 # S4-P — UIKit shell cutover map (implementation-ready research)
 
-Status: **research / dispatch map only** (no production code changed).  
-Base commit: `710618d` (`main`, merged PR #144).  
-Target integration branch: `rewrite/swift-core-next`.  
+Status: **research / dispatch map only** (no production code changed).
+
+Worktree base: `710618d` (`main`, merged PR #144).
+
+Target integration branch: `rewrite/swift-core-next` (now at `6522db2`, including merged PR #147
+native oracle-test migration; PR #145 direct-frame renderer [head `60c7935`] and PR #146 Git fetch
+foundation are open/in-flight, not merged).
+
 Contract: [`swift-rewrite-architecture.md`](swift-rewrite-architecture.md) §4.2, §4.4, §6.1–§6.7,
 §7.3, §9, §12; [`swift-rewrite-handoff.md`](swift-rewrite-handoff.md);
 [`swift-rewrite-test-ledger.md`](swift-rewrite-test-ledger.md).
 
 This document is the implementation cutover map for **S4’s native Metal editor surface and UIKit
 shell host**. It is written so the coordinator can dispatch implementation PRs without re-surveying
-the shell. Paths/symbols below are from the base commit and line numbers are approximate anchors.
-Proposed new filenames are marked *new*; none exist yet.
+the shell. Paths/symbols below are from worktree base `710618d` and line numbers are approximate
+anchors; side notes call out #147/#145/#146 integration state. Proposed filenames are marked *new*
+when absent from base; PR #145 already adds the renderer files listed in §1.4/§2.5 (in-flight, not
+landed).
 
 Hard guardrails for implementation (from the current brief and architecture):
 
@@ -18,8 +25,9 @@ Hard guardrails for implementation (from the current brief and architecture):
   and `xcodegen generate` belong to the coordinator/integration step.
 - Do **not** delete `core/`, `Frameworks/KestrelCore.xcframework`,
   `Sources/Kestrel/Bridge/KestrelEditorHandle.swift`, or any Rust/C ABI artifact. S11 needs Will’s
-  explicit approval. Port oracle tests to Swift APIs first; leave file deletion/dependency removal
-  for S11.
+  explicit approval. Oracle tests were already migrated to Swift APIs in merged PR #147; do not
+  redo that migration, preserve the pinned assertions/recorded native differences, and leave file
+  deletion/dependency removal for S11.
 - No new third-party runtime dependencies, no Zed/GPL code, no spawned git/ssh processes on iOS.
 - Do not change existing test assertions to make an implementation pass. Port tests to the new API
   with the **same behavioral assertions** first; flag every genuine behavior change for Will.
@@ -36,13 +44,13 @@ Hard guardrails for implementation (from the current brief and architecture):
 |---|---|---|
 | App entry | `Sources/Kestrel/KestrelApp.swift` — `@main struct KestrelApp: App` (SwiftUI), `@UIApplicationDelegateAdaptor(KestrelAppDelegate.self)`, `WindowGroup("Editor", id: SceneID.editor.rawValue, for: FileReference.self)` | Must become a UIKit `UIApplicationDelegate` + `UIWindowSceneDelegate` host. Keep launch-profiler start / `DeferredStartupTasks.runWhenFirstFrameReady()` / `LaunchBaseline.record` ordering. |
 | Root view | `Sources/Kestrel/ContentView.swift` — `ContentView(initialFile:)` → `EditorWindowView(initialFile:)` | Removed when the UIKit window host lands. |
-| App delegate | `Sources/Kestrel/Scenes/ExternalDisplay.swift` — `KestrelAppDelegate` handles shortcut items (`ScratchpadQuickActionCenter.rememberForLaunch`), returns `ExternalDisplaySceneDelegate` configuration for `UIWindowSceneSessionRoleExternalDisplayNonInteractive`; main windows currently fall through to SwiftUI. | Add main-window `UISceneConfiguration` with `EditorWindowSceneDelegate`; preserve shortcut handling and external-display config name `"External Display"`. |
+| App delegate | `Sources/Kestrel/Scenes/ExternalDisplay.swift` — **existing** `KestrelAppDelegate` handles shortcut items (`ScratchpadQuickActionCenter.rememberForLaunch`), returns `ExternalDisplaySceneDelegate` configuration for `UIWindowSceneSessionRoleExternalDisplayNonInteractive`, and currently falls through to SwiftUI for main windows. | There is already a `KestrelAppDelegate`; do **not** declare a second same-named class. Move/merge this existing class as the single UIKit lifecycle owner (e.g. relocate it into `KestrelApp.swift`/app entry file as part of U5) while preserving shortcut handling, `configurationForConnecting`, and external-display config name `"External Display"`. |
 | Scene constants | `Sources/Kestrel/Scenes/SceneTypes.swift` — `SceneID.editor = "editor"`, `SceneManifestInfo` (`supportsMultipleScenes`, `supportsMultipleSceneSessions`, `externalDisplayConfigurationName`, `externalDisplayRolePlistKey`), `FileReference` (`Codable`, `Hashable`, `Transferable`; `UTType.data` Codable representation; `transferRepresentation`) | Keep raw values in sync with `project.yml` / generated Info.plist; `SceneLogicTests` asserts the Info.plist keys. Preserve `FileReference` JSON shape for drag/drop and window handoff. |
 | Adaptive layout | `Sources/Kestrel/Scenes/AdaptiveLayout.swift` — `AdaptiveLayoutMode` (`slideOver`, `compact`, `regular`, `externalLarge`), `AdaptiveLayoutContext`, `AdaptiveLayout.resolve`, constants `slideOverMaximumWidth = 420`, `compactMaximumWidth = 700`, `externalLargeMinimumWidth = 1600`, `showsSidebarByDefault`, `showsInspectorByDefault`, `sidebarWidth` 300/360, `inspectorWidth` 300/360. | Pure policy stays. UIKit host derives mode from container width, horizontal size class, and external-display flag, notifies layout on size/trait changes. |
 | Toolbar policy | `Sources/Kestrel/Scenes/EditorToolbarPolicy.swift` — `EditorToolbarAction` (`save`, `openScratchpad`, `openFolder`, `newWindow`, `openInNewWindow`, `runMenu`, `findMenu`, `commandPalette`, `goToFile`, `settings`, `inspector`), `alwaysVisibleActions`, `overflowActions` | Preserve exact tiers/ordering/partition rules and tests. |
 | Drop policy | `Sources/Kestrel/Scenes/FileDropPolicy.swift` — `FileDropAction`, `FileDropPolicy.action(for:isDropInsideTabBar:)`, `shouldOpenNewWindow`, `fileReference(fromDraggedText:)`, `fileReference(fromDraggedData:)` | UIKit drag/drop must use the same policy and `FileReference` JSON/plain-path fallback. |
 | External display | `Sources/Kestrel/Scenes/ExternalDisplay.swift` — `ExternalDisplaySceneDelegate` owns its own `EditorWindowModel`, restores from `EditorWindowModel.persistenceKey(scenePersistentIdentifier:) + ".externalDisplay"` and `connectionOptions.userActivities`, presents `UIHostingController(rootView: ExternalDisplayView(...))`; `ExternalDisplayView` is a SwiftUI read-only list/text view. | Migrate to UIKit controller; keep independent scene/model, key suffix, user activity type/key, screen-size label, Increase Contrast colours, labels (`"Files on external display"`, `"<file> on external display"`). |
-| Window state | `EditorWindowModel` (`Sources/Kestrel/Scenes/EditorWindowModel.swift`) — `EditorDocument`, `EditorSceneRestorationState` (Codable, sorted-keys JSON), `userActivityType = "com.willcraig.kestrel.editorScene"`, `userActivityRestorationKey = "restorationState"`, `persistenceKey(scenePersistentIdentifier:)`, `restorationState`, `saveRestoration`, `loadRestoration`, `makeUserActivity`, `restorationState(from:)`; `@SceneStorage("kestrel.editor.restoration") sceneRestorationJSON` in `EditorWindowView`; `@AppStorage("kestrel.run.remoteFolder")`, `@AppStorage("kestrel.run.hostID")`. | Keep restoration JSON fields/keys/sorted-key encoding and per-scene defaults keys. See §7 for the `@SceneStorage` migration blocker. |
+| Window state | `EditorWindowModel` (`Sources/Kestrel/Scenes/EditorWindowModel.swift`) — `EditorDocument`, `EditorSceneRestorationState` (Codable, sorted-keys JSON), `userActivityType = "com.willcraig.kestrel.editorScene"`, `userActivityRestorationKey = "restorationState"`, `persistenceKey(scenePersistentIdentifier:)`, `restorationState`, `saveRestoration`, `loadRestoration`, `makeUserActivity`, `restorationState(from:)`. **Current split:** main SwiftUI `EditorWindowView` persists only `@SceneStorage("kestrel.editor.restoration") sceneRestorationJSON`; only `ExternalDisplaySceneDelegate` writes `kestrel.editorScene.<sceneID>.externalDisplay` and `NSUserActivity`. Main scenes do **not** currently write `kestrel.editorScene.<sceneID>` defaults. `@AppStorage("kestrel.run.remoteFolder")`, `@AppStorage("kestrel.run.hostID")`. | Keep restoration JSON fields/keys/sorted-key encoding and per-scene defaults keys. Plan a write-through migration in the last SwiftUI release (or get explicit product approval for one-time loss); see §7.5 and U5. |
 | Startup/perf | `Sources/Kestrel/Perf/LaunchProfiler.swift` (`Launch`, `CoreInit`, `FirstFrame`, `SessionRestore`, `markFirstFrame`, `withInterval`, `whenFirstFrameReady`), `DeferredStartupTasks.swift` (priority queue, `runDeferredTasks`), `StartupBudget.swift` (`StartupBudgetEvaluator`, `LaunchBaseline` at `kestrel.launchBaseline.v1`), `MemoryWatchdog.swift`, `LargeFilePolicy.swift` (`LargeFileAssessor`, `LargeFileMode`, `LargeFileLimits`), `LargeFileLoader.swift`, `LargeFileBannerView.swift`. | Keep budgets/signposts/lazy-first-frame rules from §6.7; don’t eagerly create editors/syntax/shader pipelines before first frame. |
 
 ### 1.2 Window model and current document authority (what must collapse)
@@ -112,8 +120,10 @@ Hard guardrails for implementation (from the current brief and architecture):
    pins that laziness.
 8. `EditorWindowModel.externalChangeVerdict` calls `CoreExternalClassifier.classify`
    (`Bridge/KestrelEditorHandle.swift:657`, Swift implementation over `KestrelEditor.Editor`) and
-   falls back to `ExternalChangePlanner`. `CoreExternalClassifier` lives in the same file as the
-   test-only `KestrelEditorHandle` C-ABI oracle; do not delete that file in S4.
+   falls back to `ExternalChangePlanner`. `CoreExternalClassifier` still lives in
+   `Bridge/KestrelEditorHandle.swift` with a **production caller** (`EditorWindowModel.swift:765`);
+   relocate it (e.g. into the native document/editor file) before retiring that bridge file. Unlike
+   the pre-#147 state, the four app test files no longer reference `KestrelEditorHandle` (see §1.6).
 
 **Target:** one `NativeEditorDocument` per open document owns exactly one
 `KestrelEditor.Editor` (the ported `EditorState` of architecture §4.3; in this repository the Swift
@@ -215,6 +225,40 @@ bindings.
 - `Packages/KestrelEngine/Sources/KestrelRender` — `DisplayList.swift` (`Primitive`, `DisplayList`),
   `Encode.swift` (`EncodedFrame`, `EncodedPrimitive` rect/glyphRun/caret, `EncodedGlyph`, `DamageRect`,
   `frameFromDisplayList`, `encode/decode`, KDL1 v1).
+
+**In-flight PR #145 (S4-R direct-frame renderer, head `60c7935`, review fixes pushed/pending
+re-review and simulator gate — not merged into `rewrite/swift-core-next`).** Do not dispatch a
+duplicate renderer implementation or describe its files as not existing. Actual added files:
+
+- `Sources/Kestrel/Editor/Render/MetalEditorRenderer.swift` (591 lines) —
+  `MetalEditorRendererVertex`, `MetalEditorRendererUniforms`, `MetalEditorVertexEncoder`
+  (`requiredVertexCapacity(for:)`, `encode(frame:atlas:font:scale:caretWidthPoints:into:capacity:)`),
+  `MetalEditorRenderer` (`slotCount = 3`, `initialVertexCapacity = 32_768`, `atlas:
+  MetalEditorGlyphAtlas`, `caretWidthPoints`, `init?(device:library:)`,
+  `encode(frame:into:on:font:scale:clearColor:)`, `render(frame:to drawable:font:scale:clearColor:)`,
+  `render(frame:to layer:font:scale:clearColor:)`, `scissorRect`, `vertexCapacity(forSlot:)`).
+  It consumes `KestrelRender.EncodedFrame` directly (no KDL1 on frame path), compiles shaders into
+  `default.metallib` via `device.makeDefaultLibrary()`, uses a 3-slot ring with per-slot vertex/
+  uniform buffers + semaphores, retained backing texture, and damage/full-redraw handling.
+- `Sources/Kestrel/Editor/Render/MetalEditorGlyphAtlas.swift` (170 lines) — `MetalEditorGlyphAtlas`
+  with `FontHandle` (`id`, `font: CTFont`, `scale`), `fontHandle(for:scale:)` and
+  `entry(glyph:font:)`; keys entries by `(fontID, CGGlyph)` and resolves PostScript name once per
+  font/scale handle. Still reuses legacy `GlyphShelfPacker`/`GlyphRasterizer` (one 2048² shared
+  atlas reset on full) — replacing path rasterization/reusable `CGBitmapContext`/multi-page LRU is
+  follow-up.
+- `Sources/Kestrel/Editor/Render/MetalEditorShaders.metal` (58 lines) — compiled vertex `metalEditorVertex`
+  and fragment `metalEditorFragment`, one pipeline for solid and atlas-textured quads.
+- `Tests/KestrelTests/MetalEditorDirectRendererTests.swift` (**17 tests** in-flight at head
+  `60c7935`): vertex order/capacity, atlas parity/cache, scissor parity/out-of-range safety, 3-slot
+  ring/growth, full/damage/direct glyph readback, legacy KDL1 pixel parity, engine
+  `Editor.frameWithTheme` → `KestrelRender.encode/decode` direct-vs-KDL1 parity, render-pass reuse,
+  backpressure frame skip without deadlock, live blit/retained-backing/resize, and blit-failure
+  present/ring-slot safety. PR #145 did not modify `MetalEditorView`, `MetalEditorRepresentable`,
+  project.yml, or engine package, and its simulator gate was not run there (device-only XCFramework
+  slice at the time). **It remains in-flight/pending re-review, not merged or re-verified by a
+  simulator gate here**; treat the API above as current PR #145 API, not a settled post-review
+  contract. It also remains pre-CoreText: production frames still need CoreText glyph IDs/face
+  identity from U0-CoreText (§2.7), and `MetalEditorView` integration remains open (§3 U2).
 - `Packages/KestrelEngine/Sources/KestrelEditor/Frame.swift` — `Viewport`, `HighlightSpan`,
   `FrameTheme`, `Editor.frameWithTheme(_:theme:) -> EncodedFrame`, `decodeFrame`, `encodeFrame`,
   `gutterWidth`, display-map queries (`Display.swift`: `FrameInfo`, `FrameRowInfo`, `FrameFoldInfo`,
@@ -240,9 +284,9 @@ bindings.
 | Vim chrome | `Editor/Vim/VimViews.swift` (`VimWhichKeyPopupView`, `VimExLineView`, `VimOutputPanelView`, `VimModeIndicatorView`), `VimUIState`, `VimrcStore` (keys `kestrel.vimrc.bookmark`, `kestrel.vimrc.modified`), `EditorWindowView` Vim methods (`handleVimEffects`, `handleVimCommand`, etc.) | `vimUI`, `metalEditorRef`, `showVimrcPicker`, `vimrcStore` | `Vim mode` label/hint; `Which-Key hints…`, `Command line: …`, `Search match …` labels; ex-line/output/status labels in §4.2 |
 | Sheets/alerts/dialogs | `EditorWindowView.swift` sheets/alerts (folder picker, remote picker/search/completions/vimrc importer, task picker, command palette, quick open, settings, close confirmation, workspace switch confirmation, delete confirmation, save conflict, external conflict, iCloud conflict, external diff, recovery, remote hosts, workspace error alert); `UnsavedChangeViews.swift` (`ExternalChangeDiffView`, `RecoveryRestoreView`); `Remote/RemoteHostKeyPromptCoordinator.swift` (`.remoteHostKeyPromptSheet`) | `@State` pending flags/paths in `EditorWindowView` | preserve exact titles/buttons/messages in §4.5; e.g. recovery title `Recover Unsaved Changes`, identifiers `file.nameField`/`file.nameSubmit` |
 
-### 1.6 Existing tests that pin the shell (names/counts at `710618d`)
+### 1.6 Existing tests that pin the shell (names/counts at base `710618d`; in-flight deltas noted below)
 
-App unit (`Tests/KestrelTests`, 836 tests, 1 existing skip): `AccessibilityTests` (36),
+App unit at base (`Tests/KestrelTests`, 836 tests, 1 existing skip): `AccessibilityTests` (36),
 `CoreTaskRunnerTests` (26), `DisplayListCodecTests` (7), `EditorPolishTests` (27),
 `EditorTextInputTests` (22), `EditorToolbarPolicyTests` (9), `FileBrowserTests` (32),
 `FindReplaceTests` (35), `FoldsTests` (37), `KestrelCoreTests` (7), `LargeFileTests` (24),
@@ -251,19 +295,43 @@ App unit (`Tests/KestrelTests`, 836 tests, 1 existing skip): `AccessibilityTests
 `RunConfigTests` (13), `RunProblemDisplayTests` (21), `SSHRemoteFrameChannelTests` (18),
 `SceneLogicTests` (17), `ScratchpadHotActionTests` (14), `ScratchpadIntentTests` (8),
 `ScratchpadSidebarTests` (31), `ScratchpadStoreTests` (20), `SourceControlTests` (26),
-`SyntaxHighlightTests` (29), `TaskRunnerTests` (45), `ThemeFontSettingsTests` (34),
+`SyntaxHighlightTests` (29 file methods: 28 in `SyntaxHighlightTests` + 1 in
+`SyntaxHighlightRenderTests`), `TaskRunnerTests` (45), `ThemeFontSettingsTests` (34),
 `TouchSelectionTests` (36), `UnsavedChangesTests` (12), `VimUITests` (79), `WorkspaceTests` (16).
+**In-flight PR #145** adds `MetalEditorDirectRendererTests` with **17 app tests** at head `60c7935`
+(not in the base 836; pending re-review/simulator gate, not merged). **In-flight PR #146** adds **20 engine tests** (not in the base 1,844; its PR
+reports `KestrelGitTests` 211 total = 191 existing + 20 new).
 
 UI (`UITests/KestrelUITests`, 3 serial tests): `KestrelSmokeTests.testSmokeLaunchOpenEditSavePaletteRunPanelScratchpad`
 (also runs strict `app.performAccessibilityAudit` with **no** filtered issue categories on the final
 Scratchpad screen), `FoldsUITests.testFoldCloseNavigateOpenAndSearchReveal`,
 `ScratchpadJourneyTests.testScratchpadHotActionTypeAutosaveRelaunchReopensScratchFile`.
 
-Package gates (reference counts): `swift test --package-path Packages/KestrelEngine` → 1,844 XCTest
-methods + 599 Vim corpus cases; `swift test --package-path Packages/KestrelRemoteDaemon` → 4 tests.
-C-ABI test oracle usage: `KestrelEditorHandle` is referenced only by `FindReplaceTests`,
-`KestrelCoreTests`, `SyntaxHighlightTests`, `UnsavedChangesTests` (plus `CoreExternalClassifier`
-used by production model, defined in the same `Bridge/KestrelEditorHandle.swift` file).
+Package gates at base (reference counts): `swift test --package-path Packages/KestrelEngine` →
+1,844 XCTest methods + 599 Vim corpus cases; `swift test --package-path
+Packages/KestrelRemoteDaemon` → 4 tests. #146’s +20 engine tests are in-flight, not a landed
+baseline.
+
+**C-ABI oracle migration is already complete (PR #147, merged into `rewrite/swift-core-next` at
+`6522db2`).** `FindReplaceTests`, `KestrelCoreTests`, `SyntaxHighlightTests`, and
+`UnsavedChangesTests` were migrated to native `KestrelEditor`/`KestrelBuffer`/`KestrelSyntax` APIs;
+none reference `KestrelEditorHandle` anymore. The corrected focused simulator test count for those
+four migrated suites is **82 tests** = FindReplaceTests 35 + KestrelCoreTests 7 +
+SyntaxHighlightTests class 28 + UnsavedChangesTests 12 (the file also contains the separate
+`SyntaxHighlightRenderTests` class’s 1 test, making 83 file methods if the whole file/target is
+counted; the focused four-class count is 82). Intentional native differences pinned by #147:
+- `Language.blood` is accepted by native `SyntaxHighlighter` (lexical Blood fallback), whereas the
+  old `kestrel_editor_set_language` ABI rejected `"blood"`; `"blood"` now produces fallback spans.
+- Unknown bare designators such as `"json"` are stateless in the native `SyntaxHighlighter`: they
+  resolve to no grammar and paint plain text (and installing that designator clears prior colours),
+  whereas the old stateful `KestrelEditorHandle.setLanguage("json")` returned false and preserved
+  previously installed highlights.
+- Native `Editor.setHighlights` takes scalar-range `HighlightSpan`s rather than the old C-ABI
+  byte-span array; the migrated tests pin the native behavior with the same expected glyph
+  counts/colors.
+`CoreExternalClassifier` remains in `Sources/Kestrel/Bridge/KestrelEditorHandle.swift` and still has
+a production caller (`EditorWindowModel.externalChangeVerdict`), so it must be relocated before that
+file can be retired; S11 deletion remains separately approval-gated.
 
 ---
 
@@ -291,35 +359,50 @@ UIKit window host (EditorWindowSceneDelegate / EditorWindowViewController)
 
 ### 2.2 Coordinate contract (must be explicit in every API; migration hazard)
 
-Architecture §4.2 defines the engine’s “char” as a **Unicode scalar value** (`KestrelBuffer.Buffer.lenChars`,
-`Distance`, `Selection`, `Editor` commands, `FindMatch`, `KestrelVim` scalar offsets). It explicitly
-says grapheme clusters are not `Character` counts; grapheme boundaries are for cursor movement,
-word/line commands and touch hit-testing. **The current shell uses Swift `Character` (grapheme
-cluster) indices almost everywhere** (`MetalEditorView.caretCharIndex`, `UTF16OffsetMap`,
-`EditorFrameBuilder`, `TouchSelectionPlanner`, `PointerSelectionPlanner`,
+Architecture §4.2 defines the engine’s “char” as a **Unicode scalar value**
+(`KestrelBuffer.Buffer.lenChars`, `Selection`, `EditorCommand`, `FindMatch`, `KestrelVim` scalar
+offsets). It explicitly says grapheme clusters are not `Character` counts; grapheme boundaries are
+for cursor movement, word/line commands and touch hit-testing. **The current shell uses Swift
+`Character` (grapheme cluster) indices almost everywhere** (`MetalEditorView.caretCharIndex`,
+`UTF16OffsetMap`, `EditorFrameBuilder`, `TouchSelectionPlanner`, `PointerSelectionPlanner`,
 `FindReplaceViewModel` matches, `EditorRevealRequest.selectionRange`, `EditorDiagnostic.charRange`,
 `EditorSymbol.charRange`, `RunProblemDisplay`, `VimOffsetConverter`). Those two units agree for ASCII
 and single-scalar emoji but diverge for regional-indicator flags, combining marks and CRLF.
 
-Target contract:
+Target contract (two distinct layers; do not conflate them):
 
-- `NativeEditorDocument` exposes **engine scalar offsets** for all buffer/edit/selection/find/Vim
-  APIs (`Buffer.charToUTF16` / `utf16ToChar` for boundary conversion).
-- `MetalEditorView`’s `UITextInput` converts UTF-16 ↔ scalar using `KestrelBuffer.Buffer` O(log
-  chunks) conversions; offsets inside a surrogate pair/combining cluster snap per engine rules, not
-  via a full-String `UTF16OffsetMap` rebuild. No full-text fetch per query.
-- Layout/hit-testing/selection planners use layout clusters (`KestrelText.LaidOutLine.clusters` /
-  `Editor` display rows) for grapheme tab/midpoint/line snapping; word/line planning takes scalar
-  offsets and snaps to cluster edges. Keep existing behavior tests (`TouchSelectionTests`,
-  `PointerSupportTests`) and add flag/combining/CRLF cases proving no caret splits a grapheme.
+- **UTF-16 ↔ scalar:** `KestrelBuffer.Buffer.charToUTF16` / `utf16ToChar` handle UTF-16 surrogate
+  pairs and clamp/snap offsets that land inside a surrogate pair to the owning scalar. They do
+  **not** understand grapheme clusters (regional-indicator flags, combining sequences, emoji ZWJ
+  sequences) and may legitimately address a scalar boundary inside a grapheme; do not describe them
+  as grapheme-snapping conversions.
+- **Scalar ↔ grapheme cluster:** `KestrelText` layout clusters (`LaidOutLine.clusters`, cluster
+  boundaries from `CoreTextMonospaceShaper`/layout) and the engine layout/hit-test seam (§2.7) own
+  grapheme snapping for caret placement, cursor movement, word/line commands, touch/pointer taps,
+  drags, `firstRect`/`selectionRects`, accessibility line/column reads and Vim motions. A caret
+  exposed to UIKit/accessibility never splits a grapheme where the shipped editors snapped to a
+  cluster boundary. CRLF is one line break in the engine line model while its scalar offsets remain
+  addressable; layout/line-column math must match existing CRLF tests.
+- `NativeEditorDocument` exposes **engine scalar offsets** for buffer/edit/selection/find/Vim APIs;
+  `MetalEditorView`’s `UITextInput` converts UTF-16 ↔ scalar through `Buffer` O(log chunks)
+  conversions, then consults the layout/cluster seam when a query needs grapheme/display-row
+  snapping. No full-String `UTF16OffsetMap` rebuild on hot `UITextInput` paths.
+- Layout/hit-testing/selection planners consume the engine layout seam (`caretRect`,
+  `firstRect`/`selectionRects`, `lineAndDisplayColumn`, `lineAndCharacterColumn`,
+  `charIndex(forLine:displayColumn:)`/display-row equivalents, `splitLines`/`expandedLine`,
+  `contentSize`, visible ranges, hit-testing, VoiceOver line access). Word/line planning takes
+  scalar offsets and snaps to cluster edges. Keep existing behavior tests
+  (`TouchSelectionTests`, `PointerSupportTests`, `EditorTextInputTests`) and add flag/combining/
+  CRLF cases proving no caret splits a grapheme or mishandles line breaks.
 - `EditorRevealRequest.selectionRange`, `EditorFindReplaceRequest.range`, `EditorDiagnostic.charRange`,
   `EditorSymbol.charRange`, `RunProblemUnderline` and `FindMatch.range` must all be documented in
-  one unit in the new API. Recommended: scalar offsets everywhere in shell models and `NativeEditorDocument`;
-  convert to UTF-16 only at `UITextInput`/VoiceOver rotor target ranges. Do not leave mixed units.
-- `MarkedTextState` keeps its pure logic but its callers supply scalar ranges or implicitly-scoped
+  one unit in the new API. Recommended: scalar offsets everywhere in shell models and
+  `NativeEditorDocument`; convert to UTF-16 only at `UITextInput`/VoiceOver rotor target ranges. Do
+  not leave mixed units.
+- `MarkedTextState` keeps its pure logic but its callers supply scalar ranges or an implicitly-scoped
   composed range; `selectedRange16` remains UTF-16 for UIKit IME. Port `EditorTextInputTests`
   assertions to the chosen representation, preserving behavior (replacement not append; cancel
-  restores; commit one undo; mid-surrogate snap).
+  restores; commit one undo; mid-surrogate snap; flag/combining fixtures).
 
 ### 2.3 Minimal `NativeEditorDocument` interface (proposed new file `Sources/Kestrel/Editor/Native/NativeEditorDocument.swift`)
 
@@ -398,10 +481,25 @@ Rules for `NativeEditorDocument`:
 
 - It is the only place that calls mutating `KestrelEditor.Editor` methods. `MetalEditorView`,
   Vim/fold/syntax/find controllers, and chrome never mutate `editor.buffer` directly.
-- `savedBaselinePresent` preserves the shipped `EditorDocument.savedText == nil` semantics
-  (imported, restored, recovered dirty buffers read dirty until a successful save establishes a
-  baseline). This needs an additive engine hook (see §2.7) or a carefully tested facade baseline;
-  do not silently drop the distinction.
+- `savedBaselinePresent` preserves the shipped `EditorDocument.savedText == nil` semantics exactly
+  (imported, restored, recovered dirty buffers have no saved baseline). This needs an additive
+  engine hook (see §2.7) or a carefully tested facade baseline; do not silently drop the
+  distinction:
+  - **External-change truth table when `savedBaselinePresent == false`:**
+    `buffer == disk` → `.unchanged`; `disk` exists but differs → `.conflict`; `disk` missing →
+    `.deleted` (current `ExternalChangePlanner.classify(savedText: nil, bufferText:, diskText:)`
+    behavior; `CoreExternalClassifier` and direct `Editor.checkExternalChange` must agree).
+  - **Reseed/reload baseline rules:** `Editor.reseed(_:)` captures a saved fingerprint for the new
+    buffer and clears undo/folds/highlights. Clean file reload (open/reload/restore clean) must
+    re-establish the loaded buffer as saved baseline; restored/recovered/imported dirty documents
+    must have baseline cleared **after** any reseed so they stay dirty against disk; explicit save
+    (`saveDocument`, `saveDocumentAsync` success, Scratchpad autosave) calls `markSaved`/re-baselines
+    only after the write succeeds. Rename preserves baseline/dirty state. Do not let a reseed
+    silently mark a restored dirty buffer clean.
+  - **Large-file dirty:** delegate to `Editor.isDirty`’s version-only rule for large files (no hash
+    fallback) and preserve existing `LargeFileTests` dirty/preview refusal behavior; add explicit
+    version-only dirty tests (edit/undo/back-to-saved) where the old model’s `savedText != text`
+    comparison differed. Keep these semantics documented as engine contract, not silent drift.
 - `Editor.isDirty` fingerprint semantics replace `savedText != text` exact comparison; all cases in
   `UnsavedChangesTests` / `FileBrowserTests` dirty truth table must pass unchanged.
 - `update()/persist()` in the window model must not call `buffer.text` on per-keystroke paths.
@@ -433,7 +531,9 @@ final class MetalEditorView: UIView,
     func detach()
 
     // View-owned presentation state (never document authority)
-    var theme: EditorFrameTheme // resolved app theme; applies contrast explicit rules
+    // Transitional type: `EditorFrameBuilder.Theme` until the proposed frame-theme type
+    // (working name `EditorFrameTheme`, not an existing type) is defined by the §2.7 contract.
+    var theme: EditorFrameBuilder.Theme
     var preferredPointSize: CGFloat?
     var preferredFontFamily: EditorFontFamily
     var smoothScrollingEnabled: Bool
@@ -467,78 +567,127 @@ final class MetalEditorView: UIView,
   ranges, pending reveal/find tokens, theme/font caches, display link. No duplicate document text.
 - The view owns the `CADisplayLink` lifecycle (`.common`, 60–120 Hz range / preferred 120 on supported
   screens, paused when idle) and frame scheduling; renderer gets a completed `EncodedFrame`.
-- In UIKit host, `editor` is the view with `accessibilityIdentifier = "editor"` and
-  `accessibilityLabel = "<displayName> editor"`; `isAccessibilityElement = true`,
-  `.staticText`/`.causesPageTurn`, `canBecomeFocused/FirstResponder` preserved.
+- In UIKit host, the **single** editor accessibility element is `MetalEditorView` itself:
+  `isAccessibilityElement = true`, `accessibilityIdentifier = "editor"`, and when attached to a
+  document `accessibilityLabel = "<displayName> editor"`; detached/unit-test default label is
+  `"Editor"` (preserve `AccessibilityTests` direct-view behavior). Reconcile the current two-layer
+  SwiftUI hierarchy (inner `MetalEditorView` label `"Editor"` + outer representable override label
+  `"<file> editor"`/identifier `"editor"`) into this one element in UIKit; do not add a second
+  outer accessibility element/label. `UITextInput`/rotor/ReadingContent methods stay on the same
+  element; `UIAccessibility` traits `.staticText`/`.causesPageTurn`, `canBecomeFocused/FirstResponder`
+  preserved.
 - Metal-unavailable fallback: architecture §6.6 requires a plain `UITextView`/UIKit fallback
   (`PlainTextEditorFallbackViewController`/view) editing the same `NativeEditorDocument` through
   transactions (not a SwiftUI `TextEditor` binding) when Metal/pipeline creation fails; simulator
   renders must still exercise the Metal path where a Metal device exists. Preview-only documents
   keep the read-only preview view (`accessibilityIdentifier = "largeFilePreview"`).
 
-### 2.5 Minimal renderer interface (renderer workstream owns these files)
+### 2.5 Renderer interface — actual PR #145 API plus integration contract (renderer workstream owns these files)
+
+PR #145 (`t3/s4-direct-frame-metal-renderer`, head `60c7935`, review fixes pushed/pending re-review
+and simulator gate, not merged into `rewrite/swift-core-next`) already adds the files in §1.4. Its
+current API (subject to review outcome) is:
 
 ```swift
-// MetalEditorRenderer.swift (new; replaces live use of MetalDisplayListRenderer)
+// Sources/Kestrel/Editor/Render/MetalEditorRenderer.swift (exists on PR #145, not base)
 final class MetalEditorRenderer {
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
-    var caretWidthPoints: CGFloat
-    init?(device: MTLDevice) // builds pipeline once from precompiled default MTLLibrary
-    // Live path: encode directly from Swift frame primitives; no KDL1 blob decode/encode
+    let atlas: MetalEditorGlyphAtlas
+    var caretWidthPoints: Float
+    init?(device: MTLDevice, library: MTLLibrary? = nil) // default: device.makeDefaultLibrary()
+    @discardableResult
+    func encode(frame: KestrelRender.EncodedFrame,
+                into target: MTLTexture,
+                on commandBuffer: MTLCommandBuffer,
+                font: CTFont, scale: CGFloat,
+                clearColor: MTLClearColor) -> Bool
     @discardableResult
     func render(frame: KestrelRender.EncodedFrame,
-                drawable: CAMetalDrawable,
-                font: CTFont,
-                scale: CGFloat,
+                to drawable: CAMetalDrawable,
+                font: CTFont, scale: CGFloat,
                 clearColor: MTLClearColor) -> Bool
-    // Test path: render into offscreen target with async completion/readback; no live waitUntilCompleted
     @discardableResult
-    func renderOffscreen(frame: KestrelRender.EncodedFrame,
-                         into target: MTLTexture,
-                         font: CTFont, scale: CGFloat,
-                         clearColor: MTLClearColor,
-                         completion: @escaping (Bool) -> Void) -> Bool
+    func render(frame: KestrelRender.EncodedFrame,
+                to layer: CAMetalLayer,
+                font: CTFont, scale: CGFloat,
+                clearColor: MTLClearColor) -> Bool
+    static func scissorRect(for damage: DamageRect, targetWidth: Int,
+                            targetHeight: Int, scale: Float) -> MTLScissorRect?
+}
+
+struct MetalEditorVertexEncoder {
+    static func requiredVertexCapacity(for frame: KestrelRender.EncodedFrame) -> Int
+    @discardableResult
+    static func encode(frame: KestrelRender.EncodedFrame,
+                       atlas: MetalEditorGlyphAtlas,
+                       font: MetalEditorGlyphAtlas.FontHandle,
+                       scale: Float, caretWidthPoints: Float,
+                       into buffer: UnsafeMutablePointer<MetalEditorRendererVertex>,
+                       capacity: Int) -> Int
+}
+
+final class MetalEditorGlyphAtlas {
+    struct FontHandle { let id: Int; let font: CTFont; let scale: CGFloat }
+    func fontHandle(for font: CTFont, scale: CGFloat) -> FontHandle
+    func entry(glyph: CGGlyph, font: FontHandle) -> GlyphAtlasEntry?
 }
 ```
 
-Renderer contract and workstream scope:
+Integration contract / what remains after #145:
 
 - Input is `KestrelRender.EncodedFrame` (direct `KestrelEditor` frame primitives + damage), plus
   `CTFont`, display scale, clear colour. Renderer **never** reads document text, never builds
   `EditorFrameBuilder`/`DisplayListFrame`, never calls `DisplayListCodec.encode` on the live path.
-  KDL1 encode/decode remains golden/parity (`KestrelRender.encode/decode`, `DisplayListCodecTests`);
-  add a parity test that vertex assembly/readback from direct `EncodedFrame` equals encode→decode→
-  old KDL1 path for the same frame.
-- Renderer owns: compiled `.metal` shader sources added to app target resources/build (not runtime
-  `makeLibrary(source:)`), one pipeline for solid + atlas-textured quads, triple-buffered vertex/
-  uniform ring with in-flight semaphore, preallocated `MTLBuffer`/`UnsafeMutableBufferPointer` vertex
-  assembly (no per-frame `Array`/closures/existentials), retained `bgra8Unorm` backing texture and
-  damage scissor pass + blit/present, glyph atlas (`r8Unorm`) with numeric key `(CTFont identifier/
-  fontKey, CGGlyph, scale)` and reusable `CGBitmapContext`/coverage buffer (no per-glyph `CGContext`,
-  path arrays, row reversal, or `CTFontCopyPostScriptName` per glyph), texture reset-on-full policy.
+  PR #145 already consumes `EncodedFrame` directly, uses `MetalEditorShaders.metal` through
+  `device.makeDefaultLibrary()` (no runtime `makeLibrary(source:)`), implements the 3-slot ring,
+  retained backing texture, and scissor/full-redraw logic, and adds parity/readback tests in
+  `Tests/KestrelTests/MetalEditorDirectRendererTests.swift` (**17 tests** at head `60c7935`,
+  in-flight/pending re-review/simulator gate, not in base counts). `MetalEditorView`,
+  `MetalEditorRepresentable`, and document cutover are explicitly untouched by #145 and still need
+  U1/U2 integration; a coordinator must add the `.metal`/new test files to `project.yml` via
+  `xcodegen generate` when integrating.
+- **U0-CoreText blocker remains real (workstream active, not complete):** `KestrelEditor.Editor`
+  currently uses `MonospaceShaper` scalar glyph IDs, not CoreText `CGGlyph`s; production frames need
+  `CoreTextMonospaceShaper` with a `CTFont` matching the renderer. Moreover `EncodedGlyph` only
+  carries `glyphID/dx/dy` — no font/face identity per run/glyph. `CoreTextMonospaceShaper` resolves
+  fallback fonts for non-ASCII clusters, but `MetalEditorGlyphAtlas` keys `(fontID, CGGlyph)` from
+  the single primary `CTFont` handle and rasterizes with that font; fallback faces/emoji/combining
+  runs need explicit per-run/glyph face identity (or a documented single-face constraint/fallback
+  path) in the frame contract before direct rendering is correct. Keep CoreText/face identity as a
+  U0 blocker; do not treat #145 as complete.
+- Renderer follow-ups from #145’s own gap list: replace path-based `GlyphRasterizer`/per-glyph
+  `CGContext` + row reversal with reusable `CTFontDrawGlyphs` grayscale coverage context; replace
+  single-page reset-on-full with multi-page/LRU eviction; add relocatable ring allocation checks and
+  allocation/frame-time measurements; verify iOS simulator Metal tests once simulator slice/build
+  path is available. Renderer never calls `waitUntilCompleted` on live path; offscreen tests use
+  completion handler + `XCTestExpectation` (existing issue #98 pattern).
 - View owns display link pacing/caret blink/momentum interpolation and passes damage in the frame.
-  Renderer never calls `waitUntilCompleted` on the live path. Offscreen tests must use completion
-  handler + `XCTestExpectation` as existing issue #98 pattern (`MetalEditorRenderTests`).
-- Preserve `CARender` pixels: y-down top-left origin, BGRA8, nearest atlas sampling, pixel-aligned
+  Preserve `CARender` pixels: y-down top-left origin, BGRA8, nearest atlas sampling, pixel-aligned
   glyph quads; existing `MetalEditorRenderTests` assertions (background fill, top-left orientation,
-  damaged-quadrant scissor, glyph ink, 60-line encode budget <8.3 ms best-of-3 rounds) carry over.
+  damaged-quadrant scissor, glyph ink, 60-line encode budget <8.3 ms best-of-3 rounds) carry over,
+  and direct-frame parity must stay byte-identical with the legacy KDL1 path until retired.
 
 ### 2.6 Minimal UIKit window-host interface (U5)
 
 ```swift
-// Sources/Kestrel/App/KestrelAppDelegate.swift (new; replaces SwiftUI @main in KestrelApp.swift)
+// Sources/Kestrel/KestrelApp.swift — replace the SwiftUI @main App with UIKit lifecycle.
+// The existing `KestrelAppDelegate` in Sources/Kestrel/Scenes/ExternalDisplay.swift must be
+// MOVED/MERGED here (single class name/definition); do not declare a second KestrelAppDelegate.
 @main
 final class KestrelAppDelegate: UIResponder, UIApplicationDelegate {
     func application(_:didFinishLaunchingWithOptions:) -> Bool
     func application(_:configurationForConnecting:options:) -> UISceneConfiguration
     // keep shortcut item handling -> ScratchpadQuickActionCenter
+    // keep ExternalDisplaySceneDelegate configuration for external display role
 }
 // Sources/Kestrel/Scenes/EditorWindowSceneDelegate.swift (new)
 final class EditorWindowSceneDelegate: UIResponder, UIWindowSceneDelegate {
     // owns UIWindow + EditorWindowViewController; restores per-scene state; saves on background
     func scene(_:willConnectTo:options:)
     func scene(_:restoreInteractionStateWith:)
+    func scene(_:continue:) // handle FileReference/restoration user activities
+    func stateRestorationActivity(for scene: UIScene) -> NSUserActivity?
     func sceneDidEnterBackground(_:)
 }
 // Sources/Kestrel/Scenes/EditorWindowViewController.swift (new)
@@ -562,13 +711,18 @@ Host responsibilities:
 - Window scene creation must handle:
   - `connectionOptions.userActivities` / `NSUserActivity` with `FileReference` (open in new window)
     and restoration state (`activityType == EditorWindowModel.userActivityType`, userInfo key
-    `restorationState`), matching `FileReference` encoding/drop behavior.
+    `restorationState`), matching `FileReference` encoding/drop behavior; implement
+    `stateRestorationActivity(for:)` and `scene(_:continue:)` and add `FileReference` activity tests.
   - Per-scene defaults keys `kestrel.editorScene.<session.persistentIdentifier>` and external-display
-    suffix `.externalDisplay` exactly.
+    suffix `.externalDisplay` exactly. **Main scenes currently do not write these keys** (only
+    `ExternalDisplaySceneDelegate` does); see §7.5 for required write-through migration in the last
+    SwiftUI release or explicit product decision for one-time restoration loss.
   - Multi-window new-scene request replacing `openWindow(id: SceneID.editor.rawValue)` and
     `openWindow(id:value:)`; use `UIWindowScene.requestSceneSessionActivation`/user activity so
     multiple scenes and Stage Manager tabs remain independent. Preserve `FileDropPolicy` for tab
     drag out vs drop inside; `FileReference`/`UTType.data` JSON payload.
+- Restoration verification must cover `stateRestorationActivity(for:)` round-trip, `scene(_:continue:)`
+  for new-window/FileReference and restored-state activities, plus per-scene defaults isolation.
 - Preserve `AdaptiveLayout` behavior using available window width + horizontal size class +
   external-display flag; toolbar via `EditorToolbarPolicy` exactly; sidebar sheet in
   slideOver/compact; inspector default visibility externalLarge; sidebar/inspector widths; status bar
@@ -591,20 +745,29 @@ before the dependent app PR:
    seeds `savedFingerprint` from the current buffer and `markSaved()` captures current; no way to
    represent a dirty imported/restored/recovered buffer until first save. Add a small engine API
    (e.g. `clearSavedBaseline()` / optional baseline state) or keep a facade-level `savedBaselinePresent`
-   that forces `isDirty == true` and passes external classification truth table; do not break
-   `mark_saved`/`reseed`/large-file dirty semantics. Port `UnsavedChangesTests` truth table.
+   that forces `isDirty == true` and passes the external classification truth table; do not break
+   `mark_saved`/`reseed`/large-file dirty semantics. Exact requirements:
+   `savedText == nil` external verdicts: identical buffer/disk → `.unchanged`, differing disk →
+   `.conflict`, missing disk → `.deleted`; `reseed` baseline clearing/re-establishment rules per §2.3
+   (clean reload establishes baseline, dirty restored/recovered clears it after reseed); large-file
+   version-only dirty tests preserved. Port `UnsavedChangesTests` truth table plus added cases.
 2. **IME composition transaction**: need a supported way to replace a range with marked text without
    recording undo per composition step, then commit one undo step (and cancel restores replaced
    text). Existing `MarkedTextState` is pure; `Editor.applyReplaceRange` always records undo. Add
    explicit editor transaction/preview+commit API or implement facade staging with identical undo
    tree observables; test with `EditorTextInputTests` composition tests.
-3. **CoreText glyph IDs in direct frames**: `KestrelEditor.Editor` currently uses concrete
-   `MonospaceShaper` (`Editor.swift:57`) whose glyph IDs are Unicode scalar values, while Metal atlas
-   needs real `CGGlyph` for the active `CTFont` (`CoreTextMonospaceShaper` exists in
-   `KestrelText/CoreTextShaper.swift:12`). Need an additive way for the app (Metal path) to produce
-   CoreText-shaped `EncodedFrame` glyph IDs (or make `Editor.frameWithTheme` use a CoreText shaper
-   for app while preserving deterministic package benchmarks/tests). Renderer workstream blocks on
-   this.
+3. **CoreText glyph IDs / face identity in direct frames (U0-CoreText workstream active, not
+   complete):** `KestrelEditor.Editor` currently uses concrete `MonospaceShaper` (`Editor.swift:57`)
+   whose glyph IDs are Unicode scalar values, while Metal atlas needs real `CGGlyph` for the active
+   `CTFont` (`CoreTextMonospaceShaper` exists in `KestrelText/CoreTextShaper.swift:12`). Need an
+   additive way for the app (Metal path) to produce CoreText-shaped `EncodedFrame` glyph IDs (or make
+   `Editor.frameWithTheme` use a CoreText shaper for app while preserving deterministic package
+   benchmarks/tests). Also `EncodedGlyph` only has `glyphID/dx/dy` and lacks fallback font/face
+   identity per run/glyph; CoreText cluster fallback (emoji/combining/non-primary faces) must either
+   carry face identity into the frame + atlas key (`(face, CGGlyph, scale)`) or have an explicit
+   documented single-face fallback policy. `MetalEditorGlyphAtlas` currently resolves one
+   `FontHandle` per frame from the primary `CTFont`, so this is a real correctness blocker for
+   non-primary/fallback glyphs, not just a font metrics detail. Renderer workstream blocks on this.
 4. **Frame overlays/damage/caret shapes**: `KestrelEditor.FrameTheme`/`frameWithTheme` does not yet
    accept or emit all shell visuals: additional selection ranges (column/find/yank/incsearch/visual),
    find highlights, problem underlines/gutter markers, easymotion labels, block/hollow/underline caret
@@ -613,10 +776,12 @@ before the dependent app PR:
    Decide minimal additive `FrameOverlay`/request API in `KestrelEditor`/`KestrelRender` (preferred)
    or keep app-side overlay assembly over editor layout queries; preserve primitive order/colors in
    parity tests. Without this, U2 cannot delete `EditorFrameBuilder` from the live path.
-5. **Coordinate API**: expose/confirm scalar-offset semantics for `Editor` movements, find matches,
-   Vim offsets, and layout queries; add helpers for grapheme/cluster snapping in `KestrelText` so
-   planners/tests don’t need a separate `UTF16OffsetMap`. Add tests for flag/combining/CRLF vs scalar
-   offsets.
+5. **Coordinate API (two layers):** expose/confirm scalar-offset semantics for `Editor` movements,
+   find matches, Vim offsets, and layout queries; keep `Buffer.charToUTF16`/`utf16ToChar`
+   surrogate-pair snapping separate from `KestrelText` scalar↔grapheme cluster snapping (flags,
+   combining marks, emoji ZWJ sequences); add cluster-snap helpers so planners/tests don’t need a
+   separate `UTF16OffsetMap`. Add tests for surrogate, flag, combining, CRLF and mixed line endings
+   vs scalar offsets.
 6. **Vim single-authority hook**: `KestrelVim.VimState` owns a mutable `chars` buffer and
    `replaceText`/`text` operations; shell currently diff-syncs full text. Decide whether to add an
    `Editor`-backed Vim session/action API or a versioned single-writer adapter; see §7 blocker.
@@ -624,26 +789,54 @@ before the dependent app PR:
    `handle(.setSelections)`, `applyReplaceRange`, `applyReplaceHunks`, `find*`, `replace*`,
    `setSyntaxHighlights`, fold APIs. If undo grouping or explicit record options need control,
    expose a documented `applyTransaction`/`recordOptions` API rather than reaching into internals.
+8. **Engine layout/hit-test/document-line seam (required for U1/U3 and retiring
+   `EditorFrameBuilder`):** `KestrelEditor.Editor` currently exposes display-row counts/mapping and
+   `frameWithTheme`, but the shell still relies on `EditorFrameBuilder`/full-String helpers for all
+   UIKit/layout geometry. U0 must add (or expose/verify with tests) an engine/app-facing seam for:
+   - `caretRect` (including fold/wrap/theme/gutter/inset inputs) and `selectionRects`/`firstRect`
+     for a UTF-16/scalar range (UITextInput candidate bar, IME placement, caret placement);
+   - `lineAndDisplayColumn(forCharIndex:in:)` and `lineAndCharacterColumn(forCharIndex:in:)`
+     (status bar 1-based line/column, diagnostics, reveal, VoiceOver);
+   - `charIndex(forLine:displayColumn:)` and display-row-aware
+     `charIndex(forDisplayRow:displayColumn:)` (tab/midpoint snapping, touches, pointer, column
+     selection);
+   - `splitLines`/`expandedLine` equivalents or a document-line API over `Buffer` (without forcing a
+     full `String` copy), plus `contentSize`, visible row/line ranges and scroll clamping;
+   - hit testing (`closestPosition`/point→char) and `UIAccessibilityReadingContent` line access
+     (line number/content/frame/page content) over display rows/layout clusters.
+   U3 **cannot** simply leave `TouchSelectionPlanner`/`PointerSelectionPlanner`/accessibility glue
+   unchanged without this facade; U1 needs it for `MetalEditorView` input/reveal and U3 for
+   touch/pointer/accessibility. Add focused tests for tabs, CRLF, folds, wrap, gutter and non-ASCII
+   clusters before deleting `EditorFrameBuilder` from any path.
 
 ---
 
 ## 3. Staged PR plan (every merge builds and runs the app)
 
-### Stage U0 — Engine seam prep (package-only, optional first PR if gaps confirmed)
+### Stage U0 — Engine seam prep (package-only; split into U0-CoreText active workstream + other seams)
 
-- **Goal:** land additive engine APIs/tests from §2.7 without changing app behavior.
+- **Goal:** land additive engine APIs/tests from §2.7 without changing app behavior. **U0-CoreText is
+  an active workstream, not complete:** CoreText frame glyph IDs + fallback font/face identity and
+  the engine layout/hit-test/document-line facade (§2.7 items 3 and 8).
 - **Paths:** `Packages/KestrelEngine/Sources/KestrelEditor/*`, `KestrelText/*`, `KestrelRender/*`,
   `KestrelVim/*` (only if Vim hook is chosen), and matching `Packages/KestrelEngine/Tests/*`.
 - **Implementation:** tests first (same Rust-origin comments); add saved-baseline absence,
-  composition transaction, CoreText glyph frame path, overlay/damage/frame-theme support, coordinate
-  helpers; keep existing package API/tests and benchmark targets green. No `project.yml`, app Swift,
-  or generated project changes in this PR.
+  composition transaction, CoreText glyph/face frame path (U0-CoreText), overlay/damage/frame-theme
+  support, coordinate helpers, and the layout/hit-test/document-line facade (`caretRect`,
+  `firstRect`/`selectionRects`, `lineAndDisplayColumn`, `lineAndCharacterColumn`,
+  `charIndex(forLine:displayColumn:)` + display-row variant, `splitLines`/`expandedLine`/line API,
+  `contentSize`, visible ranges, hit testing, VoiceOver line access). Keep existing package
+  API/tests and benchmark targets green. No `project.yml`, app Swift, or generated project changes
+  in this package PR.
 - **Tests:**
   `swift test --package-path Packages/KestrelEngine --filter KestrelEditorTests` (and
   `KestrelTextTests`, `KestrelRenderTests`, `KestrelVimTests` if touched), then full
-  `swift test --package-path Packages/KestrelEngine`.
-- **Exit:** package suite green (1,844 + 599 corpus baseline, plus new tests); app still builds
-  unchanged on `rewrite/swift-core-next`.
+  `swift test --package-path Packages/KestrelEngine` (base 1,844 + 599 corpus; #146’s +20 in-flight
+  tests are not a landed baseline).
+- **Exit:** package suite green (1,844 + 599 corpus baseline plus new tests); layout/CoreText
+  contract tests cover tabs, CRLF, folds, wrap, gutter, fallback fonts, non-ASCII clusters and
+  surrogate boundaries; app still builds unchanged on `rewrite/swift-core-next`. Do not mark
+  U0-CoreText complete until fallback face identity and layout facade tests are green.
 
 ### Stage U1 — One-document authority + editor model/input cutover (SwiftUI host retained temporarily)
 
@@ -695,47 +888,75 @@ before the dependent app PR:
     `Buffer(text:)` per search) preserving caps `maxHighlightRanges=2000`, `maxMatches=100_000`,
     `maximumFindBytes=512 KiB`, debounce 0.15 s, status strings, regex invalid message.
   - Vim: wire through `VimController` directly to `KestrelVim.VimState` with document sync as
-    minimal as possible; do not delete `VimBridge` until engine/Vim authority decision in §7; if
-    no engine hook exists yet, keep one versioned adapter and flag the residual mirror explicitly.
+    minimal as possible. Do not delete `VimBridge` until the engine/Vim authority decision in §7
+    lands. U1 exit is **conditional on that Vim authority decision**: either remove the mirror by
+    the Editor-backed engine hook, or explicitly allow a documented versioned adapter exception
+    (single writer, never read for rendering/dirty/save) and record it as a known interim residual.
+    Preserve current interior-NUL refusal fallback behavior (`MetalEditorView+Vim.swift`
+    `fallBackToPlainSwiftEditing`; tests `testViewInteriorNulSyncRefusalFallsBackToPlainSwiftEditing`,
+    `testViewInteriorNulOnReEnableStaysOnPlainSwiftPath`, `testBridgeInteriorNulInitAndSetTextRefused`):
+    a document containing NUL must not feed a stale Vim snapshot over text; either retain the
+    documented plain-Swift fallback or flag the deliberate change if engine NUL support is added.
+  - Include U0 layout/hit-test facade adoption in `MetalEditorView` input/reveal and accessibility
+    geometry (caret/first rect, selection rects, line/column conversion, split/expanded line,
+    content size, visible ranges, hit testing/VoiceOver line access); do not leave these calls on
+    full-String `EditorFrameBuilder` helpers once U1 deletes the text round-trip.
 - **Tests:**
   - Package gate: `swift test --package-path Packages/KestrelEngine` (plus new engine tests).
   - Focused app suites: `EditorTextInputTests` (22), `FoldsTests` (37), `FindReplaceTests` (35),
-    `SyntaxHighlightTests` (29), `VimUITests` (79), `UnsavedChangesTests` (12), `LargeFileTests` (24),
-    `SceneLogicTests` (17), `EditorPolishTests` (27), `FileBrowserTests` (32), `WorkspaceTests` (16),
-    `LaunchPerformanceTests` (19), `RenderLogicTests` (23), `KestrelCoreTests` (7).
+    `SyntaxHighlightTests` (class 28 + `SyntaxHighlightRenderTests` 1), `VimUITests` (79),
+    `UnsavedChangesTests` (12), `LargeFileTests` (24), `SceneLogicTests` (17), `EditorPolishTests`
+    (27), `FileBrowserTests` (32), `WorkspaceTests` (16), `LaunchPerformanceTests` (19),
+    `RenderLogicTests` (23), `KestrelCoreTests` (7). #147 already migrated the four oracle suites
+    (focused simulator count 82); do not redo that migration.
   - Serial UI: all 3 (`KestrelSmokeTests`, `FoldsUITests`, `ScratchpadJourneyTests`) because smoke
     edits/saves, folds use editor docs, scratchpad uses autosave + find.
   - Device build (`generic/platform=iOS`, `CODE_SIGNING_ALLOWED=NO`).
-- **Exit:** no production shadow `text` copy/round-trip; all existing identifiers/behaviors pass;
-  app runnable in SwiftUI host with document-backed `MetalEditorView`.
+- **Exit (conditional):** no production shadow `text` copy/round-trip; all existing
+  identifiers/behaviors pass; app runnable in SwiftUI host with document-backed `MetalEditorView`;
+  U0 layout seam consumed; Vim exit condition met via engine hook or explicitly documented
+  versioned-adapter exception (including NUL-refusal fallback decision).
 
-### Stage U2 — Renderer workstream: direct frame path + new Metal pipeline (SwiftUI host still)
+### Stage U2 — Renderer workstream: integrate/review PR #145 + complete direct-frame pipeline
 
-- **Goal:** replace runtime shader compile/KDL1 live encode/per-glyph `CGContext` atlas/old renderer
-  with architecture §6.1–§6.2 pipeline and direct `EncodedFrame` path. Can run in parallel with U1
-  after U0 contract lands; merge only when its `EditorFrameSource` contract is available.
+- **Goal:** land the direct-frame renderer work already started in PR #145 (head `60c7935`,
+  review fixes pushed/pending re-review and simulator gate, not merged) and finish its integration,
+  rather than dispatch a duplicate implementation. #145 already adds
+  `Sources/Kestrel/Editor/Render/{MetalEditorRenderer.swift,MetalEditorGlyphAtlas.swift,
+  MetalEditorShaders.metal}` and `Tests/KestrelTests/MetalEditorDirectRendererTests.swift`
+  (**17 tests**, in-flight). It consumes `KestrelRender.EncodedFrame` with
+  `encode(frame:into:on:font:scale:clearColor:)` /
+  `render(frame:to drawable/layer:font:scale:clearColor:)`, build-time `default.metallib`,
+  3-slot ring, retained backing texture/damage and atlas keyed by `(fontID, CGGlyph)`; it does not
+  touch `MetalEditorView`/`MetalEditorRepresentable`/document cutover.
 - **Paths (renderer owner):**
-  - *new* `Sources/Kestrel/Editor/Render/MetalEditorRenderer.swift` and `.metal` shader source(s)
-    under `Sources/Kestrel/Editor/Render/` (coordinator adds to app target compile via `project.yml`).
-  - `Sources/Kestrel/Editor/Render/MetalDisplayListRenderer.swift` → replaced/kept only for old
-    tests/KDL1 parity; `GlyphAtlas.swift` rewritten numeric keys/reusable bitmap context; remove
-    runtime `makeLibrary(source:)`; `MetalEditorView` frame loop consumes `EncodedFrame` directly and
-    uses display-link/dirty-frame semantics (pause when idle; `.common`; 60–120 range).
-  - `Sources/Kestrel/Editor/FrameSource` adapter (if needed) reading `NativeEditorDocument` / Editor
-    frame + overlays; no text string.
-  - Add `KestrelRender` (and `KestrelText` if referenced) app-link product changes only via
-    coordinator `project.yml`; do not commit generated Xcode files.
-- **Implementation notes:** triple buffer ring/semaphores, no per-frame allocations, no
-  `waitUntilCompleted` live, retained backing texture + scissor damage, present handler/signposts for
-  InputToPresent if instrumentation lands; preserve pixel parity and `MetalEditorRenderTests` 5
-  tests (async completion test helper, 60-line frame budget <8.3 ms best round median; direct frame
-  parity test vs KDL1 encode/decode); `DisplayListCodecTests` remains green (KDL1 golden).
-- **Tests:** `MetalEditorRenderTests` (5), `RenderLogicTests` (23), `DisplayListCodecTests` (7),
-  `ThemeFontSettingsTests` (34), `SyntaxHighlightTests` (29) if frame highlights change; package
-  `KestrelRenderTests`/`KestrelEditorTests`/`KestrelTextTests`; `KestrelSmokeTests` visual smoke;
-  device build.
-- **Exit:** live path has no runtime shader compile, no KDL1 blob encode/decode, no per-frame SwiftUI
-  or full-text layout; offscreen/pixel/parity/budget tests green.
+  - In-flight PR #145 files above (review fixes coordinate with renderer owner). Coordinator adds
+    them to `project.yml`/XcodeGen (`xcodegen generate`) when integrating; never commit generated
+    project/Info.plist.
+  - Legacy `MetalDisplayListRenderer.swift`/`GlyphAtlas.swift`/`MetalEditorView` frame loop:
+    integrate direct `MetalEditorRenderer` from `NativeEditorDocument`/`Editor` frame path; keep
+    legacy KDL1 path only for parity/golden tests until `EditorFrameBuilder` retires.
+  - Add the engine/app frame-source + CoreText integration from U0-CoreText just before consuming
+    editor frames; `MetalEditorView` must use CoreText `CGGlyph`s and preserve fallback face/glyph
+    identity (or documented fallback), not hand MonoSpace scalar IDs to the Metal atlas.
+  - Resolve #145 follow-up gaps: replace legacy path-based `GlyphRasterizer`/single-page atlas reset
+    with reusable `CTFontDrawGlyphs` bitmap context + multi-page/LRU or documented reset policy; no
+    live `waitUntilCompleted`; add allocation/frame measurements and simulator run once possible.
+  - `MetalEditorView`/display link integration: pause when idle, `.common` mode, frame pacing,
+    damage/full-redraw, present handler/signposts for `InputToPresent`.
+- **Implementation notes:** preserve pixel parity with `MetalEditorRenderTests` 5 tests and
+  `MetalEditorDirectRendererTests` 17 tests (not base baseline; in-flight PR #145 at `60c7935`);
+  async completion test helper; 60-line encode budget <8.3 ms best-of-3 rounds; direct-frame vs KDL1
+  encode/decode parity; `DisplayListCodecTests` (7) stays green for KDL1 golden. CoreText/face
+  identity remains an explicit blocker, not silently solved by PR #145.
+- **Tests:** `MetalEditorDirectRendererTests` (17, from #145 head `60c7935`, pending re-review and
+  simulator gate), `MetalEditorRenderTests` (5), `RenderLogicTests` (23),
+  `DisplayListCodecTests` (7), `ThemeFontSettingsTests` (34), `SyntaxHighlightTests` (28 + 1
+  render), package `KestrelRenderTests`/`KestrelEditorTests`/`KestrelTextTests`;
+  `KestrelSmokeTests` visual smoke; device build; simulator Metal gate when slice available.
+- **Exit:** PR #145 review fixes landed/integrated; live path has no runtime shader compile, no KDL1
+  blob encode/decode, no per-frame SwiftUI or full-text layout; direct path uses real CoreText glyph
+  IDs/face identity; offscreen/pixel/parity/budget tests green; no unverified perf claims.
 
 ### Stage U3 — Touch/Pencil/pointer + accessibility + fallback against the document-backed view
 
@@ -749,12 +970,15 @@ before the dependent app PR:
   requires adaptation; update only snap access.
 - **Implementation notes:** replace `undoManager` calls in gestures/menus with document undo/redo;
   column edits as one Editor multi-range transaction; selection handles/overlays use document
-  selection; `UIAccessibilityReadingContent` reads display rows/buffer lines without full String
-  splits where possible, preserves blank-line/diagnostic suffix/page content; rotors/actions/jumps
-  use accessible ranges; theme resolver/Increase Contrast/Dynamic Type/Reduce Motion; Pencil hover/
-  Scribble suppression/pointer region `kestrel.editorText`/context menu/right-click select word;
-  large-file banner identifier/label and preview read-only; text fallback for no Metal uses same
-  document.
+  selection; `UIAccessibilityReadingContent` reads display rows/buffer lines via the U0 layout seam
+  without full String splits where possible, preserves blank-line/diagnostic suffix/page content;
+  rotors/actions/jumps use accessible ranges; theme resolver/Increase Contrast/Dynamic Type/Reduce
+  Motion; Pencil hover/Scribble suppression/pointer region `kestrel.editorText`/context menu/
+  right-click select word; large-file banner identifier/label and preview read-only; text fallback
+  for no Metal uses same document. **U3 cannot simply leave planner glue unchanged:** all point/
+  selection/line/column/loupe/handle/context-menu/VoiceOver hit-testing must call the U0 layout/
+  hit-test/document-line facade over the live Editor/layout clusters (no `EditorFrameBuilder`
+  dependency); keep planners pure where possible but adapt inputs/outputs to the facade contract.
 - **Tests:** `TouchSelectionTests` (36), `PointerSupportTests` (28), `AccessibilityTests` (36),
   `LargeFileTests` (24), `ThemeFontSettingsTests` (34), `EditorPolishTests` (27),
   `EditorTextInputTests` (22 if input changes), `FoldsTests` (37 if fold view changes); serial UI
@@ -768,6 +992,16 @@ Each sub-PR introduces UIKit controllers/models under the feature folders, keeps
 root temporarily (embedding each UIKit controller through a thin `UIViewControllerRepresentable`
 host only until U5 flips the root), and preserves identifiers/labels/alerts/shortcuts. This keeps
 every merge runnable and lets chrome agents work in parallel without blocking U1–U3.
+
+**Monolithic `EditorWindowView.swift` sequencing rule:** U4a–U4d **cannot all freely edit the
+4,029-line `EditorWindowView.swift` in parallel**. The coordinator must sequence a mechanical
+pane/extraction pre-step (one owner, no behavior change): split the monolithic body into dedicated
+per-pane SwiftUI files (or per-pane subviews with explicit closures/models) while preserving the
+existing view hierarchy/identifiers/shortcuts and tests. After that, each U4 sub-PR owns only its
+feature-folder UIKit controller and the extracted mount file for that pane; the root
+`EditorWindowView` mount points are merged serially by one owner/coordinator, never edited
+concurrently. (Alternative acceptable sequence: land U4a→U4d linearly, each touching only its panes
+and mount points; no concurrent U4 edits to the monolith.)
 
 - **U4a — Sidebar, file browser, workspace/scratchpad picker/UI:**
   - Replace SwiftUI `FileBrowserSidebar` views (`ScratchpadPinSection`, `WorkspaceTreeSection`,
@@ -821,8 +1055,10 @@ every merge runnable and lets chrome agents work in parallel without blocking U1
 - **Goal:** replace SwiftUI lifecycle/root with UIKit scenes (architecture D4); finish §6.7 scenes,
   multitasking, startup, restoration; remove SwiftUI shell.
 - **Paths:**
-  - Replace `Sources/Kestrel/KestrelApp.swift` SwiftUI `@main` with UIKit app delegate (new
-    `Sources/Kestrel/App/KestrelAppDelegate.swift` or rewrite file) and new
+  - Replace `Sources/Kestrel/KestrelApp.swift` SwiftUI `@main` with UIKit lifecycle. **Move/merge
+    the existing `KestrelAppDelegate` currently declared in `Scenes/ExternalDisplay.swift`** as the
+    single `UIApplicationDelegate` owner (do not declare a second same-named class; preserve its
+    quick-action shortcut handling and external-display configuration behavior). Add new
     `Scene/EditorWindowSceneDelegate.swift` / `EditorWindowViewController.swift`; replace
     `ContentView.swift`, `EditorWindowView.swift` (delete once parity verified), and external-display
     SwiftUI root in `Scenes/ExternalDisplay.swift` with UIKit root; remove
@@ -831,51 +1067,75 @@ every merge runnable and lets chrome agents work in parallel without blocking U1
   - `project.yml`: add app scene configuration class (`EditorWindowSceneDelegate`) under
     `UIWindowSceneSessionRoleApplication` in `UIApplicationSceneManifest` while keeping existing
     `UIApplicationSupportsMultipleScenes`, `UIApplicationSupportsMultipleSceneSessions`, external
-    display role/config name; coordinator edits/regenerates (never commit generated project/Info.plist).
+    display role/config name; coordinator edits and runs `xcodegen generate` after every
+    `project.yml` change (never commit generated `Kestrel.xcodeproj`/Info.plist; generated files are
+    not committed).
   - Keep static optional About/advanced settings in SwiftUI only if useful; no SwiftUI in editor,
     render, input, or per-keystroke state.
 - **Implementation notes:**
   - `UIApplicationDelegate` / scene delegate wiring from §2.6; scene restoration via
-    `NSUserActivity` + per-scene defaults keys; preserve `FileReference` new-window/drag handoff;
-    external display independent scene/UIKit read-only controller; all alerts/sheets present from
-    window VC; responder chain/keyboard commands preserve every shortcut in §4.5; adaptive layout,
-    toolbar policy, sidebar sheet, inspector, status bar; `DeferredStartupTasks` ordering and
-    first-frame profiler unchanged; `MemoryWatchdog` still drives large-file degradation.
+    `NSUserActivity` + per-scene defaults keys; implement `stateRestorationActivity(for:)` /
+    `scene(_:continue:)`; preserve `FileReference` new-window/drag handoff; external display
+    independent scene/UIKit read-only controller; all alerts/sheets present from window VC;
+    responder chain/keyboard commands preserve every shortcut in §4.5; adaptive layout, toolbar
+    policy, sidebar sheet, inspector, status bar; `DeferredStartupTasks` ordering and first-frame
+    profiler unchanged; `MemoryWatchdog` still drives large-file degradation.
   - Preserve `LaunchPerformanceTests` lazy-init invariants: don't construct `KestrelEditor.Editor`/
     syntax/shader pipeline before needed; if sample docs create metadata at init, make editor/buffer
     creation lazy until selected/first layout and verify first-frame budget (device numbers on iPad
     Air 4 are gate; simulator diagnostics only). Keep `KestrelCore` inspector version row behavior or
     replace with equivalent `"0.1.0-swift"` only if tests updated deliberately (not silent).
-  - Fix `@SceneStorage` migration (see §7). At minimum keep reading/writing existing
-    `kestrel.editorScene.<sceneID>` + `.externalDisplay` and `NSUserActivity` restoration; do not
-    drop users’ open tabs/cursor/sidebar state on update without explicit decision.
-- **Tests:** full `KestrelTests` (836 baseline + any new), `LaunchPerformanceTests` (19),
-  `SceneLogicTests` (17), `EditorToolbarPolicyTests` (9), `LargeFileTests` (24),
-  `UnsavedChangesTests` (12), `AccessibilityTests` (36), `ThemeFontSettingsTests` (34),
-  `VimUITests` (79), serial `KestrelUITests` (3/3, strict accessibility audit), simulator and device
-  builds, package gates (`KestrelEngine`, `KestrelRemoteDaemon`).
+  - **Scene restoration migration:** main SwiftUI scenes today persist only
+    `@SceneStorage("kestrel.editor.restoration")`; they do **not** write
+    `kestrel.editorScene.<sceneID>`. Do one of: (a) in the last SwiftUI release, add write-through
+    persistence to the per-scene defaults key (and `stateRestorationActivity`-equivalent user
+    activity) while still reading old `@SceneStorage`; or (b) obtain explicit product approval for
+    one-time loss during the UIKit switch. Do not claim main scenes already write per-scene defaults.
+    Preserve existing external-display `.externalDisplay` key and `NSUserActivity` restoration.
+  - **Perf gate:** measure Release on primary iPad Air 4 device: median of 5 cold/warm launch to
+    editable (cold budget <400 ms, warm <150 ms) via LaunchProfiler/Instruments; `InputToPresent`
+    signposts; 60 Hz scroll/dropped-frame gate on Air 4 (120 Hz only reported if ProMotion hardware
+    available; simulator not gate); run `scripts/swift-rewrite-bench-gate.sh` (Release
+    `KestrelEngineBench`, budgets + optional `--baseline` >5% regression) and record raw numbers;
+    no new performance claims from simulator/host runs alone.
+- **Tests:** full `KestrelTests` (base 836 + any new; #145 adds 17 in-flight when merged),
+  `LaunchPerformanceTests` (19), `SceneLogicTests` (17), `EditorToolbarPolicyTests` (9),
+  `LargeFileTests` (24), `UnsavedChangesTests` (12), `AccessibilityTests` (36),
+  `ThemeFontSettingsTests` (34), `VimUITests` (79), serial `KestrelUITests` (3/3, strict
+  accessibility audit), simulator and device builds, package gates (`KestrelEngine`,
+  `KestrelRemoteDaemon`), `xcodegen generate` for project changes, bench gate on device release.
 - **Exit:** app launches from UIKit lifecycle with multiple windows/Scenes/Split View/Slide Over/
-  external display/drag-drop/restoration intact; no SwiftUI in editor/chrome/per-keystroke paths.
+  external display/drag-drop/restoration intact; no SwiftUI in editor/chrome/per-keystroke paths;
+  device perf gate/benchmark evidence recorded or explicitly flagged missing.
 
-### Stage U6 — Final cleanup, oracle test migration, S11 handoff (no S11 deletion without approval)
+### Stage U6 — Final verification, cleanup, S11 gating (oracle migration already merged in #147)
 
-- Port the four `KestrelEditorHandle` oracle suites to Swift APIs with identical assertions:
-  `FindReplaceTests` (`testCoreBridgeFindCountAndStepping`, etc.), `KestrelCoreTests`
-  (`testEditorOpenInteriorNulNotTruncated`, `testLinkedCoreFoldABIHidesRowsAndReportsFrameInfo`),
-  `SyntaxHighlightTests` (bridge language/highlights tests), `UnsavedChangesTests`
-  (`testCoreIsDirtyLifecycle`, `testCoreClassifierAgreesWithPlanner`,
-  `testCoreSaveBytesAndSaveToPath`); move assertions to `NativeEditorDocument`/
-  `KestrelEditor.Editor`/`KestrelBuffer.Buffer`/`KestrelProject`. Keep `KestrelEditorHandle.swift`,
-  `Frameworks/KestrelCore.xcframework`, `core/` in tree until S11 with Will’s explicit approval.
-- Remove dead shadow/oracle production code only when replaced and tests ported: old
-  `EditorFrameBuilder`/`DisplayListCodec` from live path (keep KDL1 codec/tests as golden),
-  `SyntaxHighlighter`/`CoreHighlightExtractor` (after syntax coordinator owns spans),
-  `EditorFoldController`/`FoldDisplayMap` if no test needs them, `CoreFindEngine` if
-  `FindReplaceViewModel` calls document APIs directly, `VimBridge` only after §7 Vim authority
-  resolution, `MetalEditorRepresentable`/old `MetalDisplayListRenderer`/`GlyphAtlas` old APIs after
-  parity tests. Do not delete `Bridge/KestrelEditorHandle.swift` or C ABI artifact files before S11.
-- Run full local gate (see §5) and update ledger/handoff in coordinator-owned docs (this document
-  does not edit them); report any remaining gaps honestly.
+- **Oracle migration is already complete (PR #147 merged into `rewrite/swift-core-next` at
+  `6522db2`).** Do not schedule or redo oracle porting: `FindReplaceTests`, `KestrelCoreTests`,
+  `SyntaxHighlightTests`, `UnsavedChangesTests` now run against native `KestrelEditor` /
+  `KestrelBuffer` / `KestrelSyntax` APIs with pinned behavior. Focused simulator count for the four
+  migrated suites is **82 tests** (35 + 7 + 28 + 12; separate `SyntaxHighlightRenderTests` adds 1
+  file-level test). Record/keep the intentional native differences in test comments/docs: Blood
+  designator accepted via lexical fallback; unknown bare `json`/unknown designators are stateless
+  and paint plain text/clear prior highlights instead of preserving them. `CoreExternalClassifier`
+  still lives in `Bridge/KestrelEditorHandle.swift` with a production caller
+  (`EditorWindowModel.externalChangeVerdict`); **relocate that type** to the native document/editor
+  owner before retiring the file.
+- **Remaining U6 work is verification and S11 gating, not oracle migration:** remove dead
+  shadow/oracle production code only when replaced and tests ported (old `EditorFrameBuilder`/
+  `DisplayListCodec` from live path after U0 layout seam + U2 direct renderer; keep KDL1 codec/tests
+  as golden; `SyntaxHighlighter`/`CoreHighlightExtractor` after syntax coordinator owns spans;
+  `EditorFoldController`/`FoldDisplayMap` if no test needs them; `CoreFindEngine` if
+  `FindReplaceViewModel` calls document APIs directly; `VimBridge` only after §7 Vim authority
+  resolution; `MetalEditorRepresentable`/old `MetalDisplayListRenderer`/`GlyphAtlas` old APIs after
+  parity tests). Keep `Bridge/KestrelEditorHandle.swift` (until relocated and S11 approved),
+  `Frameworks/KestrelCore.xcframework`, `core/`, and all C-ABI artifacts; S11 deletion requires
+  Will’s explicit approval.
+- **Tests/gate:** full local gate (§5) including package gates, device build, simulator
+  `KestrelTests`, serial `KestrelUITests` + strict accessibility audit, license script, and device
+  Release perf/bench evidence (`scripts/swift-rewrite-bench-gate.sh`, iPad Air 4 median-of-5
+  cold/warm + InputToPresent/60 Hz gate). Update ledger/handoff in coordinator-owned docs (this
+  document does not edit them); report any remaining gaps honestly.
 
 ---
 
@@ -894,7 +1154,10 @@ every merge runnable and lets chrome agents work in parallel without blocking U1
   including Caps-Lock-to-Esc; arrows/Home/End/paging/word/line/delete/undo/redo/cut/copy/paste;
   find chords, font chords `⌘+`/`⌘=`/`⌘−`/`⌘0`, `⌘J` run panel; Vim ex/cmdline/history/which-key/
   easymotion/yank flash/clipboard unnamedplus; interior NUL text preserved (no C-string truncation);
-  `UIAccessibility` focus stop and Full Keyboard Access; no `UITextView`/TextKit in primary path.
+  current NUL-refusal Vim fallback behavior (`fallBackToPlainSwiftEditing`; document stays on plain
+  editing if Vim sync refuses interior NUL) preserved or explicitly changed only with flagged
+  decision; `UIAccessibility` focus stop and Full Keyboard Access; no `UITextView`/TextKit in
+  primary path.
 - **Touch/Pencil/pointer (§6.4):** tap caret with grapheme midpoint snapping; double-tap word run
   (letters/digits/underscore/combining); triple-tap line; tap sequence timing/slop; touch press
   becomes loupe only when held still (finger only, not Pencil/pointer); loupe snippet same-line
@@ -907,8 +1170,9 @@ every merge runnable and lets chrome agents work in parallel without blocking U1
   typing/delete/copy/paste per line, right-click word-first/context menu enabling, edit menu
   Undo/Redo/Copy/Cut/Paste/Select All; large-file banner dismiss/announcement; 60/120 Hz display
   link `.common`, idle pause, damage partial redraw.
-- **Accessibility (§6.5):** one editor accessibility element (`label = "Editor"`; host label
-  `"<name> editor"`, identifier `"editor"`), `.staticText` + `.causesPageTurn`; `accessibilityValue`
+- **Accessibility (§6.5):** one editor accessibility element (`MetalEditorView` itself: identifier
+  `"editor"`, attached label `"<file> editor"`, detached label `"Editor"`; outer SwiftUI label is
+  not duplicated as a second element), `.staticText` + `.causesPageTurn`; `accessibilityValue`
   line/column (1-based) + problem count on caret line + Vim mode when on + fold hidden-line suffix;
   `accessibilityHint` exact wording; ReadingContent line numbers/display rows, blank line
   `"Blank line"`, diagnostic suffix `"Severity: message"`, page content viewport-bounded;
@@ -921,7 +1185,8 @@ every merge runnable and lets chrome agents work in parallel without blocking U1
   widths/default visibility; `sidebarVisible` persisted/restored; inspector toggle/default;
   external display separate scene/read-only controller & `.externalDisplay` key; Split View/Slide
   Over/Stage Manager adaptable; open-in-new-window (`FileReference`), drag tab out/drop inside,
-  drag/drop file path fallback; tab switches ⌘1–⌘9 (out-of-range ignored), ⌘]/⌘[ wrap, ⌘W close
+  drag/drop file path fallback; `stateRestorationActivity(for:)`/`scene(_:continue:)` handle
+  restoration + `FileReference` activities; tab switches ⌘1–⌘9 (out-of-range ignored), ⌘]/⌘[ wrap, ⌘W close
   (confirm dirty, last tab never closes), ⌘⇧N new window; workspace switching unsaved prompt
   (Save & Switch / Switch Without Saving / Cancel, close variant Save & Close), recents/bookmarks
   stale recovery/pruning/caps; file browser create/rename/delete validation/no-clobber/confirmation,
@@ -1091,6 +1356,9 @@ swift test --package-path Packages/KestrelRemoteDaemon
 swift test --package-path Packages/KestrelEngine --filter KestrelEditorTests
 swift test --package-path Packages/KestrelEngine --filter KestrelTextTests
 
+# Regenerate project after any project.yml/package change (never commit generated files)
+xcodegen generate
+
 # App device build (needs device XCFramework slice; current handoff checked-in slice is device-only)
 xcodebuild build -project Kestrel.xcodeproj -scheme Kestrel \
   -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO
@@ -1101,11 +1369,20 @@ xcodebuild test -project Kestrel.xcodeproj -scheme Kestrel \
   CODE_SIGNING_ALLOWED=NO -only-testing:KestrelTests
 # Focused suite(s): append -only-testing:KestrelTests/<SuiteName> for each suite; e.g.
 #   -only-testing:KestrelTests/EditorTextInputTests -only-testing:KestrelTests/FoldsTests
+# Migrated oracle suites focused count (merged PR #147): 82 tests total =
+#   -only-testing:KestrelTests/FindReplaceTests (35)
+#   -only-testing:KestrelTests/KestrelCoreTests (7)
+#   -only-testing:KestrelTests/SyntaxHighlightTests (28 class tests; separate
+#     SyntaxHighlightRenderTests adds 1 in same file)
+#   -only-testing:KestrelTests/UnsavedChangesTests (12)
 
 # Serial UI smoke + accessibility audit
 xcodebuild test -project Kestrel.xcodeproj -scheme Kestrel \
   -destination 'platform=iOS Simulator,id=<UDID>' -configuration Debug \
   CODE_SIGNING_ALLOWED=NO -only-testing:KestrelUITests -parallel-testing-enabled NO
+
+# Release benchmark gate (host runner; device perf gate separate, see U5/§7.11)
+scripts/swift-rewrite-bench-gate.sh [--filter NAME] [--baseline FILE]
 
 # Licenses / hygiene
 scripts/check-vendored-licenses.sh
@@ -1113,24 +1390,28 @@ scripts/check-vendored-licenses.sh
 
 Simulator slice precondition (from handoff): back up device slice to a temp dir, run
 `KESTREL_CORE_SIM_ONLY=1 scripts/build-core-xcframework.sh`, run simulator tests, then restore
-device slice and remove temp backup. Baseline counts at `710618d`: engine package 1,844 XCTest
-methods + 599 Vim corpus; daemon package 4 tests; simulator `KestrelTests` 836 passed + 1 existing
-skip; `KestrelUITests` 3/3; device build succeeds.
+device slice and remove temp backup. **Base `710618d` counts:** engine package 1,844 XCTest methods
++ 599 Vim corpus; daemon package 4 tests; simulator `KestrelTests` 836 passed + 1 existing skip;
+`KestrelUITests` 3/3; device build succeeds. **In-flight/merged deltas (not base baselines):** PR
+#147 merged at `6522db2` (oracle suites migrated; focused four-class simulator count 82; no new test
+methods, intentional native differences per §1.6); PR #145 adds 17 app tests
+(`MetalEditorDirectRendererTests`, head `60c7935`, pending re-review/simulator gate); PR #146 adds 20 engine tests (`KestrelGitTests` 211 in its
+report). Record combined counts only after integration.
 
 ### 5.2 Per-stage suite matrix
 
-| Stage | Focused app suites (all counts are current methods) | Package/UI/device gates |
+| Stage | Focused app suites (base counts; PR #145 `MetalEditorDirectRendererTests` 17 in-flight at `60c7935`) | Package/UI/device gates |
 |---|---|---|
-| U0 | (none app; build unchanged) | `KestrelEditorTests`, `KestrelTextTests`, `KestrelRenderTests`, `KestrelBufferTests`, `KestrelSyntaxTests`, `KestrelVimTests` if touched; full `KestrelEngine` package |
-| U1 authority/input | `EditorTextInputTests` 22, `FoldsTests` 37, `FindReplaceTests` 35, `SyntaxHighlightTests` 29, `VimUITests` 79, `UnsavedChangesTests` 12, `LargeFileTests` 24, `SceneLogicTests` 17, `EditorPolishTests` 27, `FileBrowserTests` 32, `WorkspaceTests` 16, `LaunchPerformanceTests` 19, `RenderLogicTests` 23, `KestrelCoreTests` 7 | engine package full; app device build; serial `KestrelUITests` all 3 |
-| U2 renderer | `MetalEditorRenderTests` 5, `RenderLogicTests` 23, `DisplayListCodecTests` 7, `ThemeFontSettingsTests` 34, `SyntaxHighlightTests` 29 (frame highlights) | package `KestrelRenderTests`/`KestrelEditorTests`/`KestrelTextTests`; device build; `KestrelSmokeTests` (visual smoke) |
+| U0 | (none app; build unchanged) | `KestrelEditorTests`, `KestrelTextTests`, `KestrelRenderTests`, `KestrelBufferTests`, `KestrelSyntaxTests`, `KestrelVimTests` if touched; full `KestrelEngine` package (base 1,844 + 599; #146 +20 in-flight not base) |
+| U1 authority/input | `EditorTextInputTests` 22, `FoldsTests` 37, `FindReplaceTests` 35, `SyntaxHighlightTests` 28 (+1 render), `VimUITests` 79, `UnsavedChangesTests` 12, `LargeFileTests` 24, `SceneLogicTests` 17, `EditorPolishTests` 27, `FileBrowserTests` 32, `WorkspaceTests` 16, `LaunchPerformanceTests` 19, `RenderLogicTests` 23, `KestrelCoreTests` 7 | engine package full; app device build; serial `KestrelUITests` all 3 |
+| U2 renderer (integrate #145 + U0-CoreText) | `MetalEditorDirectRendererTests` 17 (in-flight #145 head `60c7935`), `MetalEditorRenderTests` 5, `RenderLogicTests` 23, `DisplayListCodecTests` 7, `ThemeFontSettingsTests` 34, `SyntaxHighlightTests` 28 (+1 render) | package `KestrelRenderTests`/`KestrelEditorTests`/`KestrelTextTests`; `xcodegen generate` for #145 files; device build; simulator Metal gate when slice available; `KestrelSmokeTests` visual smoke |
 | U3 touch/a11y/fallback | `TouchSelectionTests` 36, `PointerSupportTests` 28, `AccessibilityTests` 36, `LargeFileTests` 24, `ThemeFontSettingsTests` 34, `EditorPolishTests` 27, `EditorTextInputTests` 22, `FoldsTests` 37 | serial `KestrelUITests` all 3 (strict audit); device build |
 | U4a sidebar/workspace/scratchpad | `FileBrowserTests` 32, `WorkspaceTests` 16, `ScratchpadSidebarTests` 31, `ScratchpadHotActionTests` 14, `ScratchpadIntentTests` 8, `ScratchpadStoreTests` 20, `SceneLogicTests` 17 | device build; UI Smoke + ScratchpadJourney + Folds (all 3) |
-| U4b shell chrome/find/search/quick open | `FindReplaceTests` 35, `ProjectSearchTests` 14, `EditorToolbarPolicyTests` 9, `EditorPolishTests` 27, `SceneLogicTests` 17, `ThemeFontSettingsTests` 34, `AccessibilityTests` 36, `SyntaxHighlightTests` 29 | device build; UI all 3 |
+| U4b shell chrome/find/search/quick open | `FindReplaceTests` 35, `ProjectSearchTests` 14, `EditorToolbarPolicyTests` 9, `EditorPolishTests` 27, `SceneLogicTests` 17, `ThemeFontSettingsTests` 34, `AccessibilityTests` 36, `SyntaxHighlightTests` 28 (+1 render) | device build; UI all 3 |
 | U4c run/tasks/source control | `RunProblemDisplayTests` 21, `RunConfigTests` 13, `TaskRunnerTests` 45, `CoreTaskRunnerTests` 26, `SourceControlTests` 26 | device build; UI Smoke (+ Folds if shared toolbar/sidebar changed) |
 | U4d remote/settings/Vim/unsaved | `RemoteTests` 21, `RemoteWorkspaceTests` 45, `SSHRemoteFrameChannelTests` 18, `ThemeFontSettingsTests` 34, `EditorPolishTests` 27, `VimUITests` 79, `UnsavedChangesTests` 12, `AccessibilityTests` 36 | device build; UI all 3 |
-| U5 UIKit host flip | full `KestrelTests` (≥836), focus `SceneLogicTests` 17, `EditorToolbarPolicyTests` 9, `LaunchPerformanceTests` 19, `LargeFileTests` 24, `AccessibilityTests` 36, `ThemeFontSettingsTests` 34, `VimUITests` 79, `UnsavedChangesTests` 12 | engine + daemon packages; device build; serial `KestrelUITests` 3/3; license script |
-| U6 cleanup/oracle migration | full `KestrelTests` + new ported Swift-API tests; four C-ABI oracle suites assertions preserved | full local gate + package gates + license script; leave S11 deletions to approved PR |
+| U5 UIKit host flip | full `KestrelTests` (base 836; #145 +17 when merged), focus `SceneLogicTests` 17, `EditorToolbarPolicyTests` 9, `LaunchPerformanceTests` 19, `LargeFileTests` 24, `AccessibilityTests` 36, `ThemeFontSettingsTests` 34, `VimUITests` 79, `UnsavedChangesTests` 12 | `xcodegen generate`; engine + daemon packages (base counts + in-flight deltas noted); device build; serial `KestrelUITests` 3/3; license script; Release iPad Air 4 median-of-5 cold/warm + `InputToPresent`/60 Hz gate; `scripts/swift-rewrite-bench-gate.sh` |
+| U6 verification/S11 gating | full `KestrelTests` including migrated #147 suites (82 focused; 836 base + #145 17 when merged); no oracle migration work | full local gate + package gates (base + in-flight) + license script + device perf/bench evidence; leave all S11 artifacts/deletions to approved PR |
 
 ---
 
@@ -1141,11 +1422,13 @@ have a single primary owner until their stage lands.
 
 | Owner | Owned paths | Do not edit concurrently |
 |---|---|---|
-| **Engine seam owner** | `Packages/KestrelEngine/Sources/KestrelEditor/**`, `KestrelText/**`, `KestrelRender/**`, `KestrelBuffer/**`, `KestrelSyntax/**`, `KestrelVim/**`, matching package tests | App shell (`Sources/Kestrel/**`), `project.yml`, generated project/Info.plist; only additive engine APIs requested by app owners |
-| **Document authority owner** (U1) | `Sources/Kestrel/Editor/Native/**` (new), `Sources/Kestrel/Scenes/EditorWindowModel.swift`, `Sources/Kestrel/Bridge/CoreFindEngine.swift` callers, `Sources/Kestrel/Scenes/EditorWindowView.swift` model wiring only, tests `SceneLogicTests`/`UnsavedChangesTests`/`LargeFileTests`/`FileBrowserTests`/`WorkspaceTests`/`EditorPolishTests` model sections | `MetalEditorView` renderer internals, feature chrome views (until U4), engine package |
-| **Editor surface/input owner** (U1/U3) | `Sources/Kestrel/Editor/Render/MetalEditorView.swift`, `MetalEditorTextInput.swift`, `Editor/Input/**`, `Editor/Folds/**`, `Editor/Vim/**`, `Editor/Touch/**`, `Editor/Pointer/**`, `Editor/LargeFile/**`, `Editor/SmoothScroll.swift`, `Accessibility/**`, tests `EditorTextInputTests`/`FoldsTests`/`TouchSelectionTests`/`PointerSupportTests`/`AccessibilityTests`/`VimUITests`/`FindReplaceTests` view portions | Renderer files (U2 owner), `EditorWindowModel.swift` (authority owner), chrome panels |
-| **Renderer owner** (U2) | `Sources/Kestrel/Editor/Render/MetalEditorRenderer.swift` (new), `.metal` files, `MetalDisplayListRenderer.swift`, `GlyphAtlas.swift`, renderer portions of `MetalEditorView` frame loop (coordinate with surface owner), tests `MetalEditorRenderTests`, `RenderLogicTests`, `DisplayListCodecTests` | `NativeEditorDocument`, input/touch/accessibility files, chrome, generated project |
-| **UIKit window/chrome owner(s)** (U4/U5) | New controllers under `Sources/Kestrel/Scenes/` (except `EditorWindowModel`), `Sources/Kestrel/Search/*ViewController*`, `Workspace/*ViewController*`, `Tasks/*ViewController*`, `SourceControl/*ViewController*`, `Remote/*ViewController*`, `Settings/*ViewController*`, `Commands/*ViewController*`, `Editor/Vim/Vim*View*Controller*`, `Scenes/ExternalDisplay*`; plus the corresponding SwiftUI views only when deleting them | `NativeEditorDocument`, engine package, renderer files, `MetalEditorView` input/touch internals; coordinator flips root only after U4 sub-PRs |
+| **Engine seam owner** (U0) | `Packages/KestrelEngine/Sources/KestrelEditor/**`, `KestrelText/**`, `KestrelRender/**`, `KestrelBuffer/**`, `KestrelSyntax/**`, `KestrelVim/**`, matching package tests | App shell (`Sources/Kestrel/**`), `project.yml`, generated project/Info.plist; only additive engine APIs requested by app owners |
+| **U0-CoreText/layout workstream (active, not complete)** | CoreText-shaped frame glyphs/face identity in `Packages/KestrelEngine/Sources/KestrelText/**` + `KestrelEditor/Frame.swift` (or app frame-source adapter owned jointly with renderer), and the layout/hit-test/document-line facade tests (`caretRect`, `firstRect`/`selectionRects`, line/column conversions, `splitLines`/`expandedLine`, `contentSize`, visible ranges, hit testing, VoiceOver line access) | Do not mark complete without fallback-font/face tests and layout-seam tests; coordinate with renderer owner for `EncodedGlyph` face metadata and with U1/U3 surface owners |
+| **Document authority owner** (U1) | `Sources/Kestrel/Editor/Native/**` (new), `Sources/Kestrel/Scenes/EditorWindowModel.swift`, `Sources/Kestrel/Editor/Render/MetalEditorRepresentable.swift`, `Sources/Kestrel/Search/FindReplaceViewModel.swift`, `Sources/Kestrel/Bridge/CoreFindEngine.swift` callers, `Sources/Kestrel/Scenes/EditorWindowView.swift` model wiring only, tests `SceneLogicTests`/`UnsavedChangesTests`/`LargeFileTests`/`FileBrowserTests`/`WorkspaceTests`/`EditorPolishTests` model sections | `MetalEditorView` renderer internals, feature chrome views (until U4), engine package (U0 owners); coordinator moves `CoreExternalClassifier` out of `KestrelEditorHandle.swift` before retirement |
+| **Editor surface/input owner** (U1/U3) | `Sources/Kestrel/Editor/Render/MetalEditorView.swift`, `MetalEditorTextInput.swift`, `Editor/Input/**`, `Editor/Folds/**`, `Editor/Vim/**`, `Editor/Touch/**`, `Editor/Pointer/**`, `Editor/LargeFile/**`, `Editor/SmoothScroll.swift`, `Accessibility/**`, tests `EditorTextInputTests`/`FoldsTests`/`TouchSelectionTests`/`PointerSupportTests`/`AccessibilityTests`/`VimUITests`/`FindReplaceTests` view portions | Renderer files (U2/#145 owner), `EditorWindowModel.swift` (authority owner), chrome panels |
+| **Renderer owner** (U2, in-flight PR #145) | PR #145 files: `Sources/Kestrel/Editor/Render/MetalEditorRenderer.swift`, `MetalEditorGlyphAtlas.swift`, `MetalEditorShaders.metal`, `Tests/KestrelTests/MetalEditorDirectRendererTests.swift`; legacy `MetalDisplayListRenderer.swift`, `GlyphAtlas.swift`, renderer portions of `MetalEditorView` frame loop (coordinate with surface owner), tests `MetalEditorRenderTests`, `RenderLogicTests`, `DisplayListCodecTests` | Engine package / CoreText seam (U0-CoreText owner), `NativeEditorDocument`, input/touch/accessibility files, chrome, generated project |
+| **Git transport owner** (in-flight PR #146, S9) | `Packages/KestrelEngine/Sources/KestrelGit/{Protocol,PackIngest,HTTPRemoteTransport,ObjectStore,Repository,Branch,Transport}.swift` and `Packages/KestrelEngine/Tests/KestrelGitTests/{HTTPFetchTransportTests,PackIngestTests,RemoteProtocolFoundationTests,RefPathTraversalTests,TestHTTPServer}.swift` | App shell chrome (`SourceControl/*` view/controllers owned by chrome/feature owners; S9 shell wiring coordinates through models); no `project.yml`/generated files |
+| **UIKit window/chrome owner(s)** (U4/U5) | New controllers under `Sources/Kestrel/Scenes/` (except `EditorWindowModel`), `Sources/Kestrel/Search/*ViewController*`, `Workspace/*ViewController*`, `Tasks/*ViewController*`, `SourceControl/*ViewController*`, `Remote/*ViewController*`, `Settings/*ViewController*`, `Commands/*ViewController*`, `Editor/Vim/Vim*View*Controller*`, `Scenes/ExternalDisplay*`; plus the corresponding SwiftUI views only when deleting them. U4pane pre-extraction of `EditorWindowView.swift` has one owner before U4a–d split | `NativeEditorDocument`, engine package, renderer files, `MetalEditorView` input/touch internals; coordinator flips root only after U4 sub-PRs; U4a–d must not concurrently edit monolithic `EditorWindowView.swift` |
 | **Feature logic agents** (search/tasks/source-control/remote/workspace/scratchpad) | Their feature folders (`Search/FindReplaceEngine`, `ProjectSearch`, `Tasks`, `SourceControl`, `Remote`, `Workspace`, `Scratchpad`, `Commands`, `Settings` logic not views) | View files owned by chrome owner while UI migration is in flight; coordinate via existing model APIs/tests |
 | **Coordinator / integration** | `project.yml`, generated `Kestrel.xcodeproj`/`Info.plist` (never commit generated files), `docs/swift-rewrite-test-ledger.md`, `docs/swift-rewrite-handoff.md`, merge conflict resolution, full gate | Individual feature implementations; S11 deletions require Will’s approval |
 
@@ -1161,37 +1444,55 @@ land it in an earlier PR with tests green before later suites depend on it.
 
 ## 7. Unresolved blockers / decisions (do not invent answers)
 
-1. **Custom frame/overlay API gap (blocks U2 direct renderer):** `KestrelEditor.Editor.frameWithTheme`
-   does not expose damage rects, additional selection ranges, find highlights, problem underlines/
-   gutter markers, easymotion labels, Vim caret shapes/colours, full theme parity, and uses
-   `MonospaceShaper` scalar glyph IDs rather than CoreText `CGGlyph` for the active `CTFont`. Need
-   engine owner + renderer owner to agree on an additive `FrameOverlay`/frame theme/request API or
-   an app-side overlay contract; until then `MetalEditorView` can only render via old
-   `EditorFrameBuilder`/KDL1 path.
+1. **CoreText/frame/layout seam gap (blocks complete U2; PR #145 is partial/in review, U0-CoreText
+   workstream active and not complete):** PR #145 adds `MetalEditorRenderer`/`MetalEditorVertexEncoder`/
+   `MetalEditorGlyphAtlas`/`MetalEditorShaders.metal` and consumes `KestrelRender.EncodedFrame`, but
+   `KestrelEditor.Editor.frameWithTheme` still uses `MonospaceShaper` scalar glyph IDs rather than
+   real CoreText `CGGlyph`s for the active `CTFont`. `EncodedGlyph` lacks font/face identity, so
+   fallback faces (emoji/combining/non-primary faces) cannot resolve against
+   `MetalEditorGlyphAtlas`’s single primary `FontHandle` key. The engine frame also still lacks
+   damage/overlay parameters (additional selections, find highlights, problem underlines/gutter
+   markers, easymotion labels, Vim caret shapes/colours, full theme parity) and the
+   layout/hit-test/document-line facade (`caretRect`, `firstRect`/`selectionRects`,
+   `lineAndDisplayColumn`, `lineAndCharacterColumn`, `charIndex(forLine:displayColumn:)`/display-row
+   variant, `splitLines`/`expandedLine`/line API, `contentSize`, visible ranges, hit testing,
+   VoiceOver line access). CoreText glyphs/face identity + layout facade are U0-CoreText deliverables;
+   overlay/theme contract is a separate U0 engine seam. Until then `EditorFrameBuilder` cannot be
+   retired from geometry/live rendering.
 2. **Vim single-document authority:** `KestrelVim.VimState` owns an independent mutable buffer and
    current shell does full-text/diff sync via `VimBridge`/`VimController`. Architecture §6.7 calls
    for deleting the standalone handle + full-text snapshot/diff loop. Decide whether U0 adds an
-   Editor-backed Vim action/session API (largest engine change) or whether a versioned single-writer
-   adapter is acceptable temporarily; until resolved, `VimBridge` cannot be removed and the “one
-   document authority” claim has a documented Vim mirror exception. Do not delete it silently.
+   Editor-backed Vim action/session API (largest engine change) or whether a documented versioned
+   single-writer adapter is acceptable as an explicit U1 exit exception; until resolved, `VimBridge`
+   cannot be removed and the “one document authority” claim has a documented Vim mirror exception.
+   Preserve or explicitly change current NUL-refusal fallback behavior (`fallBackToPlainSwiftEditing`
+   and tests). Do not delete it silently.
 3. **Coordinate units:** shell/tests currently use Swift `Character` (grapheme) indices while
-   `KestrelBuffer`/`KestrelEditor` use Unicode scalar offsets. Need a staged migration (planners,
-   diagnostics/symbols, reveal/find requests, Vim converter, tests) with emoji flags/combining/CRLF
-   parity tests. Converting without a written contract risks breaking caret/selection/find/accessibility
-   behavior; do not treat Character and scalar offsets interchangeably.
+   `KestrelBuffer`/`KestrelEditor` use Unicode scalar offsets. `Buffer.charToUTF16`/`utf16ToChar`
+   snap only UTF-16 surrogate pairs; they do **not** snap combining/flag/ZWJ grapheme clusters.
+   `KestrelText`/layout clusters via the U0 layout seam own grapheme/midpoint/tab/line-break
+   snapping. Need a staged migration (planners, diagnostics/symbols, reveal/find requests, Vim
+   converter, tests) with surrogate/flag/combining/CRLF/mixed-line-ending parity tests. Do not treat
+   Character and scalar offsets interchangeably or attribute grapheme snapping to `Buffer`.
 4. **Saved-baseline absence and composition transactions:** `Editor` currently always has a saved
    fingerprint and always records undo on `applyReplaceRange`. Need additive engine APIs (or an
-   explicitly tested facade design) for imported/restored dirty docs (`savedText == nil`) and IME
-   marked text preview/cancel/one-undo-commit before U1 can preserve all `UnsavedChangesTests` and
-   `EditorTextInputTests` assertions.
-5. **`@SceneStorage` → UIKit restoration migration:** existing `EditorWindowView` stores restoration
-   JSON in SwiftUI `@SceneStorage("kestrel.editor.restoration")`; existing `EditorWindowModel` also
-   supports per-scene `UserDefaults` keys (`kestrel.editorScene.<id>[.externalDisplay]`) and
-   `NSUserActivity` (`com.willcraig.kestrel.editorScene`). SwiftUI scene storage is system-managed;
-   when the app switches to UIKit scenes, verify how to read/migrate an existing SwiftUI scene’s
-   stored value or accept one-time loss only with explicit product decision. Also verify how
-   `openWindow(id:value:)`/`WindowGroup(for: FileReference.self)` encodes `FileReference` into
-   `NSUserActivity` so drag-out/open-new-window compatibility is preserved or migrated.
+   explicitly tested facade design) for imported/restored/recovered dirty docs (`savedText == nil`):
+   no-baseline external verdicts must be identical buffer/disk → `.unchanged`, differing disk →
+   `.conflict`, missing disk → `.deleted`; `reseed` must clear/re-establish baseline per §2.3 (clean
+   reload establishes, dirty restore clears after reseed); large-file version-only dirty tests must
+   be preserved. IME marked-text preview/cancel/one-undo-commit API also needed before U1 can
+   preserve all `UnsavedChangesTests` and `EditorTextInputTests` assertions.
+5. **`@SceneStorage` → UIKit restoration migration:** main SwiftUI `EditorWindowView` stores
+   restoration JSON in `@SceneStorage("kestrel.editor.restoration")`; main scenes do **not** today
+   write `kestrel.editorScene.<id>` defaults (only `ExternalDisplaySceneDelegate` writes
+   `.externalDisplay` and `NSUserActivity`). SwiftUI scene storage is system-managed. Do one of:
+   (a) in the last SwiftUI release, add write-through persistence of main-scene restoration into
+   the per-scene `UserDefaults` key (and user activity) while still reading `@SceneStorage`; or
+   (b) get explicit product approval for one-time loss of old scene restoration. Do not assume main
+   scenes already write per-scene defaults. Include `stateRestorationActivity(for:)` /
+   `scene(_:continue:)` handling and tests for restoration + `FileReference` activities; also
+   verify how `openWindow(id:value:)`/`WindowGroup(for: FileReference.self)` encodes `FileReference`
+   into `NSUserActivity` so drag-out/new-window compatibility is preserved or migrated.
 6. **Loading/saving encoding behavior:** current shell full-text loader is strict UTF-8 + bounded
    lossy preview + `AtomicFileWriter`; `KestrelBuffer.Buffer.load/toBytes` supports encoding
    sniffing/BOM/UTF-16/32/lossy replacements and was designed as the engine contract. Decide whether
@@ -1210,36 +1511,54 @@ land it in an earlier PR with tests green before later suites depend on it.
    The strict `performAccessibilityAudit` smoke test allows no filtered issues; UIKit font/hit-target/
    label structure must be validated (44pt targets, Dynamic Type fonts on `UILabel`s, combined vs
    containing elements, labels on text not containers).
-9. **`project.yml`/generated project ownership and app package products:** U2/U5 require linking
-   `KestrelRender` (and likely `KestrelText`) plus adding UIKit scene configuration in `project.yml`
-   and `.metal` compile sources; a coordinator must make those edits and run `xcodegen generate`
-   (never commit generated `Kestrel.xcodeproj`/`Info.plist`). Keep Info.plist scene keys tested by
-   `SceneLogicTests`.
-10. **C-ABI oracle / S11:** four app test files still use `KestrelEditorHandle`; `CoreExternalClassifier`
-    lives in `Bridge/KestrelEditorHandle.swift` though production calls it today. U1 can replace the
-    production call with direct `NativeEditorDocument` classification while leaving the bridge file
-    intact; there is no approved S11 deletion of `core/`, `Frameworks/KestrelCore.xcframework`,
-    `Bridge/KestrelEditorHandle.swift`, or C ABI dependency from `project.yml` in S4. Also preserve
-    `KestrelCore.swift` lazy inspector version behavior until deliberate cleanup/S11.
-11. **Device-only performance validation:** `MetalEditorRenderTests` 60-line encode budget currently
-    measures the old KDL1 encode path on host; architecture §8 requires direct frame build + vertex/
-    Metal encode budget and device `InputToPresent`/60 Hz scroll/dropped-frame measurements on iPad
-    Air 4 (120 Hz only if ProMotion hardware available). No product decision to invent: report actual
-    measured gaps; don’t claim simulator numbers as device gate.
+9. **`project.yml`/generated project ownership and app package products:** integrating PR #145
+   renderer files, linking `KestrelRender` (and likely `KestrelText`), and U5 UIKit scene
+   configuration require coordinator edits to `project.yml` and running `xcodegen generate` after
+   each change (never commit generated `Kestrel.xcodeproj`/`Info.plist`). Keep Info.plist scene keys
+   tested by `SceneLogicTests`. #145’s `.metal` files/test target must be added there when it merges.
+10. **C-ABI oracle / S11 (oracle migration already merged in #147):** #147 (`6522db2`) migrated
+    `FindReplaceTests`, `KestrelCoreTests`, `SyntaxHighlightTests`, `UnsavedChangesTests` onto native
+    Swift APIs; none reference `KestrelEditorHandle` anymore, and focused simulator count is 82
+    (35+7+28+12; separate `SyntaxHighlightRenderTests` = 1 more file method). Do not redo oracle
+    migration. `CoreExternalClassifier` still lives in `Bridge/KestrelEditorHandle.swift` and has a
+    production caller (`EditorWindowModel.externalChangeVerdict`); relocate it out of that file
+    before retirement (U1 can switch the call to direct `NativeEditorDocument` classification while
+    leaving the file intact until approved S11 removal). No approved S11 deletion of `core/`,
+    `Frameworks/KestrelCore.xcframework`, `Bridge/KestrelEditorHandle.swift`, or C ABI dependency
+    from `project.yml` in S4. Preserve `KestrelCore.swift` lazy inspector version behavior until
+    deliberate cleanup/S11; preserve intentional #147 native differences (Blood fallback accepted;
+    unknown bare json stateless/plain/clears prior highlights).
+11. **Performance/device validation:** PR #145 (head `60c7935`, 17 tests, pending re-review/simulator
+    gate) makes no input→photon or zero-allocation perf claims; `MetalEditorRenderTests` 60-line
+    encode budget currently measures the legacy KDL1 encode path on host. Architecture §8 requires
+    direct frame build + vertex/Metal encode budget and Release device measurements on primary iPad
+    Air 4: median-of-5 cold launch to editable (<400 ms) and warm (<150 ms); `InputToPresent` p50/p99
+    + 60 Hz scroll/dropped-frame gate (120 Hz only reported on ProMotion hardware if available);
+    runner `scripts/swift-rewrite-bench-gate.sh` (Release `KestrelEngineBench`, budgets + optional
+    `--baseline` >5% regression gate). Simulator numbers are diagnostics only; report actual gaps,
+    don’t invent product decisions or claim device gate from simulator.
 
 ---
 
 ## 8. Suggested dispatch batches (after coordinator confirms §7 decisions)
 
-1. **Batch A (blocking seams):** U0 engine additions (saved baseline/composition/frame API/CoreText
-   glyphs) + package tests; U2 renderer work can begin against agreed `EncodedFrame`/overlay contract
-   in parallel on renderer files.
-2. **Batch B (authority + surface):** U1 document authority/input/model cutover with tests and UI
-   smoke; then U3 touch/pointer/accessibility/large-file/fallback. Renderer U2 merges after U1/U0
-   contract or alongside on disjoint files.
-3. **Batch C (parallel UIKit chrome):** U4a sidebar/workspace/scratchpad, U4b shell/find/search/
-   quick open, U4c run/tasks/source-control, U4d remote/settings/Vim/unsaved sheets can be four
-   parallel worktrees with the ownership table in §6; each embeds its UIKit controller under the
-   temporary SwiftUI root and runs its focused suites + affected UI tests.
-4. **Batch D:** U5 UIKit scene/window flip + restoration/startup/perf + final SwiftUI removal; then
-   U6 oracle test migration/full gate, preserving all S11 artifacts for Will’s approval.
+1. **Batch A (blocking seams + renderer review integration):** U0-CoreText active workstream
+   completes CoreText glyph/face identity + engine layout/hit-test/document-line facade; other U0
+   engine additions (saved baseline/composition/frame overlay/theme contract) land with package
+   tests. Coordinate with renderer owner reviewing/integrating PR #145 (`60c7935`, 17 tests, pending
+   re-review and simulator gate) rather than starting a duplicate renderer.
+2. **Batch B (authority + surface):** U1 document authority/input/model cutover (including U0 layout
+   seam adoption, `MetalEditorRepresentable`/`FindReplaceViewModel`, Vim conditional decision,
+   saved-baseline/NUL behavior) with tests and UI smoke; then U3 touch/pointer/accessibility/
+   large-file/fallback using the layout seam. Renderer U2 integration merges after U0-CoreText and
+   U1/U0 contract or alongside on disjoint files.
+3. **Batch C (parallel UIKit chrome):** after one-owner U4pane pre-extraction of monolithic
+   `EditorWindowView.swift`, U4a sidebar/workspace/scratchpad, U4b shell/find/search/quick open, U4c
+   run/tasks/source-control, U4d remote/settings/Vim/unsaved sheets can be parallel worktrees with
+   the ownership table in §6; each embeds its UIKit controller under the temporary SwiftUI root and
+   runs its focused suites + affected UI tests; mount-point edits merge serially.
+4. **Batch D:** U5 UIKit scene/window flip (moving/merging existing `KestrelAppDelegate`, no
+   duplicate class) + restoration/write-through migration + startup/perf (Release iPad Air 4
+   median-of-5 cold/warm, InputToPresent/60 Hz, bench gate script, `xcodegen generate`) + final
+   SwiftUI removal; then U6 verification/S11 gating (oracle migration already merged in #147;
+   relocate `CoreExternalClassifier`; preserve all S11 artifacts for Will’s explicit approval).
