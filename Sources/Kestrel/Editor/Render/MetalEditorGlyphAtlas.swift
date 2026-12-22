@@ -14,6 +14,23 @@ import Metal
 ///   atlas so the direct frame path produces identical glyph geometry
 ///   and pixels during the migration (pinned by parity tests).
 ///
+/// Known production-cutover follow-ups (NOT solved in this slice):
+/// - The atlas is a `.shared` `MTLTexture` uploaded through
+///   `Texture.replace` with no explicit cross-command-buffer GPU
+///   synchronization or version fencing; the caller/frame cadence is
+///   assumed serialized on the main thread.
+/// - It is a single page: when full, `reset()` zeroes the texture and
+///   clears the cache wholesale. Quads already emitted earlier in the
+///   same frame can then sample reset/overwritten texels; cutover needs
+///   multi-page/LRU eviction or reset invalidation + rebuild of the
+///   current frame's glyphs.
+/// - Rasterization still goes through the path-based `GlyphRasterizer`
+///   (per-miss `CGPath`, bitmap arrays, context and row copy); a
+///   reusable `CTFontDrawGlyphs` coverage context is still pending.
+/// - Font identity is PostScript name + point size bits + scale bits
+///   only, not full CTFont descriptor/traits/variations/matrix or the
+///   per-glyph fallback font identity.
+///
 /// The atlas is main-thread owned like the editor view; it is not
 /// synchronized.
 final class MetalEditorGlyphAtlas {

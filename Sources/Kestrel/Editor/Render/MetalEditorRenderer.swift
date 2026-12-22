@@ -185,14 +185,36 @@ struct MetalEditorVertexEncoder {
 /// - Shaders come from the build-time `.metal` source compiled into the
 ///   app's default `MTLLibrary` (no `makeLibrary(source:)`).
 /// - Vertex/uniform buffers live in a three-slot ring guarded by a
-///   per-slot semaphore; `waitUntilCompleted` is never called on the
-///   frame path.
+///   per-slot semaphore; acquisition is nonblocking so a busy ring drops
+///   the frame instead of stalling the main thread. `waitUntilCompleted`
+///   is never called on the frame path.
 /// - One pipeline draws solid rects/carets and atlas-textured glyph
 ///   quads with alpha blending in frame paint order.
 /// - Frames with empty damage are full redraws (clear + unclipped);
 ///   frames with damage load the retained target and replay vertices
 ///   under a scissor rect per damage region. The retained backing
-///   texture forces a full redraw when it is first created or resized.
+///   texture forces a full redraw when it is first created or resized,
+///   and any failed render (including a missing blit encoder) re-arms
+///   that full-redraw flag without presenting the failed drawable.
+///
+/// Known production-cutover follow-ups (NOT solved in this slice):
+/// - Per-frame `MTLCommandBuffer`, render encoder, blit encoder and
+///   slot completion-handler closure are still allocated each frame;
+///   only the `MTLRenderPassDescriptor` is reused here. Broader
+///   encoder/closure allocation work belongs to the view cutover.
+/// - `MetalEditorGlyphAtlas` uploads coverage synchronously to a
+///   `.shared` texture without explicit cross-command-buffer GPU
+///   synchronization/version fencing, and a single-page reset can
+///   invalidate quads already emitted in the current frame.
+/// - Glyph rasterization still uses the legacy path-based
+///   `GlyphRasterizer` (CGPath + per-miss bitmap allocations) instead
+///   of a reusable `CTFontDrawGlyphs` coverage context.
+/// - Atlas font identity is only PostScript name + point size + scale
+///   (not full CTFont descriptor/traits/variations/matrix or fallback
+///   font identity).
+/// - Engine `MonospaceShaper` vs CoreText font/shaper alignment (U0) is
+///   not wired; engine-frame readback here checks geometry/colors, not
+///   meaningful text shaping.
 final class MetalEditorRenderer {
     /// Number of vertex/uniform ring slots (triple buffering).
     static let slotCount = 3
@@ -214,10 +236,35 @@ final class MetalEditorRenderer {
 
     /// Vertices built for the most recent `encode` (tests/telemetry).
     private(set) var lastVertexCount = 0
-    /// Ring slot used by the most recent `encode`.
+    /// Ring slot used by the most recent encoded `encode`.
     private(set) var lastRingSlot = 0
     /// Whether the most recent `encode` took the full-redraw path.
     private(set) var didUseFullRedrawLastFrame = false
+    /// True when the most recent `encode` dropped the frame because all
+    /// ring slots were still in flight (nonblocking backpressure).
+    private(set) var didSkipFrameForBackpressure = false
+
+    /// Retained backing texture needs a full clear + unclipped redraw.
+    /// Set when the backing is created/resized and whenever a render
+    /// fails after encode; cleared only after a blit succeeds.
+    private(set) var backingNeedsFullRedraw = true
+
+    /// Whether the most recent live `render` handed the drawable to
+    /// Metal for presentation. False on any skipped/failed frame.
+    private(set) var lastRenderPresented = false
+
+    /// Test seam only: forces `render(frame:to: CAMetalDrawable)` to see
+    /// a missing blit encoder so the failure path can be exercised on
+    /// hosts where blit-encoder allocation cannot otherwise fail.
+    /// Production never sets this.
+    var simulateBlitEncoderFailureForTesting = false
+
+    /// Shared pass descriptor, reconfigured per encode instead of
+    /// allocating a fresh descriptor on every frame.
+    private let passDescriptor = MTLRenderPassDescriptor()
+
+    /// The stored descriptor (tests verify identity reuse).
+    var renderPassDescriptorForTesting: MTLRenderPassDescriptor { passDescriptor }
 
     private let pipelineState: MTLRenderPipelineState
     private let samplerState: MTLSamplerState
@@ -233,7 +280,6 @@ final class MetalEditorRenderer {
     private var nextSlotIndex = 0
 
     private var backingTexture: MTLTexture?
-    private var backingNeedsFullRedraw = true
 
     /// Creates the renderer, or nil when Metal / shader library /
     /// pipeline creation is unavailable (the shell then falls back to
@@ -335,7 +381,9 @@ final class MetalEditorRenderer {
     /// - Parameter clearColor: used on full redraws (empty damage).
     /// - Returns: true when the frame was accepted and encoded (the
     ///   caller must commit `commandBuffer` so the ring slot is
-    ///   released); false when no render encoder could be created.
+    ///   released); false when no ring slot is free (backpressure drop),
+    ///   a buffer could not be grown, or no render encoder could be
+    ///   created.
     @discardableResult
     func encode(
         frame: EncodedFrame,
@@ -369,10 +417,15 @@ final class MetalEditorRenderer {
         let fullRedraw = forceFullRedraw || frame.isFullRedraw
         let requiredCapacity = MetalEditorVertexEncoder.requiredVertexCapacity(for: frame)
 
-        let slotIndex = nextSlotIndex
-        nextSlotIndex = (nextSlotIndex + 1) % Self.slotCount
+        didSkipFrameForBackpressure = false
+        guard let slotIndex = acquireSlot() else {
+            // Nonblocking triple-buffering contract: never wait on the
+            // main/frame path; drop this frame instead of deadlocking if
+            // the caller has not committed an earlier frame.
+            didSkipFrameForBackpressure = true
+            return false
+        }
         let semaphore = slots[slotIndex].semaphore
-        semaphore.wait()
 
         guard ensureCapacity(forSlot: slotIndex, required: requiredCapacity) else {
             semaphore.signal()
@@ -408,8 +461,8 @@ final class MetalEditorRenderer {
             return true
         }
 
-        let passDescriptor = MTLRenderPassDescriptor()
-        guard let attachment = passDescriptor.colorAttachments[0] else {
+        let attachment = passDescriptor.colorAttachments[0]
+        guard let attachment else {
             semaphore.signal()
             return false
         }
@@ -464,8 +517,12 @@ final class MetalEditorRenderer {
 
     /// Renders a frame via the retained backing texture and presents
     /// the blit result on `drawable`. The live path: creates one command
-    /// buffer, encodes into the private retained texture, blits to the
-    /// drawable, then presents and commits.
+    /// buffer, encodes into the private retained texture, requires blit
+    /// encoding to succeed, blits to the drawable, then presents and
+    /// commits. If encoding or blit creation fails, nothing is presented;
+    /// the command buffer is committed without present when necessary so
+    /// any ring-slot completion handler attached by `encode` still runs,
+    /// and the backing stays flagged for a full redraw.
     @discardableResult
     func render(
         frame: EncodedFrame,
@@ -474,6 +531,7 @@ final class MetalEditorRenderer {
         scale: CGFloat,
         clearColor: MTLClearColor
     ) -> Bool {
+        lastRenderPresented = false
         let drawableSize = CGSize(
             width: drawable.texture.width, height: drawable.texture.height)
         guard let backing = backingTextureInSize(drawableSize) else { return false }
@@ -487,23 +545,45 @@ final class MetalEditorRenderer {
             scale: scale,
             clearColor: clearColor,
             forceFullRedraw: forceFull)
-        guard ok else { return false }
-        backingNeedsFullRedraw = false
-        if let blit = commandBuffer.makeBlitCommandEncoder() {
-            blit.copy(
-                from: backing,
-                sourceSlice: 0,
-                sourceLevel: 0,
-                sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
-                sourceSize: MTLSize(width: backing.width, height: backing.height, depth: 1),
-                to: drawable.texture,
-                destinationSlice: 0,
-                destinationLevel: 0,
-                destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
-            blit.endEncoding()
+        guard ok else {
+            // No render encoder/handler was attached (encode releases the
+            // slot itself on failure), or the frame was dropped for
+            // backpressure. Nothing was committed or presented.
+            return false
         }
+
+        // `encode` returned true; it may have attached a completion handler
+        // that releases the ring slot on command-buffer completion. Every
+        // exit from here must either commit that command buffer without
+        // presenting or complete the successful present path.
+        let blit: MTLBlitCommandEncoder?
+        if simulateBlitEncoderFailureForTesting {
+            blit = nil
+        } else {
+            blit = commandBuffer.makeBlitCommandEncoder()
+        }
+        guard let blit else {
+            backingNeedsFullRedraw = true
+            // Commit without present: releases the ring slot attached by
+            // encode without showing uninitialized/stale drawable content.
+            commandBuffer.commit()
+            return false
+        }
+        blit.copy(
+            from: backing,
+            sourceSlice: 0,
+            sourceLevel: 0,
+            sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+            sourceSize: MTLSize(width: backing.width, height: backing.height, depth: 1),
+            to: drawable.texture,
+            destinationSlice: 0,
+            destinationLevel: 0,
+            destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0))
+        blit.endEncoding()
+        backingNeedsFullRedraw = false
         commandBuffer.present(drawable)
         commandBuffer.commit()
+        lastRenderPresented = true
         return true
     }
 
@@ -518,6 +598,7 @@ final class MetalEditorRenderer {
         scale: CGFloat,
         clearColor: MTLClearColor
     ) -> Bool {
+        lastRenderPresented = false
         guard let drawable = layer.nextDrawable() else { return false }
         return render(
             frame: frame, to: drawable, font: font, scale: scale, clearColor: clearColor)
@@ -527,22 +608,62 @@ final class MetalEditorRenderer {
 
     /// Scissor rect for one damage rect, clamped to the target. Same
     /// rounding/clamping as the legacy renderer so damage semantics are
-    /// preserved.
+    /// preserved. Non-finite inputs/scales and out-of-range values are
+    /// rejected/clamped before any Float-to-Int conversion so malformed
+    /// frames can never trap the frame path.
     static func scissorRect(
         for damage: DamageRect,
         targetWidth: Int,
         targetHeight: Int,
         scale: Float
     ) -> MTLScissorRect? {
-        let x = max(0, Int((damage.x * scale).rounded(.down)))
-        let y = max(0, Int((damage.y * scale).rounded(.down)))
-        let width = Int((damage.w * scale).rounded(.up))
-        let height = Int((damage.h * scale).rounded(.up))
-        guard width > 0, height > 0, x < targetWidth, y < targetHeight else { return nil }
-        return MTLScissorRect(
-            x: x, y: y,
-            width: min(width, targetWidth - x),
-            height: min(height, targetHeight - y))
+        guard targetWidth > 0, targetHeight > 0, scale.isFinite, scale > 0 else { return nil }
+        let xF = damage.x * scale
+        let yF = damage.y * scale
+        let wF = damage.w * scale
+        let hF = damage.h * scale
+        guard xF.isFinite, yF.isFinite, wF.isFinite, hF.isFinite, wF > 0, hF > 0 else {
+            return nil
+        }
+        let x: Int
+        if xF <= 0 {
+            x = 0
+        } else if xF >= Float(targetWidth) {
+            return nil
+        } else {
+            x = Int(xF.rounded(.down))
+        }
+        let y: Int
+        if yF <= 0 {
+            y = 0
+        } else if yF >= Float(targetHeight) {
+            return nil
+        } else {
+            y = Int(yF.rounded(.down))
+        }
+        guard x < targetWidth, y < targetHeight else { return nil }
+        let remainingWidth = targetWidth - x
+        let width = wF >= Float(remainingWidth) ? remainingWidth : Int(wF.rounded(.up))
+        let remainingHeight = targetHeight - y
+        let height = hF >= Float(remainingHeight) ? remainingHeight : Int(hF.rounded(.up))
+        guard width > 0, height > 0 else { return nil }
+        return MTLScissorRect(x: x, y: y, width: width, height: height)
+    }
+
+    /// Nonblocking slot acquisition. Tries each ring slot once starting
+    /// at `nextSlotIndex`; returns nil when all three are still in flight
+    /// so the caller can drop the frame without blocking or deadlocking
+    /// on an uncommitted command buffer.
+    private func acquireSlot() -> Int? {
+        let start = nextSlotIndex
+        for offset in 0..<Self.slotCount {
+            let index = (start + offset) % Self.slotCount
+            if slots[index].semaphore.wait(timeout: .now()) == .success {
+                nextSlotIndex = (index + 1) % Self.slotCount
+                return index
+            }
+        }
+        return nil
     }
 
     /// Per-slot vertex capacity (tests/telemetry): slots start at
