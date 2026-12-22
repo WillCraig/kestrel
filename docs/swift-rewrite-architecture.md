@@ -24,7 +24,7 @@ budgets below on an M-series iPad in Release.
 | Path | Budget | Source |
 |---|---|---|
 | Keystroke input → present (p99) | < 8 ms; target p50 < 2 ms | product bar; core frame budget |
-| Scroll (100k-line file) | sustained 120 Hz (8.3 ms/frame), no dropped frames | ProMotion bar |
+| Scroll (100k-line file) | sustained 120 Hz (8.3 ms/frame) on ProMotion hardware, no dropped frames; primary test device (iPad Air 4, 60 Hz) gated at 60 Hz (16.7 ms) | 120 Hz where hardware supports it |
 | Cold launch → editable | < 400 ms (measured on device, median of 5) | `Perf/StartupBudget` |
 | Warm launch → editable | < 150 ms | `Perf/StartupBudget` |
 | Open 100 MB file → first paint | < 1 s, chunked/lazy; highlighting may trail | core budgets |
@@ -51,13 +51,14 @@ Hard constraints:
    spans, preallocated pools/rings, and integer indices.
 4. **C is allowed only where Swift cannot meet the target, isolated behind a Swift interface**:
    vendored [tree-sitter](https://tree-sitter.github.io) runtime + MIT grammar C sources (the
-   same grammars the Rust core links today), plus a minimal C shim for POSIX/Linux APIs in the
-   host daemon (`forkpty`, `inotify`, signals) if Swift's Glibc module cannot express them.
+   same grammars the Rust core links today), plus a minimal C shim for Darwin/POSIX APIs in the
+   macOS host daemon (`forkpty`, signals) if Swift's Darwin module cannot express them
+   directly. There is no Linux target.
    No Objective-C except where UIKit requires it; no new third-party Swift/SPM runtime
    dependencies.
 5. **Behavioral compatibility**: port the Rust tests first, never delete a behavior because it
    is hard; flag it. Preserve the shipped `ideavimrc` semantics, keymaps, theme JSON, recovery
-   format v2, remote protocol v1/v2 wire format, display-list `KDL1` format, file encodings
+   format (v3 write, v1–v3 read), remote protocol v1/v2 wire format, display-list `KDL1` format, file encodings
    (BOM/UTF-16/UTF-32/CRLF/CR/mixed), and every current shell interaction.
 6. **Licensing**: MIT-compatible only (see `LICENSING.md`). Tree-sitter and grammars are MIT;
    no Zed/GPL code. Do not use `libgit2` (GPL-2.0 with linking exception is outside the
@@ -106,8 +107,8 @@ Hard constraints:
 │ Platform frameworks: Metal · CoreText · UIKit · CryptoKit · Foundation · Security/Keychain ·    │
 │   Network.framework/POSIX · os_signpost/OSSignposter · UniformTypeIdentifiers                    │
 └────────────────────────────────────────────────────────────────────────────────────────────────┘
-Host side (macOS/Linux, not linked into the iOS app):
-  Packages/KestrelRemoteDaemon → executable `kestrel-remote` (Swift, static Linux build option)
+Host side (macOS only, not linked into the iOS app):
+  Packages/KestrelRemoteDaemon → executable `kestrel-remote` (Swift, macOS executable)
   Wire-compatible kestrel-remote-proto v1/v2 daemon: Exec · PTY · LSP · FS (+v2 mutations) · Search
 ```
 
@@ -145,7 +146,7 @@ editor surface are replaced by the Swift engine + new Metal pipeline in §6.
 | `KestrelTasks` | `kestrel-tasks` | Task specs/defaults, run plans, `TaskRunner`, problem matcher, JUnit/Gradle parsers, run-on-save | RemoteProto, KestrelRegex, KestrelProject |
 | `KestrelGit` | `kestrel-git` | Object store, index, diff/line diff/gutter, status, stage, commit, branch, log, transport abstraction | KestrelProject, KestrelRegex |
 | `KestrelTerminal` | `kestrel-terminal` | VT state machine, styled cell grid, scrollback, soft-wrap reflow, link detection | — |
-| `KestrelRemoteDaemon` | `kestrel-remote` binary | Host daemon CLI: roots confinement, token, Exec, PTY, LSP, FS v1/v2, Search, stdio/TCP server | RemoteProto, KestrelRegex, KestrelBuffer (search) |
+| `KestrelRemoteDaemon` | `kestrel-remote` binary | macOS host daemon CLI: roots confinement, token, Exec, PTY, LSP, FS v1/v2, Search, stdio server | RemoteProto, KestrelRegex, KestrelBuffer (search) |
 
 App-layer ownership:
 
@@ -511,8 +512,8 @@ fold state, dirty fingerprint and optional syntax highlight spans.
   (temp sibling, fsync, rename, permissions preserved, symlink save-through rules).
 - `KestrelProject.LocalFs`/`FakeFs`: the rooted `Fs` abstraction, lexical `..`/symlink escape
   checks, dangling-symlink behavior, directory fsync semantics, deterministic `FakeFs`
-  (logical clock/synchronous watch) for tests, watch events (FSEvents/DispatchSource/inotify;
-  polling fallback only where necessary), atomic write (temp `.kestrel-tmp-*`, permissions
+  (logical clock/synchronous watch) for tests, watch events (FSEvents/DispatchSource; polling
+  fallback only where necessary), atomic write (temp `.kestrel-tmp-*`, permissions
   applied before writing, read-only refusal, stale temp sweep), and scanning (`FileTree` with
   stable entry ids, default ignored dirs `.git,target,node_modules,.build,.gradle,build,
   DerivedData,__pycache__`, ignore/gitignore/parent rules, incremental `rescan_dir`).
@@ -524,8 +525,8 @@ fold state, dirty fingerprint and optional syntax highlight spans.
   bounded queues, real PTY with bounded queues and 2 ms/16 KiB output batching, incremental
   lossy UTF-8 hold, `LspSpawn` pipes, `Fs*` v1 + v2 mutations (`FsMutate` + protocol ≥2),
   watch events, Search delegated to `KestrelSearch`, Cancel acks, EOF kills children and
-  waits ≤5 s; stdio-only (no listener). Platforms: macOS arm64/x86_64 and Linux
-  x86_64/aarch64 (decision D1).
+  waits ≤5 s; stdio-only (no listener). Platform: **macOS only** (D1 resolved: no Linux
+  target).
 
 ## 5. Threading, ownership and lifetime model
 
@@ -593,7 +594,9 @@ fold state, dirty fingerprint and optional syntax highlight spans.
   The link is paused when there is nothing to draw (no edit, scroll, selection, caret blink or
   animation) and resumed on invalidation, matching the existing dirty-frame model; caret blink
   schedules frames only on its phase changes. Scrolling on the display link interpolates from
-  the momentum planner at 120 Hz; touch/pointer events update target offset immediately.
+  the momentum planner at the display's refresh rate (60 Hz on the primary iPad Air 4,
+  120 Hz where ProMotion hardware is available); touch/pointer events update target offset
+  immediately.
 - **Glyph atlas**: `r8Unorm` coverage atlas with shelf packing, multi-page/LRU eviction (or
   reset + rebuild visible rows) and a key derived from `(CTFont, CGGlyph, scale)` — never
   `CTFontCopyPostScriptName(... ) as String` per glyph as the current shell does. Cache
@@ -881,7 +884,8 @@ rewrite; after Rust removal the Swift baseline becomes the reference).
   frame build + vertex assembly + Metal encode (port `MetalEditorRenderTests`' 60-line frame
   best-round median < 8.3 ms budget into the new path); p50/p99 input→present on device via
   `OSSignposter` (touch/key down timestamp → first `present`), scroll frame pacing/dropped
-  frames at 120 Hz.
+  frames at the primary device's 60 Hz (16.7 ms) and, when ProMotion hardware is available,
+  separately at 120 Hz (8.3 ms).
 - Syntax: parse/highlight 10k lines; per language parse/highlight 5k lines (Swift, Rust, C,
   C++, Python, TypeScript, TSX, Java, Blood fallback); highlight viewport 50 lines;
   incremental edit 10k lines; cold first frame after language install.
@@ -900,9 +904,12 @@ rewrite; after Rust removal the Swift baseline becomes the reference).
 
 **Acceptance:** every existing budget stays at or below its Rust budget; Swift must not
 regress >5% on stable frame-path workloads without sign-off. Device report gives p50/p99
-input-to-photon, scroll dropped-frame count, startup and memory on a named iPad (decision D3).
-Simulator numbers are an upper bound only, never the gate. A benchmark report PR compares Rust
-vs Swift with raw numbers and flags any regression instead of hiding it.
+input-to-photon, scroll dropped-frame count, startup and memory on the named primary iPad
+(Air 4th generation, 60 Hz, decision D3 resolved). 120 Hz ProMotion numbers are reported
+separately only if ProMotion hardware is available; until then the 120 Hz claim stays
+unverified and the device gate is 60 Hz. Simulator numbers are an upper bound only, never the
+gate. A benchmark report PR compares Rust vs Swift with raw numbers and flags any regression
+instead of hiding it.
 
 ## 9. Delivery slices (PR order)
 
@@ -926,7 +933,8 @@ calls where available and the old C bridge only for not-yet-ported modules.
    build. No UI cutover yet.
 5. **S4 — Native Metal editor surface + UIKit shell host**: replace the Swift display-list
    builder and C-ABI shadow handles in the app with the Swift editor; new Metal pipeline
-   (triple buffering, 120 Hz link, direct frame, retained damage, no SwiftUI in surface);
+   (triple buffering, display-refresh display link up to 120 Hz, direct frame, retained
+   damage, no SwiftUI in surface);
    input/IME/key/touch/pointer/accessibility wiring; wire open/edit/save/dirty/undo/folds;
    existing Swift tests migrated. App runs the new editor without syntax/Vim yet.
 6. **S5 — Syntax + large-file**: vendored tree-sitter C target and queries, registry,
@@ -966,9 +974,10 @@ calls where available and the old C bridge only for not-yet-ported modules.
 - **SSH from scratch**: highest security risk; decision D2 (pure Swift CryptoKit vs vendored
   BSD libssh2). Either way: host-key verification, known_hosts, key auth from Keychain, no
   plaintext fallback, interop tests against OpenSSH, explicit failure surfacing.
-- **Linux daemon build**: Swift toolchain/cross-compile pipeline; decision D1. Protocol golden
-  tests and stdio daemon integration tests are the gate; static stdlib build avoids host
-  runtime dependency. Keep daemon separate from app target so iOS build never needs Linux.
+- **macOS daemon build**: Swift executable for macOS only (D1 resolved: no Linux target, no
+  cross-platform PTY/inotify pipeline). Protocol golden tests and stdio daemon integration
+  tests are the gate; keep the daemon separate from the app target so the iOS build never
+  depends on host code.
 - **Git completeness**: pure Swift scope is large (packfiles, delta, index, transport). The
   existing Swift shell mirror de-risks object store/index/diff; complete in S9; keep current
   disabled push/pull behavior honest until implemented.
@@ -983,24 +992,25 @@ calls where available and the old C bridge only for not-yet-ported modules.
 The rewrite is not blocked for buffer/text/editor/syntax/Vim/search modules, but the following
 choices are genuinely uncertain and need Will's explicit call before their slices:
 
-- **D1 — Host daemon (`kestrel-remote`) build/packaging.** The Rust daemon is a host-side CLI
-  the user builds and installs at `~/.kestrel/bin/kestrel-remote` (it is not bundled in the
-  iOS app today; the app has no daemon upload wired). Recommended: rewrite it in Swift as a
-  separate package/executable, cross-build for macOS arm64/x86_64 and Linux x86_64/aarch64
-  (Swift SDK/Docker CI; optionally `--static-swift-stdlib` so hosts need no Swift runtime),
-  keep protocol v1/v2 wire-compatible and the `~/.kestrel/bin` install path. Confirm target
-  platforms and whether a Linux Swift build pipeline is acceptable (or macOS-only initially,
-  with Linux deferred). The daemon is not linked into the app and is not an XCFramework.
+- **D1 — Host daemon (`kestrel-remote`) build/packaging — RESOLVED (Will, 2026-12-21):**
+  **macOS only, no Linux target.** Rewrite it as a separate Swift executable target for macOS
+  (host architecture; include x86_64 universal if Intel Macs are still used), keeping
+  protocol v1/v2 wire-compatible, the `--stdio`/`--root`/`--require-token` contract and the
+  manual `~/.kestrel/bin/kestrel-remote` install path. No Linux Swift pipeline, no Linux
+  PTY/inotify stubs.
 - **D2 — SSH client implementation.** Recommended: pure Swift over CryptoKit/Security (X25519
   KEX, Ed25519/RSA/ECDSA keys, AES-GCM/ChaCha20-Poly1305, SHA-2) with host-key callback and
   known_hosts; the shell already generates/imports Ed25519 OpenSSH keys with CryptoKit.
   Alternative: vendored C libssh2 (BSD-3-Clause, needs a crypto backend) behind a Swift
   interface — faster to harden, but adds a C dependency that is not a hot-path exception
   under the "Swift unless it cannot hit the target" rule. Confirm before S8.
-- **D3 — Benchmark device and fixtures.** Device numbers (p50/p99 input→photon, 120 Hz dropped
-  frames, cold/warm startup, memory) require a named iPad + Release build; simulator budgets
-  are interim only. Confirm the test device and whether the 100k-line fixture should be
-  generated deterministically in-repo (current `bench` has fixtures/generators).
+- **D3 — Benchmark device and fixtures — RESOLVED (Will, 2026-12-21):** primary device is the
+  **iPad Air (4th generation), 11-inch class**, a 60 Hz LCD (no ProMotion). Device gating,
+  p50/p99 input→photon, dropped-frame and scroll tests use that iPad at 60 Hz (16.7 ms
+  frame budget) with Release builds and the deterministic in-repo 100k-line / 100 MB
+  fixtures. 120 Hz ProMotion verification remains an explicit open item only for hardware
+  that supports it (unverified until such a device runs the harness); CPU frame-build
+  budgets still target the 8.3 ms / 120 Hz bar.
 - **D4 — UIKit migration scope for chrome.** Recommended: UIKit for the editor window and
   editor-adjacent chrome (toolbar/sidebar/find/run/source-control/inspector); SwiftUI only for
   low-frequency settings/about screens if desired, never in the editor/render/input path.
@@ -1013,9 +1023,11 @@ choices are genuinely uncertain and need Will's explicit call before their slice
   concurrency in new package targets (recommended, with `@MainActor` shell boundaries) or keep
   Swift 5 mode everywhere until the rewrite lands.
 
-Until these are answered, implementation can proceed independently on S1–S7 (package skeleton,
-buffer, text, editor, renderer/surface, syntax, Vim, find/search/settings/project), which do
-not depend on D1–D6 except D4 for the shell-host cutover and D6 for package build settings.
+D1 and D3 are resolved (macOS-only Swift daemon; primary device = iPad Air 4th generation at
+60 Hz). D2, D4, D5 and D6 are still open; implementation can proceed independently on S1–S7
+(package skeleton, buffer, text, editor, renderer/surface, syntax, Vim,
+find/search/settings/project), none of which depend on those four beyond D4 for the shell-host
+cutover and D6 for package build settings. D2 and D5 block S8/S9 respectively.
 
 ## 12. References
 
