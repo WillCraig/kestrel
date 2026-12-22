@@ -95,8 +95,8 @@ public func nextGrapheme(_ text: String, _ pos: Int) -> Int {
     let len = scalarCount(text)
     let p = max(0, min(pos, len))
     if p == len { return len }
-    for (s, e, _) in graphemeClusters(text) {
-        if e > p { return e }
+    for (_, end, _) in graphemeClusters(text) {
+        if end > p { return end }
     }
     return len
 }
@@ -114,9 +114,9 @@ public func prevGrapheme(_ text: String, _ pos: Int) -> Int {
     let p = max(0, min(pos, len))
     if p == 0 { return 0 }
     var best = 0
-    for (s, e, _) in graphemeClusters(text) {
-        if e >= p { return s }
-        best = e
+    for (start, end, _) in graphemeClusters(text) {
+        if end >= p { return start }
+        best = end
     }
     return best
 }

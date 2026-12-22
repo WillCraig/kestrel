@@ -375,7 +375,7 @@ private func expansionFor(_ buffer: Buffer, _ regex: Regex?, _ found: FindMatch,
     return replacement
 }
 
-private func replaceMatches(_ buffer: inout Buffer, _ matches: [FindMatch], _ pattern: String,
+func replaceMatches(_ buffer: inout Buffer, _ matches: [FindMatch], _ pattern: String,
                             _ options: FindOptions, _ replacement: String) throws -> ReplaceOutcome {
     let regex: Regex? = options.regex ? try buildRegex(pattern, options.caseSensitive) : nil
     let ranges = matches.map { $0.range }

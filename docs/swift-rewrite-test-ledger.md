@@ -13,13 +13,13 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelTheme | theme | 62 | 64 | green | color/model/defaults/builtins/core suites; JSON loader/validator/cascade/contrast audit; resources byte-identical |
 | KestrelText | text | 87 | 0 | in progress | width/wrap/layout/CoreText shaper porting |
 | KestrelRender | render | 10 | 9 | green | DisplayList + KDL1 v1 codec canonical/damage/malformed/mutation property tests |
-| KestrelEditor | editor | 240 | 73 | amber | selections, multi-cursor transactions, branching undo tree, folds, movement, dirty tracking, windowed find/replace + regex expansion ported; view/frame/display pending |
+| KestrelEditor | editor | 240 | 98 | green | selections, multi-cursor transactions, branching undo tree, folds, movement, dirty tracking, find/replace, Editor command surface, composed display map, KDL1 frame builder with wraps/folds/highlights; syntax auto-indent hook pending S5 |
 | KestrelSyntax | syntax | 124 | 0 | pending | tree-sitter vendoring not started |
 | KestrelCommands | commands | 103 | 0 | in progress | keymap resources copied |
 | KestrelSettings | settings | 84 | 84 | green | JSONC span parser/edits, layers/null-clear, validation, schema; all Rust tests ported |
 | KestrelSearch | search | 93 | 0 | pending | |
 | KestrelProject | project | 79 | 0 | pending | |
-| KestrelRegex | (regex subset) | — | 0 | in progress | linear-time PikeVM dialect subset port in progress |
+| KestrelRegex | (regex subset) | — | 40 | green | linear-time PikeVM compiled bytecode, Rust dialect subset, Unicode classes/scripts/case folding, replacement templates, fuzz/non-backtracking sweeps; unsupported lookaround/backrefs rejected |
 | KestrelVim | vim | 616 | 0 | pending | ideavimrc resource copied |
 | KestrelLsp | lsp | 108 | 0 | pending | |
 | KestrelRemoteProto | remote-proto | 25 | 0 | pending | |

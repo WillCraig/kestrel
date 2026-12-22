@@ -120,7 +120,7 @@ final class EditTests: XCTestCase {
     // edit.rs::backspace_deletes_whole_grapheme_clusters
     func testBackspaceGraphemes() throws {
         var buffer = Buffer.fromText("e\u{301}")
-        let outcome = try EditEngine.backspace(&buffer, selections: cursorsAt([2]))
+        _ = try EditEngine.backspace(&buffer, selections: cursorsAt([2]))
         XCTAssertEqual(buffer.text, "")
         let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦"
         var buffer2 = Buffer.fromText(family)
