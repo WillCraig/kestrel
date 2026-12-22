@@ -900,6 +900,142 @@ final class LayoutFacadeTests: XCTestCase {
         XCTAssertGreaterThan(large.height, small.height)
     }
 
+    // Second review blocker: `.frame` hidden coverage starts at the selected
+    // header column (clipped to the text area) and extends to the right edge,
+    // matching engine Frame.swift; shell geometry keeps full viewport rows.
+    // Covers gutter/no-gutter mid-header, hidden-only, spanning, multiple
+    // folds, and wrapped header rows.
+    func testSelectionRectsFrameFoldHiddenCoverageGeometry() {
+        let text = "func a() {\n    one()\n    two()\n}\nlet z = 3"
+        let width: Float = 400
+
+        let noGutter = syntheticEditor(text, showGutter: false)
+        noGutter.setFoldRanges([foldRange(noGutter, startRow: 0, endRow: 3)])
+        noGutter.applyFoldAction(.close, line: 0)
+        let mid0 = noGutter.selectionRects(
+            forCharRange: 5..<33, widthPoints: width, options: .frame)
+        XCTAssertEqual(mid0.count, 1)
+        XCTAssertEqual(mid0[0].rect.minX, 50, accuracy: 0.001)
+        XCTAssertEqual(mid0[0].rect.minY, 0, accuracy: 0.001)
+        XCTAssertEqual(mid0[0].rect.width, 350, accuracy: 0.001)
+        let hidden0 = noGutter.selectionRects(
+            forCharRange: 11..<33, widthPoints: width, options: .frame)
+        XCTAssertEqual(hidden0.count, 1)
+        XCTAssertEqual(hidden0[0].rect.minX, 0, accuracy: 0.001)
+        XCTAssertEqual(hidden0[0].rect.width, 400, accuracy: 0.001)
+        let span0 = noGutter.selectionRects(
+            forCharRange: 0..<33, widthPoints: width, options: .frame)
+        XCTAssertEqual(span0.count, 1)
+        XCTAssertEqual(span0[0].rect.minX, 0, accuracy: 0.001)
+        XCTAssertEqual(span0[0].rect.width, 400, accuracy: 0.001)
+
+        let gutter = syntheticEditor(text, showGutter: true)
+        gutter.setFoldRanges([foldRange(gutter, startRow: 0, endRow: 3)])
+        gutter.applyFoldAction(.close, line: 0)
+        XCTAssertEqual(gutter.gutterWidth, 30, accuracy: 0.001)
+        let midG = gutter.selectionRects(
+            forCharRange: 5..<33, widthPoints: width, options: .frame)
+        XCTAssertEqual(midG.count, 1)
+        XCTAssertEqual(midG[0].rect.minX, 80, accuracy: 0.001)
+        XCTAssertEqual(midG[0].rect.minY, 0, accuracy: 0.001)
+        XCTAssertEqual(midG[0].rect.width, 320, accuracy: 0.001)
+        let hiddenG = gutter.selectionRects(
+            forCharRange: 11..<33, widthPoints: width, options: .frame)
+        XCTAssertEqual(hiddenG.count, 1)
+        XCTAssertEqual(hiddenG[0].rect.minX, 30, accuracy: 0.001)
+        XCTAssertEqual(hiddenG[0].rect.width, 370, accuracy: 0.001)
+        let spanG = gutter.selectionRects(
+            forCharRange: 0..<33, widthPoints: width, options: .frame)
+        XCTAssertEqual(spanG.count, 1)
+        XCTAssertEqual(spanG[0].rect.minX, 30, accuracy: 0.001)
+        XCTAssertEqual(spanG[0].rect.width, 370, accuracy: 0.001)
+        // Shell geometry keeps the full viewport row for the same selection.
+        let shellG = gutter.selectionRects(
+            forCharRange: 5..<33, widthPoints: width, options: .shell)
+        XCTAssertEqual(shellG.count, 1)
+        XCTAssertEqual(shellG[0].rect.minX, 0, accuracy: 0.001)
+        XCTAssertEqual(shellG[0].rect.width, 400, accuracy: 0.001)
+
+        // Multiple disjoint folds: hidden-only and mid-header coverage.
+        let multi = syntheticEditor(
+            "h1\nx1\nx2\nh2\ny1\ny2\ntail", showGutter: false)
+        multi.setFoldRanges([
+            foldRange(multi, startRow: 0, endRow: 2),
+            foldRange(multi, startRow: 3, endRow: 5),
+        ])
+        multi.applyFoldAction(.close, line: 0)
+        multi.applyFoldAction(.close, line: 3)
+        let both = multi.selectionRects(
+            forCharRange: 3..<18, widthPoints: width, options: .frame)
+        XCTAssertEqual(both.count, 2)
+        XCTAssertEqual(both[0].rect.minX, 0, accuracy: 0.001)
+        XCTAssertEqual(both[0].rect.minY, 0, accuracy: 0.001)
+        XCTAssertEqual(both[0].rect.width, 400, accuracy: 0.001)
+        XCTAssertEqual(both[1].rect.minX, 0, accuracy: 0.001)
+        XCTAssertEqual(both[1].rect.minY, 20, accuracy: 0.001)
+        XCTAssertEqual(both[1].rect.width, 400, accuracy: 0.001)
+        let midSecond = multi.selectionRects(
+            forCharRange: 10..<18, widthPoints: width, options: .frame)
+        XCTAssertEqual(midSecond.count, 1)
+        XCTAssertEqual(midSecond[0].rect.minX, 10, accuracy: 0.001)
+        XCTAssertEqual(midSecond[0].rect.minY, 20, accuracy: 0.001)
+        XCTAssertEqual(midSecond[0].rect.width, 390, accuracy: 0.001)
+
+        // Wrapped fold header: each header row starts at its selected column.
+        let wrapped = syntheticEditor(
+            "aaa bbb\nhidden\ntail", showGutter: false, wrap: true)
+        wrapped.setFoldRanges([foldRange(wrapped, startRow: 0, endRow: 1)])
+        wrapped.applyFoldAction(.close, line: 0)
+        let wrapWidth: Float = 60
+        XCTAssertEqual(wrapped.displayRowCount(widthPoints: wrapWidth), 3)
+        let midWrapped = wrapped.selectionRects(
+            forCharRange: 2..<14, widthPoints: wrapWidth, options: .frame)
+        XCTAssertEqual(midWrapped.count, 2)
+        XCTAssertEqual(midWrapped[0].rect.minX, 20, accuracy: 0.001)
+        XCTAssertEqual(midWrapped[0].rect.minY, 0, accuracy: 0.001)
+        XCTAssertEqual(midWrapped[0].rect.width, 40, accuracy: 0.001)
+        // Row 1 starts at the row origin (continuation indent 0) and the
+        // selection covers it from its start, so the full text row is covered.
+        XCTAssertEqual(midWrapped[1].rect.minX, 0, accuracy: 0.001)
+        XCTAssertEqual(midWrapped[1].rect.minY, 20, accuracy: 0.001)
+        XCTAssertEqual(midWrapped[1].rect.width, 60, accuracy: 0.001)
+        let midWrappedRow1 = wrapped.selectionRects(
+            forCharRange: 5..<14, widthPoints: wrapWidth, options: .frame)
+        XCTAssertEqual(midWrappedRow1.count, 2)
+        XCTAssertEqual(midWrappedRow1[0].rect.minX, 0, accuracy: 0.001)
+        XCTAssertEqual(midWrappedRow1[0].rect.minY, 0, accuracy: 0.001)
+        XCTAssertEqual(midWrappedRow1[0].rect.width, 60, accuracy: 0.001)
+        XCTAssertEqual(midWrappedRow1[1].rect.minX, 10, accuracy: 0.001)
+        XCTAssertEqual(midWrappedRow1[1].rect.minY, 20, accuracy: 0.001)
+        XCTAssertEqual(midWrappedRow1[1].rect.width, 50, accuracy: 0.001)
+        let hiddenWrapped = wrapped.selectionRects(
+            forCharRange: 8..<14, widthPoints: wrapWidth, options: .frame)
+        XCTAssertEqual(hiddenWrapped.count, 2)
+        XCTAssertEqual(hiddenWrapped[0].rect.minX, 0, accuracy: 0.001)
+        XCTAssertEqual(hiddenWrapped[0].rect.minY, 0, accuracy: 0.001)
+        XCTAssertEqual(hiddenWrapped[0].rect.width, 60, accuracy: 0.001)
+        XCTAssertEqual(hiddenWrapped[1].rect.minX, 0, accuracy: 0.001)
+        XCTAssertEqual(hiddenWrapped[1].rect.minY, 20, accuracy: 0.001)
+        XCTAssertEqual(hiddenWrapped[1].rect.width, 60, accuracy: 0.001)
+    }
+
+    // Second review cheap follow-up: FontKey and layout value types are
+    // checked Sendable for Swift 6 preparation.
+    func testLayoutValueTypesAreSendable() {
+        func requireSendable<T: Sendable>(_ value: T) { _ = value }
+        requireSendable(FontKey.monospace())
+        let editor = Editor.fromText("a")
+        requireSendable(editor.activeLayoutContext)
+        requireSendable(editor.layoutGeometry(widthPoints: 400))
+        requireSendable(EditorLayoutOptions())
+        requireSendable(EditorTextLine(
+            text: "", startCharIndex: 0, endCharIndex: 0, terminatorLength: 0))
+        requireSendable(EditorHitTest(
+            charIndex: 0, logicalLine: 0, displayRow: 0, displayColumn: 0))
+        requireSendable(EditorSelectionRect(
+            rect: .zero, containsStart: false, containsEnd: false))
+    }
+
     // Follow-up: explicit options showGutter field for the shell's
     // theme.showLineNumbers mapping (nil keeps following config.showGutter).
     func testLayoutOptionsShowGutterOverrideForThemeMapping() {

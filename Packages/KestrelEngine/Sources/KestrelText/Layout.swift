@@ -65,7 +65,7 @@ func hashContent(_ content: String) -> UInt64 {
 }
 
 /// Identifies a font face (family, weight, slant) independent of size.
-public struct FontKey: Hashable {
+public struct FontKey: Hashable, Sendable {
     public let family: String
     public let weight: UInt16
     public let italic: Bool

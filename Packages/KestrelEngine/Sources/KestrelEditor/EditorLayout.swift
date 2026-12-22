@@ -37,16 +37,25 @@
 // terminator/fold/selection math. Collapsed/empty ranges keep their empty
 // `selectionRects` result by design; the shell UITextInput adapter should
 // emit a caret rect for a collapsed selection (`firstRect` and `caretRect`
-// already do). Selections intersecting hidden lines of a closed fold emit the
-// header row to the text clip edge, matching engine Frame.swift and the shell
-// builder's hidden-coverage highlight.
+// already do). Selections intersecting hidden lines of a closed fold emit
+// header-row coverage: shell geometry paints the full viewport-fixed row
+// (EditorFrameBuilder parity), while `.frame` geometry starts mid-header
+// selections at the selected header column clipped to the text area and
+// extends to the right edge (engine Frame.swift parity); hidden-only coverage
+// paints the full row in both.
 //
 // `reseed(_:)` keeps the last rendered frame's font/advance/viewport metrics
 // (the view layout context is independent of the document); `bufferEpoch` and
 // wrap/fold versions invalidate display and content-size caches for the new
 // buffer. For shell parity in U1, map `theme.showLineNumbers` to
 // `EditorLayoutOptions.showGutter` (or the `layoutGutterWidth(showGutter:)`
-// argument); `nil` follows `EditorConfig.showGutter`.
+// argument); `nil` follows `EditorConfig.showGutter`. `showGutter` only gates
+// the layout gutter/inset used by caret, selection, and hit-test coordinates:
+// wrap-map width always follows the last rendered frame's gutter
+// (`Editor.gutterWidth`, i.e. `viewportWidth - frameGutterWidth`) so display
+// rows stay consistent with the rendered frame even when shell options hide
+// the gutter. U1 should therefore pass `theme.showLineNumbers` to options and
+// keep the render viewport/frame geometry aligned with the selected options.
 
 import CoreGraphics
 import CoreText
@@ -65,7 +74,7 @@ import KestrelText
 /// wrap/display queries while retaining the last frame's font advance until
 /// another frame renders; rendering a default frame switches the context back
 /// to Monospace, and a CoreText frame makes that `CTFont` authoritative.
-public struct EditorLayoutContext: Equatable, @unchecked Sendable {
+public struct EditorLayoutContext: Equatable, Sendable {
     /// True when the last rendered frame used the direct CoreText path.
     public var isCoreText: Bool
     /// Face key supplied for the frame (`.monospace()` for default frames).
@@ -384,6 +393,73 @@ private func layoutScalarOffsets(_ text: String, byteOffsets: [Int]) -> [Int] {
     return result
 }
 
+/// Batch display-column lookup for sorted scalar offsets in one line,
+/// matching `charOffsetToColumn` (cluster start columns; tabs to stops; wide
+/// clusters 2; combining 0). One linear pass over the line.
+private func layoutColumns(
+    _ text: String, scalarOffsets: [Int], tabWidth: Int
+) -> [Int] {
+    guard !scalarOffsets.isEmpty else { return [] }
+    let total = text.unicodeScalars.count
+    let targets = scalarOffsets.map { max(0, min($0, total)) }
+    var result = [Int](repeating: 0, count: targets.count)
+    var targetIndex = 0
+    while targetIndex < targets.count && targets[targetIndex] == 0 {
+        result[targetIndex] = 0
+        targetIndex += 1
+    }
+    if targetIndex >= targets.count { return result }
+    if text.utf8.allSatisfy({ $0 < 0x80 }) {
+        var scalar = 0
+        var column = 0
+        for byte in text.utf8 {
+            if byte == 0x09 {
+                column += tabWidth - (column % tabWidth)
+            } else if byte > 0x1F && byte != 0x7F {
+                column += 1
+            }
+            scalar += 1
+            while targetIndex < targets.count && targets[targetIndex] <= scalar {
+                result[targetIndex] = column
+                targetIndex += 1
+            }
+            if targetIndex >= targets.count { break }
+        }
+        while targetIndex < targets.count {
+            result[targetIndex] = column
+            targetIndex += 1
+        }
+        return result
+    }
+    var scalar = 0
+    var column = 0
+    for character in text {
+        let cluster = String(character)
+        let count = cluster.unicodeScalars.count
+        let next = scalar + count
+        while targetIndex < targets.count && targets[targetIndex] < next {
+            result[targetIndex] = column
+            targetIndex += 1
+        }
+        if character == "\t" {
+            column += tabWidth - (column % tabWidth)
+        } else {
+            column += graphemeWidth(cluster)
+        }
+        scalar = next
+        while targetIndex < targets.count && targets[targetIndex] == scalar {
+            result[targetIndex] = column
+            targetIndex += 1
+        }
+        if targetIndex >= targets.count { break }
+    }
+    while targetIndex < targets.count {
+        result[targetIndex] = column
+        targetIndex += 1
+    }
+    return result
+}
+
 /// Scalar offset of the start of the grapheme cluster containing `offset`,
 /// or `offset` itself when it is already on a cluster boundary. ASCII has
 /// one scalar per cluster so the fast path is the identity.
@@ -498,6 +574,8 @@ private struct LayoutRow {
     var displayRow: Int
     var startScalar: Int
     var endScalar: Int
+    var startColumn: Int
+    var endColumn: Int
     var indentColumns: Int
 }
 
@@ -963,7 +1041,8 @@ extension Editor {
         line: EditorTextLine,
         map: DisplayMap,
         wrap: WrapMap?,
-        advance: Float
+        advance: Float,
+        tabWidth: Int
     ) -> [LayoutRow] {
         let contentCount = line.text.unicodeScalars.count
         let firstRow = map.displayRowForLine(lineIndex) ?? 0
@@ -984,6 +1063,8 @@ extension Editor {
                 byteOffsets.append(last.byteRange.upperBound)
                 let scalarOffsets = layoutScalarOffsets(
                     line.text, byteOffsets: byteOffsets)
+                let columnOffsets = layoutColumns(
+                    line.text, scalarOffsets: scalarOffsets, tabWidth: tabWidth)
                 var rows: [LayoutRow] = []
                 rows.reserveCapacity(segments.count)
                 for (offset, segment) in segments.enumerated() {
@@ -991,6 +1072,8 @@ extension Editor {
                         displayRow: firstRow + offset,
                         startScalar: scalarOffsets[offset],
                         endScalar: scalarOffsets[offset + 1],
+                        startColumn: columnOffsets[offset],
+                        endColumn: columnOffsets[offset + 1],
                         indentColumns: layoutIndentColumns(
                             segment.indentWidth, advance: advance)))
                 }
@@ -1000,6 +1083,8 @@ extension Editor {
         return [
             LayoutRow(
                 displayRow: firstRow, startScalar: 0, endScalar: contentCount,
+                startColumn: 0,
+                endColumn: displayColumns(line.text, tabWidth),
                 indentColumns: 0)
         ]
     }
@@ -1008,14 +1093,17 @@ extension Editor {
     /// row segment intersecting the range. Selection endpoints snap to
     /// grapheme cluster boundaries (CRLF halves/combining clusters expand to
     /// the whole cluster); selections intersecting hidden lines of a closed
-    /// fold emit the header row to the text clip edge (full row when only
-    /// hidden lines are covered, extending from the selected column to the
-    /// clip edge when header content is also selected), matching engine
-    /// `Frame.swift` and the shell builder. Selections covering only a line
-    /// terminator highlight the line-end caret cell. Hidden lines are
-    /// skipped. Empty/collapsed ranges return `[]` intentionally: the shell
-    /// UITextInput adapter should emit a caret rect for a collapsed selection
-    /// (`firstRect`/`caretRect` do).
+    /// fold emit header-row coverage:
+    /// - Shell geometry (`EditorLayoutOptions.shell` / padded gutter): full
+    ///   viewport-fixed row, matching `EditorFrameBuilder.appendSelection`.
+    /// - Frame geometry (`EditorLayoutOptions.frame`): engine `Frame.swift`
+    ///   parity — a mid-header selection starts at the selected header column
+    ///   (clipped to the text area) and extends to the right edge; hidden-only
+    ///   or non-intersecting header rows paint the full text row.
+    /// Selections covering only a line terminator highlight the line-end caret
+    /// cell. Hidden lines are skipped. Empty/collapsed ranges return `[]`
+    /// intentionally: the shell UITextInput adapter should emit a caret rect
+    /// for a collapsed selection (`firstRect`/`caretRect` do).
     public func selectionRects(
         forCharRange range: Range<Int>,
         scrollOffset: CGPoint = .zero,
@@ -1049,7 +1137,7 @@ extension Editor {
         // appendSelection x: 0, w: viewportSize.width, horizontally
         // viewport-fixed); .frame geometry highlights the engine frame's
         // text row from gutter to right edge (content coordinates shifted by
-        // scroll).
+        // scroll), starting at the selected header column for content spans.
         let isFrameGeometry =
             options.gutterStyle == .frame
             && layoutFinite(options.contentInsetLeft) == 0
@@ -1069,9 +1157,14 @@ extension Editor {
                 hi > lineEnd && lo <= lineEnd && line.terminatorLength > 0
             let rows = layoutRows(
                 forLine: lineIndex, line: line, map: map, wrap: wrap,
-                advance: advance)
+                advance: advance, tabWidth: tabWidth)
             let hidden = layoutHiddenCoverage(
                 for: lineIndex, lo: lo, hi: hi)
+            func column(forScalar scalar: Int, in row: LayoutRow) -> Int {
+                if scalar <= row.startScalar { return row.startColumn }
+                if scalar >= row.endScalar { return row.endColumn }
+                return charOffsetToColumn(line.text, scalar, tabWidth)
+            }
             if selStart < selEnd {
                 for row in rows {
                     let rowLo = max(selStart, row.startScalar)
@@ -1083,7 +1176,38 @@ extension Editor {
                         let containsStart = intersects
                             ? (lineStart + rowLo == lo)
                             : (lo == lineEnd)
-                        if hiddenRowWidth > 0 {
+                        if isFrameGeometry {
+                            if intersects {
+                                let startCol = row.indentColumns
+                                    + column(forScalar: rowLo, in: row)
+                                    - row.startColumn
+                                let startX =
+                                    left + CGFloat(startCol) * CGFloat(advance)
+                                    - scroll.x
+                                let clippedStart = min(
+                                    max(startX, left - scroll.x),
+                                    viewportRight - scroll.x)
+                                let rectWidth =
+                                    viewportRight - scroll.x - clippedStart
+                                if rectWidth > 0 {
+                                    out.append(EditorSelectionRect(
+                                        rect: CGRect(
+                                            x: clippedStart, y: y,
+                                            width: rectWidth,
+                                            height: CGFloat(lineHeight)),
+                                        containsStart: containsStart,
+                                        containsEnd: false))
+                                }
+                            } else if hiddenRowWidth > 0 {
+                                out.append(EditorSelectionRect(
+                                    rect: CGRect(
+                                        x: hiddenRowX, y: y,
+                                        width: hiddenRowWidth,
+                                        height: CGFloat(lineHeight)),
+                                    containsStart: containsStart,
+                                    containsEnd: false))
+                            }
+                        } else if hiddenRowWidth > 0 {
                             out.append(EditorSelectionRect(
                                 rect: CGRect(
                                     x: hiddenRowX, y: y,
@@ -1093,14 +1217,12 @@ extension Editor {
                                 containsEnd: false))
                         }
                     } else if rowLo < rowHi {
-                        let segOriginColumn = charOffsetToColumn(
-                            line.text, row.startScalar, tabWidth)
                         let startCol = row.indentColumns
-                            + charOffsetToColumn(line.text, rowLo, tabWidth)
-                            - segOriginColumn
+                            + column(forScalar: rowLo, in: row)
+                            - row.startColumn
                         let endCol = row.indentColumns
-                            + charOffsetToColumn(line.text, rowHi, tabWidth)
-                            - segOriginColumn
+                            + column(forScalar: rowHi, in: row)
+                            - row.startColumn
                         let x = left
                             + CGFloat(startCol) * CGFloat(advance) - scroll.x
                         let rectWidth = max(
@@ -1126,11 +1248,9 @@ extension Editor {
                         containsEnd: false))
                 }
             } else if coversTerminator, let lastRow = rows.last {
-                let segOriginColumn = charOffsetToColumn(
-                    line.text, lastRow.startScalar, tabWidth)
                 let endCol = lastRow.indentColumns
-                    + charOffsetToColumn(line.text, contentCount, tabWidth)
-                    - segOriginColumn
+                    + column(forScalar: contentCount, in: lastRow)
+                    - lastRow.startColumn
                 let x = left + CGFloat(endCol) * CGFloat(advance) - scroll.x
                 let y = top
                     + CGFloat(lastRow.displayRow) * CGFloat(lineHeight) - scroll.y
@@ -1142,14 +1262,15 @@ extension Editor {
                     containsEnd: lineStart + contentCount == hi))
             }
         }
-        for lineIndex in startLine...endLine {
-            appendRects(forLine: lineIndex)
-        }
         // A selection wholly inside hidden fold lines starts after the fold
         // header, so also process closed-fold headers whose hidden line range
         // overlaps the selection (engine Frame.swift walks all visible rows;
-        // the shell builder walks every closed header row).
+        // the shell builder walks every closed header row). Emit in display
+        // row order: leading headers before the selected line range, trailing
+        // headers after it.
         let hiddenRanges = foldState.hiddenLines
+        var leadingHeaders: [Int] = []
+        var trailingHeaders: [Int] = []
         if !hiddenRanges.isEmpty {
             var low = 0
             var high = hiddenRanges.count
@@ -1166,13 +1287,24 @@ extension Editor {
                   hiddenRanges[index].lowerBound <= endLine
             {
                 let header = hiddenRanges[index].lowerBound - 1
-                if header >= 0, header < buffer.lineCount,
-                   header < startLine || header > endLine
-                {
-                    appendRects(forLine: header)
+                if header >= 0, header < buffer.lineCount {
+                    if header < startLine {
+                        leadingHeaders.append(header)
+                    } else if header > endLine {
+                        trailingHeaders.append(header)
+                    }
                 }
                 index += 1
             }
+        }
+        for header in leadingHeaders {
+            appendRects(forLine: header)
+        }
+        for lineIndex in startLine...endLine {
+            appendRects(forLine: lineIndex)
+        }
+        for header in trailingHeaders {
+            appendRects(forLine: header)
         }
         return out
     }
@@ -1184,6 +1316,9 @@ extension Editor {
     /// bridge. Endpoints snap to grapheme cluster boundaries; a range ending
     /// exactly at the next line's start after covering the previous line's
     /// terminator ends on the previous line's row rather than spanning rows.
+    /// Limitation: `firstRect` does not emit closed-fold hidden-line coverage
+    /// (use `selectionRects` for fold header highlighting); endpoints inside
+    /// hidden lines map to the fold header display row via `layoutPosition`.
     public func firstRect(
         forCharRange range: Range<Int>,
         scrollOffset: CGPoint = .zero,
