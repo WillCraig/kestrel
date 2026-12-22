@@ -21,7 +21,7 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelProject | project | 79 | 0 | pending | |
 | KestrelRegex | (regex subset) | — | 40 | green | linear-time PikeVM compiled bytecode, Rust dialect subset, Unicode classes/scripts/case folding, replacement templates, fuzz/non-backtracking sweeps; unsupported lookaround/backrefs rejected |
 | KestrelVim | vim | 616 | 0 | pending | ideavimrc resource copied |
-| KestrelLsp | lsp | 108 | 0 | pending | |
+| KestrelLsp | lsp | 108 | 137 | green | 137 src tests ported: JSON-RPC transport/client lifecycle, diagnostics anchor/version/pull resultIds, completion/filter/snippets, navigation normalization, registry launch plans, remote plumbing; 2 external java_jdtls integration journeys deferred |
 | KestrelRemoteProto | remote-proto | 25 | 0 | pending | |
 | KestrelSSH | (russh usage) | — | 0 | pending | |
 | KestrelRemote | remote | 228 | 114 | amber | pure port: token/roots/cli/host/backoff/channel/known_hosts/bootstrap/exec-pty-lsp decoders/fs confinement; SSH transport + host/pty/lsp managers/daemon I/O slices pending |
