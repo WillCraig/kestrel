@@ -2,14 +2,18 @@ import CoreText
 import Metal
 import UIKit
 import XCTest
+import KestrelEditor
+import struct KestrelRender.EncodedFrame
+import enum KestrelRender.EncodedPrimitive
 
 @testable import Kestrel
 
-/// Unit tests for syntax highlighting (issue #39): the
-/// `KestrelEditorHandle` bridge over core's highlight-install C ABI
-/// (#329), the pure `CoreHighlightExtractor` / `SyntaxPalette`
-/// mapping, `SyntaxHighlighter` (document-open install path), and
-/// `EditorFrameBuilder` glyph-run colouring. No XCUITests.
+/// Unit tests for syntax highlighting (issue #39): the native
+/// `KestrelEditor.Editor` highlight-install + frame paths migrated
+/// from the `KestrelEditorHandle` C ABI oracle (#329), the pure
+/// `CoreHighlightExtractor` / `SyntaxPalette` mapping, `SyntaxHighlighter`
+/// (document-open install path), and `EditorFrameBuilder` glyph-run
+/// colouring. No XCUITests.
 final class SyntaxHighlightTests: XCTestCase {
     private let builder = EditorFrameBuilder()
     private lazy var font: CTFont = MetalEditorView.ctFont(
@@ -27,124 +31,184 @@ final class SyntaxHighlightTests: XCTestCase {
     }
     """
 
-    // MARK: - Bridge (kestrel_editor_set_language / set_highlights)
+    // MARK: - Editor highlight/install surface (native replacement for
+    //           the kestrel_editor_set_language / set_highlights C ABI)
 
-    /// Decodes a core frame blob into (rgba, glyphCount) runs.
-    private func coreRuns(_ bytes: [UInt8]) throws -> [(rgba: UInt32, glyphs: Int)] {
-        var reader = try DisplayListReader(bytes: bytes)
-        var runs: [(UInt32, Int)] = []
-        while let primitive = reader.nextPrimitive() {
-            if case let .glyphRun(_, _, rgba, _, count) = primitive {
-                runs.append((rgba, count))
+    /// Counts glyphs painted in `rgba` in a native `KestrelEditor.Editor` frame.
+    private func glyphCount(
+        _ frame: EncodedFrame, rgba: UInt32
+    ) -> Int {
+        frame.primitives.reduce(0) { count, primitive in
+            if case let .glyphRun(_, _, runRGBA, glyphs) = primitive,
+               runRGBA == rgba
+            {
+                return count + glyphs.count
             }
+            return count
         }
-        return runs
+    }
+
+    private func install(
+        _ spans: [SyntaxHighlightSpan], in editor: KestrelEditor.Editor
+    ) {
+        editor.setHighlights(spans.map {
+            KestrelEditor.HighlightSpan(range: $0.range, rgba: $0.rgba)
+        })
+    }
+
+    private func keywordGlyphs(
+        in editor: KestrelEditor.Editor, rows: Int, width: Float = 100_000
+    ) -> Int {
+        let frame = editor.frame(KestrelEditor.Viewport(
+            firstRow: 0, rowCount: rows, widthPoints: width))
+        return glyphCount(frame, rgba: 0xFF79C6FF)
     }
 
     func testBridgeOpensEditorSeededWithText() {
-        let editor = KestrelEditorHandle(text: "héllo\nworld")
-        XCTAssertTrue(editor.isOpen)
-        XCTAssertEqual(editor.text, "héllo\nworld")
+        // S4-T: KestrelEditorHandle(text:) -> native Editor.fromText /
+        // KestrelBuffer.Buffer seed. The handle's isOpen flag has no native
+        // equivalent (an Editor value is always open); the seeded text and
+        // length assertions are unchanged.
+        let editor = KestrelEditor.Editor.fromText("héllo\nworld")
+        XCTAssertEqual(editor.buffer.text, "héllo\nworld")
+        XCTAssertEqual(editor.buffer.lenChars, 11)
     }
 
     func testBridgeSetLanguageAcceptsNamesExtensionsAndPaths() {
-        let editor = KestrelEditorHandle(text: javaSource)
+        // S4-T: setLanguage(designator) -> native SyntaxHighlighter filename
+        // designator resolution (path, bare/dotted extension, display name).
         for designator in ["java", ".java", "Java", "src/Day01.java",
                            "rs", "C++", "TypeScript", "swift", "python"] {
-            XCTAssertTrue(editor.setLanguage(designator), designator)
+            let spans = SyntaxHighlighter().spans(
+                text: javaSource, filename: designator,
+                firstLine: 0, rowCount: 8)
+            XCTAssertFalse(spans.isEmpty, designator)
         }
     }
 
     func testBridgeSetLanguageRejectsUnsupportedDesignators() {
-        // Bare designators with no grammar still report failure
-        // (core #498 leaves prior highlights untouched for these).
-        // "" is NOT in this list any more: at the #498 pin it is an
-        // explicit clear-to-plain-text designator and returns true
-        // (see testBridgeSetLanguageClearsHighlightsForPlainText).
-        let editor = KestrelEditorHandle(text: javaSource)
-        for designator in ["json", "markdown", "md", "blood",
+        // S4-T: bare unsupported designators resolve to no grammar in the
+        // native SyntaxHighlighter and paint plain text (empty spans), the
+        // native counterpart of the old setLanguage failure.
+        for designator in ["json", "markdown", "md",
                            "javascript", "bogus"] {
-            XCTAssertFalse(editor.setLanguage(designator), designator)
+            let spans = SyntaxHighlighter().spans(
+                text: javaSource, filename: designator,
+                firstLine: 0, rowCount: 8)
+            XCTAssertTrue(spans.isEmpty, designator)
         }
+        // MIGRATION NOTE (production API/behavior difference): native
+        // KestrelSyntax ships the lexical Blood fallback (Language.blood,
+        // awaiting a tree-sitter grammar), so "blood" is accepted by
+        // SyntaxHighlighter rather than rejected as it was by the old
+        // kestrel_editor_set_language ABI.
+        let bloodSpans = SyntaxHighlighter().spans(
+            text: javaSource, filename: "blood",
+            firstLine: 0, rowCount: 8)
+        XCTAssertFalse(
+            bloodSpans.isEmpty,
+            "native SyntaxHighlighter routes 'blood' to the Blood fallback lexer")
     }
 
     func testBridgeSetLanguageClearsHighlightsForPlainText() throws {
-        // Core #498 (issue #54 pin bump): an explicit no-language
-        // designator — "", "none", "text", "plain-text", "txt" — or
-        // a path/dotted designator with no grammar ("data.json",
-        // ".txt") clears any installed language and reports Ok, so
-        // the shell can call set_language unconditionally on
-        // open-file. Bare unknown names above still fail and leave
-        // prior highlights untouched.
-        let editor = KestrelEditorHandle(text: javaSource)
-        XCTAssertTrue(editor.setLanguage("java"))
-        let colored = try XCTUnwrap(editor.frame(
-            firstRow: 0, rowCount: 8, widthPoints: 100_000))
-        func keywordGlyphs(_ bytes: [UInt8]) throws -> Int {
-            try coreRuns(bytes)
-                .filter { $0.rgba == 0xFF79C6FF }.map { $0.glyphs }.reduce(0, +)
+        // Core #498 / issue #54 pin, ported to the native
+        // SyntaxHighlighter + KestrelEditor.Editor highlight path: an
+        // explicit no-language designator — "", "none", "text",
+        // "plain-text", "txt" — or a path/dotted designator with no grammar
+        // ("data.json", ".txt", "inputs/day15.txt") clears highlighting to
+        // plain text.
+        let highlighter = SyntaxHighlighter()
+        let editor = KestrelEditor.Editor.fromText(javaSource)
+        func installDesignator(_ designator: String) {
+            install(
+                highlighter.spans(
+                    text: javaSource, filename: designator,
+                    firstLine: 0, rowCount: 8),
+                in: editor)
         }
-        XCTAssertGreaterThan(try keywordGlyphs(colored), 0,
-                             "Java keywords are coloured before the clear")
+        installDesignator("java")
+        XCTAssertGreaterThan(
+            keywordGlyphs(in: editor, rows: 8), 0,
+            "Java keywords are coloured before the clear")
 
         for designator in ["", "none", "text", "plain-text", "txt",
                            "data.json", ".txt", "inputs/day15.txt"] {
-            XCTAssertTrue(editor.setLanguage("java"), designator)
-            XCTAssertTrue(editor.setLanguage(designator), designator)
-            let cleared = try XCTUnwrap(editor.frame(
-                firstRow: 0, rowCount: 8, widthPoints: 100_000))
-            XCTAssertEqual(try keywordGlyphs(cleared), 0,
-                           "\(designator) clears highlighting to plain text")
+            installDesignator("java")
+            XCTAssertGreaterThan(
+                keywordGlyphs(in: editor, rows: 8), 0, designator)
+            installDesignator(designator)
+            XCTAssertEqual(
+                keywordGlyphs(in: editor, rows: 8), 0,
+                "\(designator) clears highlighting to plain text")
         }
 
-        // A bare rejected designator leaves the installed language
-        // (and its colours) untouched.
-        XCTAssertTrue(editor.setLanguage("java"))
-        XCTAssertFalse(editor.setLanguage("json"))
-        let stillColored = try XCTUnwrap(editor.frame(
-            firstRow: 0, rowCount: 8, widthPoints: 100_000))
-        XCTAssertGreaterThan(try keywordGlyphs(stillColored), 0,
-                             "rejected bare designator keeps prior highlights")
+        // MIGRATION NOTE (production API gap): the old stateful
+        // KestrelEditorHandle.setLanguage("json") returned false and left
+        // the previously installed Java highlighting in place. The native
+        // SyntaxHighlighter is stateless per (text, filename); an unknown
+        // bare designator resolves to no language and paints plain text.
+        // Pin the native behavior until/unless a stateful setLanguage API
+        // is reintroduced.
+        installDesignator("java")
+        XCTAssertGreaterThan(keywordGlyphs(in: editor, rows: 8), 0)
+        let rejected = highlighter.spans(
+            text: javaSource, filename: "json", firstLine: 0, rowCount: 8)
+        XCTAssertTrue(
+            rejected.isEmpty,
+            "native highlighter resolves unknown bare designators to plain text")
+        installDesignator("json")
+        XCTAssertEqual(
+            keywordGlyphs(in: editor, rows: 8), 0,
+            "native highlighter clears prior colours for an unknown bare designator")
     }
 
     func testBridgeLanguageInstallColorsFrameGlyphs() throws {
-        let editor = KestrelEditorHandle(text: javaSource)
-        let plain = try XCTUnwrap(editor.frame(
-            firstRow: 0, rowCount: 8, widthPoints: 100_000))
-        let plainRuns = try coreRuns(plain)
+        // S4-T: install Java via native SyntaxHighlighter and paint through
+        // KestrelEditor.Editor's highlight spans instead of the old C-ABI
+        // kestrel_editor_set_language + kestrel_frame handle.
+        let editor = KestrelEditor.Editor.fromText(javaSource)
+        let viewport = KestrelEditor.Viewport(
+            firstRow: 0, rowCount: 8, widthPoints: 100_000)
+        let plain = editor.frame(viewport)
         XCTAssertEqual(
-            plainRuns.filter { $0.rgba == 0xFF79C6FF }.map { $0.glyphs }.reduce(0, +),
-            0, "no keyword-coloured glyphs before install")
+            glyphCount(plain, rgba: 0xFF79C6FF), 0,
+            "no keyword-coloured glyphs before install")
 
-        XCTAssertTrue(editor.setLanguage("java"))
-        let colored = try XCTUnwrap(editor.frame(
-            firstRow: 0, rowCount: 8, widthPoints: 100_000))
-        let coloredRuns = try coreRuns(colored)
-        let keywordGlyphs = coloredRuns
-            .filter { $0.rgba == 0xFF79C6FF }.map { $0.glyphs }.reduce(0, +)
-        XCTAssertGreaterThanOrEqual(keywordGlyphs, 16,
+        let spans = SyntaxHighlighter().spans(
+            text: javaSource, filename: "java",
+            firstLine: 0, rowCount: 8)
+        XCTAssertFalse(spans.isEmpty)
+        install(spans, in: editor)
+        let colored = editor.frame(viewport)
+        let keywordGlyphs = glyphCount(colored, rgba: 0xFF79C6FF)
+        XCTAssertGreaterThanOrEqual(
+            keywordGlyphs, 16,
             "public/class/static/void/if keywords are pink after install")
         // Plain-behind-colour: foreground glyphs still exist.
         XCTAssertGreaterThan(
-            coloredRuns.filter { $0.rgba == 0xF8F8F2FF }.map { $0.glyphs }.reduce(0, +), 0)
+            glyphCount(colored, rgba: 0xF8F8F2FF), 0)
     }
 
     func testBridgeSetHighlightsInstallsManualSpansAndClears() throws {
-        let editor = KestrelEditorHandle(text: "hello world")
-        XCTAssertTrue(editor.setHighlights(
-            byteSpans: [(startByte: 0, endByte: 5, rgba: 0xFF0000FF)]))
-        let bytes = try XCTUnwrap(editor.frame(
-            firstRow: 0, rowCount: 1, widthPoints: 100_000))
-        let redGlyphs = try coreRuns(bytes)
-            .filter { $0.rgba == 0xFF0000FF }.map { $0.glyphs }.reduce(0, +)
-        XCTAssertEqual(redGlyphs, 5)
+        // S4-T: the old C-ABI setHighlights(byteSpans:) took UTF-8 byte
+        // ranges; the native KestrelEditor.Editor.setHighlights takes
+        // `KestrelEditor.HighlightSpan(range:rgba:)` char ranges (callers
+        // convert bytes with Buffer.byteToChar). For the ASCII fixture the
+        // range and glyph counts are identical.
+        let editor = KestrelEditor.Editor.fromText("hello world")
+        let viewport = KestrelEditor.Viewport(
+            firstRow: 0, rowCount: 1, widthPoints: 100_000)
+        editor.setHighlights([
+            KestrelEditor.HighlightSpan(range: 0..<5, rgba: 0xFF0000FF),
+        ])
+        XCTAssertEqual(
+            glyphCount(editor.frame(viewport), rgba: 0xFF0000FF), 5)
 
-        XCTAssertTrue(editor.setHighlights(byteSpans: []))
-        let cleared = try XCTUnwrap(editor.frame(
-            firstRow: 0, rowCount: 1, widthPoints: 100_000))
-        XCTAssertEqual(try coreRuns(cleared)
-            .filter { $0.rgba == 0xFF0000FF }.map { $0.glyphs }.reduce(0, +), 0,
-            "count 0 clears manual highlighting")
+        editor.setHighlights([])
+        XCTAssertTrue(editor.highlights.isEmpty)
+        XCTAssertEqual(
+            glyphCount(editor.frame(viewport), rgba: 0xFF0000FF), 0,
+            "empty spans clear manual highlighting")
     }
 
     // MARK: - Palette mapping
