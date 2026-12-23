@@ -19,6 +19,17 @@ final class TransportHardeningTests: XCTestCase {
             XCTAssertEqual(parsed.acknowledgements, ["NAK"])
         }
 
+        // Flush immediately followed by raw PACK (no preceding ack line),
+        // split across the first magic bytes.
+        let flushThenPack = flushPktLine + pack
+        for split in 0...4 {
+            var decoder = UploadPackStreamDecoder()
+            let boundary = flushPktLine.count + split
+            try decoder.feed(Array(flushThenPack[..<boundary]))
+            try decoder.feed(Array(flushThenPack[boundary...]))
+            XCTAssertEqual(try decoder.finish().pack, pack, "flush+pack split \(split)")
+        }
+
         // One-byte chunks across the whole response, including flush + PACK.
         var byteDecoder = UploadPackStreamDecoder()
         for byte in response {

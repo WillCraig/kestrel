@@ -14,6 +14,10 @@
 //   files are atomically renamed into place. A rename failure at that point
 //   is reported as an error; already-committed refs/reflogs are not rolled
 //   back (preflight staging makes this a same-directory rename-only edge).
+// - Scope: FETCH_HEAD is a transient pseudo-ref and, like Git/gix, has no
+//   reflog file; updated refs (including deletions, recorded as old -> zero)
+//   and HEAD (pull fast-forward) get reflog entries. Local transport pushes
+//   append remote reflogs; HTTP/SSH remote reflogs are owned by the server.
 import Foundation
 import Darwin
 
