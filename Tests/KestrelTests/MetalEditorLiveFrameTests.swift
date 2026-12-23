@@ -575,4 +575,55 @@ final class MetalEditorLiveFrameTests: XCTestCase {
             [DamageRect(x: 0, y: 20, w: 400, h: 18)])
         XCTAssertFalse(partial.frame.isFullRedraw)
     }
+
+    // MARK: - View overlay wiring
+
+    func testViewLiveFrameMapsFindProblemsAndColumnSelection() throws {
+        let view = MetalEditorView(text: "foo bar foo\nbaz foo")
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 200)
+        let theme = EditorFrameBuilder.Theme.kestrelNight
+        let advance = Float(view.currentFontMetrics.charAdvance)
+
+        func selectionRects(_ frame: EncodedFrame) -> [(w: Float, h: Float)] {
+            frame.primitives.compactMap { primitive in
+                guard case .rect(_, _, let w, let h, let rgba) = primitive,
+                      rgba == theme.selection else { return nil }
+                return (w, h)
+            }
+        }
+
+        view.findHighlightRanges = [0..<3, 8..<11]
+        let findFrame = view.makeDirectFrame(fullRedraw: true, damage: []).frame
+        let findRects = selectionRects(findFrame)
+        XCTAssertEqual(findRects.count, 2)
+        XCTAssertEqual(findRects[0].w, 3 * advance, accuracy: 0.01)
+        XCTAssertEqual(findRects[1].w, 3 * advance, accuracy: 0.01)
+
+        view.problemUnderlines = [
+            RunProblemUnderline(
+                lineIndex: 0, columnIndex: 0, length: 3, severity: .error)
+        ]
+        let problemFrame = view.makeDirectFrame(
+            fullRedraw: true, damage: []).frame
+        let errorRects = problemFrame.primitives.filter { primitive in
+            guard case .rect(_, _, _, _, let rgba) = primitive else { return false }
+            return rgba == theme.diagnosticError
+        }
+        XCTAssertEqual(errorRects.count, 4, "3 squiggle steps + gutter marker")
+        view.problemUnderlines = []
+        view.findHighlightRanges = []
+
+        // Column selection owns the visible selection: the linear primary
+        // selection is suppressed while the column ranges still paint.
+        view.applyCaretSelection(index: 5, anchor: 0)
+        let primaryFrame = view.makeDirectFrame(
+            fullRedraw: true, damage: []).frame
+        XCTAssertEqual(selectionRects(primaryFrame).count, 1)
+        view.setColumnSelectionRanges([1..<3])
+        let columnFrame = view.makeDirectFrame(
+            fullRedraw: true, damage: []).frame
+        let columnRects = selectionRects(columnFrame)
+        XCTAssertEqual(columnRects.count, 1)
+        XCTAssertEqual(columnRects[0].w, 2 * advance, accuracy: 0.01)
+    }
 }
