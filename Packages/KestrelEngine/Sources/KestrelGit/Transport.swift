@@ -284,11 +284,30 @@ func parsePushRefspecs(repo: Repository, refspecs: [String]) throws -> [PushSpec
         if src.isEmpty {
             srcOid = nil
         } else {
+            try validatePushSourceName(src)
             srcOid = try resolvePushSrc(repo: repo, src: src)
         }
         out.append(PushSpec(srcOid: srcOid, dst: dstFull, force: force))
     }
     return out
+}
+
+func validatePushSourceName(_ src: String) throws {
+    if src == "HEAD" { return }
+    if src.count == 40, GitHash.isHexOid(src) { return }
+    if src.hasPrefix("refs/") {
+        guard Repository.isValidRefFullName(src) else {
+            throw GitError.invalidRefName(
+                "push source \"\(src)\" is not a valid full ref name")
+        }
+    } else {
+        guard Repository.isValidBranchName(src),
+              Repository.isValidRefFullName("refs/heads/\(src)")
+        else {
+            throw GitError.invalidRefName(
+                "push source \"\(src)\" is not a valid branch/tag name")
+        }
+    }
 }
 
 func resolvePushSrc(repo: Repository, src: String) throws -> String {
@@ -352,7 +371,8 @@ func defaultPushSpec(repo: Repository) throws -> PushSpec {
 
 func peelToCommitId(repo: Repository, _ id: String) -> String? {
     var current = id
-    for _ in 0..<8 {
+    // Up to 16 tag objects may wrap the target commit.
+    for _ in 0..<17 {
         guard let object = try? repo.objectStore.readObject(current) else { return nil }
         if object.type == "commit" { return current }
         if object.type == "tag" {
@@ -430,7 +450,8 @@ func collectPushObjects(
 
 func collectTagChain(repo: Repository, id: String, ordered: inout [String]) throws {
     var current = id
-    for _ in 0..<16 {
+    var tagDepth = 0
+    while true {
         let object: GitObject
         do {
             object = try repo.objectStore.readObject(current)
@@ -438,6 +459,10 @@ func collectTagChain(repo: Repository, id: String, ordered: inout [String]) thro
             throw GitError.object("\(error)")
         }
         if object.type != "tag" { return }
+        tagDepth += 1
+        guard tagDepth <= 16 else {
+            throw GitError.object("tag chain too deep at \(id) (limit 16 tags)")
+        }
         if ordered.contains(current) { return }
         ordered.append(current)
         current = try parseTagTargetOid(tagOid: current, data: object.data)

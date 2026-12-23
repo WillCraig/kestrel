@@ -54,6 +54,10 @@ func resolveLocalRemotePath(_ raw: String, repository: Repository) throws -> Str
         guard components.query == nil, components.fragment == nil else {
             throw GitError.object("invalid file:// remote URL (query/fragment not allowed): \(raw)")
         }
+        guard components.user == nil, components.password == nil, components.port == nil else {
+            throw GitError.object(
+                "invalid file:// remote URL (userinfo/port not allowed): \(raw)")
+        }
         if let host = components.host, !host.isEmpty, host.lowercased() != "localhost" {
             throw GitError.object(
                 "file:// remote URL must refer to the local host, got host \"\(host)\"")
@@ -118,7 +122,7 @@ private func openLocalRemote(
 private func peelLocalTag(repository: Repository, oid: String) -> String? {
     var current = oid
     var sawTag = false
-    for _ in 0..<16 {
+    for _ in 0..<17 {
         guard let object = try? repository.objectStore.readObject(current) else { return nil }
         if object.type != "tag" {
             return sawTag ? current : nil
@@ -243,8 +247,8 @@ func collectLocalFetchObjects(
             continue
         }
         var current = want
-        var depth = 0
-        while depth < 16 {
+        var tagDepth = 0
+        while true {
             try cancel.check()
             let currentObject: GitObject
             do {
@@ -264,6 +268,11 @@ func collectLocalFetchObjects(
                     cancel: cancel)
                 break
             }
+            tagDepth += 1
+            guard tagDepth <= 16 else {
+                throw GitError.object(
+                    "local remote tag chain too deep at \(want) (limit 16 tags)")
+            }
             if seen.insert(current).inserted { ordered.append(current) }
             let next: String
             do {
@@ -272,10 +281,6 @@ func collectLocalFetchObjects(
                 throw GitError.object("local remote has malformed tag \(current): \(error)")
             }
             current = next
-            depth += 1
-        }
-        if depth >= 16 {
-            throw GitError.object("local remote tag chain too deep at \(want)")
         }
     }
     // plan wants only objects missing locally, so keep every wanted tip in
@@ -299,9 +304,12 @@ private func augmentPushObjectsWithNonCommitTips(
     var seen = Set(objects)
     for tip in tips {
         var current = tip
-        for _ in 0..<16 {
+        var tagDepth = 0
+        while true {
             guard let object = try? repository.objectStore.readObject(current) else { break }
             if object.type == "tag" {
+                tagDepth += 1
+                if tagDepth > 16 { break }
                 if let next = try? parseTagTargetOid(tagOid: current, data: object.data) {
                     current = next
                     continue
@@ -396,6 +404,95 @@ private func sanitizedPushReportMessage(_ raw: String) -> String {
         .replacingOccurrences(of: "\n", with: " ")
         .trimmingCharacters(in: .whitespacesAndNewlines)
     return collapsed.isEmpty ? "rejected" : collapsed
+}
+
+private func localPushStrictCommit(repository: Repository, oid: String) -> Bool {
+    guard let object = try? repository.objectStore.readObject(oid) else { return false }
+    guard object.type == "commit" else { return false }
+    return (try? repository.commitInfo(oid)) != nil
+}
+
+private func localPushPeelToCommit(repository: Repository, oid: String) -> String? {
+    var current = oid
+    var tagDepth = 0
+    while true {
+        guard let object = try? repository.objectStore.readObject(current) else { return nil }
+        if object.type == "commit" {
+            return (try? repository.commitInfo(current)) != nil ? current : nil
+        }
+        if object.type == "tag" {
+            tagDepth += 1
+            if tagDepth > 16 { return nil }
+            guard let next = try? parseTagTargetOid(tagOid: current, data: object.data) else {
+                return nil
+            }
+            current = next
+            continue
+        }
+        return nil
+    }
+}
+
+private func localPushCommitIsAncestor(
+    repository: Repository,
+    ancestor: String,
+    descendant: String
+) -> Bool {
+    if ancestor == descendant { return true }
+    var visited = Set<String>()
+    var stack = [descendant]
+    while let current = stack.popLast() {
+        if !visited.insert(current).inserted { continue }
+        if current == ancestor { return true }
+        guard let details = try? repository.commitInfo(current) else { return false }
+        for parent in details.parents where !visited.contains(parent) {
+            stack.append(parent)
+        }
+    }
+    return false
+}
+
+/// Local fail-closed push validation: refs/heads/* must point at a valid
+/// commit object; unforced updates to existing refs must be strict
+/// commit/fast-forward ancestry. Non-branch refs (tags/notes/custom) may point
+/// at any valid object, but moving an existing one unforced still requires
+/// commit ancestry unless forced; deletions are always allowed.
+private func localPushRejectionMessage(
+    repository: Repository,
+    update: PushUpdate,
+    zero: String
+) -> String? {
+    guard let new = update.new else { return nil }
+    let isBranch = update.dst.hasPrefix("refs/heads/")
+    guard let object = try? repository.objectStore.readObject(new) else {
+        return isBranch ? "not a commit" : "invalid object"
+    }
+    if isBranch {
+        guard object.type == "commit", (try? repository.commitInfo(new)) != nil else {
+            return "not a commit"
+        }
+        if update.force || update.old == zero || new == update.old { return nil }
+        guard localPushStrictCommit(repository: repository, oid: update.old) else {
+            return "non-fast-forward"
+        }
+        return localPushCommitIsAncestor(
+            repository: repository, ancestor: update.old, descendant: new)
+            ? nil : "non-fast-forward"
+    }
+    guard object.type == "commit" || object.type == "tree"
+        || object.type == "blob" || object.type == "tag"
+    else {
+        return "invalid object"
+    }
+    if update.force || update.old == zero || new == update.old { return nil }
+    guard let oldCommit = localPushPeelToCommit(repository: repository, oid: update.old),
+          let newCommit = localPushPeelToCommit(repository: repository, oid: new)
+    else {
+        return "non-fast-forward"
+    }
+    return localPushCommitIsAncestor(
+        repository: repository, ancestor: oldCommit, descendant: newCommit)
+        ? nil : "non-fast-forward"
 }
 
 public final class LocalRemoteTransport: GitRemoteTransport, @unchecked Sendable {
@@ -499,32 +596,23 @@ public final class LocalRemoteTransport: GitRemoteTransport, @unchecked Sendable
 
         let zero = GitHash.zeroOid()
         var updates: [PushUpdate] = []
-        var newTips: [String] = []
-        var hide = Array(advertised.values)
         for spec in specs {
             let old = advertised[spec.dst] ?? zero
-            if let new = spec.srcOid {
-                newTips.append(new)
-                if old != zero { hide.append(old) }
-            }
             updates.append(PushUpdate(
                 dst: spec.dst, old: old, new: spec.srcOid, force: spec.force))
         }
 
-        // Client-side non-fast-forward rejection, mirroring git send-pack and
-        // the Rust push path: unforced updates whose advertised old tip is
-        // not an ancestor of the new tip are rejected locally and not sent.
+        // Client-side fail-closed validation: reject non-commit branch tips,
+        // malformed/non-commit unforced updates and non-fast-forwards locally
+        // before packing anything for rejected refspecs.
         var localRejects: [PushRefOutcome] = []
         var keptUpdates: [PushUpdate] = []
         for update in updates {
-            var nonFastForward = false
-            if !update.force, update.old != zero, let new = update.new, new != update.old {
-                nonFastForward = !isAncestorOf(
-                    repo: repository, ancestor: update.old, descendant: new)
-            }
-            if nonFastForward {
+            if let message = localPushRejectionMessage(
+                repository: repository, update: update, zero: zero)
+            {
                 localRejects.append(PushRefOutcome(
-                    refName: update.dst, accepted: false, message: "non-fast-forward"))
+                    refName: update.dst, accepted: false, message: message))
             } else {
                 keptUpdates.append(update)
             }
@@ -532,6 +620,14 @@ public final class LocalRemoteTransport: GitRemoteTransport, @unchecked Sendable
         let effectiveUpdates = keptUpdates
         if effectiveUpdates.isEmpty && !localRejects.isEmpty {
             return PushOutcome(unpackOk: true, refs: localRejects, packBytes: 0)
+        }
+        var newTips: [String] = []
+        var hide = Array(advertised.values)
+        for update in effectiveUpdates {
+            if let new = update.new {
+                newTips.append(new)
+                if update.old != zero { hide.append(update.old) }
+            }
         }
 
         try options.cancel.check()

@@ -449,7 +449,8 @@ public final class Repository: @unchecked Sendable {
 
     func peelToCommit(_ oid: String) throws -> String {
         var current = oid
-        for _ in 0..<8 {
+        // Up to 16 tag objects may wrap the target commit.
+        for _ in 0..<17 {
             let object: GitObject
             do {
                 object = try objectStore.readObject(current)
@@ -468,7 +469,8 @@ public final class Repository: @unchecked Sendable {
 
     func peelToTree(_ oid: String) throws -> String {
         var current = oid
-        for _ in 0..<8 {
+        // Up to 16 tag objects may wrap the target object.
+        for _ in 0..<17 {
             let object: GitObject
             do {
                 object = try objectStore.readObject(current)

@@ -335,6 +335,10 @@ extension Repository {
         for entry in status where entry.hasUncommittedChanges {
             let touched = affectedSet.contains(entry.path)
                 || (entry.renameFrom.map { affectedSet.contains($0) } ?? false)
+                || affectedSet.contains { affected in
+                    affected.hasPrefix(entry.path + "/")
+                        || entry.path.hasPrefix(affected + "/")
+                }
             if touched { conflicts.append(entry.path) }
         }
         if !conflicts.isEmpty {
@@ -360,16 +364,19 @@ extension Repository {
         }
 
         // A pull fast-forward updates the branch ref as well as the
-        // worktree/index; snapshot affected paths and the index so a late
-        // ref-transaction or write failure can roll the checkout back.
-        var rollbackAffected: [(String, WorktreeSnapshot)] = []
+        // worktree/index. Snapshot the index; affected worktree paths are
+        // restored from the old tree objects during rollback (which also
+        // handles file<->directory transitions without pre-mutation reads of
+        // paths whose ancestors are currently files).
         var priorIndexData: Data?
         if branchUpdate != nil {
-            priorIndexData = try? Data(contentsOf: gitDir.appendingPathComponent("index"))
-            for path in affected {
-                let abs = joinPath(workDir, path)
-                if let st = lstatPath(abs), (st.mode & 0o170000) == 0o040000 { continue }
-                rollbackAffected.append((path, try WorktreeSnapshot.of(abs)))
+            let indexURL = gitDir.appendingPathComponent("index")
+            if FileManager.default.fileExists(atPath: indexURL.path) {
+                do {
+                    priorIndexData = try Data(contentsOf: indexURL)
+                } catch {
+                    throw GitError.io("cannot snapshot index before checkout: \(error)")
+                }
             }
         }
 
@@ -467,35 +474,112 @@ extension Repository {
             }
         } catch {
             if let branchUpdate {
+                var rollbackIssues: [String] = []
                 if branchCommitted {
-                    if let old = branchUpdate.expectedOldOid {
-                        _ = try? applyRefUpdatesTransactionally([
-                            RefUpdateRequest(
-                                localRef: branchUpdate.fullName, oldOid: tip, newOid: old)
-                        ])
-                    } else {
-                        _ = try? applyRefUpdatesTransactionally([
-                            RefUpdateRequest(
-                                localRef: branchUpdate.fullName,
-                                oldOid: tip,
-                                newOid: GitHash.zeroOid())
-                        ])
+                    do {
+                        if let old = branchUpdate.expectedOldOid {
+                            try applyRefUpdatesTransactionally([
+                                RefUpdateRequest(
+                                    localRef: branchUpdate.fullName, oldOid: tip, newOid: old)
+                            ])
+                        } else {
+                            try applyRefUpdatesTransactionally([
+                                RefUpdateRequest(
+                                    localRef: branchUpdate.fullName,
+                                    oldOid: tip,
+                                    newOid: GitHash.zeroOid())
+                            ])
+                        }
+                    } catch {
+                        rollbackIssues.append(
+                            "revert branch ref \(branchUpdate.fullName): \(error)")
                     }
                 }
                 for (path, snapshot) in snapshots {
-                    _ = try? snapshot.restore(abs: joinPath(workDir, path))
+                    do {
+                        try snapshot.restore(abs: joinPath(workDir, path))
+                    } catch {
+                        rollbackIssues.append("restore dirty \(path): \(error)")
+                    }
                 }
-                for (path, snapshot) in rollbackAffected {
-                    _ = try? snapshot.restore(abs: joinPath(workDir, path))
-                }
+                rollbackIssues.append(contentsOf: restoreAffectedWorktreeForRollback(
+                    workDir: workDir,
+                    oldEntries: oldEntries,
+                    affected: affected))
                 let indexPath = gitDir.appendingPathComponent("index").path
-                if let priorIndexData {
-                    _ = try? writeAtomic(indexPath, data: priorIndexData)
-                } else {
-                    _ = try? removeFileIfExists(indexPath)
+                do {
+                    if let priorIndexData {
+                        try writeAtomic(indexPath, data: priorIndexData)
+                    } else {
+                        try removeFileIfExists(indexPath)
+                    }
+                } catch {
+                    rollbackIssues.append("restore index: \(error)")
+                }
+                if !rollbackIssues.isEmpty {
+                    throw GitError.refEdit(
+                        "\(error); rollback failed: \(rollbackIssues.joined(separator: "; "))")
                 }
             }
             throw error
+        }
+    }
+
+    /// Best-effort per-path rollback still aggregates failures for the caller.
+    private func restoreAffectedWorktreeForRollback(
+        workDir: String,
+        oldEntries: [String: (oid: String, mode: UInt32)],
+        affected: [String]
+    ) -> [String] {
+        var issues: [String] = []
+        // Remove paths introduced only by the new tree (including partial
+        // writes) and prune any empty parent directories they leave behind.
+        for path in affected where oldEntries[path] == nil {
+            let abs = joinPath(workDir, path)
+            do {
+                try removeWorktreeEntryForRollback(abs)
+                pruneEmptyParents(
+                    root: workDir, dir: (abs as NSString).deletingLastPathComponent)
+            } catch {
+                issues.append("remove \(path): \(error)")
+            }
+        }
+        // Reconstruct old paths from the object store; this restores
+        // file<->directory, symlink and mode transitions without depending on
+        // on-disk snapshots that may be blocked by the new tree shape.
+        for path in affected {
+            guard let old = oldEntries[path] else { continue }
+            let abs = joinPath(workDir, path)
+            do {
+                try removeWorktreeEntryForRollback(abs)
+                let parent = (abs as NSString).deletingLastPathComponent
+                if !parent.isEmpty { try createDirectoryAll(parent) }
+                let data = try [UInt8](readBlobData(old.oid))
+                try writeBlobPath(abs: abs, data: data, modeBits: old.mode)
+            } catch {
+                issues.append("restore \(path): \(error)")
+            }
+        }
+        return issues
+    }
+
+    private func removeWorktreeEntryForRollback(_ abs: String) throws {
+        guard let st = lstatPath(abs) else { return }
+        let kind = st.mode & 0o170000
+        if kind == 0o040000 {
+            do {
+                try FileManager.default.removeItem(atPath: abs)
+            } catch {
+                throw GitError.io("cannot remove blocking directory \(abs): \(error)")
+            }
+        } else if kind == 0o100000 || kind == 0o120000 {
+            do {
+                try removeFileIfExists(abs)
+            } catch {
+                throw GitError.io("cannot remove \(abs): \(error)")
+            }
+        } else {
+            throw GitError.io("cannot remove non-regular path \(abs) during rollback")
         }
     }
 
