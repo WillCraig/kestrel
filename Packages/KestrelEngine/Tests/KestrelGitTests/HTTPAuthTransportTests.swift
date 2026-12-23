@@ -349,6 +349,269 @@ final class HTTPAuthTransportTests: XCTestCase {
         XCTAssertEqual(server.requests.count, beforeNoProvider + 1)
         XCTAssertEqual(server.requests.last?.method, "GET")
     }
+
+    func testFetchPercentEncodedUserinfoDecodesExactlyOnce() throws {
+        let fixture = try HTTPGitFixture(label: "auth-percent-userinfo")
+        let username = "user%name"
+        let password = "p%40ss"
+        let expected = basicAuthorization(username, password)
+        let server = try TestHTTPServer(
+            handler: fixture.makeUploadPackHandler(
+                authorization: "\(username):\(password)"))
+        defer { server.stop() }
+        let repo = try Repository.open(
+            fixture.localDir, remoteTransport: SmartHTTPRemoteTransport())
+        let url =
+            "http://user%25name:p%2540ss@127.0.0.1:\(server.port)/origin.git"
+        let outcome = try repo.fetch(
+            remote: .url(url), options: RemoteOptions(cancel: CancelToken()))
+        XCTAssertEqual(
+            outcome.refs.first { $0.localRef == "refs/remotes/origin/main" }?.newOid,
+            fixture.second)
+        XCTAssertEqual(server.requests.first?.headers["authorization"], expected)
+    }
+
+    func testFetchDigestOrNTLMOnlyChallengeDoesNotCallProviderOrSendBasic() throws {
+        let fixture = try HTTPGitFixture(label: "auth-nonbasic")
+        let repo = try Repository.open(
+            fixture.localDir, remoteTransport: SmartHTTPRemoteTransport())
+        for (label, challenge) in [
+            ("Digest", "Digest realm=\"test\", qop=\"auth\", nonce=\"abc\""),
+            ("NTLM", "NTLM"),
+        ] {
+            let server = try TestHTTPServer { request in
+                if request.method == "GET", request.path.hasPrefix("/origin.git/info/refs") {
+                    return TestHTTPServer.Response(
+                        status: 401,
+                        headers: ["WWW-Authenticate": challenge])
+                }
+                return TestHTTPServer.Response(status: 404)
+            }
+            defer { server.stop() }
+            let provider = TestCredentialProvider(
+                credential: Credential(username: "will", password: "nonbasic-secret"))
+            XCTAssertThrowsError(
+                try repo.fetch(
+                    remote: .url(fixture.httpURL(port: server.port)),
+                    options: RemoteOptions(credentials: provider, cancel: CancelToken())),
+                label
+            ) { error in
+                let message = String(describing: error)
+                XCTAssertTrue(message.contains("401"), "\(label): \(message)")
+                XCTAssertFalse(message.contains("nonbasic-secret"), "\(label): \(message)")
+            }
+            XCTAssertTrue(provider.requests.isEmpty, label)
+            XCTAssertTrue(provider.stored.isEmpty, label)
+            XCTAssertEqual(server.requests.map(\.method), ["GET"], label)
+            XCTAssertNil(server.requests.first?.headers["authorization"], label)
+        }
+    }
+
+    func testFetchPostAuthChallengeAndSameOriginPostRedirectPreserveAuth() throws {
+        let fixture = try HTTPGitFixture(label: "auth-post-redirect")
+        let expected = basicAuthorization("will", "post-secret")
+        let portBox = TestPortBox()
+        let server = try TestHTTPServer { request in
+            let auth = request.headers["authorization"]
+            if request.method == "GET",
+               request.path.hasPrefix("/origin.git/info/refs"),
+               request.path.contains("service=git-upload-pack")
+            {
+                guard let advertisement = try? uploadPackAdvertisement(
+                    bareDir: fixture.bareDir)
+                else { return TestHTTPServer.Response(status: 500) }
+                return TestHTTPServer.Response(
+                    status: 200,
+                    headers: ["Content-Type": "application/x-git-upload-pack-advertisement"],
+                    body: advertisement)
+            }
+            if request.method == "POST", request.path == "/origin.git/git-upload-pack" {
+                guard auth == expected else {
+                    return TestHTTPServer.Response(
+                        status: 401,
+                        headers: ["WWW-Authenticate": "Basic realm=\"test\""])
+                }
+                return TestHTTPServer.Response(
+                    status: 307,
+                    headers: [
+                        "Location":
+                            "http://127.0.0.1:\(portBox.get())/redirected/git-upload-pack"
+                    ])
+            }
+            if request.method == "POST", request.path == "/redirected/git-upload-pack" {
+                guard auth == expected else {
+                    return TestHTTPServer.Response(
+                        status: 401,
+                        headers: ["WWW-Authenticate": "Basic realm=\"test\""])
+                }
+                guard let response = try? runUploadPack(
+                    bareDir: fixture.bareDir, body: request.body)
+                else { return TestHTTPServer.Response(status: 500) }
+                return TestHTTPServer.Response(
+                    status: 200,
+                    headers: ["Content-Type": "application/x-git-upload-pack-result"],
+                    body: response)
+            }
+            return TestHTTPServer.Response(status: 404)
+        }
+        defer { server.stop() }
+        portBox.set(server.port)
+        let repo = try Repository.open(
+            fixture.localDir, remoteTransport: SmartHTTPRemoteTransport())
+        let provider = TestCredentialProvider(
+            credential: Credential(username: "will", password: "post-secret"))
+        let outcome = try repo.fetch(
+            remote: .url(fixture.httpURL(port: server.port)),
+            options: RemoteOptions(credentials: provider, cancel: CancelToken()))
+        XCTAssertEqual(
+            outcome.refs.first { $0.localRef == "refs/remotes/origin/main" }?.newOid,
+            fixture.second)
+        XCTAssertEqual(provider.requests.count, 1)
+        XCTAssertEqual(provider.stored.count, 1)
+        let requests = server.requests
+        XCTAssertEqual(requests.map(\.method), ["GET", "POST", "POST", "POST"])
+        XCTAssertNil(requests[0].headers["authorization"])
+        XCTAssertNil(requests[1].headers["authorization"])
+        XCTAssertEqual(requests[2].headers["authorization"], expected)
+        XCTAssertEqual(requests[3].headers["authorization"], expected)
+        XCTAssertEqual(requests[2].path, "/origin.git/git-upload-pack")
+        XCTAssertEqual(requests[3].path, "/redirected/git-upload-pack")
+        XCTAssertEqual(requests[2].body, requests[3].body)
+    }
+
+    func testFetchStaleCachedCredentialIsRechallengedAndRefreshed() throws {
+        let fixture = try HTTPGitFixture(label: "auth-stale-cache")
+        let stale = Credential(username: "will", password: "stale-secret")
+        let fresh = Credential(username: "will", password: "fresh-secret")
+        let expectedStale = basicAuthorization("will", "stale-secret")
+        let expectedFresh = basicAuthorization("will", "fresh-secret")
+        let server = try TestHTTPServer { request in
+            let auth = request.headers["authorization"]
+            if request.method == "GET",
+               request.path.hasPrefix("/origin.git/info/refs"),
+               request.path.contains("service=git-upload-pack")
+            {
+                guard auth == expectedStale else {
+                    return TestHTTPServer.Response(
+                        status: 401,
+                        headers: ["WWW-Authenticate": "Basic realm=\"test\""])
+                }
+                guard let advertisement = try? uploadPackAdvertisement(
+                    bareDir: fixture.bareDir)
+                else { return TestHTTPServer.Response(status: 500) }
+                return TestHTTPServer.Response(
+                    status: 200,
+                    headers: ["Content-Type": "application/x-git-upload-pack-advertisement"],
+                    body: advertisement)
+            }
+            if request.method == "POST", request.path == "/origin.git/git-upload-pack" {
+                guard auth == expectedFresh else {
+                    return TestHTTPServer.Response(
+                        status: 401,
+                        headers: ["WWW-Authenticate": "Basic realm=\"test\""])
+                }
+                guard let response = try? runUploadPack(
+                    bareDir: fixture.bareDir, body: request.body)
+                else { return TestHTTPServer.Response(status: 500) }
+                return TestHTTPServer.Response(
+                    status: 200,
+                    headers: ["Content-Type": "application/x-git-upload-pack-result"],
+                    body: response)
+            }
+            return TestHTTPServer.Response(status: 404)
+        }
+        defer { server.stop() }
+        let repo = try Repository.open(
+            fixture.localDir, remoteTransport: SmartHTTPRemoteTransport())
+        let provider = TestCredentialProvider(credentials: [stale, fresh])
+        let outcome = try repo.fetch(
+            remote: .url(fixture.httpURL(port: server.port)),
+            options: RemoteOptions(credentials: provider, cancel: CancelToken()))
+        XCTAssertEqual(
+            outcome.refs.first { $0.localRef == "refs/remotes/origin/main" }?.newOid,
+            fixture.second)
+        XCTAssertEqual(provider.requests.count, 2)
+        XCTAssertEqual(provider.stored.map(\.credential), [stale, fresh])
+        let requests = server.requests
+        XCTAssertEqual(requests.map(\.method), ["GET", "GET", "POST", "POST"])
+        XCTAssertNil(requests[0].headers["authorization"])
+        XCTAssertEqual(requests[1].headers["authorization"], expectedStale)
+        XCTAssertEqual(requests[2].headers["authorization"], expectedStale)
+        XCTAssertEqual(requests[3].headers["authorization"], expectedFresh)
+    }
+
+    func testFetchSupportsEmptyUsernameAndPasswordCredentials() throws {
+        let cases: [(String, String, String)] = [
+            ("both-empty", "", ""),
+            ("empty-password", "user", ""),
+            ("empty-username", "", "token"),
+        ]
+        for (label, username, password) in cases {
+            let fixture = try HTTPGitFixture(label: "auth-empty-\(label)")
+            let expected = basicAuthorization(username, password)
+            let server = try TestHTTPServer(
+                handler: fixture.makeUploadPackHandler(
+                    authorization: "\(username):\(password)"))
+            defer { server.stop() }
+            let repo = try Repository.open(
+                fixture.localDir, remoteTransport: SmartHTTPRemoteTransport())
+            let provider = TestCredentialProvider(
+                credential: Credential(username: username, password: password))
+            let outcome = try repo.fetch(
+                remote: .url(fixture.httpURL(port: server.port)),
+                options: RemoteOptions(credentials: provider, cancel: CancelToken()))
+            XCTAssertEqual(
+                outcome.refs.first { $0.localRef == "refs/remotes/origin/main" }?.newOid,
+                fixture.second, label)
+            XCTAssertEqual(
+                provider.stored.first?.credential,
+                Credential(username: username, password: password), label)
+            XCTAssertEqual(server.requests.last?.headers["authorization"], expected, label)
+        }
+
+        // Empty URL userinfo credentials are honored without provider.
+        let emptyFixture = try HTTPGitFixture(label: "auth-empty-url")
+        let emptyExpected = basicAuthorization("", "")
+        let emptyServer = try TestHTTPServer(
+            handler: emptyFixture.makeUploadPackHandler(authorization: ":"))
+        defer { emptyServer.stop() }
+        let emptyRepo = try Repository.open(
+            emptyFixture.localDir, remoteTransport: SmartHTTPRemoteTransport())
+        let emptyURL = "http://:@127.0.0.1:\(emptyServer.port)/origin.git"
+        let emptyOutcome = try emptyRepo.fetch(
+            remote: .url(emptyURL), options: RemoteOptions(cancel: CancelToken()))
+        XCTAssertEqual(
+            emptyOutcome.refs.first { $0.localRef == "refs/remotes/origin/main" }?.newOid,
+            emptyFixture.second)
+        XCTAssertEqual(emptyServer.requests.first?.headers["authorization"], emptyExpected)
+    }
+
+    func testMalformedURLUserinfoRedactionFallbackStripsAllCredentials() throws {
+        let fixture = try HTTPGitFixture(label: "auth-malformed-redaction")
+        let repo = try Repository.open(
+            fixture.localDir, remoteTransport: SmartHTTPRemoteTransport())
+        for (url, secrets) in [
+            (
+                "http://user:malformedsecret@[bad/repo.git",
+                ["malformedsecret", "user:"]
+            ),
+            (
+                "http://user:p@ss@bad host/repo.git",
+                ["p@ss", "user:"]
+            ),
+        ] {
+            XCTAssertThrowsError(
+                try repo.fetch(
+                    remote: .url(url), options: RemoteOptions(cancel: CancelToken())),
+                url
+            ) { error in
+                let message = String(describing: error)
+                for secret in secrets {
+                    XCTAssertFalse(message.contains(secret), "\(url): \(message)")
+                }
+            }
+        }
+    }
 }
 
 private func fixtureGitForTests(_ dir: String, _ args: [String]) throws {

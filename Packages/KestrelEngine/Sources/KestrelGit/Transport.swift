@@ -80,30 +80,29 @@ public func writePackHeader(typeCode: UInt8, size: UInt64) -> [UInt8] {
 // MARK: - Push report parsing
 
 public func parsePushReport(_ response: String) -> (unpackOk: Bool, messages: [String: String]) {
-    var unpackOk = false
+    var lines = response.components(separatedBy: "\n")
+    while let last = lines.last, last.isEmpty { lines.removeLast() }
+    lines = lines.map { line in
+        var trimmed = line
+        if trimmed.hasSuffix("\r") { trimmed.removeLast() }
+        return trimmed
+    }
+    guard let parsed = try? parsePushReportLines(lines) else {
+        return (false, [:])
+    }
     var messages: [String: String] = [:]
-    for raw in response.components(separatedBy: "\n") {
-        var line = raw
-        while line.hasSuffix("\n") || line.hasSuffix("\r") { line.removeLast() }
-        if line == "unpack ok" {
-            unpackOk = true
-        } else if line.hasPrefix("unpack ") {
-            messages["*unpack*"] = String(line.dropFirst("unpack ".count))
-        } else if line.hasPrefix("ok ") {
-            let rest = String(line.dropFirst(3))
-            if messages[rest] == nil { messages[rest] = "" }
-        } else if line.hasPrefix("ng ") {
-            let rest = String(line.dropFirst(3))
-            if let space = rest.firstIndex(of: " ") {
-                let name = String(rest[..<space])
-                let message = String(rest[rest.index(after: space)...])
-                messages[name] = message
-            } else {
-                messages[rest] = "rejected"
-            }
+    for (name, status) in parsed.statuses {
+        switch status {
+        case .ok:
+            messages[name] = ""
+        case .ng(let reason):
+            messages[name] = sanitizedPushReportMessage(reason)
         }
     }
-    return (unpackOk, messages)
+    if let unpackMessage = parsed.unpackMessage {
+        messages["*unpack*"] = unpackMessage
+    }
+    return (parsed.unpackOk, messages)
 }
 
 // MARK: - Credentials (gix credential-helper bridge equivalent)

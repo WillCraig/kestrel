@@ -542,15 +542,12 @@ public final class LocalRemoteTransport: GitRemoteTransport, @unchecked Sendable
             }
         }
         options.emit("done")
-        let report = reportLines.joined(separator: "\n") + "\n"
-        let (parsedUnpackOk, messages) = parsePushReport(report)
-        let serverRefs = pushReportOutcomes(
+        let report = try parsePushReportLines(reportLines)
+        let serverRefs = try pushReportOutcomes(
             updates: effectiveUpdates,
-            messages: messages,
-            parsedUnpackOk: parsedUnpackOk,
-            packIsEmpty: pack.isEmpty)
+            report: report)
         return PushOutcome(
-            unpackOk: parsedUnpackOk || pack.isEmpty,
+            unpackOk: report.unpackOk,
             refs: localRejects + serverRefs,
             packBytes: UInt64(pack.count))
     }

@@ -322,7 +322,7 @@ final class HTTPFetchTransportTests: XCTestCase {
     }
 
     // core/crates/git/src/transport.rs (cancellation and explicit unsupported transport errors)
-    func testFetchCancellationUnsupportedTransportsAndPullPushAreHonest() throws {
+    func testFetchCancellationUnsupportedTransportsAndHonestDefaults() throws {
         let fixture = try RemoteFetchFixture(label: "cancel")
         let server = try TestHTTPServer(handler: fixture.makeHandler())
         defer { server.stop() }

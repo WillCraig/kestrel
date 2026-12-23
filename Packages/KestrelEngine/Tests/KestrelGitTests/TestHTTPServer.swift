@@ -216,7 +216,9 @@ final class TestHTTPServer {
 
     private func writeResponse(_ response: Response, to client: Int32) {
         let reasons: [Int: String] = [
-            200: "OK", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
+            200: "OK", 301: "Moved Permanently", 302: "Found", 303: "See Other",
+            307: "Temporary Redirect", 308: "Permanent Redirect",
+            400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
             404: "Not Found", 500: "Internal Server Error",
         ]
         var head = "HTTP/1.1 \(response.status) \(reasons[response.status] ?? "OK")\r\n"

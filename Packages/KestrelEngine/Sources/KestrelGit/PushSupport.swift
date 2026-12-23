@@ -187,109 +187,240 @@ func preparePushPack(
 
 // MARK: - Report-status decoding
 
-/// Maps parsed report-status messages to per-ref outcomes using the shared
-/// local/Rust parity rules.
+enum PushReportRefStatus: Equatable, Sendable {
+    case ok
+    case ng(String)
+}
+
+struct ParsedPushReport: Equatable, Sendable {
+    var unpackOk: Bool
+    var unpackMessage: String?
+    var statuses: [String: PushReportRefStatus]
+}
+
+/// Maps a strictly parsed report-status to per-ref outcomes. Every pushed
+/// command must have exactly one explicit ok/ng entry and no unexpected refs
+/// are allowed; unpack failure makes every ok entry fail closed as well.
 func pushReportOutcomes(
     updates: [PushUpdate],
-    messages: [String: String],
-    parsedUnpackOk: Bool,
-    packIsEmpty: Bool
-) -> [PushRefOutcome] {
-    updates.map { update in
-        let accepted: Bool
-        if let message = messages[update.dst] {
-            accepted = message.isEmpty
-        } else {
-            accepted = parsedUnpackOk || packIsEmpty
+    report: ParsedPushReport
+) throws -> [PushRefOutcome] {
+    let expected = Set(updates.map { $0.dst })
+    guard expected.count == updates.count else {
+        throw GitError.object("push failed: duplicate destination in report validation")
+    }
+    for name in report.statuses.keys.sorted() where !expected.contains(name) {
+        throw GitError.object(
+            "push failed: unexpected report-status for ref \"\(name)\"")
+    }
+    return try updates.map { update in
+        guard let status = report.statuses[update.dst] else {
+            throw GitError.object(
+                "push failed: missing report-status for \(update.dst)")
         }
-        let message = messages[update.dst]
-            .flatMap { $0.isEmpty ? nil : $0 }
-            ?? messages["*unpack*"]
-            .map(sanitizedPushReportMessage)
-        return PushRefOutcome(
-            refName: update.dst, accepted: accepted, message: message)
+        switch status {
+        case .ok:
+            let accepted = report.unpackOk
+            let message: String?
+            if accepted {
+                message = nil
+            } else {
+                message = sanitizedPushReportMessage(
+                    report.unpackMessage ?? "unpack failed")
+            }
+            return PushRefOutcome(
+                refName: update.dst, accepted: accepted, message: message)
+        case .ng(let reason):
+            let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawMessage = trimmed.isEmpty
+                ? (report.unpackMessage ?? "rejected")
+                : reason
+            return PushRefOutcome(
+                refName: update.dst,
+                accepted: false,
+                message: sanitizedPushReportMessage(rawMessage))
+        }
     }
 }
 
-private func isASCIIHexDigit(_ byte: UInt8) -> Bool {
-    (byte >= 48 && byte <= 57)
-        || (byte >= 65 && byte <= 70)
-        || (byte >= 97 && byte <= 102)
-}
-
-private func looksLikePktLineStream(_ bytes: [UInt8]) -> Bool {
-    guard bytes.count >= 4 else { return false }
-    return bytes[0..<4].allSatisfy(isASCIIHexDigit)
-}
-
-/// Decodes either a pkt-line-framed report-status stream or a raw text
-/// report into newline-separated report lines. Malformed framed streams fail
-/// closed; raw text fallback preserves compatibility with simple fixtures.
-private func decodePushReportText(
+/// Decodes a strictly pkt-line-framed report-status stream. Every packet must
+/// be a single status line and the stream must terminate with a flush-pkt.
+/// Raw-text fallback, trailing bytes and truncated (unflushed) streams fail
+/// closed.
+private func decodePushReportLines(
     _ bytes: [UInt8],
     cancel: CancelToken?
-) throws -> String {
+) throws -> [String] {
     try cancel?.check()
-    if bytes.isEmpty { return "" }
-    if !looksLikePktLineStream(bytes) {
-        return String(decoding: bytes, as: UTF8.self)
+    guard !bytes.isEmpty else {
+        throw GitError.object(
+            "push failed: server returned no report-status (empty response)")
     }
     var parser = PktLineParser(bytes)
-    var text = ""
-    var finished = false
-    while !finished {
+    var lines: [String] = []
+    var sawFlush = false
+    while !sawFlush {
         try cancel?.check()
         if parser.remainingCount == 0 { break }
         let line = try parser.nextRequired()
         switch line {
         case .data(let payload):
-            text += String(decoding: payload, as: UTF8.self)
+            var text = String(decoding: payload, as: UTF8.self)
+            if text.hasSuffix("\n") {
+                text.removeLast()
+                if text.hasSuffix("\r") { text.removeLast() }
+            }
+            guard !text.contains("\n"), !text.contains("\r") else {
+                throw GitError.object(
+                    "malformed report-status packet containing multiple lines")
+            }
+            lines.append(text)
         case .flush:
-            finished = true
+            sawFlush = true
         case .delim, .responseEnd:
-            throw GitError.object("unexpected pkt-line in receive-pack report-status")
+            throw GitError.object(
+                "unexpected pkt-line in receive-pack report-status")
         }
     }
-    if parser.remainingCount != 0 {
-        throw GitError.object("unexpected trailing bytes in receive-pack report-status")
+    guard sawFlush else {
+        throw GitError.object(
+            "truncated receive-pack report-status: missing flush-pkt")
     }
-    return text
+    if parser.remainingCount != 0 {
+        throw GitError.object(
+            "unexpected trailing bytes in receive-pack report-status")
+    }
+    return lines
 }
 
-/// Parses a receive-pack response body into `(unpackOk, per-ref messages)`.
-/// When `sideband` is true, outer sideband-64k/sideband pkt-lines are
-/// demuxed: channel 1 carries the inner report-status pkt-line stream,
-/// channel 2 carries progress lines, and channel 3 is a remote error.
+/// Parses report-status lines strictly: an `unpack` line must come first and
+/// appear exactly once, followed by only well-formed ok/ng lines with no
+/// duplicate ref statuses. Callers additionally validate that statuses match
+/// the exact pushed command set.
+func parsePushReportLines(_ lines: [String]) throws -> ParsedPushReport {
+    guard !lines.isEmpty else {
+        throw GitError.object(
+            "malformed report-status: missing unpack line")
+    }
+    var unpackSeen = false
+    var unpackOk = false
+    var unpackMessage: String?
+    var statuses: [String: PushReportRefStatus] = [:]
+    for (index, line) in lines.enumerated() {
+        if line == "unpack ok" {
+            guard !unpackSeen else {
+                throw GitError.object(
+                    "malformed report-status: duplicate unpack line")
+            }
+            guard index == 0 else {
+                throw GitError.object(
+                    "malformed report-status: unpack line must be first")
+            }
+            unpackSeen = true
+            unpackOk = true
+            continue
+        }
+        if line.hasPrefix("unpack ") {
+            guard !unpackSeen else {
+                throw GitError.object(
+                    "malformed report-status: duplicate unpack line")
+            }
+            guard index == 0 else {
+                throw GitError.object(
+                    "malformed report-status: unpack line must be first")
+            }
+            let message = String(line.dropFirst("unpack ".count))
+            unpackSeen = true
+            unpackOk = false
+            unpackMessage = message.isEmpty ? "unpack failed" : message
+            continue
+        }
+        guard unpackSeen else {
+            throw GitError.object(
+                "malformed report-status: missing unpack line")
+        }
+        if line.hasPrefix("ok ") {
+            let name = String(line.dropFirst(3))
+            guard Repository.isValidRefFullName(name) else {
+                throw GitError.object(
+                    "malformed report-status: invalid ok ref name")
+            }
+            guard statuses[name] == nil else {
+                throw GitError.object(
+                    "malformed report-status: duplicate status for \(name)")
+            }
+            statuses[name] = .ok
+            continue
+        }
+        if line.hasPrefix("ng ") {
+            let rest = String(line.dropFirst(3))
+            let name: String
+            let reason: String
+            if let space = rest.firstIndex(of: " ") {
+                name = String(rest[..<space])
+                reason = String(rest[rest.index(after: space)...])
+            } else {
+                name = rest
+                reason = ""
+            }
+            guard Repository.isValidRefFullName(name) else {
+                throw GitError.object(
+                    "malformed report-status: invalid ng ref name")
+            }
+            guard statuses[name] == nil else {
+                throw GitError.object(
+                    "malformed report-status: duplicate status for \(name)")
+            }
+            statuses[name] = .ng(reason)
+            continue
+        }
+        throw GitError.object(
+            "malformed report-status line: \(line)")
+    }
+    guard unpackSeen else {
+        throw GitError.object(
+            "malformed report-status: missing unpack line")
+    }
+    return ParsedPushReport(
+        unpackOk: unpackOk,
+        unpackMessage: unpackMessage,
+        statuses: statuses)
+}
+
+/// Parses a receive-pack response body into a typed report-status and verifies
+/// complete pkt-line framing (including terminating flush-pkts) on both the
+/// outer sideband stream and the inner channel-1 report stream.
 func parseReceivePackReport(
     _ bytes: [UInt8],
     sideband: Bool,
     cancel: CancelToken? = nil,
     onProgress: ((String) -> Void)? = nil
-) throws -> (unpackOk: Bool, messages: [String: String]) {
+) throws -> ParsedPushReport {
     try cancel?.check()
     guard bytes.count <= packMaxResponseBytes else {
         throw GitError.object(
             "receive-pack response size \(bytes.count) exceeds the supported limit of \(packMaxResponseBytes) bytes")
     }
     if !sideband {
-        let text = try decodePushReportText(bytes, cancel: cancel)
-        return parsePushReport(text)
+        let lines = try decodePushReportLines(bytes, cancel: cancel)
+        return try parsePushReportLines(lines)
     }
 
     var parser = PktLineParser(bytes)
     var reportBytes: [UInt8] = []
     var progressLineCount = 0
     var retainedProgressBytes = 0
-    var finished = false
-    while !finished {
+    var sawFlush = false
+    while !sawFlush {
         try cancel?.check()
         if parser.remainingCount == 0 { break }
         let line = try parser.nextRequired()
         switch line {
         case .flush:
-            finished = true
+            sawFlush = true
         case .delim, .responseEnd:
-            throw GitError.object("unexpected pkt-line in receive-pack sideband response")
+            throw GitError.object(
+                "unexpected pkt-line in receive-pack sideband response")
         case .data(let payload):
             guard let band = payload.first, band == 1 || band == 2 || band == 3 else {
                 throw GitError.object("malformed receive-pack sideband packet")
@@ -335,12 +466,14 @@ func parseReceivePackReport(
             }
         }
     }
+    guard sawFlush else {
+        throw GitError.object(
+            "truncated receive-pack sideband response: missing flush-pkt")
+    }
     if parser.remainingCount != 0 {
-        throw GitError.object("unexpected trailing bytes after receive-pack sideband flush")
+        throw GitError.object(
+            "unexpected trailing bytes after receive-pack sideband flush")
     }
-    let reportText = try decodePushReportText(reportBytes, cancel: cancel)
-    if reportText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        throw GitError.object("push failed: server returned no report-status")
-    }
-    return parsePushReport(reportText)
+    let reportLines = try decodePushReportLines(reportBytes, cancel: cancel)
+    return try parsePushReportLines(reportLines)
 }

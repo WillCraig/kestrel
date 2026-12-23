@@ -125,12 +125,18 @@ private func redactedURLString(_ raw: String) -> String {
     if let url = URL(string: raw) {
         return redactedURLString(url)
     }
-    // Best-effort fallback for malformed URLs containing userinfo.
+    // Best-effort fallback for malformed URLs containing userinfo: strip
+    // everything between the scheme separator and the last `@` in the
+    // authority component (stopping at the first path/query/fragment).
     if let schemeRange = raw.range(of: "://") {
         let afterScheme = raw[schemeRange.upperBound...]
-        if let at = afterScheme.firstIndex(of: "@") {
-            return String(raw[..<schemeRange.upperBound])
-                + String(afterScheme[afterScheme.index(after: at)...])
+        let authorityEnd = afterScheme.firstIndex(where: {
+            $0 == "/" || $0 == "?" || $0 == "#"
+        }) ?? afterScheme.endIndex
+        let authority = afterScheme[..<authorityEnd]
+        if let at = authority.lastIndex(of: "@") {
+            let rest = afterScheme[authority.index(after: at)...]
+            return String(raw[..<schemeRange.upperBound]) + String(rest)
         }
     }
     return raw
@@ -164,18 +170,67 @@ private struct HTTPOrigin: Equatable, Hashable, Sendable {
 
 private final class HTTPAuthChallengeBox: @unchecked Sendable {
     private let lock = NSLock()
-    private var challenged = false
+    private var scheme: String?
 
-    func markChallenged() {
+    func markChallenged(scheme: String) {
         lock.lock()
-        challenged = true
+        self.scheme = scheme
         lock.unlock()
     }
 
-    var didChallenge: Bool {
+    var challengedScheme: String? {
         lock.lock(); defer { lock.unlock() }
-        return challenged
+        return scheme
     }
+}
+
+/// Checks whether a WWW-Authenticate header offers the Basic scheme (the only
+/// scheme this transport retries with, case-insensitive, quote-aware).
+private func isBasicAuthChallenge(_ value: String?) -> Bool {
+    guard let value, !value.isEmpty else { return false }
+    let bytes = Array(value.lowercased().utf8)
+    var index = 0
+    var inQuotes = false
+    var escaped = false
+    var atSegmentStart = true
+    while index < bytes.count {
+        if atSegmentStart {
+            while index < bytes.count, bytes[index] == 32 || bytes[index] == 9 {
+                index += 1
+            }
+            if index >= bytes.count { break }
+            let token = Array("basic".utf8)
+            if index + token.count <= bytes.count,
+               Array(bytes[index..<(index + token.count)]) == token
+            {
+                let next = index + token.count
+                if next == bytes.count || bytes[next] == 32 || bytes[next] == 9
+                    || bytes[next] == 44
+                {
+                    return true
+                }
+            }
+            atSegmentStart = false
+        }
+        let byte = bytes[index]
+        if escaped {
+            escaped = false
+            index += 1
+            continue
+        }
+        if inQuotes, byte == 92 {
+            escaped = true
+            index += 1
+            continue
+        }
+        if byte == 34 {
+            inQuotes.toggle()
+        } else if byte == 44, !inQuotes {
+            atSegmentStart = true
+        }
+        index += 1
+    }
+    return false
 }
 
 private final class SameOriginRedirectPolicy: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -200,20 +255,27 @@ private final class SameOriginRedirectPolicy: NSObject, URLSessionTaskDelegate, 
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
         let method = challenge.protectionSpace.authenticationMethod
-        if method == NSURLAuthenticationMethodHTTPBasic
-            || method == NSURLAuthenticationMethodHTTPDigest
-            || method == NSURLAuthenticationMethodNTLM
-            || method == NSURLAuthenticationMethodNegotiate
-        {
-            // The client performs its own bounded 401/Basic retry loop so it
-            // can control credential lookup, same-origin redirect protection
-            // and error redaction. Cancelling the URLSession-managed
-            // challenge avoids a duplicate unauthenticated retry request.
-            challengeBox.markChallenged()
-            completionHandler(.cancelAuthenticationChallenge, nil)
+        let scheme: String
+        switch method {
+        case NSURLAuthenticationMethodHTTPBasic:
+            scheme = "Basic"
+        case NSURLAuthenticationMethodHTTPDigest:
+            scheme = "Digest"
+        case NSURLAuthenticationMethodNTLM:
+            scheme = "NTLM"
+        case NSURLAuthenticationMethodNegotiate:
+            scheme = "Negotiate"
+        default:
+            completionHandler(.performDefaultHandling, nil)
             return
         }
-        completionHandler(.performDefaultHandling, nil)
+        // The client performs its own bounded Basic-auth retry loop so it can
+        // control credential lookup, same-origin redirect protection and
+        // error redaction. Cancelling URLSession's managed challenge avoids a
+        // duplicate unauthenticated retry request and preserves the scheme so
+        // non-Basic servers are never sent Basic credentials.
+        challengeBox.markChallenged(scheme: scheme)
+        completionHandler(.cancelAuthenticationChallenge, nil)
     }
 
     func urlSession(
@@ -347,8 +409,10 @@ private final class SmartHTTPClient {
         }
         let rawUser = components.user
         let rawPassword = components.password
-        let user = rawUser?.removingPercentEncoding ?? rawUser
-        let password = rawPassword?.removingPercentEncoding ?? rawPassword
+        // URLComponents.user/password are already percent-decoded once; do
+        // not decode again (that would corrupt literal %HH sequences).
+        let user = rawUser
+        let password = rawPassword
         let urlCredential: Credential?
         if let user, let password {
             urlCredential = Credential(username: user, password: password)
@@ -410,15 +474,21 @@ private final class SmartHTTPClient {
         try cancel.check()
         let (data, response, error) = box.get()
         if let error {
-            if challengeBox.didChallenge, let url = request.url {
-                // URLSession cancelled the native basic-auth challenge while
+            if let challengedScheme = challengeBox.challengedScheme,
+               let url = request.url
+            {
+                // URLSession cancelled the native auth challenge while
                 // completing a single 401 exchange. Surface a synthetic 401
-                // so the caller's bounded credential retry/error path runs.
+                // preserving the advertised scheme so only Basic challenges
+                // enter the bounded credential retry path.
                 let synthetic = HTTPURLResponse(
                     url: url,
                     statusCode: 401,
                     httpVersion: "HTTP/1.1",
-                    headerFields: ["WWW-Authenticate": "Basic realm=\"kestrel\""])!
+                    headerFields: [
+                        "WWW-Authenticate":
+                            "\(challengedScheme) realm=\"kestrel\""
+                    ])!
                 return (Data(), synthetic)
             }
             let nsError = error as NSError
@@ -466,14 +536,16 @@ private final class SmartHTTPClient {
             outgoing,
             cancel: cancel,
             redactionSecrets: redactionSecrets(for: activeCredential))
-        guard response.statusCode == 401 else {
+        guard response.statusCode == 401,
+              isBasicAuthChallenge(response.value(forHTTPHeaderField: "WWW-Authenticate"))
+        else {
             try cancel.check()
             return (data, response)
         }
 
-        // A 401 challenge: drop any stale cached credential and retry at most
-        // once using the credential provider. Never log credentials or
-        // response bodies.
+        // A 401 Basic challenge: drop any stale cached credential and retry at
+        // most once using the credential provider. Never log credentials or
+        // response bodies, and never send Basic to non-Basic-only servers.
         removeCachedCredential(for: endpoint.origin)
         guard let credentials else {
             let reason = activeCredential == nil
@@ -1002,7 +1074,7 @@ public final class SmartHTTPRemoteTransport: GitRemoteTransport, @unchecked Send
             throw GitError.object(
                 "push failed: server returned no report-status (empty response)")
         }
-        let (parsedUnpackOk, messages) = try parseReceivePackReport(
+        let report = try parseReceivePackReport(
             responseBytes,
             sideband: frame.sideband,
             cancel: options.cancel
@@ -1010,14 +1082,12 @@ public final class SmartHTTPRemoteTransport: GitRemoteTransport, @unchecked Send
             options.progress?.progress(ProgressEvent(phase: message))
         }
         try options.cancel.check()
-        let serverRefs = pushReportOutcomes(
+        let serverRefs = try pushReportOutcomes(
             updates: plan.commandUpdates,
-            messages: messages,
-            parsedUnpackOk: parsedUnpackOk,
-            packIsEmpty: pack.isEmpty)
+            report: report)
         options.emit("done")
         return PushOutcome(
-            unpackOk: parsedUnpackOk || pack.isEmpty,
+            unpackOk: report.unpackOk,
             refs: plan.localRejects + serverRefs + upToDateOutcomes,
             packBytes: UInt64(pack.count))
     }

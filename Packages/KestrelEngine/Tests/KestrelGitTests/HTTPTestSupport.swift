@@ -42,11 +42,15 @@ func runGitBinary(
     process.currentDirectoryURL = URL(fileURLWithPath: dir)
     var env = ProcessInfo.processInfo.environment
     env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     env["GIT_TERMINAL_PROMPT"] = "0"
     for key in [
         "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
         "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE",
-        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_COUNT", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_CONFIG_SYSTEM",
     ] {
         env.removeValue(forKey: key)
     }
@@ -169,19 +173,27 @@ func pktLineReport(_ lines: [String]) throws -> [UInt8] {
 
 final class TestCredentialProvider: CredentialProvider, @unchecked Sendable {
     private let lock = NSLock()
-    private let credential: Credential?
+    private let credentials: [Credential?]
+    private var nextIndex = 0
     private var requestLog: [CredentialRequest] = []
     private var storeLog: [(url: String, credential: Credential)] = []
 
     init(credential: Credential?) {
-        self.credential = credential
+        self.credentials = [credential]
+    }
+
+    init(credentials: [Credential?]) {
+        precondition(!credentials.isEmpty)
+        self.credentials = credentials
     }
 
     func getCredentials(_ request: CredentialRequest) -> Credential? {
         lock.lock()
         defer { lock.unlock() }
         requestLog.append(request)
-        return credential
+        let index = min(nextIndex, credentials.count - 1)
+        nextIndex += 1
+        return credentials[index]
     }
 
     func storeCredentials(_ url: String, _ credential: Credential) {
