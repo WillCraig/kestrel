@@ -117,6 +117,17 @@ Integration increments:
   UI 3/3, device build. Remaining U1c2: live CoreText/per-face/per-face frame source with
   overlay/layout adoption; Vim remains on its interim mirror and find/syntax still consume text
   snapshots; relocate `CoreExternalClassifier` out of the bridge file.
+- [#161](https://github.com/WillCraig/kestrel/pull/161) completed S9 smart-HTTP push/pull and
+  Basic auth: receive-pack discovery/commands/pack upload/response parsing with strict fail-closed
+  pkt-line/report-status framing (no raw-text fallback; one status per command; empty-reason `ng`
+  rejected; no `packIsEmpty` success inference), shared accepted-only push validation/pack closure
+  with `LocalRemoteTransport`, smart-HTTP pull reusing shared fast-forward/worktree rollback, and
+  bounded Basic 401 retry/credential-provider get/store with same-origin-only auth, cross-origin
+  redirect refusal, one-pass URL userinfo decoding, safe redaction, and Basic-challenge gating.
+  Shared helpers refactored into `PushSupport.swift`/`SmartHTTPPushSupport.swift`; 29 new tests
+  (KestrelGit 302 total), full engine gate 2,076. Remaining S9: SSH transport, reflog/FETCH_HEAD/
+  remote-HEAD parity, streaming HTTP body limits, quarantine/dangling-object cleanup, deeper
+  cancellation in pack collection/checkout, and shell Source Control wiring.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
@@ -240,6 +251,8 @@ Latest recorded results:
 - #160 exact-head gates at `7b475ee`: app **925 KestrelTests passed, 1 existing skip, 0 failures**
   (22 MetalEditorDocumentCutoverTests); serial UI **3/3 passed**; generic iOS device build
   succeeded; merged files verified identical at `7677cd1`.
+- #161 exact-head gate at `9f5a5f5`: engine **2,076/2,076** across 19 targets (KestrelGit 302);
+  merged files verified identical at `b1a9326`.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 binary stdio integration tests pass
   (CLI/startup errors, token gate, session journey, capability/protocol gates, EOF shutdown).
 - App simulator `KestrelTests`: **836 passed, 1 existing skip, 0 failures**.
@@ -310,16 +323,17 @@ are in place; next work is U1c2 live `MetalEditorView` direct CoreText frame sou
 
 ### 2. S9 — git remote transport + Shell Source Control parity (D5 gate before S11)
 
-- `KestrelGit` has bounded smart-HTTP fetch, pack/delta ingestion and transactional ref updates
-  (#146) plus opt-in pure-Swift local-path/`file://` fetch, push and fast-forward pull
-  (#159, bare/non-bare, conflict-aware worktree rollback, packed-refs-deletion safety). Both
-  transports are opt-in; `Repository.open` defaults to `UnavailableRemoteTransport`, and the shell
-  does not yet wire the transport.
-- Complete remaining remote Git I/O: SSH transport, smart-HTTP push/pull/pack upload and HTTP
-  authentication, transport reflog/FETCH_HEAD/remote-HEAD parity, streaming HTTP body limits,
-  quarantine/dangling-object cleanup on failed push and cancellation inside pack collection/checkout.
-  Port the remaining Rust `core/crates/git/src/transport.rs` behavior without spawning processes on
-  iOS. Local transport documents non-bare refs-only push (no worktree/index update or
+- `KestrelGit` has bounded smart-HTTP fetch (#146), opt-in pure-Swift local-path/`file://` fetch,
+  push and fast-forward pull (#159, bare/non-bare, conflict-aware worktree rollback,
+  packed-refs-deletion safety), and smart-HTTP push/pull + Basic authentication (#161, strict
+  fail-closed report-status, shared push validation/packing, same-origin auth and redirect
+  hardening). Both transports are opt-in; `Repository.open` defaults to
+  `UnavailableRemoteTransport`, and the shell does not yet wire the transport.
+- Complete remaining remote Git I/O: SSH transport, transport reflog/FETCH_HEAD/remote-HEAD
+  parity, streaming HTTP body limits, quarantine/dangling-object cleanup on failed push and
+  cancellation inside pack collection/checkout, and shell Source Control wiring. Port the remaining
+  Rust `core/crates/git/src/transport.rs` behavior without spawning processes on iOS. Local
+  transport documents non-bare refs-only push (no worktree/index update or
   `receive.denyCurrentBranch`).
 - Wire `KestrelGit` into `Sources/Kestrel/SourceControl/`, replacing the shell mirror repository
   types and `UnavailableRemoteTransport`; port the remaining shell source-control tests/fixtures.
