@@ -655,19 +655,102 @@ public final class Repository: @unchecked Sendable {
         }
     }
 
-    func appendReflogIfExists(ref: String, old: String, new: String, message: String) {
+    /// Reflog file location for `ref` (HEAD lives in the per-worktree gitDir;
+    /// refs live in the common git directory like Git).
+    func reflogURL(for ref: String) -> URL {
         let base = ref == "HEAD" ? gitDir : commonDir
-        let logURL = base.appendingPathComponent("logs").appendingPathComponent(ref)
-        guard FileManager.default.fileExists(atPath: logURL.path) else { return }
+        return base.appendingPathComponent("logs").appendingPathComponent(ref)
+    }
+
+    /// Whether an update to `ref` should append a reflog entry. Mirrors
+    /// Git's core.logAllRefUpdates rules with one compatibility extension:
+    /// an already-existing reflog is always appended to (Git also keeps
+    /// writing an existing log when logAllRefUpdates is false), and
+    /// `always` enables logging for every ref including tags. Default is
+    /// enabled for non-bare repositories and disabled for bare ones.
+    func shouldWriteReflog(ref: String) -> Bool {
+        if lstatExists(reflogURL(for: ref).path) { return true }
+        let raw = configValues()["core.logAllRefUpdates"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let enabled: Bool
+        var always = false
+        switch raw {
+        case "always":
+            enabled = true
+            always = true
+        case "true", "yes", "on", "1":
+            enabled = true
+        case "false", "no", "off", "0":
+            enabled = false
+        default:
+            enabled = !isBare
+        }
+        guard enabled else { return false }
+        if always { return ref == "HEAD" || ref.hasPrefix("refs/") }
+        return ref == "HEAD"
+            || ref.hasPrefix("refs/heads/")
+            || ref.hasPrefix("refs/remotes/")
+            || ref.hasPrefix("refs/notes/")
+    }
+
+    @discardableResult
+    func appendReflog(ref: String, old: String, new: String, message: String) -> Bool {
+        guard shouldWriteReflog(ref: ref) else { return false }
+        let base = ref == "HEAD" ? gitDir : commonDir
+        let rel = "logs/\(ref)"
+        let logURL = base.appendingPathComponent(rel)
+        do {
+            try refuseSymlinkedParentPath(workDir: base.path, rel: rel)
+        } catch {
+            return false
+        }
+        if let st = lstatPath(logURL.path) {
+            let kind = st.mode & 0o170000
+            if kind == 0o120000 || kind == 0o040000 { return false }
+            if kind != 0o100000 { return false }
+        }
+        do {
+            try createDirectoryAll(logURL.deletingLastPathComponent().path)
+            try refuseSymlinkedParentPath(workDir: base.path, rel: rel)
+        } catch {
+            return false
+        }
         let values = configValues()
         let name = values["user.name"] ?? "Kestrel"
         let email = values["user.email"] ?? "kestrel@localhost"
         let line = "\(old) \(new) \(name) <\(email)> \(nowGitTimestamp())\t\(message)\n"
-        let fd = Darwin.open(logURL.path, O_WRONLY | O_APPEND)
-        if fd >= 0 {
-            _ = try? writeAll(fd: fd, bytes: Array(line.utf8), path: logURL.path)
-            close(fd)
+        let fd = Darwin.open(logURL.path, O_WRONLY | O_APPEND | O_CREAT, mode_t(0o666))
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        do {
+            try writeAll(fd: fd, bytes: Array(line.utf8), path: logURL.path)
+            return true
+        } catch {
+            return false
         }
+    }
+
+    func appendReflogIfExists(ref: String, old: String, new: String, message: String) {
+        _ = appendReflog(ref: ref, old: old, new: new, message: message)
+    }
+
+    /// Raw symbolic target (`refs/...`) of a symbolic ref file, without
+    /// resolving it to an object id. Nil for missing/malformed/direct refs.
+    func readSymbolicRefTarget(_ fullName: String) -> String? {
+        var seen = Set<String>()
+        for dir in [gitDir, commonDir] where seen.insert(dir.path).inserted {
+            let url = dir.appendingPathComponent(fullName)
+            guard lstatIsRegularFile(url.path),
+                  let text = try? String(contentsOf: url, encoding: .utf8)
+            else { continue }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("ref:") {
+                return String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+            }
+            return nil
+        }
+        return nil
     }
 
     // MARK: - Commit graph walks / ahead-behind

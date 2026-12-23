@@ -15,6 +15,21 @@ struct RefUpdateRequest: Equatable, Sendable {
     var localRef: String
     var oldOid: String?
     var newOid: String
+    /// Per-ref reflog message. When nil, the transaction's default message
+    /// is used (or no reflog entry is written if that is nil too).
+    var reflogMessage: String?
+
+    init(
+        localRef: String,
+        oldOid: String?,
+        newOid: String,
+        reflogMessage: String? = nil
+    ) {
+        self.localRef = localRef
+        self.oldOid = oldOid
+        self.newOid = newOid
+        self.reflogMessage = reflogMessage
+    }
 }
 
 extension Repository {
@@ -66,7 +81,10 @@ extension Repository {
     /// OIDs, then renames locks into place. A late failure rolls back
     /// already-committed refs, restores loose/packed state and surfaces any
     /// rollback/unlock failures.
-    func applyRefUpdatesTransactionally(_ updates: [RefUpdateRequest]) throws {
+    func applyRefUpdatesTransactionally(
+        _ updates: [RefUpdateRequest],
+        reflogMessage defaultReflogMessage: String? = "update"
+    ) throws {
         guard !updates.isEmpty else { return }
         let sorted = updates.sorted { $0.localRef < $1.localRef }
         var seen = Set<String>()
@@ -372,6 +390,20 @@ extension Repository {
                 _ = fsync(fd)
                 close(fd)
             }
+        }
+
+        // Reflog entries are written only after every ref rename/delete and
+        // packed-refs commit has succeeded. A failed prepare/CAS/late-rename
+        // transaction therefore rolls back refs without appending any reflog
+        // entries, keeping reflogs aligned with committed ref state.
+        let zero = GitHash.zeroOid()
+        for item in prepared {
+            let message = item.update.reflogMessage ?? defaultReflogMessage
+            guard let message else { continue }
+            let oldOid = item.priorOid ?? zero
+            let newOid = GitHash.isZeroId(item.update.newOid) ? zero : item.update.newOid
+            _ = self.appendReflog(
+                ref: item.update.localRef, old: oldOid, new: newOid, message: message)
         }
     }
 

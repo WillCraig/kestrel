@@ -66,6 +66,11 @@ public struct PktLineParser: Sendable {
         buffer.append(contentsOf: bytes)
     }
 
+    /// Appends a slice without first copying it into a temporary Array.
+    public mutating func append(_ bytes: ArraySlice<UInt8>) {
+        buffer.append(contentsOf: bytes)
+    }
+
     /// Drops consumed bytes so streaming callers do not retain large
     /// already-decoded pkt-line prefixes. Remaining bytes (less than one
     /// pkt-line packet) are preserved.
@@ -581,6 +586,7 @@ struct UploadPackStreamDecoder {
     private var progress: [String] = []
     private var retainedMessageBytes = 0
     private var sawSideband = false
+    private var sawNonSidebandFlush = false
     private var receivedResponseBytes = 0
     private(set) var finished = false
 
@@ -616,20 +622,23 @@ struct UploadPackStreamDecoder {
         case .undecided:
             let need = 4 - prefix.count
             let take = min(need, bytes.count)
-            prefix.append(contentsOf: bytes.prefix(take))
-            let rest = Array(bytes.dropFirst(take))
+            prefix.append(contentsOf: bytes[0..<take])
             guard prefix.count == 4 else { return }
             if prefix == uploadPackMagic {
                 mode = .rawPack
                 let initial = prefix
                 prefix = []
                 try appendRawPack(initial)
-                try appendRawPack(rest)
+                if take < bytes.count {
+                    try appendRawPack(bytes[take...])
+                }
             } else {
                 mode = .pktLine
                 parser.append(prefix)
                 prefix = []
-                parser.append(rest)
+                if take < bytes.count {
+                    parser.append(bytes[take...])
+                }
                 try drainPktLines()
                 parser.compact()
             }
@@ -644,6 +653,11 @@ struct UploadPackStreamDecoder {
 
     private mutating func appendRawPack(_ bytes: [UInt8]) throws {
         guard !bytes.isEmpty else { return }
+        try appendRawPack(bytes[...])
+    }
+
+    private mutating func appendRawPack(_ bytes: ArraySlice<UInt8>) throws {
+        guard !bytes.isEmpty else { return }
         guard pack.count <= maxPackBytes, bytes.count <= maxPackBytes - pack.count else {
             throw GitError.object(
                 "packfile size exceeds the supported limit of \(maxPackBytes) bytes")
@@ -654,9 +668,36 @@ struct UploadPackStreamDecoder {
     private mutating func drainPktLines() throws {
         while !finished {
             try cancel?.check()
+            if sawNonSidebandFlush {
+                let count = parser.remainingCount
+                if count == 0 { break }
+                let remaining = parser.remainingSlice
+                let compareCount = min(count, uploadPackMagic.count)
+                var matchesPrefix = true
+                for index in 0..<compareCount
+                where remaining[remaining.startIndex + index] != uploadPackMagic[index] {
+                    matchesPrefix = false
+                    break
+                }
+                if !matchesPrefix {
+                    finished = true
+                    break
+                }
+                if count < uploadPackMagic.count {
+                    // A raw PACK split across the flush-pkt chunk boundary:
+                    // wait for the rest of the magic before deciding.
+                    break
+                }
+                sawNonSidebandFlush = false
+                mode = .rawPack
+                let tail = remaining
+                parser = PktLineParser()
+                try appendRawPack(tail)
+                break
+            }
             if parser.remainingCount == 0 { break }
             if !sawSideband && parser.remainingStartsWith(uploadPackMagic) {
-                let remaining = parser.remainingBytes
+                let remaining = parser.remainingSlice
                 parser = PktLineParser()
                 mode = .rawPack
                 try appendRawPack(remaining)
@@ -667,13 +708,8 @@ struct UploadPackStreamDecoder {
             case .flush:
                 if sawSideband {
                     finished = true
-                } else if parser.remainingStartsWith(uploadPackMagic) {
-                    let remaining = parser.remainingBytes
-                    parser = PktLineParser()
-                    mode = .rawPack
-                    try appendRawPack(remaining)
                 } else {
-                    finished = true
+                    sawNonSidebandFlush = true
                 }
             case .delim, .responseEnd:
                 finished = true
@@ -761,8 +797,21 @@ struct UploadPackStreamDecoder {
             }
             mode = .pktLine
         }
-        if mode == .pktLine && !finished && parser.remainingCount > 0 {
-            throw GitError.object("truncated pkt-line in upload-pack response")
+        if mode == .pktLine && !finished {
+            if parser.remainingCount > 0 {
+                if sawNonSidebandFlush {
+                    throw GitError.object(
+                        "truncated raw pack after flush-pkt in upload-pack response")
+                }
+                throw GitError.object("truncated pkt-line in upload-pack response")
+            }
+            if sawSideband {
+                throw GitError.object(
+                    "truncated upload-pack sideband response: missing flush-pkt")
+            }
+            if sawNonSidebandFlush {
+                finished = true
+            }
         }
         guard !pack.isEmpty else {
             throw GitError.object("remote returned no pack")

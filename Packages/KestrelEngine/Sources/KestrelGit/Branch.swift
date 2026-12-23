@@ -195,6 +195,7 @@ extension Repository {
                     "branch '\(name)' is not fully merged into HEAD (use force to delete)")
             }
         }
+        let previousTip = resolveRef(fullName) ?? GitHash.zeroOid()
         do {
             for dir in [gitDir, commonDir] {
                 let url = dir.appendingPathComponent(fullName)
@@ -211,6 +212,11 @@ extension Repository {
         } catch {
             throw GitError.refEdit("\(error)")
         }
+        appendReflog(
+            ref: fullName,
+            old: previousTip,
+            new: GitHash.zeroOid(),
+            message: "branch: deleted \(name)")
     }
 
     func rewritePackedRefsRemoving(_ fullName: String) throws {
@@ -379,6 +385,19 @@ extension Repository {
                 }
             }
         }
+        var priorHeadOid = GitHash.zeroOid()
+        if let head = try? headCommitOid() {
+            priorHeadOid = head
+        }
+        var priorBranchReflogData: Data?
+        var priorBranchReflogExisted = false
+        if let branchUpdate {
+            let logURL = reflogURL(for: branchUpdate.fullName)
+            if lstatExists(logURL.path) {
+                priorBranchReflogExisted = true
+                priorBranchReflogData = try? Data(contentsOf: logURL)
+            }
+        }
 
         var branchCommitted = false
         do {
@@ -455,7 +474,8 @@ extension Repository {
                     RefUpdateRequest(
                         localRef: branchUpdate.fullName,
                         oldOid: branchUpdate.expectedOldOid,
-                        newOid: tip)
+                        newOid: tip,
+                        reflogMessage: "pull: fast-forward")
                 ])
                 branchCommitted = true
             }
@@ -472,6 +492,13 @@ extension Repository {
             } catch {
                 throw GitError.refEdit("\(error)")
             }
+            if branchUpdate != nil {
+                appendReflog(
+                    ref: "HEAD",
+                    old: priorHeadOid,
+                    new: tip,
+                    message: "pull: fast-forward")
+            }
         } catch {
             if let branchUpdate {
                 var rollbackIssues: [String] = []
@@ -481,18 +508,29 @@ extension Repository {
                             try applyRefUpdatesTransactionally([
                                 RefUpdateRequest(
                                     localRef: branchUpdate.fullName, oldOid: tip, newOid: old)
-                            ])
+                            ], reflogMessage: nil)
                         } else {
                             try applyRefUpdatesTransactionally([
                                 RefUpdateRequest(
                                     localRef: branchUpdate.fullName,
                                     oldOid: tip,
                                     newOid: GitHash.zeroOid())
-                            ])
+                            ], reflogMessage: nil)
                         }
                     } catch {
                         rollbackIssues.append(
                             "revert branch ref \(branchUpdate.fullName): \(error)")
+                    }
+                    let logURL = reflogURL(for: branchUpdate.fullName)
+                    do {
+                        if priorBranchReflogExisted, let data = priorBranchReflogData {
+                            try writeAtomic(logURL.path, data: data)
+                        } else if !priorBranchReflogExisted {
+                            try removeFileIfExists(logURL.path)
+                        }
+                    } catch {
+                        rollbackIssues.append(
+                            "restore reflog \(branchUpdate.fullName): \(error)")
                     }
                 }
                 for (path, snapshot) in snapshots {
