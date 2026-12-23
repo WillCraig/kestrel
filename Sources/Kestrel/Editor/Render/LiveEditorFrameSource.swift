@@ -26,32 +26,47 @@ struct LiveEditorFrameResult {
 ///   through the cached `UTF16OffsetMap` + document UTF-16→scalar bridge
 ///   so the engine receives scalar offsets.
 /// - The engine frame is viewport-row-local (`y = insetTop + slot *
-///   lineHeight`); the adapter translates it into viewport coordinates
+///   lineHeight` using the engine's active CoreText metrics); the adapter
+///   translates it into viewport coordinates
 ///   (`y = contentInsetTop + displayRow * lineHeight - scrollOffset.y`),
 ///   replaces the full-viewport background/gutter strip with viewport-
 ///   sized rects, and applies the shell's horizontal scroll shift to text-
-///   area primitives only (gutter numbers/indicator stay fixed).
+///   area primitives only (gutter numbers/indicator stay fixed). The
+///   engine receives `contentWidth = viewportWidth + scrollOffset.x` so
+///   clipping/shaping canvases the scrolled content without widening the
+///   wrap segmentation (which stays viewport-width based).
 /// - Folds, wrap state, per-face CoreText glyphs, theme/overlay colours,
 ///   caret shape/colour, and damage come from the single `Editor`
 ///   authority. `EditorFrameBuilder` remains only for app geometry/
 ///   accessibility until U3.
+///
+/// U3 guard: do not enable `EditorConfig.wrapEnabled` on a document
+/// attached to `MetalEditorView` until view geometry/content-size/hit-test
+/// move off `EditorFrameBuilder`. The adapter renders engine wrap rows
+/// correctly, but the view's fold map / content size / hit-testing still
+/// assume unwrapped logical rows; wrap is exercised only by adapter tests.
+///
+/// Scalar snapping note: primary engine selections snap Unicode scalar
+/// clusters while view geometry/hit-testing still use Character/grapheme
+/// cluster indices in `EditorFrameBuilder`; overlay conversion is pinned
+/// for non-ASCII/CRLF spans, full snapping parity moves with the U3 layout
+/// facade adoption.
 struct LiveEditorFrameRequest {
     var document: NativeEditorDocument?
     var viewportSize: CGSize
     var scrollOffset: CGPoint = .zero
     var font: CTFont
-    var metrics: EditorFontMetrics
     var theme: EditorFrameBuilder.Theme
     var contentInsetTop: CGFloat = 10
     var contentInsetLeft: CGFloat = 14
-    var tabWidth: Int = 4
     /// Cached Character-index ↔ UTF-16 map of the current text (the
     /// view's `utf16Map`; tests build one with the same text).
     var characterMap: UTF16OffsetMap = UTF16OffsetMap("")
     /// Extra selection ranges (column/Vim/yank/find) in Character indices.
     var additionalSelectionRanges: [Range<Int>] = []
     /// False while a rectangular/column selection owns the visible selection
-    /// so the linear primary selection is not painted alongside it.
+    /// so the live `selections.asSlice` list is not painted alongside it
+    /// (carets and overlay ranges still paint).
     var showPrimarySelection: Bool = true
     /// Syntax spans in Character indices, already theme-mapped by
     /// `SyntaxHighlighter`/`SyntaxPalette`.
@@ -113,6 +128,11 @@ enum LiveEditorFrameSource {
             contentInsetLeft: insetLeft,
             gutterStyle: .padded(),
             showGutter: request.theme.showLineNumbers)
+        let scrollX = request.scrollOffset.x.isFinite
+            ? max(0, Float(request.scrollOffset.x)) : 0
+        let expandedContentWidth = viewportWidth + scrollX
+        let contentWidth = expandedContentWidth.isFinite
+            ? expandedContentWidth : viewportWidth
         let frameOptions = EditorFrameOptions(
             showGutter: request.theme.showLineNumbers,
             gutterStyle: .padded(),
@@ -122,7 +142,9 @@ enum LiveEditorFrameSource {
             showFoldBackground: true,
             showFoldPlaceholder: true,
             perFaceGlyphs: true,
-            showPrimarySelection: request.showPrimarySelection)
+            showPrimarySelection: request.showPrimarySelection,
+            contentWidth: contentWidth,
+            fullViewportHiddenFoldSelection: true)
 
         // Prime the engine's CoreText layout context before the first
         // frame (or after a font/size/viewport change) so fold/wrap-aware
@@ -208,15 +230,19 @@ enum LiveEditorFrameSource {
             options: frameOptions,
             damage: request.damage ?? .fullRedraw)
         let result = document.frameWithCoreTextResult(frameRequest, font: request.font)
-        let lineHeight = Float(request.metrics.lineHeight)
-        let gutterWidth = editor.activeLayoutContext.gutterWidth
+        // Translation metrics come from the engine's active CoreText
+        // context (ascent+descent line height, CoreText advance), never
+        // the shell `EditorFontMetrics` (which includes leading and uses
+        // an M/x advance). This keeps translated rows aligned with the
+        // engine row pitch and the wrap/query context used above.
+        let context = editor.activeLayoutContext
         let frame = translate(
             frame: result.frame,
             viewportSize: request.viewportSize,
             scrollOffset: request.scrollOffset,
             firstRow: rows.lowerBound,
-            lineHeight: lineHeight,
-            gutterWidth: gutterWidth,
+            lineHeight: context.lineHeight,
+            gutterWidth: context.gutterWidth,
             contentInsetLeft: insetLeft)
         return LiveEditorFrameResult(
             frame: frame,

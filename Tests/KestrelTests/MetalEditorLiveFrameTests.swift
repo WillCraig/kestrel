@@ -4,6 +4,7 @@ import KestrelEditor
 import KestrelRender
 import KestrelSyntax
 import KestrelText
+import Metal
 import UIKit
 import XCTest
 
@@ -55,9 +56,34 @@ final class MetalEditorLiveFrameTests: XCTestCase {
             viewportSize: viewportSize,
             scrollOffset: scrollOffset,
             font: font,
-            metrics: EditorFontMetrics.metrics(for: font),
             theme: theme,
             characterMap: UTF16OffsetMap(document?.text ?? ""))
+    }
+
+    private func leadingFont() throws -> CTFont {
+        for name in [
+            "TimesNewRomanPSMT", "ArialMT",
+            "TimesNewRomanPS-BoldMT", "Arial-BoldMT",
+        ] {
+            let font = CTFontCreateWithName(name as CFString, 14, nil)
+            let resolved = CTFontCopyPostScriptName(font) as String
+            if resolved == name, CTFontGetLeading(font) > 0.01 {
+                return font
+            }
+        }
+        throw XCTSkip("no non-zero-leading font installed on this simulator")
+    }
+
+    private func makeLiveDrawable(
+        device: MTLDevice, width: Int, height: Int
+    ) throws -> LiveFakeMetalDrawable {
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height,
+            mipmapped: false)
+        descriptor.usage = [.renderTarget, .shaderRead]
+        descriptor.storageMode = .shared
+        let texture = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        return LiveFakeMetalDrawable(texture: texture, layer: CAMetalLayer())
     }
 
     private func foldRange(
@@ -232,9 +258,11 @@ final class MetalEditorLiveFrameTests: XCTestCase {
         input.vimMode = .insert
         let result = LiveEditorFrameSource.makeFrame(input)
         let frame = result.frame
-        let metrics = EditorFontMetrics.metrics(for: font)
-        let advance = Float(metrics.charAdvance)
-        let gutterWidth = document.editor.activeLayoutContext.gutterWidth
+        let context = document.editor.activeLayoutContext
+        let advance = context.charAdvance
+        let lineHeight = context.lineHeight
+        let ascent = context.ascent
+        let gutterWidth = context.gutterWidth
         let textLeft = 14 + gutterWidth
 
         let rects = frame.primitives.compactMap {
@@ -260,7 +288,7 @@ final class MetalEditorLiveFrameTests: XCTestCase {
         XCTAssertEqual(selectionRects.count, 3)
         let selectionYs = selectionRects.map { $0.y }
         XCTAssertTrue(selectionYs.contains { abs($0 - 10) < 0.001 })
-        let easymotionY = Float(10 + 2 * metrics.lineHeight)
+        let easymotionY = 10 + 2 * lineHeight
         XCTAssertTrue(selectionYs.contains { abs($0 - easymotionY) < 0.001 })
         XCTAssertTrue(selectionRects.contains {
             abs($0.x - textLeft) < 0.001
@@ -269,21 +297,35 @@ final class MetalEditorLiveFrameTests: XCTestCase {
         }, "easymotion label paints its cell at the target column")
 
         // Problem squiggles and gutter markers use theme severity colours;
-        // length 0 still paints only the gutter marker.
+        // length 0 still paints only the gutter marker. Squiggles anchor at
+        // gutter-offset textLeft (intended engine fix; the legacy builder
+        // used contentInsetLeft only and drifted under the gutter).
         let warnings = rects.filter { $0.rgba == theme.diagnosticWarning }
         let errors = rects.filter { $0.rgba == theme.diagnosticError }
         XCTAssertEqual(warnings.count, 5, "4 squiggle segments + line marker")
         XCTAssertEqual(errors.count, 1, "empty-length problem paints only marker")
         XCTAssertTrue(errors.contains {
             abs($0.x - 3) < 0.001 && abs($0.w - 4) < 0.001
-                && abs($0.h - Float(metrics.lineHeight - 6)) < 0.001
+                && abs($0.h - (lineHeight - 6)) < 0.001
         })
+        let warningSquiggles = warnings
+            .filter { $0.x > 3 && abs($0.w - (advance + 0.5)) < 0.001 }
+            .sorted { $0.x < $1.x }
+        XCTAssertEqual(warningSquiggles.count, 4)
+        for (step, rect) in warningSquiggles.enumerated() {
+            XCTAssertEqual(
+                rect.x, textLeft + Float(6 + step) * advance, accuracy: 0.01,
+                "squiggle step \(step) aligns under gutter-offset text")
+            XCTAssertEqual(
+                rect.y, 10 + ascent + 2 + (step % 2 == 0 ? 0 : 1.5),
+                accuracy: 0.01)
+        }
 
         // The easymotion label is shaped with real glyphs ("z" replaces "o").
         let zGlyph = try XCTUnwrap(cgGlyph("z", font: font))
         let glyphs = glyphRecords(frame)
         XCTAssertTrue(glyphs.contains { record in
-            abs(record.y - (easymotionY + Float(metrics.ascent))) < 0.001
+            abs(record.y - (easymotionY + ascent)) < 0.001
                 && record.glyphs.contains { $0.glyphID == UInt32(zGlyph) }
         })
 
@@ -295,7 +337,7 @@ final class MetalEditorLiveFrameTests: XCTestCase {
         XCTAssertEqual(caretRGBA, theme.vimPalette.insert)
         XCTAssertEqual(caretX, textLeft + 5 * advance, accuracy: 0.01)
         XCTAssertEqual(caretY, 10, accuracy: 0.01)
-        XCTAssertEqual(caretH, Float(metrics.lineHeight), accuracy: 0.01)
+        XCTAssertEqual(caretH, lineHeight, accuracy: 0.01)
 
         // Hollow-block caret with an explicit override colour.
         var hollow = input
@@ -335,9 +377,10 @@ final class MetalEditorLiveFrameTests: XCTestCase {
             lineNumberForeground: 0x888888FF,
             lineNumberActiveForeground: 0xFFFFFFFF,
             gutterBackground: 0x181818FF, showLineNumbers: true)
-        let metrics = EditorFontMetrics.metrics(for: font)
-        let height = metrics.lineHeight * 5
-        let scrollY = metrics.lineHeight * 20 + 4.5
+        let engineMetrics = CoreTextMonospaceShaper().fontMetrics(font)
+        let lineHeight = CGFloat(engineMetrics.lineHeight)
+        let height = lineHeight * 5
+        let scrollY = lineHeight * 20 + 4.5
         var input = request(
             document: document, font: font, theme: theme,
             viewportSize: CGSize(width: 400, height: height),
@@ -346,13 +389,15 @@ final class MetalEditorLiveFrameTests: XCTestCase {
         XCTAssertTrue(atZeroX.frame.isFullRedraw)
         XCTAssertGreaterThan(atZeroX.visibleRows.lowerBound, 0)
 
-        let gutterWidth = document.editor.activeLayoutContext.gutterWidth
+        let context = document.editor.activeLayoutContext
+        XCTAssertEqual(context.lineHeight, engineMetrics.lineHeight, accuracy: 0.001)
+        let gutterWidth = context.gutterWidth
         let textLeft = 14 + gutterWidth
         let baseRuns = glyphRecords(atZeroX.frame)
         let firstRow = atZeroX.visibleRows.lowerBound
         let firstBaseline = 10
-            + Float(firstRow) * Float(metrics.lineHeight)
-            + Float(metrics.ascent) - Float(scrollY)
+            + Float(firstRow) * context.lineHeight
+            + context.ascent - Float(scrollY)
         XCTAssertTrue(baseRuns.contains {
             abs($0.y - firstBaseline) < 0.1 && $0.x >= textLeft
         }, "text baseline must be translated into viewport coordinates")
@@ -625,5 +670,409 @@ final class MetalEditorLiveFrameTests: XCTestCase {
         let columnRects = selectionRects(columnFrame)
         XCTAssertEqual(columnRects.count, 1)
         XCTAssertEqual(columnRects[0].w, 2 * advance, accuracy: 0.01)
+        let carets = columnFrame.primitives.compactMap {
+            primitive -> (Float, Float)? in
+            guard case .caret(let x, let y, _, _) = primitive else { return nil }
+            return (x, y)
+        }
+        XCTAssertEqual(
+            carets.count, 1,
+            "column selection suppresses live selections but keeps the caret")
+        XCTAssertEqual(carets[0].0, 14 + 5 * advance, accuracy: 0.01)
+        XCTAssertEqual(carets[0].1, 10, accuracy: 0.01)
+    }
+
+    // MARK: - B1: horizontal scroll content canvas
+
+    func testLiveFrameHorizontalScrollKeepsRightStripContent() throws {
+        let font = monoFont(14)
+        let advance = CoreTextMonospaceShaper().charAdvance(for: font)
+        let text = String(repeating: "abcdefghij", count: 20)
+        let document = NativeEditorDocument(
+            path: "", text: text, baseline: .currentText)
+        let viewportWidth: CGFloat = 120
+        let viewportHeight: CGFloat = 120
+        let scrollColumns = 30
+        let scrollX = CGFloat(Float(scrollColumns) * advance + 2)
+        XCTAssertGreaterThan(scrollX, viewportWidth / 2)
+        XCTAssertGreaterThan(scrollX, CGFloat(advance))
+        let theme = EditorFrameBuilder.Theme.kestrelNight
+        var input = LiveEditorFrameRequest(
+            document: document,
+            viewportSize: CGSize(width: viewportWidth, height: viewportHeight),
+            scrollOffset: CGPoint(x: scrollX, y: 0),
+            font: font,
+            theme: theme,
+            characterMap: UTF16OffsetMap(text))
+        let selectionRange = (scrollColumns + 2)..<(scrollColumns + 6)
+        input.additionalSelectionRanges = [selectionRange]
+        input.problemUnderlines = [
+            RunProblemUnderline(
+                lineIndex: 0, columnIndex: scrollColumns + 3,
+                length: 2, severity: .error)
+        ]
+        input.easymotionLabels = [
+            EasymotionLabelOverlay(characterOffset: scrollColumns + 8, label: "z")
+        ]
+        let result = LiveEditorFrameSource.makeFrame(input)
+        let context = document.editor.activeLayoutContext
+        XCTAssertEqual(context.charAdvance, advance, accuracy: 0.001)
+        let textLeft = 14 + context.gutterWidth
+        let scroll = Float(scrollX)
+        let baseline = 10 + context.ascent
+
+        // A glyph from well past the old unscrolled clip boundary must
+        // still be emitted and land inside the scrolled viewport.
+        let probeColumn = scrollColumns + 6
+        let expectedProbeX =
+            textLeft + Float(probeColumn) * advance - scroll
+        XCTAssertGreaterThan(expectedProbeX, textLeft)
+        XCTAssertLessThan(expectedProbeX, Float(viewportWidth))
+        let runs = glyphRecords(result.frame)
+        let points = runs.flatMap { run in
+            run.glyphs.map {
+                (x: run.x + $0.dx, y: run.y, rgba: run.rgba, id: $0.glyphID)
+            }
+        }
+        XCTAssertTrue(points.contains {
+            abs($0.x - expectedProbeX) < 0.1
+                && abs($0.y - baseline) < 0.1
+                && $0.rgba == theme.foreground
+        }, "right-of-clip glyphs must survive horizontal scrolling")
+        let maxX = points.map(\.x).max() ?? -.infinity
+        XCTAssertGreaterThanOrEqual(
+            maxX, Float(viewportWidth) - 2 * advance,
+            "content canvas must reach the right viewport edge")
+
+        // Selection range at columns 32..<36 is positioned/scaled in
+        // content coordinates then translated into the viewport.
+        let selectionRects = result.frame.primitives.compactMap {
+            primitive -> (x: Float, y: Float, w: Float, h: Float, rgba: UInt32)? in
+            guard case .rect(let x, let y, let w, let h, let rgba) = primitive
+            else { return nil }
+            return (x, y, w, h, rgba)
+        }.filter { $0.rgba == theme.selection }
+        let expectedSelectionX =
+            textLeft + Float(selectionRange.lowerBound) * advance - scroll
+        let selectionRect = try XCTUnwrap(selectionRects.first {
+            abs($0.w - 4 * advance) < 0.01
+        })
+        XCTAssertEqual(selectionRect.x, expectedSelectionX, accuracy: 0.01)
+        XCTAssertEqual(selectionRect.y, 10, accuracy: 0.01)
+
+        // Easymotion cell and shaped label glyph are also inside the
+        // scrolled viewport.
+        let expectedEasymotionX =
+            textLeft + Float(scrollColumns + 8) * advance + 0 - scroll
+        XCTAssertTrue(selectionRects.contains {
+            abs($0.x - expectedEasymotionX) < 0.01
+                && abs($0.w - advance) < 0.01
+        }, "easymotion cell must translate into the scrolled viewport")
+        let zGlyph = try XCTUnwrap(cgGlyph("z", font: font))
+        XCTAssertTrue(points.contains {
+            $0.id == UInt32(zGlyph) && abs($0.x - expectedEasymotionX) < 0.1
+        })
+
+        // Problem squiggle also lands inside the viewport at its column.
+        let errorRects = result.frame.primitives.compactMap {
+            primitive -> (x: Float, y: Float, w: Float, h: Float)? in
+            guard case .rect(let x, let y, let w, let h, let rgba) = primitive,
+                  rgba == theme.diagnosticError, abs(h - 1.6) < 0.01
+            else { return nil }
+            return (x, y, w, h)
+        }
+        let expectedSquiggleX =
+            textLeft + Float(scrollColumns + 3) * advance - scroll
+        XCTAssertEqual(
+            errorRects.map(\.x).min() ?? -1, expectedSquiggleX, accuracy: 0.01)
+        XCTAssertLessThan(
+            expectedSquiggleX + 2 * advance, Float(viewportWidth))
+    }
+
+    // MARK: - Non-ASCII overlay + syntax span mapping
+
+    func testLiveFrameMapsNonASCIIOverlaysAndSyntaxSpans() throws {
+        let font = monoFont(14)
+        let text = "😀e\u{301}中\r\nक्a"
+        let characters = Array(text)
+        XCTAssertEqual(characters.count, 6)
+        let document = NativeEditorDocument(
+            path: "", text: text, baseline: .currentText)
+        let colorEmoji: UInt32 = 0xAA0000FF
+        let colorCombining: UInt32 = 0x00AA00FF
+        let colorDevanagari: UInt32 = 0x0000AAFF
+        let colorASCII: UInt32 = 0xAA00AAFF
+        let theme = EditorFrameBuilder.Theme.kestrelNight
+        var input = request(document: document, font: font, theme: theme)
+        input.syntaxSpans = [
+            SyntaxHighlightSpan(range: 0..<1, rgba: colorEmoji),
+            SyntaxHighlightSpan(range: 1..<2, rgba: colorCombining),
+            SyntaxHighlightSpan(range: 4..<5, rgba: colorDevanagari),
+            SyntaxHighlightSpan(range: 5..<6, rgba: colorASCII),
+        ]
+        // Character ranges: combining cluster, CRLF cluster, Devanagari
+        // conjunct, plus an easymotion label over 中 (Character 2).
+        input.additionalSelectionRanges = [1..<2, 3..<4, 4..<5]
+        input.easymotionLabels = [
+            EasymotionLabelOverlay(characterOffset: 2, label: "z")
+        ]
+        let result = LiveEditorFrameSource.makeFrame(input)
+        let runs = glyphRecords(result.frame)
+        let colors = Set(runs.map(\.rgba))
+        XCTAssertTrue(colors.contains(colorEmoji))
+        XCTAssertTrue(colors.contains(colorCombining))
+        XCTAssertTrue(colors.contains(colorDevanagari))
+        XCTAssertTrue(colors.contains(colorASCII))
+        let context = document.editor.activeLayoutContext
+        let selectionRects = result.frame.primitives.compactMap {
+            primitive -> (x: Float, y: Float, w: Float, h: Float)? in
+            guard case .rect(let x, let y, let w, let h, let rgba) = primitive,
+                  rgba == theme.selection
+            else { return nil }
+            return (x, y, w, h)
+        }
+        XCTAssertEqual(
+            selectionRects.count, 4,
+            "combining, Devanagari, CRLF cell, and easymotion cell")
+        XCTAssertTrue(selectionRects.contains {
+            abs($0.y - 10) < 0.01
+        })
+        XCTAssertTrue(selectionRects.contains {
+            abs($0.y - (10 + context.lineHeight)) < 0.01
+        })
+        let zGlyph = try XCTUnwrap(cgGlyph("z", font: font))
+        XCTAssertTrue(runs.flatMap(\.glyphs).contains {
+            $0.glyphID == UInt32(zGlyph)
+        }, "easymotion label over CJK cluster must shape a real glyph")
+
+        // Syntax spans supplied by the live highlighter provider path map
+        // the same way.
+        let providerColor: UInt32 = 0x11AA22FF
+        var providerInput = input
+        providerInput.syntaxSpans = []
+        providerInput.syntaxSpansProvider = { range in
+            XCTAssertEqual(range, 0..<2)
+            return [SyntaxHighlightSpan(range: 1..<2, rgba: providerColor)]
+        }
+        let providerFrame = LiveEditorFrameSource.makeFrame(providerInput).frame
+        XCTAssertTrue(glyphRecords(providerFrame).contains {
+            $0.rgba == providerColor
+        })
+    }
+
+    // MARK: - M3: fold hidden selection geometry
+
+    func testLiveFrameFoldHiddenSelectionCoversFullViewportWithGutter() throws {
+        let font = monoFont(14)
+        let document = NativeEditorDocument(
+            path: "", text: "header\nhidden1\nhidden2\ntail",
+            baseline: .currentText)
+        XCTAssertTrue(document.setFoldRanges([
+            foldRange(document, startRow: 1, endRow: 2)
+        ]))
+        XCTAssertTrue(document.applyFoldAction(.close, line: 1))
+        let buffer = document.editor.buffer
+        // A linear selection from the closed header through the hidden body
+        // to the next visible line; endpoints stay on visible lines so the
+        // engine's selection snapping does not collapse it.
+        _ = try document.setSelection(
+            anchor: buffer.lineStartChar(1), head: buffer.lineStartChar(3))
+        let theme = EditorFrameBuilder.Theme.draculaColorful
+        let result = LiveEditorFrameSource.makeFrame(
+            request(document: document, font: font, theme: theme))
+        let context = document.editor.activeLayoutContext
+        XCTAssertGreaterThan(context.gutterWidth, 0)
+        XCTAssertEqual(
+            document.editor.lastFrameInfo?.rows.map(\.logicalLine), [0, 1, 3])
+        let selectionRects = result.frame.primitives.compactMap {
+            primitive -> (x: Float, y: Float, w: Float, h: Float)? in
+            guard case .rect(let x, let y, let w, let h, let rgba) = primitive,
+                  rgba == theme.selection
+            else { return nil }
+            return (x, y, w, h)
+        }
+        let headerRect = try XCTUnwrap(selectionRects.first {
+            abs($0.y - (10 + context.lineHeight)) < 0.01
+        })
+        XCTAssertEqual(
+            headerRect.x, 0, accuracy: 0.001,
+            "legacy shell paints hidden-fold selection across gutter/inset")
+        XCTAssertEqual(headerRect.w, 400, accuracy: 0.001)
+        XCTAssertEqual(headerRect.h, context.lineHeight, accuracy: 0.001)
+    }
+
+    // MARK: - M1: engine CoreText metrics with leading fonts
+
+    func testLiveFrameUsesEngineMetricsForLeadingFont() throws {
+        let font = try leadingFont()
+        let leading = CTFontGetLeading(font)
+        XCTAssertGreaterThan(leading, 0.01)
+        let shellMetrics = EditorFontMetrics.metrics(for: font)
+        let engineMetrics = CoreTextMonospaceShaper().fontMetrics(font)
+        let engineAdvance = CoreTextMonospaceShaper().charAdvance(for: font)
+        XCTAssertGreaterThan(
+            shellMetrics.lineHeight, CGFloat(engineMetrics.lineHeight),
+            "shell metrics include leading; engine FontMetrics is ascent+descent")
+
+        let text = (0..<30).map { "row \($0) text" }.joined(separator: "\n")
+        let document = NativeEditorDocument(
+            path: "", text: text, baseline: .currentText)
+        let lineHeight = CGFloat(engineMetrics.lineHeight)
+        let scrollY = lineHeight * 10 + 3
+        let result = LiveEditorFrameSource.makeFrame(
+            LiveEditorFrameRequest(
+                document: document,
+                viewportSize: CGSize(width: 400, height: lineHeight * 4),
+                scrollOffset: CGPoint(x: 0, y: scrollY),
+                font: font,
+                theme: .kestrelNight,
+                characterMap: UTF16OffsetMap(text)))
+        let context = document.editor.activeLayoutContext
+        XCTAssertTrue(context.isCoreText)
+        XCTAssertEqual(
+            context.lineHeight, engineMetrics.lineHeight, accuracy: 0.001)
+        XCTAssertEqual(context.charAdvance, engineAdvance, accuracy: 0.001)
+        let theme = EditorFrameBuilder.Theme.kestrelNight
+        let rows = glyphRecords(result.frame).filter {
+            $0.rgba == theme.foreground
+        }
+        let baselines = Array(Set(rows.map {
+            ($0.y * 100).rounded() / 100
+        })).sorted()
+        XCTAssertGreaterThanOrEqual(baselines.count, 2)
+        for pair in zip(baselines, baselines.dropFirst()) {
+            XCTAssertEqual(
+                pair.1 - pair.0, engineMetrics.lineHeight, accuracy: 0.05,
+                "translated row pitch must follow engine lineHeight")
+        }
+        let firstRow = result.visibleRows.lowerBound
+        let expectedFirstBaseline =
+            10 + Float(firstRow) * engineMetrics.lineHeight
+                + engineMetrics.ascent - Float(scrollY)
+        XCTAssertTrue(baselines.contains {
+            abs($0 - expectedFirstBaseline) < 0.1
+        }, "first visible baseline must use engine ascent/lineHeight")
+        XCTAssertLessThan(
+            engineMetrics.lineHeight, Float(shellMetrics.lineHeight) - 0.01)
+    }
+
+    // MARK: - M2: dropped direct frames retry
+
+    func testViewRetriesDroppedDirectFrameWithoutLosingDamage() throws {
+        let view = MetalEditorView(text: "retry me")
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 200)
+        let renderer = try XCTUnwrap(view.directRenderer)
+        let scale = max(1, view.displayScale)
+        let drawable = try makeLiveDrawable(
+            device: renderer.device,
+            width: max(1, Int(400 * scale)),
+            height: max(1, Int(200 * scale)))
+        XCTAssertTrue(view.needsFrame)
+        XCTAssertTrue(view.fullRedrawPending)
+
+        // First attempt fails inside the renderer (blit failure); the view
+        // must preserve pending redraw state and retry on the next tick.
+        renderer.simulateBlitEncoderFailureForTesting = true
+        XCTAssertFalse(view.renderNextFrameForTesting(drawable: drawable))
+        XCTAssertFalse(renderer.lastRenderPresented)
+        XCTAssertTrue(view.needsFrame)
+        XCTAssertTrue(view.fullRedrawPending)
+        XCTAssertFalse(view.didRenderFirstFrame)
+
+        renderer.simulateBlitEncoderFailureForTesting = false
+        XCTAssertTrue(view.renderNextFrameForTesting(drawable: drawable))
+        XCTAssertTrue(renderer.lastRenderPresented)
+        XCTAssertFalse(view.needsFrame)
+        XCTAssertFalse(view.fullRedrawPending)
+        XCTAssertTrue(view.pendingDamage.isEmpty)
+        XCTAssertTrue(view.didRenderFirstFrame)
+
+        // Partial damage survives a failed frame and is consumed once a
+        // retry presents. The failed encodes can also backpressure the
+        // three-slot ring, so retry across ticks (preserving state until
+        // the GPU completion handlers release slots).
+        let rect = DisplayListDamageRect(x: 0, y: 20, w: 400, h: 18)
+        view.requestRedraw(.damage([rect]))
+        XCTAssertTrue(view.needsFrame)
+        XCTAssertEqual(view.pendingDamage.count, 1)
+        renderer.simulateBlitEncoderFailureForTesting = true
+        XCTAssertFalse(view.renderNextFrameForTesting(drawable: drawable))
+        XCTAssertTrue(view.needsFrame)
+        XCTAssertEqual(view.pendingDamage.count, 1)
+        XCTAssertEqual(view.fullRedrawPending, false)
+        renderer.simulateBlitEncoderFailureForTesting = false
+        var presented = false
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline && !presented {
+            presented = view.renderNextFrameForTesting(drawable: drawable)
+            if !presented {
+                XCTAssertTrue(
+                    view.needsFrame,
+                    "a dropped/backpressured frame must stay pending")
+                XCTAssertEqual(view.pendingDamage.count, 1)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+        }
+        XCTAssertTrue(presented, "retried partial frame must present")
+        XCTAssertFalse(view.needsFrame)
+        XCTAssertTrue(view.pendingDamage.isEmpty)
+    }
+
+    // MARK: - Actual display-link drawable
+
+    func testHostedViewDisplayLinkPresentsDirectFrame() throws {
+        let view = MetalEditorView(text: "display link direct frame")
+        let window = UIWindow(
+            frame: CGRect(x: 0, y: 0, width: 400, height: 240))
+        view.frame = window.bounds
+        window.addSubview(view)
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            view.removeFromSuperview()
+        }
+        let deadline = Date().addingTimeInterval(2.5)
+        while Date() < deadline {
+            if view.didRenderFirstFrame,
+               view.directRenderer?.lastRenderPresented == true
+            {
+                break
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        XCTAssertGreaterThan(view.liveDirectFrameBuilds, 0)
+        XCTAssertTrue(
+            view.didRenderFirstFrame,
+            "display link must present the first live direct frame")
+        XCTAssertEqual(view.directRenderer?.lastRenderPresented, true)
+        XCTAssertFalse(view.needsFrame)
+    }
+}
+
+private final class LiveFakeMetalDrawable: NSObject, CAMetalDrawable {
+    let texture: MTLTexture
+    let layer: CAMetalLayer
+    var presentedCount = 0
+    var presentedTime: CFTimeInterval = 0
+    var drawableID: Int = 0
+
+    init(texture: MTLTexture, layer: CAMetalLayer) {
+        self.texture = texture
+        self.layer = layer
+    }
+
+    func present() { presentedCount += 1 }
+    func present(at presentationTime: CFTimeInterval) { presentedCount += 1 }
+    func present(afterMinimumDuration duration: CFTimeInterval) {
+        presentedCount += 1
+    }
+    func addPresentedHandler(_ block: @escaping MTLDrawablePresentedHandler) {}
+
+    @objc(addPresentScheduledHandler:)
+    func addPresentScheduledHandler(_ handler: Any) {
+        let block = unsafeBitCast(
+            handler as AnyObject,
+            to: (@convention(block) () -> Void).self)
+        block()
     }
 }

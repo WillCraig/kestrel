@@ -1804,6 +1804,38 @@ final class FrameOverlayTests: XCTestCase {
         XCTAssertTrue(
             rects(primaryHidden, rgba: selection).isEmpty,
             "primary selection must be suppressed for a column selection")
+        let carets = primaryHidden.primitives.compactMap {
+            primitive -> (x: Float, h: Float, rgba: UInt32)? in
+            guard case .caret(let x, _, let h, let rgba) = primitive
+            else { return nil }
+            return (x, h, rgba)
+        }
+        let advance = editor.shaper.charAdvance(size: editor.fontSize)
+        let lineHeight = editor.shaper.fontMetrics(
+            .monospace(), size: editor.fontSize).lineHeight
+        XCTAssertEqual(carets.count, 1, "suppressing selection keeps the caret")
+        XCTAssertEqual(carets[0].x, 5 * advance, accuracy: 1e-3)
+        XCTAssertEqual(carets[0].h, lineHeight, accuracy: 1e-3)
+        XCTAssertEqual(carets[0].rgba, theme.caret)
+
+        // The flag withholds every live selection in the slice (not a
+        // per-selection multi-cursor mask); all carets still paint.
+        setSelections(editor, [
+            Selection(anchor: 0, head: 5),
+            Selection(anchor: 6, head: 11),
+        ])
+        let multiHidden = editor.frame(
+            EditorFrameRequest(
+                viewport: viewport, theme: theme,
+                options: EditorFrameOptions(
+                    showGutter: false, showPrimarySelection: false)))
+        XCTAssertTrue(rects(multiHidden, rgba: selection).isEmpty)
+        let multiCarets = multiHidden.primitives.filter {
+            if case .caret = $0 { return true }
+            return false
+        }
+        XCTAssertEqual(multiCarets.count, 2)
+        setSelections(editor, [Selection(anchor: 0, head: 5)])
 
         let overlayShown = editor.frame(
             EditorFrameRequest(
@@ -1822,5 +1854,130 @@ final class FrameOverlayTests: XCTestCase {
                     options: EditorFrameOptions(showGutter: false))),
             shown,
             "default keep-primary option stays equivalent to the legacy frame")
+    }
+
+    // B1: contentWidth extends the shaping/clipping canvas for a
+    // horizontally scrolled host without changing wrap segmentation.
+    func testContentWidthExtendsClipWithoutChangingWrap() throws {
+        let font = monoFont(14)
+        let shaper = CoreTextMonospaceShaper()
+        let advance = shaper.charAdvance(for: font)
+        let metrics = shaper.fontMetrics(font)
+        let foreground: UInt32 = 0xEEEEEEFF
+        let selection: UInt32 = 0x444444FF
+        let theme = EditorFrameTheme(
+            background: 0x000000FF, foreground: foreground,
+            caret: 0xFFFFFFFF, selection: selection)
+        let editor = Editor(
+            buffer: Buffer.fromText("abcdefghij"),
+            config: EditorConfig(fontSize: 14, showGutter: false))
+        setSelections(editor, [Selection(anchor: 0, head: 10)])
+        let viewport = Viewport(0, 1, 2 * advance)
+        let clipped = editor.frameWithCoreText(
+            EditorFrameRequest(
+                viewport: viewport, theme: theme,
+                options: EditorFrameOptions(showGutter: false)),
+            font: font)
+        let expanded = editor.frameWithCoreText(
+            EditorFrameRequest(
+                viewport: viewport, theme: theme,
+                options: EditorFrameOptions(
+                    showGutter: false, contentWidth: 6 * advance)),
+            font: font)
+        let clippedGlyphs = glyphRuns(clipped, rgba: foreground)
+            .flatMap { $0.glyphs.map(\.glyphID) }
+        let expandedGlyphs = glyphRuns(expanded, rgba: foreground)
+            .flatMap { $0.glyphs.map(\.glyphID) }
+        XCTAssertEqual(
+            clippedGlyphs, cgGlyphs("abc", font: font),
+            "viewport-width clip keeps clipX = textWidth + advance")
+        XCTAssertEqual(
+            expandedGlyphs, cgGlyphs("abcdefg", font: font),
+            "contentWidth widens shaping/clipping to the scrolled canvas")
+        XCTAssertGreaterThan(expandedGlyphs.count, clippedGlyphs.count)
+
+        let clippedSelection = try XCTUnwrap(
+            rects(clipped, rgba: selection).first)
+        let expandedSelection = try XCTUnwrap(
+            rects(expanded, rgba: selection).first)
+        XCTAssertEqual(clippedSelection.w, 2 * advance, accuracy: 1e-3)
+        XCTAssertEqual(expandedSelection.w, 6 * advance, accuracy: 1e-3)
+        XCTAssertEqual(expandedSelection.h, metrics.lineHeight, accuracy: 1e-3)
+
+        // Wrap still segments at the viewport width (2 columns), not
+        // contentWidth (6 columns); only the render clip widens.
+        let wrapEditor = Editor(
+            buffer: Buffer.fromText("abcdefghij"),
+            config: EditorConfig(
+                wrapEnabled: true, fontSize: 14, showGutter: false))
+        let wrapViewport = Viewport(0, 5, 2 * advance)
+        let normalWrap = wrapEditor.frameWithCoreText(
+            EditorFrameRequest(
+                viewport: wrapViewport, theme: theme,
+                options: EditorFrameOptions(showGutter: false)),
+            font: font)
+        let normalRows = wrapEditor.lastFrameInfo?.totalDisplayRows
+        let normalGlyphs = glyphRuns(normalWrap, rgba: foreground)
+            .flatMap { $0.glyphs.map(\.glyphID) }
+        let wideWrap = wrapEditor.frameWithCoreText(
+            EditorFrameRequest(
+                viewport: wrapViewport, theme: theme,
+                options: EditorFrameOptions(
+                    showGutter: false, contentWidth: 6 * advance)),
+            font: font)
+        let wideRows = wrapEditor.lastFrameInfo?.totalDisplayRows
+        let wideGlyphs = glyphRuns(wideWrap, rgba: foreground)
+            .flatMap { $0.glyphs.map(\.glyphID) }
+        XCTAssertEqual(wideRows, normalRows)
+        XCTAssertEqual(wideRows, 5)
+        XCTAssertEqual(
+            wideGlyphs, normalGlyphs,
+            "contentWidth must not change wrap row segmentation")
+    }
+
+    // M3: shell option restores legacy full-viewport header coverage for
+    // selections intersecting a closed fold (gutter/inset included).
+    func testFullViewportHiddenFoldSelectionOption() throws {
+        let font = monoFont(14)
+        let editor = Editor(
+            buffer: Buffer.fromText("header\nhidden1\nhidden2\ntail"),
+            config: EditorConfig(fontSize: 14, showGutter: true))
+        fold(editor, headerLine: 0, hiddenThrough: 2)
+        let hiddenStart = editor.buffer.lineStartChar(1)
+        let hiddenEnd = editor.buffer.lineStartChar(3)
+        setSelections(editor, [
+            Selection(anchor: hiddenStart, head: hiddenEnd)
+        ])
+        let selection: UInt32 = 0x444444FF
+        let theme = EditorFrameTheme(
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: selection,
+            gutterBackground: 0x111111FF, gutterForeground: 0x222222FF,
+            gutterActiveForeground: 0x333333FF, showLineNumbers: true)
+        let options = EditorFrameOptions(
+            showGutter: true, gutterStyle: .padded(),
+            contentInsetTop: 10, contentInsetLeft: 14)
+        let request = EditorFrameRequest(
+            viewport: Viewport(0, 2, 300), theme: theme, options: options)
+        let clipped = editor.frameWithCoreText(request, font: font)
+        let gutter = editor.activeLayoutContext.gutterWidth
+        XCTAssertGreaterThan(gutter, 0)
+        let textLeft = 14 + gutter
+        let clippedRect = try XCTUnwrap(rects(clipped, rgba: selection).first)
+        XCTAssertEqual(clippedRect.x, textLeft, accuracy: 1e-3)
+        XCTAssertEqual(clippedRect.w, 300 - textLeft, accuracy: 1e-3)
+        XCTAssertEqual(clippedRect.y, 10, accuracy: 1e-3)
+
+        var fullOptions = options
+        fullOptions.fullViewportHiddenFoldSelection = true
+        let full = editor.frameWithCoreText(
+            EditorFrameRequest(
+                viewport: Viewport(0, 2, 300), theme: theme,
+                options: fullOptions),
+            font: font)
+        let fullRect = try XCTUnwrap(rects(full, rgba: selection).first)
+        XCTAssertEqual(fullRect.x, 0, accuracy: 1e-3)
+        XCTAssertEqual(fullRect.w, 300, accuracy: 1e-3)
+        XCTAssertEqual(fullRect.y, 10, accuracy: 1e-3)
     }
 }

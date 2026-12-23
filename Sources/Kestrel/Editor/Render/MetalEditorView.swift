@@ -504,10 +504,10 @@ public final class MetalEditorView: UIView {
         subsystem: "com.willcraig.kestrel", category: "EditorRender")
     private var uiFont: UIFont
     private var fontMetrics: EditorFontMetrics
-    private var needsFrame = true
-    private var didRenderFirstFrame = false
-    private var pendingDamage: [DisplayListDamageRect] = []
-    private var fullRedrawPending = true
+    private(set) var needsFrame = true
+    private(set) var didRenderFirstFrame = false
+    private(set) var pendingDamage: [DisplayListDamageRect] = []
+    private(set) var fullRedrawPending = true
     private var caretBlinkVisible = true
     private var cachedContentSize: CGSize = .zero
     private var cachedContentKey: DocumentBufferKey?
@@ -1183,7 +1183,7 @@ public final class MetalEditorView: UIView {
 
     private var ctFont: CTFont { Self.ctFont(from: uiFont) }
 
-    private var displayScale: CGFloat {
+    var displayScale: CGFloat {
         contentScaleFactor > 0 ? contentScaleFactor : window?.screen.scale ?? 2
     }
 
@@ -1257,13 +1257,35 @@ public final class MetalEditorView: UIView {
               bounds.width > 0, bounds.height > 0,
               let drawable = metalLayer.nextDrawable()
         else { return }
+        renderDisplayFrame(drawable: drawable)
+    }
 
+    /// Runs one display-link frame into `drawable` (test seam for the
+    /// exact production path). Returns whether a frame was presented.
+    @discardableResult
+    func renderNextFrameForTesting(drawable: CAMetalDrawable) -> Bool {
+        guard needsFrame,
+              directRenderer != nil || legacyRenderer != nil,
+              bounds.width > 0, bounds.height > 0
+        else { return false }
+        return renderDisplayFrame(drawable: drawable)
+    }
+
+    /// Encodes/renders one pending frame. If the renderer drops or fails
+    /// the frame (ring backpressure, backing/blit failure), pending
+    /// damage, full-redraw state and `needsFrame` are preserved so the
+    /// next display-link tick retries instead of leaving stale pixels.
+    @discardableResult
+    private func renderDisplayFrame(drawable: CAMetalDrawable) -> Bool {
+        var shouldConsume = false
         let interval = signposter.beginInterval("EditorFrame")
         defer {
             signposter.endInterval("EditorFrame", interval)
-            needsFrame = false
-            pendingDamage.removeAll()
-            fullRedrawPending = false
+            if shouldConsume {
+                needsFrame = false
+                pendingDamage.removeAll()
+                fullRedrawPending = false
+            }
         }
 
         let prepared = prepareDisplayFrame(
@@ -1279,15 +1301,23 @@ public final class MetalEditorView: UIView {
                 presented = directRenderer.render(
                     frame: result.frame, to: drawable, font: ctFont,
                     scale: displayScale, clearColor: clearColor)
+                shouldConsume = presented
+            } else {
+                shouldConsume = true
             }
         case .legacy(let blob):
             if let legacyRenderer {
                 presented = legacyRenderer.renderToDrawable(
                     frameBytes: blob, drawable: drawable, font: ctFont,
                     scale: displayScale, clearColor: clearColor)
+                shouldConsume = presented
+            } else {
+                shouldConsume = true
             }
         case .unavailable:
-            break
+            // Frame preparation/encoding could not produce a payload
+            // (malformed/unencodable state); consume to avoid spinning.
+            shouldConsume = true
         }
         if presented && !didRenderFirstFrame {
             // First editable frame presented (issue #9): end the
@@ -1296,6 +1326,7 @@ public final class MetalEditorView: UIView {
             LaunchProfiler.shared.markFirstFrame()
             DeferredStartupTasks.shared.runDeferredTasks()
         }
+        return presented
     }
 
     /// Builds one live direct CoreText/per-face frame through the attached
@@ -1306,6 +1337,11 @@ public final class MetalEditorView: UIView {
         fullRedraw: Bool,
         damage: [DisplayListDamageRect]
     ) -> LiveEditorFrameResult {
+        // U3 guard: the adapter renders engine wrap rows, but live view
+        // geometry/content-size/hit-testing still assume unwrapped rows.
+        assert(
+            !(document?.editor.config.wrapEnabled ?? false),
+            "wrapEnabled requires the U3 layout/geometry migration")
         let snapshotText = text
         // Memoized per exact text for the syntax highlighter's line
         // mapping only; no per-frame full-string frame layout.
@@ -1322,11 +1358,9 @@ public final class MetalEditorView: UIView {
             viewportSize: bounds.size,
             scrollOffset: scrollOffset,
             font: ctFont,
-            metrics: fontMetrics,
             theme: theme,
             contentInsetTop: builder.contentInsetTop,
             contentInsetLeft: builder.contentInsetLeft,
-            tabWidth: builder.tabWidth,
             characterMap: document == nil ? UTF16OffsetMap("") : utf16Map,
             additionalSelectionRanges: additional,
             showPrimarySelection: columnSelectionRanges == nil,

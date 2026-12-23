@@ -1091,6 +1091,9 @@ final class LayoutFacadeTests: XCTestCase {
         XCTAssertEqual(context.tabWidth, 4)
         XCTAssertEqual(context.gutterWidth, 0, accuracy: 1e-5)
         XCTAssertEqual(context.textWidth, width - 14, accuracy: 1e-5)
+        XCTAssertEqual(
+            context.viewportRowCount, 0,
+            "priming records no frame row count until a real frame renders")
         let activeFont = try XCTUnwrap(editor.activeLayoutFont)
         XCTAssertTrue(CFEqual(activeFont, font))
 
