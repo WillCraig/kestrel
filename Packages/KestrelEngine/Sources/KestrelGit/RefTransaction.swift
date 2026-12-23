@@ -75,15 +75,21 @@ extension Repository {
             guard seen.insert(update.localRef).inserted else {
                 throw GitError.refEdit("duplicate ref update for \(update.localRef)")
             }
-            guard update.newOid.count == 40, GitHash.isHexOid(update.newOid),
-                  !GitHash.isZeroId(update.newOid) else {
+            guard update.newOid.count == 40, GitHash.isHexOid(update.newOid) else {
                 throw GitError.object(
                     "invalid new object id \"\(update.newOid)\" for \(update.localRef)")
             }
+            let deleting = GitHash.isZeroId(update.newOid)
             if let old = update.oldOid {
                 guard old.count == 40, GitHash.isHexOid(old), !GitHash.isZeroId(old) else {
                     throw GitError.object(
                         "invalid expected old object id \"\(old)\" for \(update.localRef)")
+                }
+            }
+            if deleting {
+                guard update.oldOid != nil else {
+                    throw GitError.refEdit(
+                        "cannot delete reference \(update.localRef) that does not exist")
                 }
             }
         }
@@ -139,10 +145,12 @@ extension Repository {
                 acquiredLocks.append(lockPath)
                 var closed = false
                 do {
-                    try writeAll(
-                        fd: fd,
-                        bytes: Array("\(update.newOid)\n".utf8),
-                        path: lockPath)
+                    if !GitHash.isZeroId(update.newOid) {
+                        try writeAll(
+                            fd: fd,
+                            bytes: Array("\(update.newOid)\n".utf8),
+                            path: lockPath)
+                    }
                     if fsync(fd) != 0 {
                         throw IOFailure("fsync \(lockPath): \(errnoString())")
                     }
@@ -161,9 +169,11 @@ extension Repository {
             // after all locks are held.
             for index in prepared.indices {
                 let update = prepared[index].update
-                guard objectStore.hasObject(update.newOid) else {
-                    throw GitError.object(
-                        "ref update target object \(update.newOid) for \(update.localRef) is missing")
+                if !GitHash.isZeroId(update.newOid) {
+                    guard objectStore.hasObject(update.newOid) else {
+                        throw GitError.object(
+                            "ref update target object \(update.newOid) for \(update.localRef) is missing")
+                    }
                 }
                 let current = try readRefValueForUpdate(update.localRef)
                 guard current == update.oldOid else {
@@ -183,7 +193,25 @@ extension Repository {
         do {
             for index in prepared.indices {
                 let item = prepared[index]
-                if Darwin.rename(item.lockURL.path, item.refURL.path) != 0 {
+                if GitHash.isZeroId(item.update.newOid) {
+                    if packedRefs()[item.update.localRef] != nil {
+                        try rewritePackedRefsRemoving(item.update.localRef)
+                    }
+                    if Darwin.unlink(item.refURL.path) != 0 && errno != ENOENT {
+                        throw GitError.refEdit(
+                            "cannot delete ref \(item.update.localRef): \(errnoString())")
+                    }
+                    _ = Darwin.unlink(item.lockURL.path)
+                    let parent = (item.refURL.path as NSString).deletingLastPathComponent
+                    let components = item.update.localRef.split(separator: "/")
+                    if components.count >= 2 {
+                        let namespaceRoot = commonDir
+                            .appendingPathComponent(String(components[0]))
+                            .appendingPathComponent(String(components[1]))
+                            .path
+                        pruneEmptyParents(root: namespaceRoot, dir: parent)
+                    }
+                } else if Darwin.rename(item.lockURL.path, item.refURL.path) != 0 {
                     throw GitError.refEdit(
                         "cannot commit ref \(item.update.localRef): \(errnoString())")
                 }

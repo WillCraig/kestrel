@@ -213,7 +213,7 @@ extension Repository {
         }
     }
 
-    private func rewritePackedRefsRemoving(_ fullName: String) throws {
+    func rewritePackedRefsRemoving(_ fullName: String) throws {
         let url = commonDir.appendingPathComponent("packed-refs")
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
         var lines = text.components(separatedBy: "\n")
@@ -292,7 +292,11 @@ extension Repository {
         try checkoutTree(tip, head: .direct(tip))
     }
 
-    private func checkoutTree(_ tip: String, head: HeadTarget) throws {
+    private func checkoutTree(
+        _ tip: String,
+        head: HeadTarget,
+        branchUpdate: (fullName: String, expectedOldOid: String?)? = nil
+    ) throws {
         guard let workDir = workDir else {
             throw GitError.object("bare repository has no worktree")
         }
@@ -355,23 +359,24 @@ extension Repository {
             }
         }
 
-        // Remove files that exist in old tree but not in new.
-        for path in oldEntries.keys.sorted() where newEntries[path] == nil {
-            let abs = joinPath(workDir, path)
-            if let st = lstatPath(abs) {
-                let kind = st.mode & 0o170000
-                if kind == 0o100000 || kind == 0o120000 {
-                    _ = try? removeFileIfExists(abs)
-                }
+        // A pull fast-forward updates the branch ref as well as the
+        // worktree/index; snapshot affected paths and the index so a late
+        // ref-transaction or write failure can roll the checkout back.
+        var rollbackAffected: [(String, WorktreeSnapshot)] = []
+        var priorIndexData: Data?
+        if branchUpdate != nil {
+            priorIndexData = try? Data(contentsOf: gitDir.appendingPathComponent("index"))
+            for path in affected {
+                let abs = joinPath(workDir, path)
+                if let st = lstatPath(abs), (st.mode & 0o170000) == 0o040000 { continue }
+                rollbackAffected.append((path, try WorktreeSnapshot.of(abs)))
             }
-            pruneEmptyParents(root: workDir, dir: (abs as NSString).deletingLastPathComponent)
         }
 
-        // Remove affected final paths involving a symlink on either side.
-        for path in affected {
-            let oldMode = oldEntries[path]?.mode
-            let newMode = newEntries[path]?.mode
-            if oldMode == 0o120000 || newMode == 0o120000 {
+        var branchCommitted = false
+        do {
+            // Remove files that exist in old tree but not in new.
+            for path in oldEntries.keys.sorted() where newEntries[path] == nil {
                 let abs = joinPath(workDir, path)
                 if let st = lstatPath(abs) {
                     let kind = st.mode & 0o170000
@@ -379,61 +384,135 @@ extension Repository {
                         _ = try? removeFileIfExists(abs)
                     }
                 }
+                pruneEmptyParents(root: workDir, dir: (abs as NSString).deletingLastPathComponent)
             }
-        }
 
-        // Start from actual index, drop affected entries, add target ones.
-        var index = (try? loadIndexState()) ?? GitIndex()
-        for path in affected { index.removeAll(forPath: path) }
-        for path in affected {
-            guard let new = newEntries[path] else { continue }
-            var entry = GitIndexEntry(oidHex: new.oid, path: path, mode: new.mode, stage: 0)
-            entry.zeroStat()
-            index.entries.append(entry)
-        }
-        index.sortEntries()
+            // Remove affected final paths involving a symlink on either side.
+            for path in affected {
+                let oldMode = oldEntries[path]?.mode
+                let newMode = newEntries[path]?.mode
+                if oldMode == 0o120000 || newMode == 0o120000 {
+                    let abs = joinPath(workDir, path)
+                    if let st = lstatPath(abs) {
+                        let kind = st.mode & 0o170000
+                        if kind == 0o100000 || kind == 0o120000 {
+                            _ = try? removeFileIfExists(abs)
+                        }
+                    }
+                }
+            }
 
-        // Write affected target files.
-        for path in affected {
-            guard let new = newEntries[path] else { continue }
-            let abs = joinPath(workDir, path)
-            let data: [UInt8]
+            // Start from actual index, drop affected entries, add target ones.
+            var index = (try? loadIndexState()) ?? GitIndex()
+            for path in affected { index.removeAll(forPath: path) }
+            for path in affected {
+                guard let new = newEntries[path] else { continue }
+                var entry = GitIndexEntry(oidHex: new.oid, path: path, mode: new.mode, stage: 0)
+                entry.zeroStat()
+                index.entries.append(entry)
+            }
+            index.sortEntries()
+
+            // Write affected target files.
+            for path in affected {
+                guard let new = newEntries[path] else { continue }
+                let abs = joinPath(workDir, path)
+                let data: [UInt8]
+                do {
+                    data = try [UInt8](readBlobData(new.oid))
+                } catch {
+                    throw GitError.object("\(error)")
+                }
+                let parent = (abs as NSString).deletingLastPathComponent
+                do {
+                    if !parent.isEmpty { try createDirectoryAll(parent) }
+                } catch {
+                    throw GitError.object("\(error)")
+                }
+                do {
+                    try writeBlobPath(abs: abs, data: data, modeBits: new.mode)
+                } catch {
+                    throw GitError.object("\(error)")
+                }
+            }
+
+            // Restore snapshots (errors propagate before index/HEAD move).
+            for (path, snapshot) in snapshots {
+                try snapshot.restore(abs: joinPath(workDir, path))
+            }
+
+            try writeIndexState(index)
+
+            if let branchUpdate {
+                try applyRefUpdatesTransactionally([
+                    RefUpdateRequest(
+                        localRef: branchUpdate.fullName,
+                        oldOid: branchUpdate.expectedOldOid,
+                        newOid: tip)
+                ])
+                branchCommitted = true
+            }
+
+            let headBytes: [UInt8]
+            switch head {
+            case .symbolic(let full):
+                headBytes = Array("ref: \(full)\n".utf8)
+            case .direct(let id):
+                headBytes = Array("\(id)\n".utf8)
+            }
             do {
-                data = try [UInt8](readBlobData(new.oid))
+                try writeAtomic(gitDir.appendingPathComponent("HEAD").path, bytes: headBytes)
             } catch {
-                throw GitError.object("\(error)")
+                throw GitError.refEdit("\(error)")
             }
-            let parent = (abs as NSString).deletingLastPathComponent
-            do {
-                if !parent.isEmpty { try createDirectoryAll(parent) }
-            } catch {
-                throw GitError.object("\(error)")
-            }
-            do {
-                try writeBlobPath(abs: abs, data: data, modeBits: new.mode)
-            } catch {
-                throw GitError.object("\(error)")
-            }
-        }
-
-        // Restore snapshots (errors propagate before index/HEAD move).
-        for (path, snapshot) in snapshots {
-            try snapshot.restore(abs: joinPath(workDir, path))
-        }
-
-        try writeIndexState(index)
-
-        let headBytes: [UInt8]
-        switch head {
-        case .symbolic(let full):
-            headBytes = Array("ref: \(full)\n".utf8)
-        case .direct(let id):
-            headBytes = Array("\(id)\n".utf8)
-        }
-        do {
-            try writeAtomic(gitDir.appendingPathComponent("HEAD").path, bytes: headBytes)
         } catch {
-            throw GitError.refEdit("\(error)")
+            if let branchUpdate {
+                if branchCommitted {
+                    if let old = branchUpdate.expectedOldOid {
+                        _ = try? applyRefUpdatesTransactionally([
+                            RefUpdateRequest(
+                                localRef: branchUpdate.fullName, oldOid: tip, newOid: old)
+                        ])
+                    } else {
+                        _ = try? applyRefUpdatesTransactionally([
+                            RefUpdateRequest(
+                                localRef: branchUpdate.fullName,
+                                oldOid: tip,
+                                newOid: GitHash.zeroOid())
+                        ])
+                    }
+                }
+                for (path, snapshot) in snapshots {
+                    _ = try? snapshot.restore(abs: joinPath(workDir, path))
+                }
+                for (path, snapshot) in rollbackAffected {
+                    _ = try? snapshot.restore(abs: joinPath(workDir, path))
+                }
+                let indexPath = gitDir.appendingPathComponent("index").path
+                if let priorIndexData {
+                    _ = try? writeAtomic(indexPath, data: priorIndexData)
+                } else {
+                    _ = try? removeFileIfExists(indexPath)
+                }
+            }
+            throw error
         }
+    }
+
+    /// Fast-forward the checked-out symbolic branch during a pull: updates
+    /// worktree files, the index and the branch ref with conflict checks and
+    /// rollback on failure. Callers are responsible for fetch/ancestry checks.
+    func checkoutTreeForPullFastForward(
+        tip: String,
+        branchFullName: String,
+        expectedOldOid: String?
+    ) throws {
+        guard Repository.isValidRefFullName(branchFullName) else {
+            throw GitError.invalidRefName("invalid branch reference \"\(branchFullName)\"")
+        }
+        try checkoutTree(
+            tip,
+            head: .symbolic(branchFullName),
+            branchUpdate: (branchFullName, expectedOldOid))
     }
 }

@@ -276,6 +276,10 @@ func parsePushRefspecs(repo: Repository, refspecs: [String]) throws -> [PushSpec
             throw GitError.object("invalid refspec \"\(raw)\"")
         }
         let dstFull = dst.hasPrefix("refs/") ? dst : "refs/heads/\(dst)"
+        guard Repository.isValidRefFullName(dstFull) else {
+            throw GitError.invalidRefName(
+                "push destination \"\(dst)\" is not a valid full ref name")
+        }
         let srcOid: String?
         if src.isEmpty {
             srcOid = nil
