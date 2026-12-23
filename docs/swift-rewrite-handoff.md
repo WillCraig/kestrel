@@ -211,6 +211,14 @@ Integration increments:
   `NativeEditorDocument.checkExternalChange(diskBytes:)`. App gate: 959 unit tests (1 existing skip),
   serial UI 3/3, device build; `Bridge/KestrelEditorHandle.swift` and all Rust/C-ABI artifacts remain
   in place pending S11 approval.
+- [#169](https://github.com/WillCraig/kestrel/pull/169) completed Ledger completeness A:
+  `KestrelProject` 83 tests (78/79 Rust tests mapped; only Rust `block_on` executor plumbing omitted),
+  `KestrelSearch` 88 tests (93/93 mapped), `KestrelTasks` 145 tests (144/144 mapped + tasks-side AoC
+  slices), `KestrelLsp` 142 tests (137/137 src + 2/2 jdtls journeys in-memory + 3 real-process python3
+  stdio simulator journeys). Fixed real bugs in fuzzyTopK eviction, UTF-8 match boundaries, BOM strip,
+  single-file glob filtering, FakeFs/LocalFs errno/symlink/temp/watch semantics and Scan ignore
+  precedence. Full engine 2,202 passed (0 failures), daemon 4 passed. Remaining follow-up: add
+  cross-module test-target deps for full Editor/Vim/Terminal AoC journey assertions.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
@@ -458,9 +466,11 @@ hardening, deeper Vim/find/syntax-controller snapshot migration, and U4+ UIKit c
   integration/property tests. Vim search still uses Foundation regex instead of `KestrelRegex`.
 - `KestrelGit`: optional real-sshd integration, openat/crash-journal hardening, non-UTF-8
   worktree paths/gitlinks, histogram diff parity for ambiguous hunk attribution.
-- `KestrelProject` (37/79), `KestrelSearch` (65/93), `KestrelEditor` (107/240): remaining Rust
-  corpus edge/property tests; port before Rust removal. `Buffer` keeps its chunk-directory COW
-  rope; profile against Rust budgets and consider persistent B+ tree/arena optimization if needed.
+- `KestrelEditor` (216/240 ported) and `KestrelBuffer` (69/89 ported): remaining Rust
+  property/fold integration and buffer tests (Project 78/79 and Search 93/93 completed in #169).
+  `Buffer` keeps its chunk-directory COW rope; profile against Rust budgets and consider persistent
+  B+ tree/arena optimization if needed. Add cross-module AoC integration test-target deps to
+  `KestrelTasksTests` for the full Editor/Vim/Terminal journey assertions deferred from #169.
 - `KestrelRemoteDaemon`: wire/daemon e2e tests and host-key prompt integration in the shell.
 - `KestrelEngineBench` / S10: run the full benchmark matrix against Rust baselines on the same
   machine (frame times, memory, startup, 100k-line device run), record raw numbers and regressions
