@@ -15,12 +15,16 @@ NativeEditorDocument hardening (head `dd27a015`), PR #158 U1b2 EditorWindowModel
 adoption (head `e0a52ec`), PR #159 S9 local Git remote transport (head `92d84f6`), PR #160 U1c1
 live `MetalEditorView` document attachment (head `7b475ee`), PR #161 S9b smart-HTTP
 push/pull/auth (head `9f5a5f5`), PR #162 U1c2 live direct CoreText/per-face frame rendering
-(head `a68c592`), PR #163 U3 interaction geometry migration (head `f2568e5`), and PR #164 S9c
-SSH Git transport (head `0181510`) are merged. Remaining U0/U1/U2/U3 work is wrap-aware
-interaction geometry, emoji/bitmap rasterization and atlas/rasterizer hardening, legacy
+(head `a68c592`), PR #163 U3 interaction geometry migration (head `f2568e5`), PR #164 S9c
+SSH Git transport (head `0181510`), PRs #165-#167 S9d-f FETCH_HEAD/remote-HEAD/reflog parity,
+streaming HTTP limits and quarantine/cancellation hardening, and PR #168 U1d
+`CoreExternalClassifier` relocation (head `46f1f54`) are merged. Remaining U0/U1/U2/U3 work is
+wrap-aware interaction geometry, emoji/bitmap rasterization and atlas/rasterizer hardening, legacy
 edit-damage/syntax-line fallback migration, and deeper Vim/find/syntax-controller migration;
-remaining S9 is reflog/FETCH_HEAD parity, streaming body limits/quarantine cleanup, decoder/verifier
-nits, real-sshd integration, and shell Source Control wiring.
+remaining S9 is real-sshd integration, openat/crash-journal hardening, and shell Source Control
+wiring. `CoreExternalClassifier` now lives in
+`Sources/Kestrel/Editor/Native/CoreExternalClassifier.swift`; the C-ABI bridge file and artifacts
+remain untouched pending S11 approval.
 
 Contract: [`swift-rewrite-architecture.md`](swift-rewrite-architecture.md) §4.2, §4.4, §6.1–§6.7,
 §7.3, §9, §12; [`swift-rewrite-handoff.md`](swift-rewrite-handoff.md);
@@ -137,6 +141,8 @@ Hard guardrails for implementation (from the current brief and architecture):
    `Bridge/KestrelEditorHandle.swift` with a **production caller** (`EditorWindowModel.swift:765`);
    relocate it (e.g. into the native document/editor file) before retiring that bridge file. Unlike
    the pre-#147 state, the four app test files no longer reference `KestrelEditorHandle` (see §1.6).
+   **Resolved in #168:** production documents call `NativeEditorDocument.checkExternalChange`, and
+   the parity oracle now lives in `Editor/Native/CoreExternalClassifier.swift`.
 
 **Target:** one `NativeEditorDocument` per open document owns exactly one
 `KestrelEditor.Editor` (the ported `EditorState` of architecture §4.3; in this repository the Swift
@@ -1591,10 +1597,10 @@ land it in an earlier PR with tests green before later suites depend on it.
     `FindReplaceTests`, `KestrelCoreTests`, `SyntaxHighlightTests`, `UnsavedChangesTests` onto native
     Swift APIs; none reference `KestrelEditorHandle` anymore, and focused simulator count is 82
     (35+7+28+12; separate `SyntaxHighlightRenderTests` = 1 more file method). Do not redo oracle
-    migration. `CoreExternalClassifier` still lives in `Bridge/KestrelEditorHandle.swift` and has a
-    production caller (`EditorWindowModel.externalChangeVerdict`); relocate it out of that file
-    before retirement (U1 can switch the call to direct `NativeEditorDocument` classification while
-    leaving the file intact until approved S11 removal). No approved S11 deletion of `core/`,
+    migration. **Resolved in #168:** `CoreExternalClassifier` moved to
+    `Editor/Native/CoreExternalClassifier.swift` and production classification uses direct
+    `NativeEditorDocument.checkExternalChange`; the bridge file itself remains intact until approved
+    S11 removal. No approved S11 deletion of `core/`,
     `Frameworks/KestrelCore.xcframework`, `Bridge/KestrelEditorHandle.swift`, or C ABI dependency
     from `project.yml` in S4. Preserve `KestrelCore.swift` lazy inspector version behavior until
     deliberate cleanup/S11; preserve intentional #147 native differences (Blood fallback accepted;
@@ -1633,4 +1639,5 @@ land it in an earlier PR with tests green before later suites depend on it.
    duplicate class) + restoration/write-through migration + startup/perf (Release iPad Air 4
    median-of-5 cold/warm, InputToPresent/60 Hz, bench gate script, `xcodegen generate`) + final
    SwiftUI removal; then U6 verification/S11 gating (oracle migration already merged in #147;
-   relocate `CoreExternalClassifier`; preserve all S11 artifacts for Will’s explicit approval).
+   `CoreExternalClassifier` relocated in #168; preserve all S11 artifacts for Will’s explicit
+   approval).

@@ -204,14 +204,21 @@ Integration increments:
   cancels safely in preflight). Added quarantine rollback/stale-cleanup/cancellation and push/
   checkout cancellation tests (KestrelGit 349, full engine 2,127). Remaining S9: optional real-sshd
   integration, openat/crash-journal hardening and shell Source Control wiring.
+- [#168](https://github.com/WillCraig/kestrel/pull/168) relocated the native
+  `CoreExternalClassifier` parity oracle from `Bridge/KestrelEditorHandle.swift` to
+  `Editor/Native/CoreExternalClassifier.swift` and dropped the bridge file's unused KestrelEditor
+  import; classification behavior is unchanged and production documents continue to call
+  `NativeEditorDocument.checkExternalChange(diskBytes:)`. App gate: 959 unit tests (1 existing skip),
+  serial UI 3/3, device build; `Bridge/KestrelEditorHandle.swift` and all Rust/C-ABI artifacts remain
+  in place pending S11 approval.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
 `KestrelTasks`, `KestrelVim`, `KestrelRemoteProto`, `KestrelRemote`, `KestrelSSH`.
 It still links `Frameworks/KestrelCore.xcframework` pending S11. The C-ABI
-`KestrelEditorHandle` no longer has callers, but its source file also contains the native
-`CoreExternalClassifier` used by `EditorWindowModel`; relocate that wrapper before deleting the file
-or dropping the dependency.
+`KestrelEditorHandle` has no callers and no longer houses the native `CoreExternalClassifier`
+(relocated in #168); its source file and C-ABI/XCFramework artifacts are retained only until S11
+approval.
 
 ## What runs on the Swift engine now
 
@@ -384,8 +391,8 @@ adoption (#158), U1c1 `MetalEditorView`/`MetalEditorRepresentable` document atta
 U1c2 live direct CoreText/per-face frame rendering (#162), and U3 interaction
 geometry/touch/pointer/accessibility migration onto the engine layout facade (#163) are in place;
 next work is wrap-aware interaction geometry, emoji/bitmap rasterization and atlas/rasterizer
-hardening, deeper Vim/find/syntax-controller snapshot migration, relocating `CoreExternalClassifier`
-out of the C-ABI bridge file, and U4+ UIKit chrome/scene cutover.
+hardening, deeper Vim/find/syntax-controller snapshot migration, and U4+ UIKit chrome/scene cutover
+(`CoreExternalClassifier` was relocated out of the C-ABI bridge file in #168).
 
 - New `MetalEditorView` (`UIView` + `CAMetalLayer`) backed directly by `KestrelEditor.Editor`.
   Implement `UITextInput`/`UIKeyInput`/`UITextInputTraits` over the cached UTF-16↔char bridge,
@@ -404,8 +411,8 @@ out of the C-ABI bridge file, and U4+ UIKit chrome/scene cutover.
 - Preserve persisted keys/settings migration: `kestrel.editorSettings.v1`, `kestrel.vim.enabled`,
   vimrc bookmarks, recents, scene restoration, scratchpad session, and shell limits in
   architecture §6.7/§7.3.
-- The four C-ABI oracle test files are ported onto Swift APIs (#147). Move the native
-  `CoreExternalClassifier` out of `Bridge/KestrelEditorHandle.swift` before retiring that file; any
+- The four C-ABI oracle test files are ported onto Swift APIs (#147), and the native
+  `CoreExternalClassifier` moved out of `Bridge/KestrelEditorHandle.swift` (#168). Any
   Rust/XCFramework/C-ABI deletion still requires S11 approval.
 
 ### 2. S9 — git remote transport + Shell Source Control parity (D5 gate before S11)
