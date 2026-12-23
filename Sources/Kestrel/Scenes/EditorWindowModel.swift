@@ -34,8 +34,14 @@ public struct EditorDocument: Identifiable, Equatable {
     /// kestrel-core's `kestrel_editor_is_dirty` contract (#450).
     public var savedText: String?
 
-    /// Whether the live text diverges from the saved baseline.
-    public var isDirty: Bool { projectedIsDirty ?? (savedText != text) }
+    /// Whether the live text diverges from the saved baseline. Large-file
+    /// dirty state is version-only in the engine, so a model projection can
+    /// be dirty even when `savedText == text`; any divergent text always
+    /// reads dirty too so mutating a projected copy cannot freeze clean.
+    public var isDirty: Bool {
+        if savedText != text { return true }
+        return projectedIsDirty ?? false
+    }
     /// Backing store for this document (issue #24). Local by default;
     /// remote documents save through the host, never the local disk.
     public var origin: DocumentOrigin = .local
@@ -108,6 +114,22 @@ public struct EditorDocument: Identifiable, Equatable {
 
     /// Whether this document lives on a remote host (issue #24).
     public var isRemote: Bool { origin.isRemote }
+
+    /// Compare public projection fields plus computed dirty state; the
+    /// internal native-dirty storage is an implementation detail and must
+    /// not make otherwise-equivalent clean values unequal.
+    public static func == (lhs: EditorDocument, rhs: EditorDocument) -> Bool {
+        lhs.path == rhs.path
+            && lhs.text == rhs.text
+            && lhs.savedText == rhs.savedText
+            && lhs.isDirty == rhs.isDirty
+            && lhs.origin == rhs.origin
+            && lhs.fileBytes == rhs.fileBytes
+            && lhs.degradation == rhs.degradation
+            && lhs.largeFileAssessment == rhs.largeFileAssessment
+            && lhs.holdsFullText == rhs.holdsFullText
+            && lhs.diskFingerprint == rhs.diskFingerprint
+    }
 }
 
 /// Everything needed to restore one editor scene after it is relaunched by
@@ -1095,16 +1117,23 @@ public final class EditorWindowModel: ObservableObject {
         let debounce = recoveryDebounce
         let taskID = UUID()
         recoveryTaskIDs[path] = taskID
-        // Detached so UTF-8 payload creation and swap-store IO do not run
-        // on the main actor; the debounce cancellation and dictionary
-        // bookkeeping remain main-actor isolated.
-        recoveryTasks[path] = Task.detached(priority: .utility) { [weak self] in
+        // Detached so UTF-8 payload preparation does not run on the main
+        // actor. The swap store itself is main-thread-only/not thread-safe,
+        // so the save and generation re-check hop back to the main actor.
+        recoveryTasks[path] = Task.detached(priority: .utility) {
             try? await Task.sleep(nanoseconds: UInt64(debounce * 1_000_000_000))
             guard !Task.isCancelled else { return }
             let payload = Data(text.utf8)
-            _ = recoveryStore.save(key: path, targetPath: path, payload: payload)
+            guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
-                guard let self, self.recoveryTaskIDs[path] == taskID else { return }
+                guard let self,
+                      !Task.isCancelled,
+                      self.recoveryTaskIDs[path] == taskID
+                else { return }
+                // Main-actor serial execution: cancellation/flush/save/new
+                // schedule already removed or replaced this generation ID
+                // before we reached this check, so no stale write can land.
+                _ = recoveryStore.save(key: path, targetPath: path, payload: payload)
                 self.recoveryTasks.removeValue(forKey: path)
                 self.recoveryTaskIDs.removeValue(forKey: path)
             }
@@ -1638,7 +1667,6 @@ public final class EditorWindowModel: ObservableObject {
                 // restoration text (data safety); the default production
                 // model only has clean sample/initialFile documents here.
                 guard !existing.isDirty else { continue }
-                let previousText = existing.text
                 let metadata = NativeEditorDocument.DocumentMetadata(
                     origin: existing.origin,
                     fileBytes: existing.fileBytes,
@@ -1654,7 +1682,10 @@ public final class EditorWindowModel: ObservableObject {
                 mutateNative {
                     _ = existing.reloadFromBuffer(Buffer.fromText(text), metadata: metadata)
                 }
-                if previousText != text { scheduledPaths.append(path) }
+                // Schedule recovery/autosave for every reseeded dirty
+                // document, including carried text equal to the prior clean
+                // text (which is still dirty without a baseline).
+                scheduledPaths.append(path)
             } else {
                 let restored = makeNativeDocument(
                     from: EditorDocument(path: path, text: text, isDirty: true),

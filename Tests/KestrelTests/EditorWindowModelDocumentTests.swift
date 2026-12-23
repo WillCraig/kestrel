@@ -81,6 +81,43 @@ final class EditorWindowModelDocumentTests: XCTestCase {
         XCTAssertEqual(model.selectedFileID, file.path)
     }
 
+    // MARK: - Projection equality
+
+    func testProjectedEditorDocumentEqualityExcludesNativeDirtyStorage() throws {
+        let file = try write("same\n", to: "equality.py")
+        let model = EditorWindowModel()
+        XCTAssertTrue(model.openTextFile(at: file))
+        let projected = try XCTUnwrap(model.document(forPath: file.path))
+        let standalone = EditorDocument(
+            path: projected.path,
+            text: projected.text,
+            savedText: projected.savedText,
+            origin: projected.origin,
+            fileBytes: projected.fileBytes,
+            degradation: projected.degradation,
+            largeFileAssessment: projected.largeFileAssessment,
+            holdsFullText: projected.holdsFullText,
+            diskFingerprint: projected.diskFingerprint)
+        XCTAssertEqual(projected, standalone)
+
+        // Mutating a projected copy updates computed dirty state instead of
+        // freezing equality on stale internal native-dirty storage.
+        var mutated = projected
+        mutated.text = "edited\n"
+        XCTAssertTrue(mutated.isDirty)
+        let standaloneEdited = EditorDocument(
+            path: projected.path,
+            text: "edited\n",
+            savedText: projected.savedText,
+            origin: projected.origin,
+            fileBytes: projected.fileBytes,
+            degradation: projected.degradation,
+            largeFileAssessment: projected.largeFileAssessment,
+            holdsFullText: projected.holdsFullText,
+            diskFingerprint: projected.diskFingerprint)
+        XCTAssertEqual(mutated, standaloneEdited)
+    }
+
     // MARK: - updateText, dirty/save, undo, external verdict
 
     func testUpdateTextRoutesThroughNativeEngineAndUndoRefreshesProjection() throws {
@@ -446,6 +483,58 @@ final class EditorWindowModelDocumentTests: XCTestCase {
             "live unsaved edit\n")
         XCTAssertTrue(native?.isDirty ?? false)
         XCTAssertTrue(model.document(forPath: SampleProject.solutionPath)?.isDirty ?? false)
+    }
+
+    func testLateApplyEqualCarriedTextReseedsAbsentBaselineAndSchedulesRecovery() async throws {
+        let originalSample = try XCTUnwrap(
+            SampleProject.documents(documentTexts: [:])
+                .first { $0.path == SampleProject.solutionPath }?.text)
+        let store = makeRecoveryStore()
+        let model = EditorWindowModel(recoveryStore: store, recoveryDebounce: 0.05)
+        XCTAssertFalse(try XCTUnwrap(model.document(forPath: SampleProject.solutionPath)).isDirty)
+        model.apply(EditorSceneRestorationState(
+            openFilePaths: [SampleProject.solutionPath],
+            documentTexts: [SampleProject.solutionPath: originalSample]))
+        let native = try XCTUnwrap(
+            model.nativeDocument(forPath: SampleProject.solutionPath))
+        XCTAssertEqual(native.text, originalSample)
+        XCTAssertFalse(native.hasSavedBaseline)
+        XCTAssertTrue(native.isDirty)
+        XCTAssertTrue(model.document(forPath: SampleProject.solutionPath)?.isDirty ?? false)
+
+        try await Task.sleep(nanoseconds: 300_000_000)
+        let entries = store.entries()
+        XCTAssertEqual(entries.count, 1, "equal-text carried reseed must schedule recovery")
+        let entry = try XCTUnwrap(entries.first)
+        XCTAssertEqual(entry.key, SampleProject.solutionPath)
+        XCTAssertEqual(store.restore(id: entry.id), Data(originalSample.utf8))
+        model.discardRecovery(forPath: SampleProject.solutionPath)
+    }
+
+    // MARK: - Recovery debounce cancellation
+
+    func testRecoveryDebounceCancellationAndSupersedingGenerationDoNotWriteStalePayload() async throws {
+        let file = try write("v1\n", to: "recovery-cancel.txt")
+        let store = makeRecoveryStore()
+        let model = EditorWindowModel(recoveryStore: store, recoveryDebounce: 0.08)
+        XCTAssertTrue(model.openTextFile(at: file))
+
+        model.updateText("v2\n", forPath: file.path)
+        model.discardRecovery(forPath: file.path)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertTrue(
+            store.entries().isEmpty,
+            "discarded debounce task must not resurrect a recovery entry")
+
+        model.updateText("v3\n", forPath: file.path)
+        model.updateText("v4\n", forPath: file.path)
+        try await Task.sleep(nanoseconds: 400_000_000)
+        let entries = store.entries()
+        XCTAssertEqual(entries.count, 1)
+        let entry = try XCTUnwrap(entries.first)
+        XCTAssertEqual(store.restore(id: entry.id), Data("v4\n".utf8),
+                       "new schedule supersedes stale generation")
+        model.discardRecovery(forPath: file.path)
     }
 
     // MARK: - Rename and identity
