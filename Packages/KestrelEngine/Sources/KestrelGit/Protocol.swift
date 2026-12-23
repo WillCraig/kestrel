@@ -257,31 +257,45 @@ private func parseAdvertisementLine(
         guard Repository.isValidRefFullName(peeled) else {
             throw GitError.invalidRefName("invalid advertised ref name \"\(peeled)\"")
         }
-        if result.peeledRefs[peeled] == nil {
-            guard result.peeledRefs.count < limits.maxRefs else {
-                throw GitError.object(
-                    "ref advertisement peeled ref count exceeds limit of \(limits.maxRefs)")
-            }
+        guard !GitHash.isZeroId(oid) else {
+            throw GitError.object("advertised peeled ref \(peeled) has zero object id")
+        }
+        if result.peeledRefs[peeled] != nil {
+            throw GitError.object("duplicate advertised peeled ref \"\(name)\"")
+        }
+        guard result.peeledRefs.count < limits.maxRefs else {
+            throw GitError.object(
+                "ref advertisement peeled ref count exceeds limit of \(limits.maxRefs)")
         }
         result.peeledRefs[peeled] = oid
         return
     }
     if name == "HEAD" {
-        if !GitHash.isZeroId(oid) { result.headOid = oid }
+        if !GitHash.isZeroId(oid) {
+            if result.headOid != nil {
+                throw GitError.object("duplicate advertised HEAD")
+            }
+            result.headOid = oid
+        }
         return
     }
-    if name.hasPrefix("refs/") {
-        guard Repository.isValidRefFullName(name) else {
-            throw GitError.invalidRefName("invalid advertised ref name \"\(name)\"")
-        }
-        if result.refs[name] == nil {
-            guard result.refs.count < limits.maxRefs else {
-                throw GitError.object(
-                    "ref advertisement ref count exceeds limit of \(limits.maxRefs)")
-            }
-        }
-        result.refs[name] = oid
+    guard name.hasPrefix("refs/") else {
+        throw GitError.object("malformed ref advertisement name \"\(name)\"")
     }
+    guard Repository.isValidRefFullName(name) else {
+        throw GitError.invalidRefName("invalid advertised ref name \"\(name)\"")
+    }
+    guard !GitHash.isZeroId(oid) else {
+        throw GitError.object("advertised ref \(name) has zero object id")
+    }
+    if result.refs[name] != nil {
+        throw GitError.object("duplicate advertised ref \"\(name)\"")
+    }
+    guard result.refs.count < limits.maxRefs else {
+        throw GitError.object(
+            "ref advertisement ref count exceeds limit of \(limits.maxRefs)")
+    }
+    result.refs[name] = oid
 }
 
 private func parseAdvertisementBody(

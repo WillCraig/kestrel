@@ -291,44 +291,6 @@ func collectLocalFetchObjects(
     return ordered
 }
 
-// MARK: - Push object collection helpers
-
-/// Adds non-commit tip targets (annotated tag chains, blobs, trees) that the
-/// commit-only helper does not include. Commit targets are already covered
-/// by collectPushObjects.
-private func augmentPushObjectsWithNonCommitTips(
-    repository: Repository,
-    tips: [String],
-    objects: inout [String]
-) throws {
-    var seen = Set(objects)
-    for tip in tips {
-        var current = tip
-        var tagDepth = 0
-        while true {
-            guard let object = try? repository.objectStore.readObject(current) else { break }
-            if object.type == "tag" {
-                tagDepth += 1
-                if tagDepth > 16 { break }
-                if let next = try? parseTagTargetOid(tagOid: current, data: object.data) {
-                    current = next
-                    continue
-                }
-                break
-            }
-            if object.type == "tree" {
-                if !seen.contains(current) {
-                    try collectTree(
-                        repo: repository, treeId: current, seen: &seen, ordered: &objects)
-                }
-            } else if object.type == "blob" {
-                if seen.insert(current).inserted { objects.append(current) }
-            }
-            break
-        }
-    }
-}
-
 // MARK: - Pull finishing helper
 
 /// Finishes a fetch with fast-forward-only semantics identical to the Rust
@@ -397,103 +359,6 @@ func finishLocalPull(
 }
 
 // MARK: - Local transport
-
-private func sanitizedPushReportMessage(_ raw: String) -> String {
-    let collapsed = raw
-        .replacingOccurrences(of: "\r", with: " ")
-        .replacingOccurrences(of: "\n", with: " ")
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-    return collapsed.isEmpty ? "rejected" : collapsed
-}
-
-private func localPushStrictCommit(repository: Repository, oid: String) -> Bool {
-    guard let object = try? repository.objectStore.readObject(oid) else { return false }
-    guard object.type == "commit" else { return false }
-    return (try? repository.commitInfo(oid)) != nil
-}
-
-private func localPushPeelToCommit(repository: Repository, oid: String) -> String? {
-    var current = oid
-    var tagDepth = 0
-    while true {
-        guard let object = try? repository.objectStore.readObject(current) else { return nil }
-        if object.type == "commit" {
-            return (try? repository.commitInfo(current)) != nil ? current : nil
-        }
-        if object.type == "tag" {
-            tagDepth += 1
-            if tagDepth > 16 { return nil }
-            guard let next = try? parseTagTargetOid(tagOid: current, data: object.data) else {
-                return nil
-            }
-            current = next
-            continue
-        }
-        return nil
-    }
-}
-
-private func localPushCommitIsAncestor(
-    repository: Repository,
-    ancestor: String,
-    descendant: String
-) -> Bool {
-    if ancestor == descendant { return true }
-    var visited = Set<String>()
-    var stack = [descendant]
-    while let current = stack.popLast() {
-        if !visited.insert(current).inserted { continue }
-        if current == ancestor { return true }
-        guard let details = try? repository.commitInfo(current) else { return false }
-        for parent in details.parents where !visited.contains(parent) {
-            stack.append(parent)
-        }
-    }
-    return false
-}
-
-/// Local fail-closed push validation: refs/heads/* must point at a valid
-/// commit object; unforced updates to existing refs must be strict
-/// commit/fast-forward ancestry. Non-branch refs (tags/notes/custom) may point
-/// at any valid object, but moving an existing one unforced still requires
-/// commit ancestry unless forced; deletions are always allowed.
-private func localPushRejectionMessage(
-    repository: Repository,
-    update: PushUpdate,
-    zero: String
-) -> String? {
-    guard let new = update.new else { return nil }
-    let isBranch = update.dst.hasPrefix("refs/heads/")
-    guard let object = try? repository.objectStore.readObject(new) else {
-        return isBranch ? "not a commit" : "invalid object"
-    }
-    if isBranch {
-        guard object.type == "commit", (try? repository.commitInfo(new)) != nil else {
-            return "not a commit"
-        }
-        if update.force || update.old == zero || new == update.old { return nil }
-        guard localPushStrictCommit(repository: repository, oid: update.old) else {
-            return "non-fast-forward"
-        }
-        return localPushCommitIsAncestor(
-            repository: repository, ancestor: update.old, descendant: new)
-            ? nil : "non-fast-forward"
-    }
-    guard object.type == "commit" || object.type == "tree"
-        || object.type == "blob" || object.type == "tag"
-    else {
-        return "invalid object"
-    }
-    if update.force || update.old == zero || new == update.old { return nil }
-    guard let oldCommit = localPushPeelToCommit(repository: repository, oid: update.old),
-          let newCommit = localPushPeelToCommit(repository: repository, oid: new)
-    else {
-        return "non-fast-forward"
-    }
-    return localPushCommitIsAncestor(
-        repository: repository, ancestor: oldCommit, descendant: newCommit)
-        ? nil : "non-fast-forward"
-}
 
 public final class LocalRemoteTransport: GitRemoteTransport, @unchecked Sendable {
     public init() {}
@@ -608,7 +473,7 @@ public final class LocalRemoteTransport: GitRemoteTransport, @unchecked Sendable
         var localRejects: [PushRefOutcome] = []
         var keptUpdates: [PushUpdate] = []
         for update in updates {
-            if let message = localPushRejectionMessage(
+            if let message = pushRejectionMessage(
                 repository: repository, update: update, zero: zero)
             {
                 localRejects.append(PushRefOutcome(
@@ -621,36 +486,12 @@ public final class LocalRemoteTransport: GitRemoteTransport, @unchecked Sendable
         if effectiveUpdates.isEmpty && !localRejects.isEmpty {
             return PushOutcome(unpackOk: true, refs: localRejects, packBytes: 0)
         }
-        var newTips: [String] = []
-        var hide = Array(advertised.values)
-        for update in effectiveUpdates {
-            if let new = update.new {
-                newTips.append(new)
-                if update.old != zero { hide.append(update.old) }
-            }
-        }
-
-        try options.cancel.check()
-        options.emit("counting objects")
-        try options.cancel.check()
-        var objects = try collectPushObjects(
-            repo: repository, tips: newTips, hide: hide)
-        for tip in newTips {
-            try collectTagChain(repo: repository, id: tip, ordered: &objects)
-        }
-        try augmentPushObjectsWithNonCommitTips(
-            repository: repository, tips: newTips, objects: &objects)
-        try options.cancel.check()
-
-        let pack: [UInt8]
-        if effectiveUpdates.contains(where: { $0.new != nil }) && !objects.isEmpty {
-            options.emit("building pack")
-            try options.cancel.check()
-            pack = try buildPack(repo: repository, objects: objects)
-        } else {
-            pack = []
-        }
-        try options.cancel.check()
+        let pack = try preparePushPack(
+            repository: repository,
+            updates: effectiveUpdates,
+            advertisedValues: Array(advertised.values),
+            zero: zero,
+            options: options)
         options.emit("sending pack")
         try options.cancel.check()
 
@@ -703,19 +544,11 @@ public final class LocalRemoteTransport: GitRemoteTransport, @unchecked Sendable
         options.emit("done")
         let report = reportLines.joined(separator: "\n") + "\n"
         let (parsedUnpackOk, messages) = parsePushReport(report)
-        let serverRefs = effectiveUpdates.map { update -> PushRefOutcome in
-            let accepted: Bool
-            if let message = messages[update.dst] {
-                accepted = message.isEmpty
-            } else {
-                accepted = parsedUnpackOk || pack.isEmpty
-            }
-            let message: String? = messages[update.dst]
-                .flatMap { $0.isEmpty ? nil : $0 }
-                ?? messages["*unpack*"]
-            return PushRefOutcome(
-                refName: update.dst, accepted: accepted, message: message)
-        }
+        let serverRefs = pushReportOutcomes(
+            updates: effectiveUpdates,
+            messages: messages,
+            parsedUnpackOk: parsedUnpackOk,
+            packIsEmpty: pack.isEmpty)
         return PushOutcome(
             unpackOk: parsedUnpackOk || pack.isEmpty,
             refs: localRejects + serverRefs,
