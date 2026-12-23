@@ -78,9 +78,16 @@ Integration increments:
   foundation and minimal `Editor.adoptSavedBaseline(text:)`/`bytes(:)` engine API. The document
   owns exactly one `Editor` with computed text/selection projections, UTF-16 bridges, edit/undo,
   save/dirty/external verdicts, folds, syntax/find hooks, and IME wrappers; no second text/fold/
-  undo authority. 5 new engine baseline tests and 16 app document tests pass. Remaining U1b/U1c:
-  `@MainActor`/confinement contract, shell metadata/change notifications/reload wrapper, strict
-  UTF-8 no-baseline external parity decision, and model/view/Vim/find/syntax wiring.
+  undo authority. 5 new engine baseline tests and 16 app document tests pass.
+- [#157](https://github.com/WillCraig/kestrel/pull/157) hardened U1b1 `NativeEditorDocument`:
+  `@MainActor` confinement; stable `id` with rename-preserving `path`; shell metadata mirroring
+  `EditorDocument`; compact `Change` (`path`, `bufferEpoch`, `bufferVersion`, fold version, dirty,
+  scalar selection, 1-based caret line/column) and `onChange`; reload/reseed baseline rules and
+  metadata updates; strict-UTF-8 no-baseline external parity; and honest engine baseline docs.
+  `Change.bufferEpoch` makes clean reloads distinguishable even when the fresh buffer restarts at
+  version 0. 25 app tests + 1 engine baseline test pass. Remaining U1b2/U1c: `EditorWindowModel`
+  registry/authority adoption, `MetalEditorRepresentable`/`MetalEditorView` wiring, Vim/find/syntax
+  controllers, and relocating `CoreExternalClassifier` out of the C-ABI bridge file.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
@@ -192,6 +199,10 @@ Latest recorded results:
   app **875 KestrelTests passed, 1 existing skip, 0 failures** (including 16 NativeEditorDocument
   tests); serial UI **3/3 passed**; generic iOS device build succeeded; merged files verified
   identical at `0f83fc5`.
+- #157 exact-head gates at `dd27a015`: engine **2,021/2,021** (KestrelEditor 212); app
+  **884 KestrelTests passed, 1 existing skip, 0 failures** (25 NativeEditorDocument tests); serial
+  UI **3/3 passed**; generic iOS device build succeeded; merged files verified identical at
+  `f5e9135`.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 binary stdio integration tests pass
   (CLI/startup errors, token gate, session journey, capability/protocol gates, EOF shutdown).
 - App simulator `KestrelTests`: **836 passed, 1 existing skip, 0 failures**.
@@ -233,9 +244,10 @@ The bridge layer is done; the production surface still follows the old shell. Us
 U0–U6 ownership and gate plan in `docs/swift-rewrite-uikit-cutover-plan.md` (#148). The baseline/IME
 (#150), layout/hit-test (#151), frame overlay/theme/damage (#152), per-face glyph identity (#153),
 direct renderer/atlas per-face adoption (#154), document-state hardening (#155), and the
-`NativeEditorDocument` foundation (#156) are in place; next work is U1b/U1c model+view wiring
-(including `@MainActor` confinement, metadata/reload, and live `MetalEditorView`/frame source
-adoption of the CoreText/overlay/layout seams with `perFaceGlyphs` enabled).
+`NativeEditorDocument` foundation (#156) and hardening (#157) are in place; next work is U1b2/U1c
+model/view wiring (adopting `NativeEditorDocument` in `EditorWindowModel`/`MetalEditorRepresentable`,
+live `MetalEditorView` direct frame source with `perFaceGlyphs` enabled, and Vim/find/syntax
+controller integration).
 
 - New `MetalEditorView` (`UIView` + `CAMetalLayer`) backed directly by `KestrelEditor.Editor`.
   Implement `UITextInput`/`UIKeyInput`/`UITextInputTraits` over the cached UTF-16↔char bridge,

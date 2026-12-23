@@ -4,15 +4,16 @@ Status: **research / dispatch map only** (no production code changed).
 
 Worktree base: `710618d` (`main`, merged PR #144).
 
-Target integration branch: `rewrite/swift-core-next` (currently `0f83fc5`). PR #147 native oracle
+Target integration branch: `rewrite/swift-core-next` (currently `f5e9135`). PR #147 native oracle
 migration, PR #145 direct-frame renderer (head `60c7935`), PR #149 CoreText frame source (head
 `ffa44f6`), PR #146 smart-HTTP Git fetch (head `6de9076`), PR #150 U0-DocState baseline/IME seams
 (head `a5824a4`), PR #151 layout/hit-test facade (head `1530bf4`), PR #152 frame overlay/theme/
 damage seam (head `5cf2426`), PR #153 per-face glyph identity seam (head `ad91b65`), PR #154
 direct renderer/atlas per-face adoption (head `5a08e29`), PR #155 document-state hardening (head
-`cb474af`), and PR #156 U1a NativeEditorDocument foundation (head `4617242`) are merged. Remaining
-U0/U1/U2 work is U1b/U1c model/view wiring, live `MetalEditorView`/frame-source wiring, and app
-adoption of the layout/overlay/damage APIs.
+`cb474af`), PR #156 U1a NativeEditorDocument foundation (head `4617242`), and PR #157 U1b1
+NativeEditorDocument hardening (head `dd27a015`) are merged. Remaining U0/U1/U2 work is U1b2/U1c
+model/view wiring, live `MetalEditorView`/frame-source wiring, and app adoption of the
+layout/overlay/damage APIs.
 
 Contract: [`swift-rewrite-architecture.md`](swift-rewrite-architecture.md) §4.2, §4.4, §6.1–§6.7,
 §7.3, §9, §12; [`swift-rewrite-handoff.md`](swift-rewrite-handoff.md);
@@ -329,7 +330,9 @@ files match tested head at `e208a9f`. #155’s exact-head engine gate on `cb474a
 XCTests** (Editor 206); merged package tree matches tested head at `a12a847`. #156’s exact-head
 gates on `4617242` passed engine **2,020 XCTests** (Editor 211), app **875 unit tests** (1 skip,
 16 NativeEditorDocument tests), UI 3/3, and the device build; merged files match tested head at
-`0f83fc5`.
+`0f83fc5`. #157’s exact-head gates on `dd27a015` passed engine **2,021 XCTests** (Editor 212),
+app **884 unit tests** (1 skip, 25 NativeEditorDocument tests), UI 3/3, and the device build;
+merged files match tested head at `f5e9135`.
 
 **C-ABI oracle migration is already complete (PR #147, merged into `rewrite/swift-core-next` at
 `6522db2`).** `FindReplaceTests`, `KestrelCoreTests`, `SyntaxHighlightTests`, and
@@ -482,9 +485,11 @@ final class NativeEditorDocument {
     var isPreviewOnly: Bool { get }
     var isRemote: Bool { get }
 
-    // Coalesced change event to host/chrome; no full text payload
+    // Coalesced change event to host/chrome; no full text payload (implemented #156/#157)
     struct Change: Equatable {
         var id: String
+        var path: String
+        var bufferEpoch: UInt64       // monotonic reseed generation; reload-safe cache key
         var bufferVersion: UInt64
         var foldVersion: UInt64
         var isDirty: Bool
@@ -863,9 +868,12 @@ before the dependent app PR:
 - **U1a merged (#156, `4617242`):** `NativeEditorDocument` foundation wraps one `Editor` with
   baseline adoption (`Editor.adoptSavedBaseline(text:/bytes:)`), computed text/selection/UTF-16
   projections, edit/undo, save/dirty/external, fold/display rows, syntax/find hooks, and IME
-  wrappers; 16 app tests. U1b/U1c still must add `@MainActor` confinement, shell metadata/change
-  notifications/reload wrapper, strict-UTF-8 no-baseline external parity, and wire the model/view
-  (below).
+  wrappers; 16 app tests.
+- **U1b1 hardening merged (#157, `dd27a015`):** added `@MainActor` confinement, stable id/path,
+  shell metadata, `Change` (`path`, `bufferEpoch`, versions, dirty, selection, caret) + `onChange`,
+  reload/reseed baseline rules, strict-UTF-8 no-baseline external parity, and re-review blocker fix
+  making clean reloads distinguishable; 25 app tests. U1b2/U1c still must wire the model/view/Vim/
+  find/syntax controllers and relocate `CoreExternalClassifier` (below).
 - **Goal:** realize §6.7 one-document-authority rule in production: one `KestrelEditor.Editor` per
   open document; wire editing, undo, dirty/external, folds, syntax, find, Vim to it; remove
   `EditorWindowModel`’s stored text array and `MetalEditorRepresentable`’s `Binding<String>`
