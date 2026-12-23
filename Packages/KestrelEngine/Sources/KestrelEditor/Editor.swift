@@ -286,9 +286,10 @@ public final class Editor {
 
     /// Establishes a saved baseline from text without changing the live
     /// buffer, undo history, selections, folds, wrap state, or pending
-    /// async-save capture. Fingerprints the decoded content so a
-    /// following `checkExternalChange(diskBytes:)` compares against the
-    /// same decoded text space as `Buffer.load`.
+    /// async-save capture. The supplied text is fingerprinted verbatim
+    /// (including any leading BOM scalar); it does not run encoding/BOM
+    /// sniffing. For serialized bytes use `adoptSavedBaseline(bytes:)`,
+    /// which decodes like `Buffer.load`/`checkExternalChange(diskBytes:)`.
     @discardableResult
     public func adoptSavedBaseline(text: String) -> Bool {
         adoptSavedBaseline(decodedContent: Buffer.fromText(text))
@@ -298,9 +299,12 @@ public final class Editor {
     /// changing the live buffer, undo history, selections, folds, wrap
     /// state, or pending async-save capture. Bytes are decoded with the
     /// same BOM/encoding/line-ending handling as
-    /// `checkExternalChange(diskBytes:)`, so baseline fingerprints are
-    /// comparable across disk and restored-text paths. Returns false if
-    /// the buffer loader rejects the bytes.
+    /// `checkExternalChange(diskBytes:)` (UTF-8/UTF-16/UTF-32 detection,
+    /// BOM stripping, lossy UTF-8 replacement), so baseline fingerprints
+    /// are comparable across disk and restored-text paths. `Buffer.load`
+    /// is total/infallible today, so this currently returns true for every
+    /// byte array; the Bool result is retained for API compatibility and
+    /// future loader rejection.
     @discardableResult
     public func adoptSavedBaseline(bytes: [UInt8]) -> Bool {
         guard let decoded = try? Buffer.load(bytes: bytes) else { return false }

@@ -1259,4 +1259,36 @@ final class AdoptSavedBaselineTests: XCTestCase {
         XCTAssertEqual(
             editor.checkExternalChange(diskBytes: Array("ab".utf8)), .unchanged)
     }
+
+    func testAdoptSavedBaselineTextIsVerbatimAndBytesDecodeLossyBOM() throws {
+        // Text adoption fingerprints the supplied String verbatim, so a
+        // leading BOM scalar is part of the baseline.
+        let bomBytes: [UInt8] = [0xEF, 0xBB, 0xBF] + Array("abc".utf8)
+        let textEditor = Editor.fromText("live")
+        XCTAssertTrue(textEditor.adoptSavedBaseline(text: "\u{FEFF}abc"))
+        // Disk bytes decode through Buffer.load (UTF-8 BOM stripped): disk
+        // "abc" differs from both live "live" and the verbatim baseline.
+        XCTAssertEqual(
+            textEditor.checkExternalChange(diskBytes: bomBytes), .conflict)
+
+        // Bytes adoption uses Buffer.load's BOM-stripped decoded content.
+        let bytesEditor = Editor.fromText("live")
+        XCTAssertTrue(bytesEditor.adoptSavedBaseline(bytes: bomBytes))
+        XCTAssertEqual(
+            bytesEditor.checkExternalChange(diskBytes: bomBytes), .localOnly)
+        XCTAssertEqual(
+            bytesEditor.checkExternalChange(diskBytes: Array("abc".utf8)), .localOnly)
+        XCTAssertEqual(
+            bytesEditor.checkExternalChange(diskBytes: Array("live".utf8)), .unchanged)
+
+        // Buffer.load is total/lossy: invalid UTF-8 is replaced, so bytes
+        // adoption returns true and compares in decoded replacement space.
+        let invalid: [UInt8] = [0x61, 0xFF]
+        let lossy = Editor.fromText("a\u{FFFD}")
+        XCTAssertTrue(lossy.adoptSavedBaseline(bytes: invalid))
+        XCTAssertEqual(lossy.checkExternalChange(diskBytes: invalid), .unchanged)
+        XCTAssertEqual(
+            lossy.checkExternalChange(diskBytes: Array("a\u{FFFD}".utf8)), .unchanged)
+        XCTAssertEqual(lossy.checkExternalChange(diskBytes: Array("a".utf8)), .externalOnly)
+    }
 }

@@ -8,6 +8,7 @@ import KestrelTheme
 
 /// U1a NativeEditorDocument authority foundation tests (cutover plan
 /// Stage U1; architecture §6.7 one-document authority).
+@MainActor
 final class NativeEditorDocumentTests: XCTestCase {
     private func cursor(_ document: NativeEditorDocument, _ offset: Int) throws {
         _ = try document.setCursor(at: offset)
@@ -110,15 +111,63 @@ final class NativeEditorDocumentTests: XCTestCase {
     func testPathAndIdentityMetadataRenameKeepsLiveBaseline() throws {
         let document = NativeEditorDocument(
             path: "/tmp/old.swift", text: "let x = 1\n", savedText: "let x = 1\n")
+        let originalID = document.id
         _ = try document.insertText("// edited\n")
         XCTAssertTrue(document.isDirty)
-        document.path = "/tmp/new.swift"
-        XCTAssertEqual(document.id, "/tmp/new.swift")
+        document.rename(to: "/tmp/new.swift")
+        XCTAssertEqual(document.id, originalID, "id stays stable across rename")
+        XCTAssertEqual(document.id, "/tmp/old.swift")
         XCTAssertEqual(document.path, "/tmp/new.swift")
         XCTAssertEqual(document.text, "// edited\nlet x = 1\n")
         XCTAssertTrue(document.isDirty)
         XCTAssertEqual(
             document.checkExternalChange(diskBytes: Array("let x = 1\n".utf8)), .localOnly)
+    }
+
+    func testStableUntitledIdentityAndShellMetadataMirrorsEditorDocument() {
+        let untitled = NativeEditorDocument(path: "", text: "draft")
+        XCTAssertTrue(untitled.id.hasPrefix("untitled-"))
+        XCTAssertNotEqual(untitled.id, untitled.path)
+        let untitledID = untitled.id
+        untitled.rename(to: "/tmp/draft.swift")
+        XCTAssertEqual(untitled.id, untitledID, "untitled id stays stable across rename")
+        XCTAssertEqual(untitled.path, "/tmp/draft.swift")
+        XCTAssertEqual(untitled.text, "draft")
+        XCTAssertFalse(untitled.isDirty)
+
+        let hostID = UUID()
+        let assessment = LargeFileAssessment(
+            fileBytes: 1234, availableBytes: 2048, memoryLevel: .normal,
+            effectiveThresholdBytes: 1024, degradation: .previewOnly,
+            featurePolicy: .largeFile, escalatedByMemory: false,
+            previewByteLimit: 512)
+        let fingerprint = DiskFingerprint(
+            modificationDate: Date(timeIntervalSince1970: 123), sizeBytes: 1234)
+        let remote = NativeEditorDocument(
+            path: "/remote/file.swift",
+            text: "preview",
+            isDirty: false,
+            origin: .remote(hostID: hostID, hostName: "build-host"),
+            fileBytes: 1234,
+            degradation: .previewOnly,
+            largeFileAssessment: assessment,
+            holdsFullText: false,
+            diskFingerprint: fingerprint)
+        XCTAssertEqual(remote.origin, .remote(hostID: hostID, hostName: "build-host"))
+        XCTAssertTrue(remote.isRemote)
+        XCTAssertEqual(remote.fileBytes, 1234)
+        XCTAssertEqual(remote.degradation, .previewOnly)
+        XCTAssertEqual(remote.largeFileAssessment, assessment)
+        XCTAssertFalse(remote.holdsFullText)
+        XCTAssertEqual(remote.diskFingerprint, fingerprint)
+        XCTAssertTrue(remote.isPreviewOnly)
+
+        let localFull = NativeEditorDocument(
+            path: "/tmp/full.swift", text: "full",
+            origin: .local, degradation: .previewOnly, holdsFullText: true)
+        XCTAssertFalse(localFull.isRemote)
+        XCTAssertFalse(localFull.isPreviewOnly,
+                       "a preview-tier document that still holds full text stays editable")
     }
 
     func testAdoptAndClearBaselineWithoutChangingLiveState() throws {
@@ -166,6 +215,304 @@ final class NativeEditorDocumentTests: XCTestCase {
         XCTAssertEqual(document.checkExternalChange(diskBytes: nil), .deleted)
     }
 
+    // MARK: - Change projection, reload and external parity
+
+    func testChangeProjectionNotificationsCoverEditSelectionFoldSaveAndBaseline() throws {
+        let document = NativeEditorDocument(path: "/tmp/change", text: "l0\nl1\nl2\nl3")
+        var changes: [NativeEditorDocument.Change] = []
+        document.onChange = { changes.append($0) }
+
+        try cursor(document, 4)
+        XCTAssertEqual(changes.count, 1)
+        let selectionChange = changes[0]
+        XCTAssertEqual(selectionChange.id, "/tmp/change")
+        XCTAssertEqual(selectionChange.bufferVersion, 0)
+        XCTAssertEqual(selectionChange.foldVersion, 0)
+        XCTAssertFalse(selectionChange.isDirty)
+        XCTAssertEqual(selectionChange.selectedRange, 4..<4)
+        XCTAssertEqual(selectionChange.caretLine, 2)
+        XCTAssertEqual(selectionChange.caretColumn, 2)
+
+        changes.removeAll()
+        _ = try document.insertText("!")
+        XCTAssertEqual(changes.count, 1)
+        let editChange = changes[0]
+        XCTAssertEqual(editChange.id, document.id)
+        XCTAssertEqual(editChange.bufferVersion, document.editor.buffer.version)
+        XCTAssertGreaterThan(editChange.bufferVersion, 0)
+        XCTAssertEqual(editChange.foldVersion, 0)
+        XCTAssertTrue(editChange.isDirty)
+        XCTAssertEqual(editChange.selectedRange, 5..<5)
+        XCTAssertEqual(editChange.caretLine, 2)
+        XCTAssertEqual(editChange.caretColumn, 3)
+
+        changes.removeAll()
+        try select(document, 8, 2)
+        XCTAssertEqual(changes.count, 1)
+        let reversedChange = changes[0]
+        XCTAssertEqual(reversedChange.selectedRange, 2..<8)
+        XCTAssertEqual(reversedChange.caretLine, 1)
+        XCTAssertEqual(reversedChange.caretColumn, 3)
+        XCTAssertEqual(document.primarySelection, Selection(anchor: 8, head: 2))
+
+        changes.removeAll()
+        let range = foldRange(document, startRow: 1, endRow: 2)
+        XCTAssertTrue(document.setFoldRanges([range]))
+        XCTAssertEqual(changes.count, 1)
+        let installed = changes[0]
+        XCTAssertEqual(installed.foldVersion, document.foldVersion)
+        XCTAssertGreaterThan(installed.foldVersion, 0)
+        XCTAssertFalse(document.setFoldRanges([range]))
+        XCTAssertEqual(changes.count, 1, "unchanged fold refresh emits no change")
+        changes.removeAll()
+        XCTAssertTrue(document.applyFoldAction(.close, line: 1))
+        XCTAssertEqual(changes.count, 1)
+        let folded = changes[0]
+        XCTAssertGreaterThan(folded.foldVersion, installed.foldVersion)
+        XCTAssertEqual(folded.foldVersion, document.foldVersion)
+
+        changes.removeAll()
+        try cursor(document, 4)
+        changes.removeAll()
+        let fingerprint = DiskFingerprint(
+            modificationDate: Date(timeIntervalSince1970: 10), sizeBytes: 12)
+        XCTAssertTrue(document.markSaved(diskFingerprint: fingerprint))
+        XCTAssertEqual(changes.count, 1)
+        let saved = changes[0]
+        XCTAssertFalse(saved.isDirty)
+        XCTAssertEqual(saved.id, document.id)
+        XCTAssertEqual(saved.bufferVersion, document.editor.buffer.version)
+        XCTAssertEqual(saved.foldVersion, document.foldVersion)
+        XCTAssertEqual(saved.selectedRange, 4..<4)
+        XCTAssertEqual(saved.caretLine, 2)
+        XCTAssertEqual(saved.caretColumn, 2)
+        XCTAssertEqual(document.diskFingerprint, fingerprint)
+        XCTAssertEqual(document.fileBytes, 12)
+
+        changes.removeAll()
+        document.clearSavedBaseline()
+        XCTAssertEqual(changes.count, 1)
+        XCTAssertTrue(changes[0].isDirty)
+        changes.removeAll()
+        XCTAssertTrue(document.adoptSavedBaseline(text: "different"))
+        XCTAssertEqual(changes.count, 1)
+        XCTAssertTrue(changes[0].isDirty)
+        changes.removeAll()
+        XCTAssertTrue(document.adoptSavedBaseline(text: document.text))
+        XCTAssertEqual(changes.count, 1)
+        XCTAssertFalse(changes[0].isDirty)
+        changes.removeAll()
+        document.rename(to: "/tmp/change-renamed")
+        XCTAssertEqual(changes.count, 1)
+        XCTAssertEqual(changes[0].id, document.id, "rename emits with stable id")
+    }
+
+    func testReloadFromBufferReseedRulesMetadataAndPendingCapture() throws {
+        let document = NativeEditorDocument(
+            path: "/tmp/reload", text: "old\nline\nlast", savedText: "old\nline\nlast")
+        _ = try document.insertText("!")
+        XCTAssertTrue(document.isDirty)
+        XCTAssertTrue(document.setFoldRanges([
+            foldRange(document, startRow: 1, endRow: 2),
+        ]))
+        XCTAssertTrue(document.applyFoldAction(.close, line: 1))
+        document.setSyntaxHighlights(
+            [KestrelSyntax.HighlightSpan(startByte: 0, endByte: 3, scope: .keyword)],
+            theme: Theme.kestrelNight())
+        XCTAssertGreaterThan(document.undoTree.transactionCount, 0)
+
+        let hostID = UUID()
+        let assessment = LargeFileAssessment(
+            fileBytes: 9, availableBytes: 4096, memoryLevel: .elevated,
+            effectiveThresholdBytes: 2048, degradation: .largeFile,
+            featurePolicy: .largeFile, escalatedByMemory: true, previewByteLimit: 512)
+        let fingerprint = DiskFingerprint(
+            modificationDate: Date(timeIntervalSince1970: 99), sizeBytes: 9)
+        var changes: [NativeEditorDocument.Change] = []
+        document.onChange = { changes.append($0) }
+
+        // Clean reload: reseed clears undo/folds and establishes the loaded
+        // buffer as the clean baseline; metadata is replaced.
+        let cleanMetadata = NativeEditorDocument.DocumentMetadata(
+            origin: .remote(hostID: hostID, hostName: "build-host"),
+            fileBytes: 9,
+            degradation: .largeFile,
+            largeFileAssessment: assessment,
+            holdsFullText: true,
+            diskFingerprint: fingerprint,
+            baseline: .currentText)
+        document.reloadFromBuffer(Buffer.fromText("new\ndisk\n"), metadata: cleanMetadata)
+        XCTAssertEqual(document.text, "new\ndisk\n")
+        XCTAssertEqual(document.undoTree.transactionCount, 0)
+        XCTAssertFalse(document.canUndo)
+        XCTAssertTrue(document.foldRanges.isEmpty)
+        XCTAssertTrue(document.foldState.hiddenLines.isEmpty)
+        XCTAssertTrue(document.hasSavedBaseline)
+        XCTAssertFalse(document.isDirty)
+        XCTAssertEqual(
+            document.checkExternalChange(diskBytes: Array("new\ndisk\n".utf8)), .unchanged)
+        XCTAssertEqual(
+            document.checkExternalChange(diskBytes: Array("other\n".utf8)), .externalOnly)
+        XCTAssertEqual(document.origin, .remote(hostID: hostID, hostName: "build-host"))
+        XCTAssertTrue(document.isRemote)
+        XCTAssertEqual(document.fileBytes, 9)
+        XCTAssertEqual(document.degradation, .largeFile)
+        XCTAssertEqual(document.largeFileAssessment, assessment)
+        XCTAssertTrue(document.holdsFullText)
+        XCTAssertEqual(document.diskFingerprint, fingerprint)
+        XCTAssertFalse(document.isPreviewOnly)
+        XCTAssertEqual(changes.count, 1)
+        XCTAssertEqual(changes.last?.isDirty, false)
+        XCTAssertEqual(changes.last?.bufferVersion, document.editor.buffer.version)
+
+        // Carried-text dirty reload: reseed then clear baseline after reseed
+        // so the document stays dirty and uses the no-baseline truth table.
+        changes.removeAll()
+        document.reloadFromBuffer(
+            Buffer.fromText("carried"),
+            metadata: NativeEditorDocument.DocumentMetadata(
+                origin: .local, fileBytes: 0, degradation: .none,
+                largeFileAssessment: nil, holdsFullText: true,
+                diskFingerprint: nil, baseline: .absent))
+        XCTAssertEqual(document.text, "carried")
+        XCTAssertFalse(document.hasSavedBaseline)
+        XCTAssertTrue(document.isDirty)
+        XCTAssertEqual(
+            document.checkExternalChange(diskBytes: Array("carried".utf8)), .unchanged)
+        XCTAssertEqual(
+            document.checkExternalChange(diskBytes: Array("other".utf8)), .conflict)
+        XCTAssertNil(document.diskFingerprint)
+        XCTAssertNil(document.largeFileAssessment)
+        XCTAssertEqual(document.fileBytes, 0)
+        XCTAssertFalse(document.isRemote)
+        XCTAssertEqual(changes.last?.isDirty, true)
+
+        // Recovery with readable disk: recovered payload stays dirty against
+        // the readable disk text baseline.
+        changes.removeAll()
+        document.reloadFromBuffer(
+            Buffer.fromText("recovered"),
+            metadata: NativeEditorDocument.DocumentMetadata(
+                fileBytes: 9, diskFingerprint: fingerprint,
+                baseline: .savedText("on disk\n")))
+        XCTAssertEqual(document.text, "recovered")
+        XCTAssertTrue(document.hasSavedBaseline)
+        XCTAssertTrue(document.isDirty)
+        XCTAssertEqual(
+            document.checkExternalChange(diskBytes: Array("on disk\n".utf8)), .localOnly)
+        XCTAssertEqual(
+            document.checkExternalChange(diskBytes: Array("recovered".utf8)), .unchanged)
+        XCTAssertEqual(
+            document.checkExternalChange(diskBytes: Array("other".utf8)), .conflict)
+        XCTAssertEqual(document.checkExternalChange(diskBytes: nil), .deleted)
+
+        // Recovery with missing/unreadable disk: baseline cleared after reseed.
+        document.reloadFromBuffer(
+            Buffer.fromText("recovered"),
+            metadata: NativeEditorDocument.DocumentMetadata(baseline: .absent))
+        XCTAssertFalse(document.hasSavedBaseline)
+        XCTAssertTrue(document.isDirty)
+        XCTAssertEqual(
+            document.checkExternalChange(diskBytes: Array("recovered".utf8)), .unchanged)
+        XCTAssertEqual(document.checkExternalChange(diskBytes: nil), .deleted)
+
+        // #723 pending async capture survives reseed and still blocks a stale
+        // mark after reseed+edit; fresh capture adopts the live buffer.
+        let captureDocument = NativeEditorDocument(path: "/tmp/reload-capture", text: "abc")
+        XCTAssertEqual(captureDocument.captureSaveBytes(), Array("abc".utf8))
+        captureDocument.reloadFromBuffer(
+            Buffer.fromText("xyz"),
+            metadata: NativeEditorDocument.DocumentMetadata())
+        XCTAssertTrue(captureDocument.hasPendingSaveCapture)
+        XCTAssertFalse(captureDocument.isDirty)
+        _ = try captureDocument.insertText("!")
+        XCTAssertEqual(captureDocument.text, "xyz!")
+        XCTAssertFalse(captureDocument.markSaved(diskFingerprint: nil))
+        XCTAssertTrue(captureDocument.isDirty)
+        XCTAssertTrue(captureDocument.hasPendingSaveCapture)
+        XCTAssertEqual(captureDocument.captureSaveBytes(), Array("xyz!".utf8))
+        XCTAssertTrue(captureDocument.markSaved(diskFingerprint: nil))
+        XCTAssertFalse(captureDocument.hasPendingSaveCapture)
+        XCTAssertFalse(captureDocument.isDirty)
+    }
+
+    func testNoBaselineExternalChangeMatchesShellStrictUTF8TruthTable() {
+        let document = NativeEditorDocument(
+            path: "/tmp/no-baseline", text: "carried", baseline: .absent)
+        XCTAssertFalse(document.hasSavedBaseline)
+
+        // Valid UTF-8 rows agree with ExternalChangePlanner's no-baseline
+        // truth table (same -> unchanged, different -> conflict, missing ->
+        // deleted).
+        for (disk, expected) in [
+            ("carried", ExternalChangeVerdict.unchanged),
+            ("other", ExternalChangeVerdict.conflict),
+        ] {
+            XCTAssertEqual(
+                document.checkExternalChange(diskBytes: Array(disk.utf8)), expected)
+            XCTAssertEqual(
+                ExternalChangePlanner.classify(
+                    savedText: nil, bufferText: "carried", diskText: disk),
+                expected)
+        }
+        XCTAssertEqual(document.checkExternalChange(diskBytes: nil), .deleted)
+        XCTAssertEqual(document.checkExternalChange(diskBytes: []), .conflict)
+
+        // Invalid UTF-8 maps decode failure to conflict in the shell's
+        // strict no-baseline path.
+        let invalidBytes: [UInt8] = Array("carried".utf8) + [0xFF]
+        XCTAssertEqual(document.checkExternalChange(diskBytes: invalidBytes), .conflict)
+
+        // UTF-16LE BOM bytes are not valid strict UTF-8 -> conflict even
+        // though the engine's lossy/BOM-aware Buffer.load would decode them
+        // to matching text.
+        let utf16Saved: [UInt8] = [0xFF, 0xFE]
+            + Array("carried".utf16.flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] })
+        XCTAssertEqual(document.checkExternalChange(diskBytes: utf16Saved), .conflict)
+
+        // UTF-8 BOM is valid UTF-8 and Foundation strips it, matching
+        // Buffer.load and the shell's String(data:encoding:.utf8) path.
+        let utf8BOM: [UInt8] = [0xEF, 0xBB, 0xBF] + Array("carried".utf8)
+        XCTAssertEqual(document.checkExternalChange(diskBytes: utf8BOM), .unchanged)
+
+        // Strict decoding must not accept a lossy replacement match: a live
+        // buffer containing U+FFFD still conflicts with invalid disk bytes
+        // where direct engine Buffer.load would compare equal.
+        let lossyBuffer = NativeEditorDocument(
+            path: "/tmp/lossy", text: "carried\u{FFFD}", baseline: .absent)
+        XCTAssertEqual(lossyBuffer.checkExternalChange(diskBytes: invalidBytes), .conflict)
+
+        let empty = NativeEditorDocument(
+            path: "/tmp/empty", text: "", baseline: .absent)
+        XCTAssertEqual(empty.checkExternalChange(diskBytes: []), .unchanged)
+    }
+
+    func testSavedBaselineExternalChangeMatchesEngineAndCoreClassifier() {
+        let document = NativeEditorDocument(
+            path: "/tmp/saved-bom", text: "carried", savedText: "carried")
+        XCTAssertTrue(document.hasSavedBaseline)
+
+        let utf16Saved: [UInt8] = [0xFF, 0xFE]
+            + Array("carried".utf16.flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] })
+        let utf8BOM: [UInt8] = [0xEF, 0xBB, 0xBF] + Array("carried".utf8)
+        let invalidBytes: [UInt8] = Array("carried".utf8) + [0xFF]
+        let cases: [([UInt8]?, ExternalChangeVerdict)] = [
+            (Array("carried".utf8), .unchanged),
+            (utf8BOM, .unchanged),
+            (utf16Saved, .unchanged),
+            (invalidBytes, .externalOnly),
+            (Array("other".utf8), .externalOnly),
+            (nil, .deleted),
+        ]
+        for (diskBytes, expected) in cases {
+            XCTAssertEqual(document.checkExternalChange(diskBytes: diskBytes), expected)
+            XCTAssertEqual(
+                CoreExternalClassifier.classify(
+                    savedText: "carried", bufferText: "carried", diskBytes: diskBytes),
+                expected)
+        }
+    }
+
     // MARK: - Selection and UTF-16 mapping
 
     func testSelectionAndUTF16MappingWithAstralAndCombiningText() throws {
@@ -192,6 +539,8 @@ final class NativeEditorDocumentTests: XCTestCase {
         _ = try document.setSelection(anchor: 3, head: 1)
         XCTAssertEqual(document.primarySelectionRange, 1..<3)
         XCTAssertEqual(document.primarySelectionUTF16Range, 1..<4)
+        XCTAssertEqual(document.primarySelection, Selection(anchor: 3, head: 1),
+                       "reversed selection preserves anchor/head orientation")
 
         _ = try document.setCursor(at: 2)
         XCTAssertEqual(document.selections, SelectionSet([.cursor(2)]))
@@ -214,6 +563,86 @@ final class NativeEditorDocumentTests: XCTestCase {
         XCTAssertEqual(combining.utf16Range(forCharRange: 0..<2), 0..<2)
         _ = try combining.setSelections(utf16Ranges: [0..<2])
         XCTAssertEqual(combining.primarySelectionRange, 0..<2)
+    }
+
+    func testGraphemeBoundariesCRLFAndReversedSelectionProjection() throws {
+        // CRLF is one grapheme/line break while both scalar halves remain
+        // addressable engine scalar offsets.
+        let crlf = NativeEditorDocument(path: "/tmp/crlf", text: "a\r\nb")
+        XCTAssertEqual(crlf.charCount, 4)
+        XCTAssertEqual(crlf.utf16Count, 4)
+        XCTAssertEqual(crlf.lineCount, 2)
+        try cursor(crlf, 1)
+        _ = try crlf.move(.graphemeRight)
+        XCTAssertEqual(crlf.primarySelection, .cursor(3),
+                       "CRLF advances as one grapheme")
+        _ = try crlf.move(.graphemeLeft)
+        XCTAssertEqual(crlf.primarySelection, .cursor(1),
+                       "CRLF retreats as one grapheme")
+        XCTAssertEqual(crlf.utf16Offset(forCharIndex: 3), 3)
+
+        var changes: [NativeEditorDocument.Change] = []
+        crlf.onChange = { changes.append($0) }
+        try cursor(crlf, 3)
+        XCTAssertEqual(changes.last?.caretLine, 2)
+        XCTAssertEqual(changes.last?.caretColumn, 1)
+        changes.removeAll()
+        try cursor(crlf, 1)
+        XCTAssertEqual(changes.last?.caretLine, 1)
+        XCTAssertEqual(changes.last?.caretColumn, 2,
+                       "caret on CRLF terminator clamps to line content end")
+
+        // Regional-indicator flag: 2 scalars, 4 UTF-16 units, one grapheme.
+        let flag = NativeEditorDocument(path: "/tmp/flag", text: "a🇺🇸b")
+        XCTAssertEqual(flag.charCount, 4)
+        XCTAssertEqual(flag.utf16Count, 6)
+        XCTAssertEqual(flag.utf16Offset(forCharIndex: 1), 1)
+        XCTAssertEqual(flag.utf16Offset(forCharIndex: 3), 5)
+        XCTAssertEqual(flag.utf16Offset(forCharIndex: 4), 6)
+        try cursor(flag, 1)
+        _ = try flag.move(.graphemeRight)
+        XCTAssertEqual(flag.primarySelection, .cursor(3),
+                       "flag advances past both regional indicators")
+        _ = try flag.move(.graphemeLeft)
+        XCTAssertEqual(flag.primarySelection, .cursor(1))
+
+        // ZWJ family sequence: 7 scalars, 11 UTF-16 units, one grapheme.
+        let zwj = NativeEditorDocument(path: "/tmp/zwj", text: "a👩‍👩‍👧‍👦b")
+        XCTAssertEqual(zwj.charCount, 9)
+        XCTAssertEqual(zwj.utf16Count, 13)
+        XCTAssertEqual(zwj.utf16Offset(forCharIndex: 1), 1)
+        XCTAssertEqual(zwj.utf16Offset(forCharIndex: 8), 12)
+        XCTAssertEqual(zwj.utf16Offset(forCharIndex: 9), 13)
+        try cursor(zwj, 1)
+        _ = try zwj.move(.graphemeRight)
+        XCTAssertEqual(zwj.primarySelection, .cursor(8),
+                       "ZWJ sequence advances as one grapheme")
+        _ = try zwj.move(.graphemeLeft)
+        XCTAssertEqual(zwj.primarySelection, .cursor(1))
+
+        // Combining mark stays attached to its base scalar in grapheme moves.
+        let combining = NativeEditorDocument(
+            path: "/tmp/combining-move", text: "e\u{301}!")
+        XCTAssertEqual(combining.charCount, 3)
+        try cursor(combining, 0)
+        _ = try combining.move(.graphemeRight)
+        XCTAssertEqual(combining.primarySelection, .cursor(2))
+        _ = try combining.move(.graphemeLeft)
+        XCTAssertEqual(combining.primarySelection, .cursor(0))
+
+        // Reversed selection keeps anchor/head orientation while Change
+        // projects canonical scalar range and caret at head.
+        let reversed = NativeEditorDocument(
+            path: "/tmp/reversed", text: "hello\nworld")
+        var reversedChanges: [NativeEditorDocument.Change] = []
+        reversed.onChange = { reversedChanges.append($0) }
+        try select(reversed, 8, 2)
+        XCTAssertEqual(reversed.primarySelection, Selection(anchor: 8, head: 2))
+        XCTAssertEqual(reversed.primarySelectionRange, 2..<8)
+        XCTAssertEqual(reversed.primarySelectionUTF16Range, 2..<8)
+        XCTAssertEqual(reversedChanges.last?.selectedRange, 2..<8)
+        XCTAssertEqual(reversedChanges.last?.caretLine, 1)
+        XCTAssertEqual(reversedChanges.last?.caretColumn, 3)
     }
 
     // MARK: - Editing and undo grouping
@@ -293,8 +722,8 @@ final class NativeEditorDocumentTests: XCTestCase {
         _ = try commands.paste("!")
         XCTAssertEqual(commands.text, "a!")
         XCTAssertTrue(commands.canUndo)
-        XCTAssertFalse(commands.isDirty == false,
-                       "edited document stays dirty against its clean baseline")
+        XCTAssertTrue(commands.isDirty,
+                      "edited document stays dirty against its clean baseline")
     }
 
     // MARK: - Save capture, boundaries and stale marks
@@ -409,6 +838,48 @@ final class NativeEditorDocumentTests: XCTestCase {
         _ = try document.redo()
         XCTAssertEqual(document.text, "savedに")
         XCTAssertFalse(document.isDirty)
+    }
+
+    func testStaleAsyncCaptureAdoptSavedBaselinePreservesPendingRules() throws {
+        let document = NativeEditorDocument(path: "/tmp/async-adopt", text: "abc")
+        try cursor(document, 3)
+        XCTAssertEqual(document.captureSaveBytes(), Array("abc".utf8))
+        _ = try document.insertText("!")
+        XCTAssertEqual(document.text, "abc!")
+        XCTAssertTrue(document.hasPendingSaveCapture)
+        XCTAssertTrue(document.isDirty)
+
+        // Adopting a saved baseline never clears or refreshes the pending
+        // async-save capture.
+        XCTAssertTrue(document.adoptSavedBaseline(text: "saved"))
+        XCTAssertTrue(document.hasPendingSaveCapture)
+        XCTAssertTrue(document.isDirty)
+        XCTAssertEqual(
+            document.checkExternalChange(diskBytes: Array("saved".utf8)), .localOnly)
+
+        // Stale capture still blocks markSaved from adopting the live buffer;
+        // shell metadata must not change on a refused mark.
+        let staleFingerprint = DiskFingerprint(
+            modificationDate: Date(timeIntervalSince1970: 1), sizeBytes: 1)
+        XCTAssertFalse(document.markSaved(diskFingerprint: staleFingerprint))
+        XCTAssertNil(document.diskFingerprint)
+        XCTAssertTrue(document.isDirty)
+        XCTAssertTrue(document.hasPendingSaveCapture)
+        XCTAssertEqual(document.fileBytes, 0)
+
+        // A fresh capture adopts the live buffer and updates metadata.
+        XCTAssertEqual(document.captureSaveBytes(), Array("abc!".utf8))
+        let freshFingerprint = DiskFingerprint(
+            modificationDate: Date(timeIntervalSince1970: 2), sizeBytes: 4)
+        XCTAssertTrue(document.markSaved(diskFingerprint: freshFingerprint))
+        XCTAssertFalse(document.hasPendingSaveCapture)
+        XCTAssertFalse(document.isDirty)
+        XCTAssertEqual(document.diskFingerprint, freshFingerprint)
+        XCTAssertEqual(document.fileBytes, 4)
+        XCTAssertEqual(
+            document.checkExternalChange(diskBytes: Array("abc!".utf8)), .unchanged)
+        XCTAssertEqual(
+            document.checkExternalChange(diskBytes: Array("saved".utf8)), .externalOnly)
     }
 
     // MARK: - Folds and display-row projections
