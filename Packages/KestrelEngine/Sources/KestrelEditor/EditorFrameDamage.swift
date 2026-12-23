@@ -22,7 +22,10 @@ import KestrelRender
 
 /// Additive frame damage instruction. `.none` means nothing visible
 /// changed and the host may skip rendering; `.fullRedraw` maps to KDL1's
-/// empty damage list; `.rects` maps to the encoded damage rects.
+/// empty damage list; `.rects` maps to the encoded damage rects. Note
+/// that an `EncodedFrame` still encodes `.none` as `damage: []` (KDL1 full
+/// redraw) when passed to the frame builder, so a host optimizing redraws
+/// must check `damage == .none` before building/rendering.
 public enum EditorFrameDamage: Equatable, Sendable {
     case none
     case fullRedraw
@@ -47,6 +50,14 @@ public enum EditorFrameDamage: Equatable, Sendable {
 /// and unit-testable. `lines` are logical line contents without line
 /// terminators; `lineStarts` are scalar offsets of each line's first
 /// scalar (when omitted, one scalar terminator per line is assumed).
+///
+/// Scope: tracks lines/lineStarts, firstRow/rowCount/lineHeight,
+/// gutterWidth, selections, and the fold/wrap active flag. It does NOT
+/// capture theme changes, syntax highlight/token-remap changes, overlay
+/// spans/find/easymotion/diagnostics, caret shape/colour, fold content
+/// changes, or other style/overlay state; the host must request a full
+/// redraw when those change. Damage is row-based and intentionally falls
+/// back to full redraw for folds/soft wrap and scroll changes.
 public struct EditorFrameDamageState: Equatable, Sendable {
     public var lines: [String]
     public var lineStarts: [Int]
@@ -275,6 +286,9 @@ extension Editor {
     /// supplied theme/options gutter policy, matching the next frame
     /// request's geometry when the same options are used. Call once
     /// before an update and once after; the pair feeds `compute`.
+    /// Overlay/theme/highlight/fold-content changes are not captured here;
+    /// the host must request a full redraw for those (see
+    /// `EditorFrameDamageState` scope notes).
     public func frameDamageState(
         for viewport: Viewport,
         theme: EditorFrameTheme = .default,

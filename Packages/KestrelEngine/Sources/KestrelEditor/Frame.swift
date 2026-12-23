@@ -157,6 +157,20 @@ func stripTerminator(_ line: String) -> String {
     return line
 }
 
+/// Scalar-correct terminator stripping for the additive overlay path
+/// (Swift grapheme `dropLast(2)` would also drop the preceding character
+/// for CRLF, since CRLF is one grapheme cluster). The legacy `stripTerminator`
+/// above stays byte-identical for the old frame path.
+func stripTerminatorScalars(_ line: String) -> String {
+    if line.hasSuffix("\r\n") {
+        return String(line.unicodeScalars.dropLast(2))
+    }
+    if line.hasSuffix("\n") || line.hasSuffix("\r") {
+        return String(line.unicodeScalars.dropLast(1))
+    }
+    return line
+}
+
 func sanitizeWidth(_ w: Float) -> Float {
     w.isFinite && w > 0 ? w : 0
 }
@@ -534,7 +548,8 @@ extension Editor {
     func visibleRows<S: FrameLineSource>(
         _ viewport: Viewport,
         source: S,
-        prefixChars: Int
+        prefixChars: Int,
+        scalarCorrectTerminators: Bool = false
     ) -> [VisibleRow] {
         let first = viewport.firstRow
         let want = viewport.rowCount
@@ -604,7 +619,8 @@ extension Editor {
         rows.reserveCapacity(specs.count)
         for spec in specs {
             let raw = buffer.line(spec.line)
-            let stripped = stripTerminator(raw)
+            let stripped = scalarCorrectTerminators
+                ? stripTerminatorScalars(raw) : stripTerminator(raw)
             let shapeText: String
             if let seg = spec.segment {
                 let bytes = Array(stripped.utf8)

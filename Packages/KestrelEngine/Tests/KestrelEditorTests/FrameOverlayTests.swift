@@ -393,6 +393,96 @@ final class FrameOverlayTests: XCTestCase {
         XCTAssertTrue(glyphRuns(frame, rgba: sourceCyan).isEmpty)
     }
 
+    // Review blocker 1: tokenRemap must never remap plain unhighlighted
+    // foreground; only explicit stored/overlay spans remap.
+    func testTokenRemapDoesNotRemapPlainForeground() throws {
+        let foreground: UInt32 = 0xFAFAFAFF
+        let remappedForeground: UInt32 = 0x112233FF
+        let text = "plain text"
+        let editor = Editor.fromText(text)
+        let theme = EditorFrameTheme(
+            background: 0x000000FF, foreground: foreground,
+            caret: foreground, selection: 0x44475AD9,
+            tokenRemap: [foreground: remappedForeground])
+        let plain = editor.frame(
+            EditorFrameRequest(
+                viewport: Viewport(0, 1, 400), theme: theme,
+                options: EditorFrameOptions(showGutter: false)))
+        XCTAssertEqual(
+            glyphRuns(plain, rgba: foreground).flatMap { $0.glyphs }.count,
+            text.count)
+        XCTAssertTrue(glyphRuns(plain, rgba: remappedForeground).isEmpty)
+
+        // Explicit spans (even with the foreground source colour) remap.
+        let explicit = editor.frame(
+            EditorFrameRequest(
+                viewport: Viewport(0, 1, 400), theme: theme,
+                overlay: EditorFrameOverlay(
+                    highlightSpans: [HighlightSpan(range: 0..<5, rgba: foreground)]),
+                options: EditorFrameOptions(showGutter: false)))
+        XCTAssertEqual(
+            glyphRuns(explicit, rgba: remappedForeground).flatMap { $0.glyphs }.count,
+            5)
+        XCTAssertEqual(
+            glyphRuns(explicit, rgba: foreground).flatMap { $0.glyphs }.count,
+            text.count - 5)
+    }
+
+    // Review blocker 2: overlay highlight spans win overlaps by append order
+    // (later array entry wins everywhere), not last-started/inner-wins.
+    func testOverlayHighlightSpansWinOverlapsByAppendOrderBothDirections() throws {
+        let text = "abcdefghij"
+        let pink: UInt32 = 0xFF79C6FF
+        let red: UInt32 = 0xFF5555FF
+        let theme = EditorFrameTheme(
+            background: 0x000000FF, foreground: 0xF8F8F2FF,
+            caret: 0xF8F8F2FF, selection: 0x44475AD9)
+        let options = EditorFrameOptions(showGutter: false)
+
+        // Stored broad span then overlay inner span: overlay wins inside.
+        let editorA = Editor.fromText(text)
+        editorA.setHighlights([HighlightSpan(range: 0..<10, rgba: pink)])
+        let frameA = editorA.frame(
+            EditorFrameRequest(
+                viewport: Viewport(0, 1, 400), theme: theme,
+                overlay: EditorFrameOverlay(
+                    highlightSpans: [HighlightSpan(range: 5..<8, rgba: red)]),
+                options: options))
+        XCTAssertEqual(
+            glyphRuns(frameA, rgba: red).flatMap { $0.glyphs }.count, 3)
+        XCTAssertEqual(
+            glyphRuns(frameA, rgba: pink).flatMap { $0.glyphs }.count, 7)
+
+        // Stored inner span then overlay broad span: overlay wins everywhere.
+        let editorB = Editor.fromText(text)
+        editorB.setHighlights([HighlightSpan(range: 5..<8, rgba: pink)])
+        let frameB = editorB.frame(
+            EditorFrameRequest(
+                viewport: Viewport(0, 1, 400), theme: theme,
+                overlay: EditorFrameOverlay(
+                    highlightSpans: [HighlightSpan(range: 0..<10, rgba: red)]),
+                options: options))
+        XCTAssertEqual(
+            glyphRuns(frameB, rgba: red).flatMap { $0.glyphs }.count, 10)
+        XCTAssertTrue(glyphRuns(frameB, rgba: pink).isEmpty)
+
+        // Overlay-vs-overlay order also respects later array entry.
+        let editorC = Editor.fromText(text)
+        let frameC = editorC.frame(
+            EditorFrameRequest(
+                viewport: Viewport(0, 1, 400), theme: theme,
+                overlay: EditorFrameOverlay(
+                    highlightSpans: [
+                        HighlightSpan(range: 0..<10, rgba: red),
+                        HighlightSpan(range: 2..<4, rgba: pink),
+                    ]),
+                options: options))
+        XCTAssertEqual(
+            glyphRuns(frameC, rgba: pink).flatMap { $0.glyphs }.count, 2)
+        XCTAssertEqual(
+            glyphRuns(frameC, rgba: red).flatMap { $0.glyphs }.count, 8)
+    }
+
     // MARK: - Overlay primitives
 
     // Shell issues #7/#37/#51/#54: additional selection ranges in all
@@ -555,6 +645,122 @@ final class FrameOverlayTests: XCTestCase {
             return false
         })
         XCTAssertLessThan(firstDiagnostic, firstGlyph)
+    }
+
+    // Follow-up: squiggles deliberately align to textLeft (contentInsetLeft
+    // + gutter) when a gutter is visible, unlike the shell builder's
+    // contentInsetLeft-only formula (which misaligned under a gutter).
+    func testDiagnosticSquiggleAlignsToTextLeftWithGutter() throws {
+        let text = "one\ntwo"
+        let editor = Editor.fromText(text)
+        let advance = editor.shaper.charAdvance(size: editor.fontSize)
+        let warning: UInt32 = 0xFFAA00FF
+        let theme = EditorFrameTheme(
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: 0x111111FF,
+            gutterBackground: 0x222222FF, gutterForeground: 0x333333FF,
+            gutterActiveForeground: 0x444444FF, showLineNumbers: true,
+            diagnosticWarning: warning)
+        let options = EditorFrameOptions.shell
+        let overlay = EditorFrameOverlay(
+            problemUnderlines: [
+                EditorFrameProblemUnderline(
+                    lineIndex: 0, columnIndex: 2, length: 1,
+                    severity: .warning)
+            ])
+        let frame = editor.frame(
+            EditorFrameRequest(
+                viewport: Viewport(0, 2, 300), theme: theme,
+                overlay: overlay, options: options))
+        let padding = max(Float(6), advance * 0.75)
+        let gutter = advance + 2 * padding
+        let expectedTextLeft: Float = 14 + gutter
+        let squiggles = rects(frame, rgba: warning).filter { $0.x != 3 }
+        XCTAssertEqual(squiggles.count, 1)
+        XCTAssertEqual(
+            squiggles[0].x, expectedTextLeft + 2 * advance, accuracy: 1e-3,
+            "squiggle starts at gutter-offset text left, not contentInsetLeft")
+    }
+
+    // Follow-up: newline-only and empty-line selections paint the line-end
+    // cell like the shell selectionRects adapter.
+    func testNewlineAndEmptyLineSelectionPaintsCell() throws {
+        let selection: UInt32 = 0x444444FF
+        let theme = EditorFrameTheme(
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: selection)
+        let options = EditorFrameOptions(showGutter: false)
+
+        // "abcd\nxy" selecting the newline scalar only.
+        let editor = Editor.fromText("abcd\nxy")
+        let advance = editor.shaper.charAdvance(size: editor.fontSize)
+        let metrics = editor.shaper.fontMetrics(.monospace(), size: editor.fontSize)
+        setSelections(editor, [Selection(anchor: 4, head: 5)])
+        let newlineFrame = editor.frame(
+            EditorFrameRequest(
+                viewport: Viewport(0, 2, 300), theme: theme, options: options))
+        let newlineRects = rects(newlineFrame, rgba: selection)
+        XCTAssertEqual(newlineRects.count, 1)
+        XCTAssertEqual(newlineRects[0].x, 4 * advance, accuracy: 1e-3)
+        XCTAssertEqual(newlineRects[0].y, 0, accuracy: 1e-3)
+        XCTAssertEqual(newlineRects[0].w, advance, accuracy: 1e-3)
+        XCTAssertEqual(newlineRects[0].h, metrics.lineHeight, accuracy: 1e-3)
+
+        // Empty line ("\n") selecting its terminator paints the col-0 cell.
+        let emptyEditor = Editor.fromText("\n")
+        setSelections(emptyEditor, [Selection(anchor: 0, head: 1)])
+        let emptyFrame = emptyEditor.frame(
+            EditorFrameRequest(
+                viewport: Viewport(0, 2, 300), theme: theme, options: options))
+        let emptyRects = rects(emptyFrame, rgba: selection)
+        XCTAssertEqual(emptyRects.count, 1)
+        XCTAssertEqual(emptyRects[0].x, 0, accuracy: 1e-3)
+        XCTAssertEqual(emptyRects[0].y, 0, accuracy: 1e-3)
+        XCTAssertEqual(emptyRects[0].w, advance, accuracy: 1e-3)
+        XCTAssertEqual(emptyRects[0].h, metrics.lineHeight, accuracy: 1e-3)
+
+        // CRLF terminator selection (2 scalars) paints one cell.
+        let crlf = Editor.fromText("ab\r\ncd")
+        setSelections(crlf, [Selection(anchor: 2, head: 4)])
+        let crlfFrame = crlf.frame(
+            EditorFrameRequest(
+                viewport: Viewport(0, 2, 300), theme: theme, options: options))
+        let crlfRects = rects(crlfFrame, rgba: selection)
+        XCTAssertEqual(crlfRects.count, 1)
+        XCTAssertEqual(crlfRects[0].x, 2 * advance, accuracy: 1e-3)
+        XCTAssertEqual(crlfRects[0].y, 0, accuracy: 1e-3)
+    }
+
+    // Follow-up: multi-cursor primary-caret rule. The current-line rect and
+    // active gutter line number both use the first (sorted) primary selection.
+    func testMultiCursorPrimaryCaretRuleForCurrentLineAndGutter() throws {
+        let editor = Editor.fromText("aa\nbb")
+        setSelections(editor, [Selection.cursor(1), Selection.cursor(4)])
+        let advance = editor.shaper.charAdvance(size: editor.fontSize)
+        let metrics = editor.shaper.fontMetrics(.monospace(), size: editor.fontSize)
+        let currentLine: UInt32 = 0x112233FF
+        let activeGutter: UInt32 = 0xAABBCCFF
+        let theme = EditorFrameTheme(
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: 0x444444FF,
+            currentLine: currentLine, gutterBackground: 0x222222FF,
+            gutterForeground: 0x333333FF,
+            gutterActiveForeground: activeGutter, showLineNumbers: true)
+        let frame = editor.frame(
+            EditorFrameRequest(
+                viewport: Viewport(0, 2, 300), theme: theme,
+                options: EditorFrameOptions(showGutter: true)))
+        let gutterW = 3 * advance
+        let currentRects = rects(frame, rgba: currentLine)
+        XCTAssertEqual(currentRects.count, 1)
+        XCTAssertEqual(currentRects[0].y, 0, accuracy: 1e-3,
+                       "primary (first) selection is on line 0")
+        XCTAssertEqual(currentRects[0].x, gutterW, accuracy: 1e-3)
+        let activeRuns = glyphRuns(frame, rgba: activeGutter)
+        XCTAssertEqual(activeRuns.count, 1)
+        XCTAssertEqual(
+            activeRuns[0].y, metrics.ascent, accuracy: 1e-3,
+            "active gutter number follows the same primary caret line")
     }
 
     // Shell issue #54 / core #550: easymotion labels substitute 1:1 with
@@ -919,7 +1125,10 @@ final class FrameOverlayTests: XCTestCase {
         XCTAssertNoThrow(try encode(clipFrame))
 
         // Wrap: "aaa bbb ccc" needs two display rows at 8.5 columns.
-        let config = EditorConfig(wrapEnabled: true, fontSize: 14)
+        // showGutter:false keeps Editor.gutterWidth 0 so the unified wrap
+        // width is the full 8.5 columns.
+        let config = EditorConfig(
+            wrapEnabled: true, fontSize: 14, showGutter: false)
         let wrapEditor = Editor.withConfig(Buffer.fromText("aaa bbb ccc"), config)
         let width = 8.5 * advance
         setSelections(wrapEditor, [Selection(anchor: 0, head: 10)])
@@ -953,6 +1162,127 @@ final class FrameOverlayTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(rect.x, 0)
         }
         XCTAssertNoThrow(try encode(wrapFrame))
+    }
+
+    // Review blocker 3: rendered overlay frame rows and the layout/hit-test
+    // facade agree for both .shell and .frame options (shared wrap width =
+    // viewport - frame-style Editor.gutterWidth).
+    func testShellAndFrameWrapRowsMatchLayoutFacade() throws {
+        let font = monoFont(14)
+        let config = EditorConfig(wrapEnabled: true, fontSize: 14)
+        let editor = Editor.withConfig(Buffer.fromText("aaa bbb ccc"), config)
+        let width: Float = 100
+        let lineHeight = CoreTextMonospaceShaper().fontMetrics(font).lineHeight
+        let advance = CoreTextMonospaceShaper().charAdvance(for: font)
+        setSelections(editor, [Selection.cursor(8)])
+        let theme = EditorFrameTheme(
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: 0x444444FF,
+            currentLine: 0x222222FF, gutterBackground: 0x111111FF,
+            gutterForeground: 0x333333FF,
+            gutterActiveForeground: 0x444444FF, showLineNumbers: true)
+
+        for options in [EditorFrameOptions.shell, EditorFrameOptions.frame] {
+            let request = EditorFrameRequest(
+                viewport: Viewport(0, 2, width), theme: theme,
+                options: options)
+            let frame = editor.frameWithCoreText(request, font: font)
+            let info = try XCTUnwrap(editor.lastFrameInfo)
+            let geometry = editor.layoutGeometry(
+                widthPoints: width, options: EditorLayoutOptions(
+                    contentInsetTop: options.contentInsetTop,
+                    contentInsetLeft: options.contentInsetLeft,
+                    gutterStyle: options.gutterStyle,
+                    showGutter: options.showGutter))
+            XCTAssertEqual(
+                info.totalDisplayRows, geometry.totalDisplayRows,
+                "rendered rows must match layout geometry for \(options.gutterStyle)")
+            XCTAssertEqual(
+                editor.displayRowCount(widthPoints: width),
+                geometry.totalDisplayRows,
+                "displayRowCount must reuse the same wrap formula")
+            XCTAssertGreaterThan(geometry.totalDisplayRows, 1)
+            XCTAssertEqual(info.rows.map(\.logicalLine), [0, 0])
+            XCTAssertEqual(
+                geometry.wrapWidth,
+                max(0, width - editor.gutterWidth), accuracy: 1e-3)
+
+            // Caret row/geometry agrees between frame primitive and facade.
+            let caretCell = try XCTUnwrap(frame.primitives.last.flatMap { primitive
+                -> (x: Float, y: Float)? in
+                if case .caret(let x, let y, _, _) = primitive { return (x, y) }
+                return nil
+            })
+            let layoutCaret = editor.caretRect(
+                forCharIndex: 8, widthPoints: width,
+                options: EditorLayoutOptions(
+                    contentInsetTop: options.contentInsetTop,
+                    contentInsetLeft: options.contentInsetLeft,
+                    gutterStyle: options.gutterStyle,
+                    showGutter: options.showGutter))
+            XCTAssertEqual(caretCell.y, Float(layoutCaret.minY), accuracy: 1e-3)
+            XCTAssertEqual(caretCell.x, Float(layoutCaret.minX), accuracy: 1e-3)
+            XCTAssertGreaterThan(caretCell.y, Float(options.contentInsetTop + lineHeight) - 1)
+
+            // Selection rows/geometry agree (frame vs facade).
+            let layoutOptions = EditorLayoutOptions(
+                contentInsetTop: options.contentInsetTop,
+                contentInsetLeft: options.contentInsetLeft,
+                gutterStyle: options.gutterStyle,
+                showGutter: options.showGutter)
+            setSelections(editor, [Selection(anchor: 1, head: 10)])
+            let selectionFrame = editor.frameWithCoreText(request, font: font)
+            let frameSelection = rects(selectionFrame, rgba: theme.selection)
+            let layoutRects = editor.selectionRects(
+                forCharRange: 1..<10, widthPoints: width,
+                options: layoutOptions)
+            XCTAssertEqual(
+                frameSelection.count, layoutRects.count,
+                "frame selection rows must match facade for \(options.gutterStyle)")
+            let textLeft =
+                Float(layoutOptions.contentInsetLeft)
+                + editor.layoutGutterWidth(options: layoutOptions)
+            let textWidth = max(0, width - textLeft)
+            for (frameRect, layoutRect) in zip(frameSelection, layoutRects) {
+                XCTAssertEqual(
+                    frameRect.x, Float(layoutRect.rect.minX), accuracy: 0.05)
+                XCTAssertEqual(
+                    frameRect.y, Float(layoutRect.rect.minY), accuracy: 0.05)
+                let expectedWidth = min(
+                    Float(layoutRect.rect.width),
+                    max(0, textWidth - (frameRect.x - textLeft)))
+                XCTAssertEqual(
+                    frameRect.w, expectedWidth, accuracy: 0.05,
+                    "frame clips selections to the rendered text area")
+                XCTAssertEqual(
+                    frameRect.h, Float(layoutRect.rect.height), accuracy: 0.05)
+            }
+            setSelections(editor, [Selection.cursor(8)])
+        }
+
+        // Reviewer repro width: rendered frame, displayRowCount, and
+        // layoutGeometry all agree for .shell options.
+        let shellOptions = EditorFrameOptions.shell
+        let shellLayout = EditorLayoutOptions(
+            contentInsetTop: shellOptions.contentInsetTop,
+            contentInsetLeft: shellOptions.contentInsetLeft,
+            gutterStyle: shellOptions.gutterStyle,
+            showGutter: shellOptions.showGutter)
+        let reproWidth: Float = 125
+        _ = editor.frameWithCoreText(
+            EditorFrameRequest(
+                viewport: Viewport(0, 2, reproWidth), theme: theme,
+                options: shellOptions),
+            font: font)
+        XCTAssertEqual(
+            editor.lastFrameInfo?.totalDisplayRows,
+            editor.layoutGeometry(
+                widthPoints: reproWidth, options: shellLayout).totalDisplayRows)
+        XCTAssertEqual(
+            editor.displayRowCount(widthPoints: reproWidth),
+            editor.layoutGeometry(
+                widthPoints: reproWidth, options: shellLayout).totalDisplayRows)
+        _ = advance
     }
 
     // MARK: - Damage metadata
@@ -1140,6 +1470,8 @@ final class FrameOverlayTests: XCTestCase {
         XCTAssertTrue(full.isFullRedraw)
         XCTAssertEqual(full.primitives, legacy.primitives)
 
+        // KDL1 cannot encode "skip": .none passed to the builder emits
+        // damage: [] (full redraw); optimizing hosts must gate on .none.
         let none = editor.frame(
             EditorFrameRequest(viewport: viewport, damage: EditorFrameDamage.none))
         XCTAssertEqual(none.damage, [])

@@ -62,20 +62,51 @@
 // clip to the text area; folds hide body rows and paint header suffix /
 // indicator; wrap composes before rows.
 //
+// Highlight ordering/token remap: stored `Editor.highlights` followed by
+// overlay `highlightSpans` form one append-ordered list; later entries win
+// overlaps everywhere (shell `coloredRuns` semantics). `tokenRemap` is
+// applied only to explicit highlight span colours, never to the theme's
+// default foreground. Plain text always paints `theme.foreground`.
+//
+// Wrapping/display rows use the same width as the layout/hit-test facade:
+// `viewportWidth - Editor.gutterWidth` (engine `.frame` gutter style based
+// on `EditorConfig.showGutter`, no content insets). Shell `.padded` gutter
+// and content insets affect the rendered text origin/clipping and layout
+// coordinates, not wrap segmentation, so `lastFrameInfo`, display-row
+// queries, caret/selection rects, and hit-testing agree for `.shell` and
+// `.frame` options. Multi-cursor current-line and active-gutter colour use
+// the same primary-caret rule: the first selection in `SelectionSet` order.
+// Newline-only/empty-line selections paint the line-end cell.
+//
 // Known gaps / non-claims (honest remaining cutover work):
 // - This is an engine seam only. The app's `MetalEditorView`/renderer and
 //   `EditorFrameBuilder` wiring still need to adopt it (U1/U2), convert the
 //   shell's `Character`/UTF-16 offsets to scalar offsets, and pass the full
 //   app theme palettes through `EditorFrameTheme` (only the shell
-//   `kestrelNight` subset and engine default are provided here).
+//   `kestrelNight` subset and engine default are provided here; the app's
+//   `draculaColorful`/`kestrelDay`/high-contrast palettes are not duplicated,
+//   and `EditorFrameTheme(frameTheme:)` sets `showFoldIndicator = false` to
+//   preserve legacy folded-frame byte identity, so shell fold indicators
+//   need an explicitly shell-shaped theme).
 // - `tokenRemap` maps source colours supplied by the caller; it does not
-//   duplicate the app `SyntaxPalette.coreColorMap` identity table.
+//   duplicate the app `SyntaxPalette.coreColorMap` identity table. Not every
+//   shell theme combination is byte-pinned; legacy default output is pinned
+//   and shell field mapping/tests cover the overlay contract.
 // - Left/top content insets are supported; there is no right/bottom frame
 //   padding option. Wrapped problem underlines anchor to the logical line's
-//   first visible row (unwrapped lines match shell coordinates).
+//   first visible row (unwrapped lines match shell coordinates). Diagnostic
+//   squiggles deliberately start at `textLeft` (gutter + inset) rather than
+//   the shell builder's `contentInsetLeft`-only formula so they align under
+//   text when the gutter is visible.
+// - Easymotion labels are shaped with the active source and overwrite
+//   scalars one-for-one; a label crossing a soft-wrap segment boundary is
+//   clamped to its starting segment (shell had no soft wrap).
 // - Damage calculation is a pure row-band helper for host use; it is not
 //   wired into the renderer or `MetalEditorView` yet. Folds/soft wrap and
-//   scroll changes intentionally fall back to a full redraw.
+//   scroll changes intentionally fall back to a full redraw. `.none` damage
+//   still encodes `damage: []` when passed to `frame(_:)`, which KDL1 treats
+//   as a full redraw, so a host that wants to skip rendering must check
+//   `damage == .none` before building/rendering.
 // - The builder still allocates per frame; no zero-allocation or device
 //   frame-budget claim is made.
 
@@ -160,8 +191,10 @@ public struct EditorFrameTheme: Equatable, Sendable {
     /// Theme-level gutter line-number gate, combined with
     /// `EditorConfig.showGutter` and `EditorFrameOptions.showGutter`.
     public var showLineNumbers: Bool
-    /// Core syntax-token colour -> display colour. Unknown colours pass
-    /// through unchanged.
+    /// Core syntax-token colour -> display colour, applied only to
+    /// explicit highlight spans (stored/overlay), never to the default
+    /// `foreground` or unhighlighted text. Unknown colours pass through
+    /// unchanged.
     public var tokenRemap: [UInt32: UInt32]
     public var vimPalette: EditorFrameVimPalette
     public var diagnosticError: UInt32
@@ -347,7 +380,9 @@ public struct EditorFrameProblemUnderline: Equatable, Sendable {
 }
 
 /// One easymotion jump label overlay. `scalarOffset` is a Unicode scalar
-/// offset into the buffer (the engine's coordinate contract).
+/// offset into the buffer (the engine's coordinate contract). Labels shape
+/// with the active frame source and overwrite scalars one-for-one; a label
+/// crossing a soft-wrap segment boundary clamps to its starting segment.
 public struct EditorFrameEasymotionLabel: Equatable, Sendable {
     public var scalarOffset: Int
     public var label: String
@@ -462,10 +497,13 @@ public struct EditorFrameOptions: Equatable, Sendable {
 /// Complete additive frame request: viewport (display-row based), rich
 /// theme, transient overlay, geometry options, and optional explicit
 /// damage. `damage == nil` preserves the legacy full-viewport damage
-/// rect; `.fullRedraw`/`.none` encode an empty damage list (KDL1
+/// rect; `.fullRedraw` and `.none` both encode an empty damage list (KDL1
 /// `isFullRedraw`); `.rects` encodes the supplied rects after rejecting
 /// non-finite/negative-size values (invalid explicit damage falls back
-/// to a full redraw).
+/// to a full redraw). Because KDL1 cannot distinguish "skip" from full
+/// redraw, a host that wants to skip rendering must gate on
+/// `damage == .none` before building/rendering; passing `.none` here is
+/// still safe and emits a full-redraw frame.
 public struct EditorFrameRequest: Equatable, Sendable {
     public var viewport: Viewport
     public var theme: EditorFrameTheme
@@ -588,39 +626,71 @@ private struct OverlayEasymotionPlacement {
 }
 
 private struct OverlayHighlightSweep {
-    var candidates: [HighlightSpan]
-    var next = 0
-    var stack: [HighlightSpan] = []
-    var lastOffset: Int?
+    private struct Entry {
+        var span: HighlightSpan
+        var order: Int
+    }
 
+    private var candidates: [Entry]
+    private var next = 0
+    private var active: [Entry] = []
+    private var lastOffset: Int?
+
+    /// `spans` is in append order (stored highlights followed by overlay
+    /// spans); later array entries win every overlap regardless of start or
+    /// nesting, matching shell `coloredRuns` semantics.
     init(spans: [HighlightSpan], frameStart: Int, frameEnd: Int) {
+        let indexed = spans.enumerated().map {
+            Entry(span: $1, order: $0)
+        }
+        let sorted = indexed.sorted { a, b in
+            if a.span.range.lowerBound != b.span.range.lowerBound {
+                return a.span.range.lowerBound < b.span.range.lowerBound
+            }
+            return a.order < b.order
+        }
         var lo = 0
-        var hi = spans.count
+        var hi = sorted.count
         while lo < hi {
             let mid = (lo + hi) / 2
-            if spans[mid].range.lowerBound < frameEnd {
+            if sorted[mid].span.range.lowerBound < frameEnd {
                 lo = mid + 1
             } else {
                 hi = mid
             }
         }
-        candidates = spans[..<lo].filter { $0.range.upperBound > frameStart }
+        candidates = sorted[..<lo].filter {
+            $0.span.range.upperBound > frameStart
+        }
     }
 
     mutating func colorAt(_ offset: Int) -> UInt32? {
         if let last = lastOffset, offset < last {
             next = 0
-            stack.removeAll(keepingCapacity: true)
+            active.removeAll(keepingCapacity: true)
         }
         lastOffset = offset
-        while next < candidates.count && candidates[next].range.lowerBound <= offset {
-            stack.append(candidates[next])
+        while next < candidates.count
+            && candidates[next].span.range.lowerBound <= offset
+        {
+            active.append(candidates[next])
             next += 1
         }
-        while let top = stack.last, offset >= top.range.upperBound {
-            stack.removeLast()
+        if !active.isEmpty {
+            active.removeAll { offset >= $0.span.range.upperBound }
         }
-        return stack.last?.rgba
+        var best: Entry?
+        for entry in active
+        where entry.span.range.lowerBound <= offset
+            && offset < entry.span.range.upperBound
+        {
+            if let current = best {
+                if entry.order > current.order { best = entry }
+            } else {
+                best = entry
+            }
+        }
+        return best?.span.rgba
     }
 }
 
@@ -700,12 +770,27 @@ extension Editor {
         let textWidth = max(0, width - textLeft)
         let frameHeight = max(
             0, Float(sanitized.rowCount) * lineHeight + insetTop)
+        // Shared wrap-width contract with the layout/hit-test facade:
+        // viewport minus the engine frame-style `Editor.gutterWidth`
+        // (computed from config.showGutter and the active advance), not the
+        // shell padded gutter or content inset. This keeps rendered rows,
+        // `lastFrameInfo`, display queries, caret/selection geometry, and
+        // hit-testing on the same row mapping for `.shell` and `.frame`.
+        let wrapGutter = gutterWidth(charAdvance: advance)
+        let wrapWidth = max(0, width - wrapGutter)
 
-        ensureWrapMap(textWidth: textWidth, charAdvance: advance)
-        let prefixChars = shapePrefixChars(textWidth, advance)
+        ensureWrapMap(textWidth: wrapWidth, charAdvance: advance)
+        let prefixChars = shapePrefixChars(max(textWidth, wrapWidth), advance)
         refreshDisplayCache()
-        var rows = visibleRows(sanitized, source: source, prefixChars: prefixChars)
-        let cursorLine = self.currentCursorLine()
+        var rows = visibleRows(
+            sanitized, source: source, prefixChars: prefixChars,
+            scalarCorrectTerminators: true)
+        // One primary-caret rule for current-line and active-gutter colour:
+        // the first (sorted) selection's head, matching primarySelection.
+        let primaryLine = primarySelection.map {
+            buffer.lineOfChar(min($0.head, buffer.lenChars))
+        }
+        let cursorLine = primaryLine
         let info = buildFrameInfo(sanitized, rows)
         let currentFoldVersion = foldState.version
         display.lastFrameAnchorLine = info.firstLogicalLine
@@ -789,6 +874,15 @@ extension Editor {
                 let hi = min(range.upperBound, segGlobal.upperBound)
                 let coversHidden =
                     row.fold != nil && overlaySelectionCoversHidden(range: range, row: row)
+                let contentEnd = lineStart + row.lineCharCount
+                let terminatorLength: Int =
+                    row.logicalLine + 1 < buffer.lineCount
+                    ? max(0, buffer.lineStartChar(row.logicalLine + 1) - contentEnd)
+                    : 0
+                let coversTerminator =
+                    terminatorLength > 0 && row.isLineEnd
+                    && range.upperBound > contentEnd
+                    && range.lowerBound < contentEnd + terminatorLength
                 let y = insetTop + Float(slot) * lineHeight
                 if lo >= hi {
                     if coversHidden && textWidth > 0 {
@@ -796,6 +890,21 @@ extension Editor {
                             .rect(
                                 x: textLeft, y: y, w: textWidth, h: lineHeight,
                                 rgba: rgba))
+                    } else if coversTerminator && textWidth > 0 {
+                        // Newline-only / empty-line selection paints the
+                        // line-end cell like shell selectionRects.
+                        let endX =
+                            row.indentX()
+                            + (row.laid.xForColumn(row.lineCharCount)
+                                - row.segmentOriginX())
+                        let vx = max(0, min(endX, textWidth))
+                        let cellWidth = min(advance, max(0, textWidth - vx))
+                        if cellWidth > 0 {
+                            primitives.append(
+                                .rect(
+                                    x: textLeft + vx, y: y, w: cellWidth,
+                                    h: lineHeight, rgba: rgba))
+                        }
                     }
                     continue
                 }
@@ -897,6 +1006,10 @@ extension Editor {
                 let column = max(0, underline.columnIndex)
                 let length = max(0, underline.length)
                 for step in 0..<length {
+                    // Deliberate shell-parity fix: anchor at textLeft
+                    // (contentInsetLeft + gutter) so squiggles align under
+                    // the gutter-offset text; the shell builder used
+                    // contentInsetLeft only.
                     let x = textLeft + Float(column + step) * advance
                     let y = baseline + 2 + (step % 2 == 0 ? 0 : 1.5)
                     primitives.append(
@@ -944,35 +1057,21 @@ extension Editor {
         let frameStart = rows.first?.lineStartChar ?? 0
         let frameEnd =
             rows.last.map { $0.lineStartChar + $0.laid.sourceCharCount } ?? 0
-        var indexedSpans: [(span: HighlightSpan, order: Int)] = []
-        indexedSpans.reserveCapacity(
+        var combinedSpans: [HighlightSpan] = []
+        combinedSpans.reserveCapacity(
             storedHighlights.count + overlay.highlightSpans.count)
-        var order = 0
-        for span in storedHighlights {
-            if span.range.lowerBound < span.range.upperBound {
-                indexedSpans.append((span, order))
-            }
-            order += 1
+        for span in storedHighlights
+        where span.range.lowerBound < span.range.upperBound {
+            combinedSpans.append(span)
         }
-        for span in overlay.highlightSpans {
-            if span.range.lowerBound < span.range.upperBound {
-                indexedSpans.append((span, order))
-            }
-            order += 1
+        for span in overlay.highlightSpans
+        where span.range.lowerBound < span.range.upperBound {
+            combinedSpans.append(span)
         }
-        indexedSpans.sort { a, b in
-            if a.span.range.lowerBound != b.span.range.lowerBound {
-                return a.span.range.lowerBound < b.span.range.lowerBound
-            }
-            return a.order < b.order
-        }
-        let sortedSpans = indexedSpans.map(\.span)
         var sweep = OverlayHighlightSweep(
-            spans: sortedSpans, frameStart: frameStart, frameEnd: frameEnd)
+            spans: combinedSpans, frameStart: frameStart, frameEnd: frameEnd)
         let clipX = textWidth + advance
-        let gutterCursorLine = primarySelection.map {
-            buffer.lineOfChar(min($0.head, buffer.lenChars))
-        }
+        let gutterCursorLine = primaryLine
         let cursorVisibleIndex = gutterCursorLine.map { visibleLogicalIndex($0) }
         let gutterNumberPad: Float =
             options.gutterStyle == .frame
@@ -1089,7 +1188,7 @@ extension Editor {
             }
             guard !relevant.isEmpty else { continue }
             let raw = buffer.line(row.logicalLine)
-            let stripped = stripTerminator(raw)
+            let stripped = stripTerminatorScalars(raw)
             let shapeText: String
             if let segment = row.segment {
                 let bytes = Array(stripped.utf8)
@@ -1230,8 +1329,9 @@ extension Editor {
             }
             if glyph.glyphId == 0 || glyph.glyphId == 0xFFFF { continue }
             let global = row.lineStartChar + cluster.charRange.lowerBound
-            let sourceColor = sweep.colorAt(global) ?? theme.foreground
-            let rgba = theme.remapToken(sourceColor)
+            // Only explicit syntax/sweep spans remap; plain text keeps the
+            // theme foreground even if tokenRemap contains foreground.
+            let rgba = sweep.colorAt(global).map(theme.remapToken) ?? theme.foreground
             if var last = runs.last, last.rgba == rgba {
                 last.glyphs.append(
                     EncodedGlyph(
