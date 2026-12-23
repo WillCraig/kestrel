@@ -62,23 +62,41 @@ private final class LocalRemoteFixture {
         local.configure()
     }
 
+    private func scratchRepo() -> TestRepo {
+        if let existing = otherRepo { return existing }
+        let created = TestRepo(label: "\(labelName)-other", initialize: false)
+        created.gitOk(["-c", "protocol.file.allow=always", "clone", bare.dir, created.dir])
+        created.configure()
+        otherRepo = created
+        return created
+    }
+
     @discardableResult
     func advance(
         file: String = "b.txt",
         contents: String = "two\n",
         message: String = "second"
     ) throws -> String {
-        let other: TestRepo
-        if let existing = otherRepo {
-            other = existing
-        } else {
-            let created = TestRepo(label: "\(labelName)-other", initialize: false)
-            created.gitOk(["-c", "protocol.file.allow=always", "clone", bare.dir, created.dir])
-            created.configure()
-            otherRepo = created
-            other = created
-        }
+        let other = scratchRepo()
         other.write(file, contents)
+        other.commitAll(message)
+        other.gitOk(["push", "origin", "main"])
+        return other.gitOut(["rev-parse", "HEAD"])
+    }
+
+    @discardableResult
+    func advanceReplacing(
+        remove: [String],
+        add: [(String, String)],
+        message: String = "replace"
+    ) throws -> String {
+        let other = scratchRepo()
+        for path in remove {
+            try FileManager.default.removeItem(atPath: other.dir + "/" + path)
+        }
+        for (path, contents) in add {
+            other.write(path, contents)
+        }
         other.commitAll(message)
         other.gitOk(["push", "origin", "main"])
         return other.gitOut(["rev-parse", "HEAD"])
@@ -150,6 +168,15 @@ final class LocalRemoteTransportTests: XCTestCase {
             try handle.fetch(remote: .url("file://example.com/tmp/repo.git"), options: options)
         ) { error in
             assertObjectError(error, contains: "local host")
+        }
+        for url in [
+            "file://user@localhost" + remote.dir, "file://localhost:1234" + remote.dir,
+        ] {
+            XCTAssertThrowsError(
+                try handle.fetch(remote: .url(url), options: options)
+            ) { error in
+                assertObjectError(error, contains: "userinfo/port")
+            }
         }
 
         let advertisement = try buildLocalAdvertisement(
@@ -919,6 +946,452 @@ final class LocalRemoteTransportTests: XCTestCase {
             outcome, .fastForwarded(branch: "main", from: fixture.first, to: second))
         XCTAssertEqual(fixture.local.read("b.txt"), "two\n")
         XCTAssertEqual(fixture.local.read("dirty.txt"), "carry me\n")
+    }
+
+    // MARK: - Review blocker regression tests
+
+    func testPullFastForwardHandlesFileToDirectoryAndDirectoryToFile() throws {
+        // Old file "a" -> new directory "a/b".
+        let fileToDir = try LocalRemoteFixture(
+            label: "pull-file-to-dir", file: "a", contents: "one\n")
+        let fileToDirSecond = try fileToDir.advanceReplacing(
+            remove: ["a"], add: [("a/b", "in dir\n")])
+        let repo1 = try localOpen(fileToDir.local.dir)
+        let options = RemoteOptions(cancel: CancelToken())
+        let outcome1 = try repo1.pull(remote: .url(fileToDir.bare.dir), options: options)
+        XCTAssertEqual(
+            outcome1,
+            .fastForwarded(branch: "main", from: fileToDir.first, to: fileToDirSecond))
+        XCTAssertEqual(repo1.headOid, fileToDirSecond)
+        XCTAssertEqual(repo1.resolveRef("refs/heads/main"), fileToDirSecond)
+        let aStat = try XCTUnwrap(lstatPath(fileToDir.local.dir + "/a"))
+        XCTAssertEqual(aStat.mode & 0o170000, 0o040000)
+        XCTAssertEqual(fileToDir.local.read("a/b"), "in dir\n")
+        XCTAssertTrue(try repo1.statusWithOptions(
+            StatusOptions(untracked: .files, includeIgnored: false),
+            cancel: CancelToken()).isEmpty)
+
+        // Old directory "a/b" -> new file "a".
+        let dirToFile = try LocalRemoteFixture(
+            label: "pull-dir-to-file", file: "a/b", contents: "old nested\n")
+        let dirToFileSecond = try dirToFile.advanceReplacing(
+            remove: ["a"], add: [("a", "now file\n")])
+        let repo2 = try localOpen(dirToFile.local.dir)
+        let outcome2 = try repo2.pull(remote: .url(dirToFile.bare.dir), options: options)
+        XCTAssertEqual(
+            outcome2,
+            .fastForwarded(branch: "main", from: dirToFile.first, to: dirToFileSecond))
+        XCTAssertEqual(repo2.headOid, dirToFileSecond)
+        let nowFileStat = try XCTUnwrap(lstatPath(dirToFile.local.dir + "/a"))
+        XCTAssertEqual(nowFileStat.mode & 0o170000, 0o100000)
+        XCTAssertEqual(dirToFile.local.read("a"), "now file\n")
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: dirToFile.local.dir + "/a/b"))
+        XCTAssertTrue(try repo2.statusWithOptions(
+            StatusOptions(untracked: .files, includeIgnored: false),
+            cancel: CancelToken()).isEmpty)
+    }
+
+    func testPullRollbackRestoresFileDirectoryTransitionsOnRefFailure() throws {
+        let options = RemoteOptions(cancel: CancelToken())
+
+        // File -> dir rollback.
+        let fileToDir = try LocalRemoteFixture(
+            label: "rollback-file-to-dir", file: "a", contents: "one\n")
+        _ = try fileToDir.advanceReplacing(
+            remove: ["a"], add: [("a/b", "in dir\n")])
+        let fileIndexBefore = fileToDir.local.indexBytes()
+        let lock1 = fileToDir.local.dir + "/.git/refs/heads/main.lock"
+        try Data("locked\n".utf8).write(to: URL(fileURLWithPath: lock1))
+        defer { try? FileManager.default.removeItem(atPath: lock1) }
+        let repo1 = try localOpen(fileToDir.local.dir)
+        XCTAssertThrowsError(
+            try repo1.pull(remote: .url(fileToDir.bare.dir), options: options)
+        ) { error in
+            guard case GitError.refEdit(let message) = error else {
+                return XCTFail("expected refEdit, got \(error)")
+            }
+            XCTAssertTrue(message.contains("locked"), message)
+        }
+        XCTAssertEqual(repo1.headOid, fileToDir.first)
+        XCTAssertEqual(repo1.resolveRef("refs/heads/main"), fileToDir.first)
+        let restoredFileStat = try XCTUnwrap(lstatPath(fileToDir.local.dir + "/a"))
+        XCTAssertEqual(restoredFileStat.mode & 0o170000, 0o100000)
+        XCTAssertEqual(fileToDir.local.read("a"), "one\n")
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: fileToDir.local.dir + "/a/b"))
+        XCTAssertEqual(fileToDir.local.indexBytes(), fileIndexBefore)
+        XCTAssertTrue(try repo1.statusWithOptions(
+            StatusOptions(untracked: .files, includeIgnored: false),
+            cancel: CancelToken()).isEmpty)
+
+        // Dir -> file rollback.
+        let dirToFile = try LocalRemoteFixture(
+            label: "rollback-dir-to-file", file: "a/b", contents: "one\n")
+        _ = try dirToFile.advanceReplacing(
+            remove: ["a"], add: [("a", "now file\n")])
+        let dirIndexBefore = dirToFile.local.indexBytes()
+        let lock2 = dirToFile.local.dir + "/.git/refs/heads/main.lock"
+        try Data("locked\n".utf8).write(to: URL(fileURLWithPath: lock2))
+        defer { try? FileManager.default.removeItem(atPath: lock2) }
+        let repo2 = try localOpen(dirToFile.local.dir)
+        XCTAssertThrowsError(
+            try repo2.pull(remote: .url(dirToFile.bare.dir), options: options)
+        ) { error in
+            guard case GitError.refEdit(let message) = error else {
+                return XCTFail("expected refEdit, got \(error)")
+            }
+            XCTAssertTrue(message.contains("locked"), message)
+        }
+        XCTAssertEqual(repo2.headOid, dirToFile.first)
+        XCTAssertEqual(repo2.resolveRef("refs/heads/main"), dirToFile.first)
+        let restoredDirStat = try XCTUnwrap(lstatPath(dirToFile.local.dir + "/a"))
+        XCTAssertEqual(restoredDirStat.mode & 0o170000, 0o040000)
+        XCTAssertEqual(dirToFile.local.read("a/b"), "one\n")
+        XCTAssertEqual(dirToFile.local.indexBytes(), dirIndexBefore)
+        XCTAssertTrue(try repo2.statusWithOptions(
+            StatusOptions(untracked: .files, includeIgnored: false),
+            cancel: CancelToken()).isEmpty)
+    }
+
+    func testPullCarriesOverStagedAndUnrelatedDirtyWork() throws {
+        let fixture = try LocalRemoteFixture(label: "pull-staged-carryover")
+        let second = try fixture.advance()
+        fixture.local.write("staged.txt", "staged content\n")
+        fixture.local.gitOk(["add", "staged.txt"])
+        fixture.local.write("dirty.txt", "dirty content\n")
+        let repo = try localOpen(fixture.local.dir)
+        let options = RemoteOptions(cancel: CancelToken())
+        let outcome = try repo.pull(remote: .url(fixture.bare.dir), options: options)
+        XCTAssertEqual(
+            outcome, .fastForwarded(branch: "main", from: fixture.first, to: second))
+        XCTAssertEqual(fixture.local.read("b.txt"), "two\n")
+        XCTAssertEqual(fixture.local.read("staged.txt"), "staged content\n")
+        XCTAssertEqual(fixture.local.read("dirty.txt"), "dirty content\n")
+        let status = try repo.statusWithOptions(
+            StatusOptions(untracked: .files, includeIgnored: false),
+            cancel: CancelToken())
+        let staged = try XCTUnwrap(status.first { $0.path == "staged.txt" })
+        XCTAssertEqual(staged.indexStatus, .added)
+        XCTAssertEqual(staged.worktreeStatus, .unmodified)
+        let dirty = try XCTUnwrap(status.first { $0.path == "dirty.txt" })
+        XCTAssertEqual(dirty.worktreeStatus, .untracked)
+    }
+
+    func testPushDeletionRollbackRestoresNestedLooseRefAndDirOnFailedUpdate() throws {
+        let local = TestRepo(label: "del-rollback-local")
+        local.write("a.txt", "one\n")
+        local.commitAll("first")
+        let first = local.gitOut(["rev-parse", "HEAD"])
+        let bare = TestRepo(label: "del-rollback-bare", bare: true)
+        let repo = try localOpen(local.dir)
+        let options = RemoteOptions(cancel: CancelToken())
+        _ = try repo.push(remote: .url(bare.dir), refspecs: ["main:main"], options: options)
+        _ = try repo.push(
+            remote: .url(bare.dir),
+            refspecs: ["main:refs/heads/feature/day-1"],
+            options: options)
+        let bareHandle = try Repository.open(bare.dir)
+        XCTAssertEqual(bareHandle.resolveRef("refs/heads/feature/day-1"), first)
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: bare.dir + "/refs/heads/feature/day-1"))
+
+        local.write("b.txt", "two\n")
+        local.commitAll("second")
+        // Make refs/heads/zblocked a non-empty directory so renaming its
+        // lock file into place fails after the deletion has committed.
+        let blockedDir = bare.dir + "/refs/heads/zblocked"
+        try FileManager.default.createDirectory(
+            atPath: blockedDir, withIntermediateDirectories: true)
+        try Data("blocked\n".utf8).write(
+            to: URL(fileURLWithPath: blockedDir + "/keep"))
+
+        let outcome = try repo.push(
+            remote: .url(bare.dir),
+            refspecs: [":refs/heads/feature/day-1", "main:refs/heads/zblocked"],
+            options: options)
+        XCTAssertTrue(outcome.unpackOk)
+        XCTAssertTrue(outcome.refs.allSatisfy { !$0.accepted })
+        XCTAssertEqual(
+            bareHandle.resolveRef("refs/heads/feature/day-1"), first,
+            "deleted nested ref must be restored after rollback")
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: bare.dir + "/refs/heads/feature/day-1"))
+        XCTAssertNil(bareHandle.resolveRef("refs/heads/zblocked"))
+        XCTAssertEqual(bareHandle.resolveRef("refs/heads/main"), first)
+    }
+
+    func testPushPackedDeletionRollbackAndPackedTagPeeledLine() throws {
+        let local = TestRepo(label: "packed-del-local")
+        local.write("a.txt", "one\n")
+        local.commitAll("first")
+        let first = local.gitOut(["rev-parse", "HEAD"])
+        local.gitOk(["branch", "feature/day-1"])
+        local.gitOk(["tag", "-a", "v1", "-m", "release"])
+        let tagOid = local.gitOut(["rev-parse", "refs/tags/v1"])
+        let bare = TestRepo(label: "packed-del-bare", bare: true)
+        let repo = try localOpen(local.dir)
+        let options = RemoteOptions(cancel: CancelToken())
+        for refspec in [
+            "main:main", "refs/heads/feature/day-1:refs/heads/feature/day-1",
+            "refs/tags/v1:refs/tags/v1",
+        ] {
+            let push = try repo.push(
+                remote: .url(bare.dir), refspecs: [refspec], options: options)
+            XCTAssertTrue(push.refs.first?.accepted ?? false, refspec)
+        }
+        bare.gitOk(["pack-refs", "--all", "--prune"])
+        let packedBefore = try String(
+            contentsOfFile: bare.dir + "/packed-refs", encoding: .utf8)
+        XCTAssertTrue(packedBefore.contains("refs/tags/v1"))
+        XCTAssertTrue(packedBefore.contains("^\(first)"))
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: bare.dir + "/refs/heads/feature/day-1"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: bare.dir + "/refs/heads/main"))
+
+        // Packed-only deletion rollback: delete nested packed ref and fail
+        // the later update; packed-refs must stay byte-identical.
+        local.write("b.txt", "two\n")
+        local.commitAll("second")
+        let blockedDir = bare.dir + "/refs/heads/zblocked"
+        try FileManager.default.createDirectory(
+            atPath: blockedDir, withIntermediateDirectories: true)
+        try Data("blocked\n".utf8).write(
+            to: URL(fileURLWithPath: blockedDir + "/keep"))
+        let rollbackOutcome = try repo.push(
+            remote: .url(bare.dir),
+            refspecs: [":refs/heads/feature/day-1", "main:refs/heads/zblocked"],
+            options: options)
+        XCTAssertTrue(rollbackOutcome.unpackOk)
+        XCTAssertTrue(rollbackOutcome.refs.allSatisfy { !$0.accepted })
+        let packedAfterRollback = try String(
+            contentsOfFile: bare.dir + "/packed-refs", encoding: .utf8)
+        XCTAssertEqual(packedAfterRollback, packedBefore)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: bare.dir + "/refs/heads/feature/day-1"))
+        let bareHandle = try Repository.open(bare.dir)
+        XCTAssertEqual(bareHandle.resolveRef("refs/heads/feature/day-1"), first)
+        XCTAssertEqual(bareHandle.resolveRef("refs/tags/v1"), tagOid)
+
+        // Successful packed annotated-tag deletion removes its peeled line
+        // while preserving unrelated packed refs.
+        let deleteTag = try repo.push(
+            remote: .url(bare.dir), refspecs: [":refs/tags/v1"], options: options)
+        XCTAssertTrue(deleteTag.unpackOk)
+        XCTAssertTrue(deleteTag.refs.first?.accepted ?? false)
+        XCTAssertNil(bareHandle.resolveRef("refs/tags/v1"))
+        let packedAfterDelete = try String(
+            contentsOfFile: bare.dir + "/packed-refs", encoding: .utf8)
+        XCTAssertFalse(packedAfterDelete.contains("refs/tags/v1"))
+        XCTAssertFalse(packedAfterDelete.contains("^\(first)"))
+        XCTAssertEqual(bareHandle.resolveRef("refs/heads/main"), first)
+    }
+
+    func testPushPackedRefsLockContentionFailsCleanly() throws {
+        let seed = TestRepo(label: "packed-lock-seed")
+        seed.write("a.txt", "one\n")
+        seed.commitAll("first")
+        let first = seed.gitOut(["rev-parse", "HEAD"])
+        let bare = TestRepo(label: "packed-lock-bare", bare: true)
+        let local = TestRepo(label: "packed-lock-local", initialize: false)
+        local.gitOk(["-c", "protocol.file.allow=always", "clone", bare.dir, local.dir])
+        local.configure()
+        // Seed the bare remote via CLI (empty bare clone has no refs).
+        seed.gitOk(["remote", "add", "origin", bare.dir])
+        seed.gitOk(["push", "origin", "main"])
+        local.gitOk(["fetch", "origin"])
+        local.gitOk(["reset", "--hard", "origin/main"])
+        local.write("b.txt", "two\n")
+        local.commitAll("second")
+        let repo = try localOpen(local.dir)
+        let options = RemoteOptions(cancel: CancelToken())
+
+        let packedLock = bare.dir + "/packed-refs.lock"
+        try Data("contended\n".utf8).write(to: URL(fileURLWithPath: packedLock))
+        defer { try? FileManager.default.removeItem(atPath: packedLock) }
+        let outcome = try repo.push(
+            remote: .url(bare.dir), refspecs: [":main"], options: options)
+        XCTAssertTrue(outcome.unpackOk)
+        let ref = try XCTUnwrap(outcome.refs.first { $0.refName == "refs/heads/main" })
+        XCTAssertFalse(ref.accepted)
+        XCTAssertTrue(ref.message?.contains("locked") ?? false, "\(String(describing: ref.message))")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: packedLock))
+        XCTAssertEqual(
+            try Repository.open(bare.dir).resolveRef("refs/heads/main"), first)
+    }
+
+    func testUnforcedBranchPushRejectsBlobTreeTagToBlobAndMalformedCommit() throws {
+        let local = TestRepo(label: "noncommit-local")
+        local.write("a.txt", "one\n")
+        local.commitAll("first")
+        let first = local.gitOut(["rev-parse", "HEAD"])
+        let bare = TestRepo(label: "noncommit-bare", bare: true)
+        let repo = try localOpen(local.dir)
+        let localHandle = try Repository.open(local.dir)
+        let options = RemoteOptions(cancel: CancelToken())
+        _ = try repo.push(remote: .url(bare.dir), refspecs: ["main:main"], options: options)
+        let bareHandle = try Repository.open(bare.dir)
+
+        let blob = try localHandle.objectStore.writeBlob(Array("blob data\n".utf8))
+        var treeData = Data("100644 data.txt\0".utf8)
+        treeData.append(contentsOf: try XCTUnwrap(GitHash.hexToBytes(blob)))
+        let tree = try localHandle.objectStore.writeObject(type: "tree", data: treeData)
+        let tagToBlobData = Data(
+            "object \(blob)\ntype blob\ntag blobtag\ntagger T <t@example.com> 1700000000 +0000\n\nmsg\n".utf8)
+        let tagToBlob = try localHandle.objectStore.writeObject(
+            type: "tag", data: tagToBlobData)
+        let nestedTagData = Data(
+            "object \(tagToBlob)\ntype tag\ntag nested\ntagger T <t@example.com> 1700000000 +0000\n\nmsg\n".utf8)
+        let nestedTag = try localHandle.objectStore.writeObject(
+            type: "tag", data: nestedTagData)
+        let malformedCommit = try localHandle.objectStore.writeObject(
+            type: "commit", data: Data("not a valid commit\n".utf8))
+
+        for (label, oid, refspec) in [
+            ("blob", blob, "\(blob):main"),
+            ("tree", tree, "\(tree):main"),
+            ("nested tag-to-blob", nestedTag, "\(nestedTag):main"),
+            ("malformed commit", malformedCommit, "\(malformedCommit):main"),
+            ("forced blob", blob, "+\(blob):main"),
+        ] {
+            let outcome = try repo.push(
+                remote: .url(bare.dir), refspecs: [refspec], options: options)
+            XCTAssertEqual(outcome.packBytes, 0, label)
+            let ref = try XCTUnwrap(outcome.refs.first, label)
+            XCTAssertFalse(ref.accepted, label)
+            XCTAssertEqual(ref.message, "not a commit", label)
+            XCTAssertEqual(bareHandle.resolveRef("refs/heads/main"), first, label)
+        }
+        // Creating an unforced branch with a non-commit object is rejected too.
+        let createOutcome = try repo.push(
+            remote: .url(bare.dir), refspecs: ["\(blob):newbranch"], options: options)
+        XCTAssertFalse(createOutcome.refs.first?.accepted ?? true)
+        XCTAssertNil(bareHandle.resolveRef("refs/heads/newbranch"))
+
+        // Valid lightweight and annotated tag pushes are unaffected.
+        local.gitOk(["tag", "light", first])
+        local.gitOk(["tag", "-a", "v1", "-m", "release"])
+        let v1 = local.gitOut(["rev-parse", "refs/tags/v1"])
+        let lightPush = try repo.push(
+            remote: .url(bare.dir),
+            refspecs: ["refs/tags/light:refs/tags/light"],
+            options: options)
+        XCTAssertTrue(lightPush.refs.first?.accepted ?? false)
+        XCTAssertEqual(bareHandle.resolveRef("refs/tags/light"), first)
+        let tagPush = try repo.push(
+            remote: .url(bare.dir),
+            refspecs: ["refs/tags/v1:refs/tags/v1"],
+            options: options)
+        XCTAssertTrue(tagPush.refs.first?.accepted ?? false)
+        XCTAssertEqual(bareHandle.resolveRef("refs/tags/v1"), v1)
+        XCTAssertTrue(bareHandle.objectStore.hasObject(v1))
+        XCTAssertEqual(try bareHandle.peelToCommit(v1), first)
+    }
+
+    func testPushMixedAcceptedAndRejectedOnlyPacksAcceptedObjects() throws {
+        let local = TestRepo(label: "mixed-local")
+        local.write("a.txt", "one\n")
+        local.commitAll("first")
+        let first = local.gitOut(["rev-parse", "HEAD"])
+        local.write("b.txt", "two\n")
+        local.commitAll("second")
+        let second = local.gitOut(["rev-parse", "HEAD"])
+        let bare = TestRepo(label: "mixed-bare", bare: true)
+        let repo = try localOpen(local.dir)
+        let options = RemoteOptions(cancel: CancelToken())
+        _ = try repo.push(remote: .url(bare.dir), refspecs: ["main:main"], options: options)
+        _ = try repo.push(remote: .url(bare.dir), refspecs: ["main:feature"], options: options)
+
+        local.gitOk(["checkout", "-b", "accepted", second])
+        local.write("accepted.txt", "accepted-only\n")
+        local.commitAll("accepted tip")
+        let acceptedTip = local.gitOut(["rev-parse", "HEAD"])
+        local.gitOk(["checkout", "-b", "rejected", first])
+        local.write("rejected.txt", "rejected-only\n")
+        local.commitAll("rejected tip")
+        let rejectedTip = local.gitOut(["rev-parse", "HEAD"])
+        let rejectedBlob = local.gitOut(["rev-parse", "rejected:rejected.txt"])
+        XCTAssertNotEqual(acceptedTip, rejectedTip)
+
+        let outcome = try repo.push(
+            remote: .url(bare.dir),
+            refspecs: ["accepted:main", "rejected:feature"],
+            options: options)
+        XCTAssertTrue(outcome.unpackOk)
+        XCTAssertGreaterThan(outcome.packBytes, 0)
+        let acceptedRef = try XCTUnwrap(
+            outcome.refs.first { $0.refName == "refs/heads/main" })
+        XCTAssertTrue(acceptedRef.accepted)
+        let rejectedRef = try XCTUnwrap(
+            outcome.refs.first { $0.refName == "refs/heads/feature" })
+        XCTAssertFalse(rejectedRef.accepted)
+        XCTAssertEqual(rejectedRef.message, "non-fast-forward")
+        let bareHandle = try Repository.open(bare.dir)
+        XCTAssertEqual(bareHandle.resolveRef("refs/heads/main"), acceptedTip)
+        XCTAssertEqual(bareHandle.resolveRef("refs/heads/feature"), second)
+        XCTAssertTrue(bareHandle.objectStore.hasObject(acceptedTip))
+        XCTAssertFalse(
+            bareHandle.objectStore.hasObject(rejectedTip),
+            "rejected refspec tip must not be uploaded")
+        XCTAssertFalse(
+            bareHandle.objectStore.hasObject(rejectedBlob),
+            "objects only reachable from rejected refspec must not be uploaded")
+    }
+
+    func testPushSourceRefspecValidationAndTagChainDepth() throws {
+        let local = TestRepo(label: "push-validate-local")
+        local.write("a.txt", "one\n")
+        local.commitAll("first")
+        let first = local.gitOut(["rev-parse", "HEAD"])
+        let bare = TestRepo(label: "push-validate-bare", bare: true)
+        let repo = try localOpen(local.dir)
+        let options = RemoteOptions(cancel: CancelToken())
+
+        for bad in [
+            "../escape:refs/heads/x", "refs/heads/../evil:refs/heads/x",
+            "bad..name:refs/heads/x", "refs/heads/bad name:refs/heads/x",
+            "refs/tags/../x:refs/tags/x",
+        ] {
+            XCTAssertThrowsError(
+                try repo.push(remote: .url(bare.dir), refspecs: [bad], options: options),
+                bad)
+        }
+        let bareHandle = try Repository.open(bare.dir)
+        XCTAssertNil(bareHandle.resolveRef("refs/heads/x"))
+        XCTAssertNil(bareHandle.resolveRef("refs/tags/x"))
+
+        let handle = try Repository.open(local.dir)
+        func writeTag(target: String, targetType: String, name: String) throws -> String {
+            let body = "object \(target)\ntype \(targetType)\ntag \(name)\ntagger T <t@example.com> 1700000000 +0000\n\nmsg\n"
+            return try handle.objectStore.writeObject(type: "tag", data: Data(body.utf8))
+        }
+        var current = first
+        var currentType = "commit"
+        var chain: [String] = []
+        for index in 1...16 {
+            current = try writeTag(target: current, targetType: currentType, name: "t\(index)")
+            currentType = "tag"
+            chain.append(current)
+        }
+        let sixteenTags = current
+        let okOutcome = try repo.push(
+            remote: .url(bare.dir),
+            refspecs: ["\(sixteenTags):refs/tags/depth16"],
+            options: options)
+        XCTAssertTrue(okOutcome.refs.first?.accepted ?? false)
+        XCTAssertEqual(bareHandle.resolveRef("refs/tags/depth16"), sixteenTags)
+
+        let seventeenTags = try writeTag(
+            target: sixteenTags, targetType: "tag", name: "t17")
+        XCTAssertThrowsError(
+            try repo.push(
+                remote: .url(bare.dir),
+                refspecs: ["\(seventeenTags):refs/tags/depth17"],
+                options: options)
+        ) { error in
+            assertObjectError(error, contains: "tag chain too deep")
+        }
+        XCTAssertNil(bareHandle.resolveRef("refs/tags/depth17"))
     }
 }
 
