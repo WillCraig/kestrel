@@ -670,7 +670,7 @@ public final class Repository: @unchecked Sendable {
     /// enabled for non-bare repositories and disabled for bare ones.
     func shouldWriteReflog(ref: String) -> Bool {
         if lstatExists(reflogURL(for: ref).path) { return true }
-        let raw = configValues()["core.logAllRefUpdates"]?
+        let raw = configValues()["core.logallrefupdates"]?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
         let enabled: Bool

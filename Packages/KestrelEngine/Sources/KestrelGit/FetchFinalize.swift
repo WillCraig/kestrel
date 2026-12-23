@@ -212,7 +212,7 @@ private func resolveRemoteTrackingHeadTarget(
         guard remoteRef.hasPrefix("refs/heads/") else { return nil }
         for spec in refspecs {
             if let mapped = mapFetchRefspec(spec, remoteRef: remoteRef),
-               mapped.hasPrefix(prefix),
+               mapped.hasPrefix("refs/remotes/"),
                Repository.isValidRefFullName(mapped)
             {
                 return mapped
