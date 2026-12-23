@@ -1197,7 +1197,8 @@ public final class SmartHTTPRemoteTransport: GitRemoteTransport, @unchecked Send
                 // remote, send a valid empty pack rather than EOF.
                 options.emit("building pack")
                 try options.cancel.check()
-                prepared = try buildPack(repo: repository, objects: [])
+                prepared = try buildPack(
+                    repo: repository, objects: [], cancel: options.cancel)
             }
             pack = prepared
         } else {

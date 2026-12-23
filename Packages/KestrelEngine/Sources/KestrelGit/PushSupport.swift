@@ -114,13 +114,17 @@ func pushRejectionMessage(
 func augmentPushObjectsWithNonCommitTips(
     repository: Repository,
     tips: [String],
-    objects: inout [String]
+    objects: inout [String],
+    cancel: CancelToken? = nil
 ) throws {
+    try cancel?.check()
     var seen = Set(objects)
     for tip in tips {
+        try cancel?.check()
         var current = tip
         var tagDepth = 0
         while true {
+            try cancel?.check()
             guard let object = try? repository.objectStore.readObject(current) else { break }
             if object.type == "tag" {
                 tagDepth += 1
@@ -134,7 +138,8 @@ func augmentPushObjectsWithNonCommitTips(
             if object.type == "tree" {
                 if !seen.contains(current) {
                     try collectTree(
-                        repo: repository, treeId: current, seen: &seen, ordered: &objects)
+                        repo: repository, treeId: current, seen: &seen, ordered: &objects,
+                        cancel: cancel)
                 }
             } else if object.type == "blob" {
                 if seen.insert(current).inserted { objects.append(current) }
@@ -166,18 +171,20 @@ func preparePushPack(
     try options.cancel.check()
     options.emit("counting objects")
     try options.cancel.check()
-    var objects = try collectPushObjects(repo: repository, tips: newTips, hide: hide)
+    var objects = try collectPushObjects(
+        repo: repository, tips: newTips, hide: hide, cancel: options.cancel)
     for tip in newTips {
-        try collectTagChain(repo: repository, id: tip, ordered: &objects)
+        try collectTagChain(
+            repo: repository, id: tip, ordered: &objects, cancel: options.cancel)
     }
     try augmentPushObjectsWithNonCommitTips(
-        repository: repository, tips: newTips, objects: &objects)
+        repository: repository, tips: newTips, objects: &objects, cancel: options.cancel)
     try options.cancel.check()
     let pack: [UInt8]
     if updates.contains(where: { $0.new != nil }) && !objects.isEmpty {
         options.emit("building pack")
         try options.cancel.check()
-        pack = try buildPack(repo: repository, objects: objects)
+        pack = try buildPack(repo: repository, objects: objects, cancel: options.cancel)
     } else {
         pack = []
     }

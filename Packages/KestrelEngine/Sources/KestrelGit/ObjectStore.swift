@@ -4,6 +4,7 @@
 import Foundation
 import Compression
 import zlib
+import Darwin
 
 public struct GitObject: Equatable, Sendable {
     public var type: String
@@ -151,6 +152,140 @@ public final class GitObjectStore: @unchecked Sendable {
     @discardableResult
     public func writeObject(type: String, bytes: [UInt8]) throws -> String {
         try writeObject(type: type, data: Data(bytes))
+    }
+
+    /// Writes a batch of resolved pack objects as loose objects.
+    ///
+    /// Objects are first encoded and staged into a hidden quarantine
+    /// directory under the object database without touching live object
+    /// paths. Only after every object is staged (and cancellation has been
+    /// rechecked) are they renamed into `objects/xx/yyyy`. If staging or
+    /// publishing fails or is cancelled, the quarantine directory and any
+    /// objects published by this batch are removed, so failed pack ingestion
+    /// does not leave newly-created dangling loose objects behind. Objects
+    /// that already existed before this batch are never overwritten or
+    /// deleted. Returns one OID per input object in input order.
+    @discardableResult
+    func writeObjectsBatch(
+        _ objects: [GitObject],
+        cancel: CancelToken? = nil
+    ) throws -> [String] {
+        try cancel?.check()
+        guard !objects.isEmpty else { return [] }
+
+        var oids: [String] = []
+        oids.reserveCapacity(objects.count)
+        var pending: [(oid: String, compressed: [UInt8])] = []
+        var seen = Set<String>()
+        for object in objects {
+            let hex = GitHash.objectID(type: object.type, data: object.data)
+            oids.append(hex)
+            guard seen.insert(hex).inserted else { continue }
+            let destination = looseDestination(for: hex)
+            if let st = lstatPath(destination.path) {
+                let kind = st.mode & 0o170000
+                guard kind == 0o100000 else {
+                    throw GitError.io(
+                        "refusing to replace non-regular object path \(hex)")
+                }
+                continue
+            }
+            var framed = Data("\(object.type) \(object.data.count)\0".utf8)
+            framed.append(object.data)
+            pending.append((hex, [UInt8](GitZlib.deflate(framed))))
+        }
+        try cancel?.check()
+        guard !pending.isEmpty else { return oids }
+        cleanupStaleObjectQuarantines()
+
+        let quarantine = objectsDir.appendingPathComponent(
+            ".kestrel-quarantine-\(getpid())-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: quarantine, withIntermediateDirectories: false)
+        } catch {
+            throw GitError.io(
+                "Couldn't create Git object quarantine: \(error.localizedDescription)")
+        }
+        defer { try? FileManager.default.removeItem(at: quarantine) }
+
+        var staged: [(oid: String, tempURL: URL, destination: URL)] = []
+        staged.reserveCapacity(pending.count)
+        for item in pending {
+            try cancel?.check()
+            let tempURL = looseDestination(for: item.oid, root: quarantine)
+            do {
+                try FileManager.default.createDirectory(
+                    at: tempURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true)
+                try writeAtomicWithMode(
+                    tempURL.path, bytes: item.compressed, modeOverride: 0o444)
+            } catch {
+                throw GitError.io(
+                    "Couldn't stage loose object \(item.oid): \(error)")
+            }
+            staged.append((item.oid, tempURL, looseDestination(for: item.oid)))
+        }
+        try cancel?.check()
+
+        var published: [URL] = []
+        do {
+            for item in staged {
+                try cancel?.check()
+                if let st = lstatPath(item.destination.path) {
+                    let kind = st.mode & 0o170000
+                    guard kind == 0o100000 else {
+                        throw GitError.io(
+                            "refusing to replace non-regular object path \(item.oid)")
+                    }
+                    // Another writer published this object concurrently.
+                    continue
+                }
+                do {
+                    try FileManager.default.createDirectory(
+                        at: item.destination.deletingLastPathComponent(),
+                        withIntermediateDirectories: true)
+                } catch {
+                    throw GitError.io(
+                        "Couldn't write the Git object database: \(error.localizedDescription)")
+                }
+                if Darwin.rename(item.tempURL.path, item.destination.path) != 0 {
+                    throw GitError.io(
+                        "Couldn't publish loose object \(item.oid): \(errnoString())")
+                }
+                published.append(item.destination)
+            }
+        } catch {
+            for url in published.reversed() {
+                _ = Darwin.unlink(url.path)
+            }
+            throw error
+        }
+        return oids
+    }
+
+    private func looseDestination(for hex: String, root: URL? = nil) -> URL {
+        let key = hex.lowercased()
+        let base = root ?? objectsDir
+        return base.appendingPathComponent(String(key.prefix(2)), isDirectory: true)
+            .appendingPathComponent(String(key.dropFirst(2)))
+    }
+
+    /// Best-effort cleanup of quarantine directories left by crashed writers.
+    /// Quarantine names embed the owner pid; live processes are left alone.
+    private func cleanupStaleObjectQuarantines() {
+        let prefix = ".kestrel-quarantine-"
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: objectsDir.path) else {
+            return
+        }
+        for name in entries where name.hasPrefix(prefix) {
+            let rest = name.dropFirst(prefix.count)
+            let pidText = rest.split(separator: "-", maxSplits: 1).first.map(String.init) ?? ""
+            guard let pid = Int32(pidText), pid > 0, pid != getpid() else { continue }
+            if kill(pid, 0) == 0 || errno == EPERM { continue }
+            try? fm.removeItem(atPath: objectsDir.appendingPathComponent(name).path)
+        }
     }
 
     public func writeBlob(_ data: Data) throws -> String {

@@ -390,8 +390,10 @@ func collectTree(
     repo: Repository,
     treeId: String,
     seen: inout Set<String>,
-    ordered: inout [String]
+    ordered: inout [String],
+    cancel: CancelToken? = nil
 ) throws {
+    try cancel?.check()
     if !seen.insert(treeId).inserted { return }
     ordered.append(treeId)
     let entries: [GitTreeEntry]
@@ -401,10 +403,12 @@ func collectTree(
         throw GitError.object("\(error)")
     }
     for entry in entries {
+        try cancel?.check()
         let kind = entry.mode & 0o170000
         if kind == 0o160000 { continue }
         if kind == 0o040000 {
-            try collectTree(repo: repo, treeId: entry.oidHex, seen: &seen, ordered: &ordered)
+            try collectTree(
+                repo: repo, treeId: entry.oidHex, seen: &seen, ordered: &ordered, cancel: cancel)
         } else if seen.insert(entry.oidHex).inserted {
             ordered.append(entry.oidHex)
         }
@@ -414,8 +418,10 @@ func collectTree(
 func collectPushObjects(
     repo: Repository,
     tips: [String],
-    hide: [String]
+    hide: [String],
+    cancel: CancelToken? = nil
 ) throws -> [String] {
+    try cancel?.check()
     var seen = Set<String>()
     var ordered: [String] = []
     let commitTips = tips.compactMap { peelToCommitId(repo: repo, $0) }
@@ -423,12 +429,20 @@ func collectPushObjects(
     let hideCommits = hide.compactMap { peelToCommitId(repo: repo, $0) }
     var hidden = Set<String>()
     for hideTip in hideCommits {
-        if let ancestors = try? repo.ancestorSet(hideTip) {
+        try cancel?.check()
+        do {
+            let ancestors = try repo.ancestorSet(hideTip, cancel: cancel)
             hidden.formUnion(ancestors)
+        } catch let error as GitError where error == .cancelled {
+            throw error
+        } catch {
+            // Best-effort hide-set traversal preserves the previous fallback
+            // for malformed/unwalkable remote tips; cancellation still wins.
         }
     }
     var stack = commitTips
     while let commitId = stack.popLast() {
+        try cancel?.check()
         if hidden.contains(commitId) || seen.contains(commitId) { continue }
         seen.insert(commitId)
         ordered.append(commitId)
@@ -439,7 +453,8 @@ func collectPushObjects(
             throw GitError.walk("\(error)")
         }
         let treeId = try repo.peelToTree(commitId)
-        try collectTree(repo: repo, treeId: treeId, seen: &seen, ordered: &ordered)
+        try collectTree(
+            repo: repo, treeId: treeId, seen: &seen, ordered: &ordered, cancel: cancel)
         for parent in details.parents.reversed() where !seen.contains(parent) && !hidden.contains(parent) {
             stack.append(parent)
         }
@@ -447,10 +462,16 @@ func collectPushObjects(
     return ordered
 }
 
-func collectTagChain(repo: Repository, id: String, ordered: inout [String]) throws {
+func collectTagChain(
+    repo: Repository,
+    id: String,
+    ordered: inout [String],
+    cancel: CancelToken? = nil
+) throws {
     var current = id
     var tagDepth = 0
     while true {
+        try cancel?.check()
         let object: GitObject
         do {
             object = try repo.objectStore.readObject(current)
@@ -484,7 +505,12 @@ func isAncestorOf(repo: Repository, ancestor: String, descendant: String) -> Boo
 }
 
 /// Builds a packfile v2 (no deltas) containing `objects`.
-func buildPack(repo: Repository, objects: [String]) throws -> [UInt8] {
+func buildPack(
+    repo: Repository,
+    objects: [String],
+    cancel: CancelToken? = nil
+) throws -> [UInt8] {
+    try cancel?.check()
     var pack: [UInt8] = []
     pack.append(contentsOf: Array("PACK".utf8))
     pack.append(contentsOf: [0, 0, 0, 2])
@@ -494,6 +520,7 @@ func buildPack(repo: Repository, objects: [String]) throws -> [UInt8] {
         UInt8((count >> 8) & 0xFF), UInt8(count & 0xFF),
     ])
     for id in objects {
+        try cancel?.check()
         let object: GitObject
         do {
             object = try repo.objectStore.readObject(id)

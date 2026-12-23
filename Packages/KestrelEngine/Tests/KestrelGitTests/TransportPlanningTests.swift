@@ -55,6 +55,84 @@ final class TransportPlanningTests: XCTestCase {
         XCTAssertEqual(Array(pack.suffix(20)), GitHash.sha1(body))
     }
 
+    func testPushObjectCollectionTagAugmentAndPackBuildHonorCancellation() throws {
+        let repo = TestRepo()
+        repo.write("a.txt", "one\n")
+        repo.commitAll("first")
+        let handle = try repo.open()
+        let first = try XCTUnwrap(handle.resolveRef("refs/heads/main"))
+        repo.write("a.txt", "two\n")
+        repo.commitAll("second")
+        let second = try XCTUnwrap(handle.resolveRef("refs/heads/main"))
+
+        let cancelled = CancelToken()
+        cancelled.cancel()
+        XCTAssertThrowsError(
+            try collectPushObjects(
+                repo: handle, tips: [second], hide: [first], cancel: cancelled)
+        ) { error in
+            XCTAssertEqual(error as? GitError, .cancelled)
+        }
+        var tagChain: [String] = []
+        XCTAssertThrowsError(
+            try collectTagChain(
+                repo: handle, id: second, ordered: &tagChain, cancel: cancelled)
+        ) { error in
+            XCTAssertEqual(error as? GitError, .cancelled)
+        }
+        var objects = try collectPushObjects(repo: handle, tips: [second], hide: [first])
+        do {
+            try augmentPushObjectsWithNonCommitTips(
+                repository: handle, tips: [second], objects: &objects, cancel: cancelled)
+            XCTFail("expected cancellation")
+        } catch {
+            XCTAssertEqual(error as? GitError, .cancelled)
+        }
+        var treeSeen = Set<String>()
+        var treeObjects: [String] = []
+        let treeId = try handle.peelToTree(second)
+        XCTAssertThrowsError(
+            try collectTree(
+                repo: handle, treeId: treeId, seen: &treeSeen,
+                ordered: &treeObjects, cancel: cancelled)
+        ) { error in
+            XCTAssertEqual(error as? GitError, .cancelled)
+        }
+        XCTAssertThrowsError(
+            try buildPack(repo: handle, objects: objects, cancel: cancelled)
+        ) { error in
+            XCTAssertEqual(error as? GitError, .cancelled)
+        }
+    }
+
+    func testPullCheckoutCancellationLeavesRepositoryUntouched() throws {
+        let repo = TestRepo(label: "pull-checkout-cancel")
+        repo.write("a.txt", "one\n")
+        repo.commitAll("first")
+        let first = repo.gitOut(["rev-parse", "HEAD"])
+        repo.write("a.txt", "two\n")
+        repo.commitAll("second")
+        let second = repo.gitOut(["rev-parse", "HEAD"])
+        repo.gitOk(["reset", "--hard", first])
+        let handle = try repo.open()
+
+        let cancelled = CancelToken()
+        cancelled.cancel()
+        XCTAssertThrowsError(
+            try handle.checkoutTreeForPullFastForward(
+                tip: second,
+                branchFullName: "refs/heads/main",
+                expectedOldOid: first,
+                cancel: cancelled)
+        ) { error in
+            XCTAssertEqual(error as? GitError, .cancelled)
+        }
+        XCTAssertEqual(handle.headOid, first)
+        XCTAssertEqual(handle.resolveRef("refs/heads/main"), first)
+        XCTAssertEqual(
+            try String(contentsOfFile: repo.dir + "/a.txt", encoding: .utf8), "one\n")
+    }
+
     func testUnavailableTransportIsHonest() throws {
         let repo = TestRepo()
         repo.write("a.txt", "one\n")

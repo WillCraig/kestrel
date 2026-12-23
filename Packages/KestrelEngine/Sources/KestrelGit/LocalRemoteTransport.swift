@@ -190,11 +190,15 @@ private func collectTargetFetchObject(
     switch type {
     case "commit":
         do {
-            let ids = try collectPushObjects(repo: remote, tips: [id], hide: haves)
+            let ids = try collectPushObjects(
+                repo: remote, tips: [id], hide: haves, cancel: cancel)
             for item in ids where seen.insert(item).inserted {
                 ordered.append(item)
             }
         } catch {
+            if let gitError = error as? GitError, gitError == .cancelled {
+                throw error
+            }
             // A malformed commit object is still transferable for a forced
             // refspec (non-force validation happens before ref updates). A
             // valid commit whose reachable history is missing/malformed must
@@ -207,7 +211,8 @@ private func collectTargetFetchObject(
         }
     case "tree":
         if !seen.contains(id) {
-            try collectTree(repo: remote, treeId: id, seen: &seen, ordered: &ordered)
+            try collectTree(
+                repo: remote, treeId: id, seen: &seen, ordered: &ordered, cancel: cancel)
         }
     case "blob":
         if seen.insert(id).inserted { ordered.append(id) }
@@ -340,7 +345,8 @@ func finishLocalPull(
             try repository.checkoutTreeForPullFastForward(
                 tip: upstreamTip,
                 branchFullName: headName,
-                expectedOldOid: headRaw)
+                expectedOldOid: headRaw,
+                cancel: options.cancel)
             return .fastForwarded(branch: branch, from: headTip, to: upstreamTip)
         }
         let localAncestors = try repository.ancestorSet(headTip, cancel: options.cancel)
@@ -354,7 +360,8 @@ func finishLocalPull(
     try repository.checkoutTreeForPullFastForward(
         tip: upstreamTip,
         branchFullName: headName,
-        expectedOldOid: nil)
+        expectedOldOid: nil,
+        cancel: options.cancel)
     return .fastForwarded(branch: branch, from: "", to: upstreamTip)
 }
 
@@ -396,7 +403,8 @@ public final class LocalRemoteTransport: GitRemoteTransport, @unchecked Sendable
                 haves: haves,
                 cancel: options.cancel)
             try options.cancel.check()
-            let pack = try buildPack(repo: remoteRepository, objects: objects)
+            let pack = try buildPack(
+                repo: remoteRepository, objects: objects, cancel: options.cancel)
             try options.cancel.check()
             _ = try ingestPack(
                 pack,

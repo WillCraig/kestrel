@@ -301,8 +301,10 @@ extension Repository {
     private func checkoutTree(
         _ tip: String,
         head: HeadTarget,
-        branchUpdate: (fullName: String, expectedOldOid: String?)? = nil
+        branchUpdate: (fullName: String, expectedOldOid: String?)? = nil,
+        cancel: CancelToken = CancelToken()
     ) throws {
+        try cancel.check()
         guard let workDir = workDir else {
             throw GitError.object("bare repository has no worktree")
         }
@@ -316,10 +318,12 @@ extension Repository {
 
         var affectedSet = Set<String>()
         for (path, new) in newEntries {
+            try cancel.check()
             if let old = oldEntries[path], old.oid == new.oid, old.mode == new.mode { continue }
             affectedSet.insert(path)
         }
         for path in oldEntries.keys where newEntries[path] == nil {
+            try cancel.check()
             affectedSet.insert(path)
         }
         let affected = affectedSet.sorted {
@@ -328,17 +332,20 @@ extension Repository {
 
         // Refuse symlinked parents before mutating anything.
         for path in oldEntries.keys.sorted() {
+            try cancel.check()
             try refuseSymlinkedParentPath(workDir: workDir, rel: path)
         }
         for path in newEntries.keys.sorted() {
+            try cancel.check()
             try refuseSymlinkedParentPath(workDir: workDir, rel: path)
         }
 
         let status = try statusWithOptions(
             StatusOptions(untracked: .files, includeIgnored: false),
-            cancel: CancelToken())
+            cancel: cancel)
         var conflicts: [String] = []
         for entry in status where entry.hasUncommittedChanges {
+            try cancel.check()
             let touched = affectedSet.contains(entry.path)
                 || (entry.renameFrom.map { affectedSet.contains($0) } ?? false)
                 || affectedSet.contains { affected in
@@ -358,6 +365,7 @@ extension Repository {
         // mutation so they carry over (and capture failures abort).
         var snapshots: [(String, WorktreeSnapshot)] = []
         for entry in status {
+            try cancel.check()
             if affectedSet.contains(entry.path) { continue }
             switch entry.worktreeStatus {
             case .modified, .typeChanged, .deleted:
@@ -413,6 +421,7 @@ extension Repository {
         do {
             // Remove files that exist in old tree but not in new.
             for path in oldEntries.keys.sorted() where newEntries[path] == nil {
+                if branchUpdate != nil { try cancel.check() }
                 let abs = joinPath(workDir, path)
                 if let st = lstatPath(abs) {
                     let kind = st.mode & 0o170000
@@ -425,6 +434,7 @@ extension Repository {
 
             // Remove affected final paths involving a symlink on either side.
             for path in affected {
+                if branchUpdate != nil { try cancel.check() }
                 let oldMode = oldEntries[path]?.mode
                 let newMode = newEntries[path]?.mode
                 if oldMode == 0o120000 || newMode == 0o120000 {
@@ -451,6 +461,7 @@ extension Repository {
 
             // Write affected target files.
             for path in affected {
+                if branchUpdate != nil { try cancel.check() }
                 guard let new = newEntries[path] else { continue }
                 let abs = joinPath(workDir, path)
                 let data: [UInt8]
@@ -477,9 +488,11 @@ extension Repository {
                 try snapshot.restore(abs: joinPath(workDir, path))
             }
 
+            if branchUpdate != nil { try cancel.check() }
             try writeIndexState(index)
 
             if let branchUpdate {
+                try cancel.check()
                 try applyRefUpdatesTransactionally([
                     RefUpdateRequest(
                         localRef: branchUpdate.fullName,
@@ -488,6 +501,7 @@ extension Repository {
                         reflogMessage: "pull: fast-forward")
                 ])
                 branchCommitted = true
+                try cancel.check()
             }
 
             let headBytes: [UInt8]
@@ -645,7 +659,8 @@ extension Repository {
     func checkoutTreeForPullFastForward(
         tip: String,
         branchFullName: String,
-        expectedOldOid: String?
+        expectedOldOid: String?,
+        cancel: CancelToken = CancelToken()
     ) throws {
         guard Repository.isValidRefFullName(branchFullName) else {
             throw GitError.invalidRefName("invalid branch reference \"\(branchFullName)\"")
@@ -653,6 +668,7 @@ extension Repository {
         try checkoutTree(
             tip,
             head: .symbolic(branchFullName),
-            branchUpdate: (branchFullName, expectedOldOid))
+            branchUpdate: (branchFullName, expectedOldOid),
+            cancel: cancel)
     }
 }

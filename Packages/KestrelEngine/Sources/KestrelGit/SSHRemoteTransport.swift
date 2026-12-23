@@ -932,7 +932,8 @@ public final class SSHRemoteTransport: GitRemoteTransport, @unchecked Sendable {
             if prepared.isEmpty {
                 options.emit("building pack")
                 try options.cancel.check()
-                prepared = try buildPack(repo: repository, objects: [])
+                prepared = try buildPack(
+                    repo: repository, objects: [], cancel: options.cancel)
             }
             pack = prepared
         } else {
