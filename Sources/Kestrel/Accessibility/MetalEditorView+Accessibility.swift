@@ -98,27 +98,31 @@ extension MetalEditorView {
     /// path).
     func resolvedSymbols() -> [EditorSymbol] {
         if let externalSymbols { return externalSymbols }
-        if cachedAccessibilitySymbolText == text, let cached = cachedAccessibilitySymbols {
+        let key = documentBufferKey()
+        if let cachedAccessibilitySymbolKey, cachedAccessibilitySymbolKey == key,
+           let cached = cachedAccessibilitySymbols {
             return cached
         }
         let interval = accessibilitySignposter.beginInterval("SymbolExtract")
         let symbols = TextSymbolExtractor.symbols(in: text)
         accessibilitySignposter.endInterval("SymbolExtract", interval)
         cachedAccessibilitySymbols = symbols
-        cachedAccessibilitySymbolText = text
+        cachedAccessibilitySymbolKey = key
         return symbols
     }
 
-    /// Document lines, cached per text version for the
+    /// Document lines, cached per buffer identity for the
     /// ReadingContent queries VoiceOver makes during touch
     /// exploration.
     func accessibilityLines() -> [EditorFrameBuilder.TextLine] {
-        if cachedAccessibilityLinesText == text, let cached = cachedAccessibilityLines {
+        let key = documentBufferKey()
+        if let cachedAccessibilityLinesKey, cachedAccessibilityLinesKey == key,
+           let cached = cachedAccessibilityLines {
             return cached
         }
         let lines = builder.splitLines(text)
         cachedAccessibilityLines = lines
-        cachedAccessibilityLinesText = text
+        cachedAccessibilityLinesKey = key
         return lines
     }
 

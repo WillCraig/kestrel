@@ -131,31 +131,27 @@ extension MetalEditorView: UITextInput {
     }
 
     public func setMarkedText(_ string: String?, selectedRange selectedRange16: NSRange) {
-        // Marked text (IME composition, dictation preview): each
-        // update replaces the previously marked span — or the current
-        // selection on the first update — and registers no undo; the
-        // single undo step lands at `unmarkText()` (issue #4). #3
-        // appended each update after the last, scrambling CJK input.
+        // Marked text (IME composition, dictation preview) is owned by
+        // the attached NativeEditorDocument's single Editor: each
+        // update replaces the previously marked span (never appends)
+        // without an undo branch; the single undo step lands at commit.
+        guard let document, !document.isPreviewOnly else { return }
         guard let string else {
             cancelMarkedText()
             return
         }
-        let plan: (editRange: Range<Int>, caretCharIndex: Int, anchorCharIndex: Int?)
-        if var composition = markedComposition {
-            plan = composition.update(to: string, selectedRange16: selectedRange16)
-            markedComposition = composition
-        } else {
-            let range = selectedRange
-            var composition = MarkedTextState(
-                charRange: range,
-                replacedText: substring(charRange: range),
-                selectedRange16: selectedRange16)
-            plan = composition.update(to: string, selectedRange16: selectedRange16)
-            markedComposition = composition
+        notifyTextInputDelegateTextWillChange()
+        notifyTextInputDelegateSelectionWillChange()
+        do {
+            _ = try document.updateMarkedComposition(
+                with: string, selectedRange16: selectedRange16)
+        } catch {
+            return
         }
-        performEditWithoutUndo(range: plan.editRange, insertion: string)
-        applyCaretSelection(index: plan.caretCharIndex, anchor: plan.anchorCharIndex)
-        syncMarkedTextRange16()
+        // The document change observer refreshes caches, selection,
+        // accessibility, overlays, delegate did-change notifications
+        // and redraw. Marked composition deliberately does not sync to
+        // the Vim mirror until commit.
     }
 
     public func unmarkText() {
@@ -371,41 +367,46 @@ extension MetalEditorView: UITextInput {
 
     // MARK: - Marked-text lifecycle (issue #4)
 
-    /// Ends the composition by committing it: registers the single
-    /// undo step for the whole composition and clears the marked
-    /// state. The text does not change, so callers' ranges stay
-    /// valid. No-op when nothing is being composed.
+    /// Ends the composition by committing it: the document Editor
+    /// records the single undo step for the whole composition and
+    /// clears the marked state. The text does not change, so callers'
+    /// ranges stay valid. No-op when nothing is being composed.
     func commitMarkedTextIfNeeded() {
-        guard let composition = markedComposition else {
-            markedTextRange16 = nil
-            return
+        guard let document, document.isComposingMarkedText else { return }
+        withSuppressedHostUpdates {
+            performViewDocumentMutation {
+                document.commitMarkedCompositionIfNeeded()
+            }
+            ensureVimControllerAfterCompositionIfNeeded()
+            // Marked composition was kept out of the Vim mirror and
+            // syntax fold sync; sync the committed text once and refresh
+            // folds, accessibility, overlays and repaint.
+            _ = syncFoldsForCurrentText()
+            clampScrollOffset()
+            syncTextToVimIfNeeded()
+            requestRedraw(.full)
+            updateAccessibility()
+            refreshTouchOverlays()
+            notifyTextInputDelegateTextDidChange()
+            onTextChange?(text, caretCharIndex)
+            seedObservedDocumentState()
         }
-        markedComposition = nil
-        markedTextRange16 = nil
-        registerCompositionUndo(composition)
+        emitHostDocumentChange()
     }
 
-    /// Cancels the composition (`setMarkedText(nil)`): removes the
-    /// marked span and restores the text it replaced. No undo is
-    /// registered — the net document change is zero.
+    /// Cancels the composition (`setMarkedText(nil)`): the document
+    /// Editor removes the marked span, restores the text it replaced
+    /// and the pre-composition selection, and records no undo branch.
     func cancelMarkedText() {
-        guard let composition = markedComposition else { return }
-        markedComposition = nil
-        markedTextRange16 = nil
-        let edit = composition.cancellationEdit
-        performEditWithoutUndo(range: edit.range, insertion: edit.insertion)
-    }
-
-    /// Mirrors the composition's character span into the UTF-16 range
-    /// `markedTextRange` exposes.
-    func syncMarkedTextRange16() {
-        guard let composition = markedComposition else {
-            markedTextRange16 = nil
-            return
-        }
-        let lower16 = utf16Offset(forCharIndex: composition.charRange.lowerBound)
-        let upper16 = utf16Offset(forCharIndex: composition.charRange.upperBound)
-        markedTextRange16 = lower16..<upper16
+        guard let document, document.isComposingMarkedText else { return }
+        notifyTextInputDelegateTextWillChange()
+        notifyTextInputDelegateSelectionWillChange()
+        _ = document.cancelMarkedComposition()
+        // Observer refreshes text/selection/accessibility/overlays and
+        // routes the restored text to the Vim mirror; finish a deferred
+        // Vim install if the host enabled Vim mid-composition.
+        ensureVimControllerAfterCompositionIfNeeded()
+        syncTextToVimIfNeeded()
     }
 
     /// Forwards a text change to the stored `UITextInputDelegate`.

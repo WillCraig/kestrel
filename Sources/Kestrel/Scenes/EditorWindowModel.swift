@@ -418,7 +418,18 @@ public final class EditorWindowModel: ObservableObject {
     private func nativeDocumentDidChange(_ document: NativeEditorDocument) {
         guard nativeChangeSuppressionDepth == 0,
               nativeDocuments.contains(where: { $0 === document }) else { return }
+        let previousKey = lastProjectedBufferKeyByID[document.id]
         refreshProjection()
+        let newKey = lastProjectedBufferKeyByID[document.id]
+        // Production editor edits now flow through the document's
+        // single Editor authority (no updateText full-text bridge);
+        // schedule recovery/autosave only when the buffer actually
+        // changed, not on selection/fold/save transitions.
+        if previousKey?.epoch != newKey?.epoch
+            || previousKey?.version != newKey?.version {
+            scheduleRecoveryWrite(forPath: document.path)
+            scheduleAutosave(forPath: document.path)
+        }
     }
 
     /// Runs a model-initiated native mutation with change callbacks
