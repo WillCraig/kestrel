@@ -47,8 +47,14 @@ Integration increments:
   hit-test facade: active frame layout context, caret/selection/firstRect geometry, fold/wrap display
   rows, visible ranges, content size, point/line/column/scalar conversions, line/text access, and
   shell/frame gutter options. Fold-hidden selection coverage, CRLF/cluster snapping, and default
-  tab-width synchronization are pinned by 22 layout tests. Remaining U0 gaps: fallback-face identity/
-  rendering, frame overlay/damage/full-theme contract, and U1 facade/coordinate cutover.
+  tab-width synchronization are pinned by 22 layout tests.
+- [#152](https://github.com/WillCraig/kestrel/pull/152) added the additive engine frame overlay seam:
+  `EditorFrameTheme` shell theme parity, overlay selections/find highlights/problem underlines/gutter
+  markers/easymotion labels/caret shapes and Vim colours, shell/frame gutter options, pure frame
+  damage metadata (`none`/`fullRedraw`/rects), real CoreText easymotion glyph shaping, and scalar-
+  correct CRLF damage snapshots. Legacy frame bytes and KDL1 encoding are unchanged. Remaining U0
+  gaps: fallback-face identity/rendering, app wiring of the layout/overlay seams, remaining shell
+  palette presets, and U1 facade/coordinate cutover.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
@@ -143,6 +149,9 @@ Latest recorded results:
   **1,945 XCTest methods passed, 0 failures** across 19 targets, plus the Vim corpus.
 - #151 exact-head full engine gate at `1530bf4`: **1,967 XCTest methods passed, 0 failures**
   across 19 targets (KestrelEditor 167); merged package tree verified identical at `07e06a4`.
+- #152 exact-head full engine gate at `5cf2426`: **1,992 XCTest methods passed, 0 failures**
+  across 19 targets (KestrelEditor 191, KestrelRender 10); merged package tree verified identical
+  at `6f02efe`.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 binary stdio integration tests pass
   (CLI/startup errors, token gate, session journey, capability/protocol gates, EOF shutdown).
 - App simulator `KestrelTests`: **836 passed, 1 existing skip, 0 failures**.
@@ -182,8 +191,9 @@ Rebuilding from `core/` takes ~1.5–2 minutes after clean; always delete `core/
 
 The bridge layer is done; the production surface still follows the old shell. Use the staged
 U0–U6 ownership and gate plan in `docs/swift-rewrite-uikit-cutover-plan.md` (#148). The baseline/IME
-(#150) and layout/hit-test (#151) seams are in place; next engine work is fallback face identity,
-the overlay/frame-theme/damage contract, and guarded facade adoption (`NativeEditorDocument`).
+(#150), layout/hit-test (#151), and frame overlay/theme/damage (#152) seams are in place; next
+engine work is fallback face identity, guarded facade adoption (`NativeEditorDocument`), and app
+wiring of the schema/overlay/layout APIs.
 
 - New `MetalEditorView` (`UIView` + `CAMetalLayer`) backed directly by `KestrelEditor.Editor`.
   Implement `UITextInput`/`UIKeyInput`/`UITextInputTraits` over the cached UTF-16↔char bridge,
