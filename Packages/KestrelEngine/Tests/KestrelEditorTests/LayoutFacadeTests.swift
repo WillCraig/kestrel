@@ -1069,8 +1069,9 @@ final class LayoutFacadeTests: XCTestCase {
         let metrics = shaper.fontMetrics(font)
         let width = Float(6) * advance
         let options = EditorFrameOptions(
-            showGutter: false, contentInsetTop: 10, contentInsetLeft: 14,
-            gutterStyle: .padded(), perFaceGlyphs: true)
+            showGutter: false, gutterStyle: .padded(),
+            contentInsetTop: 10, contentInsetLeft: 14,
+            perFaceGlyphs: true)
         XCTAssertNil(editor.lastFrameInfo)
 
         editor.primeCoreTextLayout(
@@ -1089,7 +1090,7 @@ final class LayoutFacadeTests: XCTestCase {
         XCTAssertEqual(context.viewportWidth, width, accuracy: 1e-5)
         XCTAssertEqual(context.tabWidth, 4)
         XCTAssertEqual(context.gutterWidth, 0, accuracy: 1e-5)
-        XCTAssertEqual(context.textWidth, width, accuracy: 1e-5)
+        XCTAssertEqual(context.textWidth, width - 14, accuracy: 1e-5)
         let activeFont = try XCTUnwrap(editor.activeLayoutFont)
         XCTAssertTrue(CFEqual(activeFont, font))
 
