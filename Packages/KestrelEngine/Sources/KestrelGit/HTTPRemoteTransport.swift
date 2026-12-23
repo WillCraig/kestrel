@@ -1,5 +1,5 @@
 // Smart HTTP(S) transport for KestrelGit using Foundation's URLSession
-// (no processes, no libgit2, no new dependencies).
+// (no process spawning, no third-party git library, no new dependencies).
 //
 // Implements bounded smart-HTTP v0/v1 fetch, push and pull: discovery
 // (info/refs), ref advertisement/capabilities, upload-pack want/have/done
