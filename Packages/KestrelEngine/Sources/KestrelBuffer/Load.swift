@@ -50,7 +50,6 @@ public struct LineEndingCounts: Sendable, Hashable {
     }
 }
 
-
 public func detectLineEndings(_ text: String) -> LineEnding {
     countLineEndings(text).classify
 }
@@ -98,7 +97,9 @@ public func detectEncoding(_ sample: [UInt8]) -> Encoding {
     detectEncodingAndBOM(sample).encoding
 }
 
-internal func detectEncodingAndBOM(_ sample: [UInt8]) -> (encoding: Encoding, bomLen: Int, lowConfidence: Bool) {
+internal func detectEncodingAndBOM(_ sample: [UInt8]) -> (
+    encoding: Encoding, bomLen: Int, lowConfidence: Bool
+) {
     func startsWith(_ prefix: [UInt8]) -> Bool {
         sample.count >= prefix.count && Array(sample.prefix(prefix.count)) == prefix
     }
@@ -116,7 +117,10 @@ internal func detectEncodingAndBOM(_ sample: [UInt8]) -> (encoding: Encoding, bo
 private func heuristicUTF16(_ sample: [UInt8]) -> (encoding: Encoding, lowConfidence: Bool)? {
     let pairs = min(sample.count / 2, 1024)
     if pairs < 2 { return nil }
-    var leZeros = 0, beZeros = 0, leHits = 0, beHits = 0
+    var leZeros = 0
+    var beZeros = 0
+    var leHits = 0
+    var beHits = 0
     for i in 0..<pairs {
         let even = sample[2 * i]
         let odd = sample[2 * i + 1]
@@ -154,14 +158,16 @@ public struct FeaturePolicy: Sendable, Hashable {
 
 public struct LargeFileMode: Sendable, Hashable {
     public var thresholdBytes: UInt64
-    public static let defaultMode = LargeFileMode(thresholdBytes: DEFAULT_LARGE_FILE_THRESHOLD_BYTES)
+    public static let defaultMode = LargeFileMode(
+        thresholdBytes: DEFAULT_LARGE_FILE_THRESHOLD_BYTES)
     public init(thresholdBytes: UInt64 = DEFAULT_LARGE_FILE_THRESHOLD_BYTES) {
         self.thresholdBytes = thresholdBytes
     }
     public func isLarge(_ byteLen: UInt64) -> Bool { byteLen >= thresholdBytes }
     public func policy(_ byteLen: UInt64) -> FeaturePolicy {
         if isLarge(byteLen) {
-            return FeaturePolicy(softWrap: false, highlightScope: .viewportOnly, lspEnabledByDefault: false)
+            return FeaturePolicy(
+                softWrap: false, highlightScope: .viewportOnly, lspEnabledByDefault: false)
         }
         return FeaturePolicy(softWrap: true, highlightScope: .full, lspEnabledByDefault: true)
     }
@@ -204,7 +210,9 @@ public struct LoadMetadata: Sendable, Hashable {
 
     public var lineEnding: LineEnding { lineEndingCounts.classify }
     public var hadInvalidBytes: Bool { replacementCount > 0 }
-    public func largeFileMode() -> LargeFileMode { LargeFileMode(thresholdBytes: largeFileThresholdBytes) }
+    public func largeFileMode() -> LargeFileMode {
+        LargeFileMode(thresholdBytes: largeFileThresholdBytes)
+    }
     public func featurePolicy() -> FeaturePolicy { largeFileMode().policy(sourceBytes) }
 }
 
@@ -231,7 +239,10 @@ internal struct UTF8Decoder {
         let n = bytes.count
         while i < n {
             let b0 = bytes[i]
-            if b0 < 0x80 { i += 1; continue }
+            if b0 < 0x80 {
+                i += 1
+                continue
+            }
             if b0 < 0xC2 { return (i, 1) }
             if b0 <= 0xDF {
                 if i + 1 >= n { return (i, nil) }
@@ -248,7 +259,9 @@ internal struct UTF8Decoder {
                     if !(0xA0...0xBF).contains(b1) { return (i, 1) }
                 } else if b0 == 0xED {
                     if !(0x80...0x9F).contains(b1) { return (i, 1) }
-                } else if b1 & 0xC0 != 0x80 { return (i, 1) }
+                } else if b1 & 0xC0 != 0x80 {
+                    return (i, 1)
+                }
                 if i + 2 >= n { return (i, nil) }
                 if b2 & 0xC0 != 0x80 { return (i, 2) }
                 i += 3
@@ -261,7 +274,9 @@ internal struct UTF8Decoder {
                     if !(0x90...0xBF).contains(b1) { return (i, 1) }
                 } else if b0 == 0xF4 {
                     if !(0x80...0x8F).contains(b1) { return (i, 1) }
-                } else if b1 & 0xC0 != 0x80 { return (i, 1) }
+                } else if b1 & 0xC0 != 0x80 {
+                    return (i, 1)
+                }
                 if i + 2 >= n { return (i, nil) }
                 if bytes[i + 2] & 0xC0 != 0x80 { return (i, 2) }
                 if i + 3 >= n { return (i, nil) }
@@ -333,7 +348,8 @@ internal struct UTF16Decoder {
         units.reserveCapacity(buf.count / 2 + 1)
         var i = 0
         while i + 1 < buf.count {
-            let a = UInt16(buf[i]), b = UInt16(buf[i + 1])
+            let a = UInt16(buf[i])
+            let b = UInt16(buf[i + 1])
             let u: UInt16 = bigEndian ? (a << 8) | b : a | (b << 8)
             units.append(u)
             i += 2
@@ -388,9 +404,14 @@ internal struct UTF32Decoder {
         carry.removeAll(keepingCapacity: true)
         var i = 0
         while i + 4 <= buf.count {
-            let b0 = UInt32(buf[i]), b1 = UInt32(buf[i + 1]), b2 = UInt32(buf[i + 2]), b3 = UInt32(buf[i + 3])
-            let cp: UInt32 = bigEndian ? (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
-                                       : b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+            let b0 = UInt32(buf[i])
+            let b1 = UInt32(buf[i + 1])
+            let b2 = UInt32(buf[i + 2])
+            let b3 = UInt32(buf[i + 3])
+            let cp: UInt32 =
+                bigEndian
+                ? (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+                : b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
             if let scalar = UnicodeScalar(cp) {
                 out.append(Character(scalar))
             } else {
@@ -416,8 +437,10 @@ private enum Decoder {
     case utf16(UTF16Decoder)
     case utf32(UTF32Decoder)
 
-    mutating func decode(_ bytes: [UInt8], outBytes: inout [UInt8], outString: inout String,
-                         replacements: inout Int, eof: Bool) {
+    mutating func decode(
+        _ bytes: [UInt8], outBytes: inout [UInt8], outString: inout String,
+        replacements: inout Int, eof: Bool
+    ) {
         switch self {
         case .utf8(var d):
             d.decode(bytes, out: &outBytes, replacements: &replacements, eof: eof)
@@ -434,13 +457,17 @@ private enum Decoder {
 
 extension Buffer {
     /// Loads bytes into a new buffer, detecting encoding and line endings.
-    public static func load(_ data: Data, options: LoadOptions = LoadOptions(),
-                            progress: ((LoadProgress, Buffer) -> Void)? = nil) throws -> Buffer {
+    public static func load(
+        _ data: Data, options: LoadOptions = LoadOptions(),
+        progress: ((LoadProgress, Buffer) -> Void)? = nil
+    ) throws -> Buffer {
         try load(bytes: Array(data), options: options, progress: progress)
     }
 
-    public static func load(bytes: [UInt8], options: LoadOptions = LoadOptions(),
-                            progress: ((LoadProgress, Buffer) -> Void)? = nil) throws -> Buffer {
+    public static func load(
+        bytes: [UInt8], options: LoadOptions = LoadOptions(),
+        progress: ((LoadProgress, Buffer) -> Void)? = nil
+    ) throws -> Buffer {
         let chunkSize = options.effectiveChunkSize
         var buffer = Buffer()
         // Phase 1: sample.
@@ -496,23 +523,28 @@ extension Buffer {
             }
         }
 
-        decoder.decode(Array(sample[bomLen...]), outBytes: &outBytes, outString: &outString,
-                       replacements: &replacements, eof: eof)
+        decoder.decode(
+            Array(sample[bomLen...]), outBytes: &outBytes, outString: &outString,
+            replacements: &replacements, eof: eof)
         bytesRead += UInt64(sample.count)
         appendDecoded()
-        progress?(LoadProgress(bytesRead: bytesRead, charsLoaded: buffer.storage.totalChars), buffer)
+        progress?(
+            LoadProgress(bytesRead: bytesRead, charsLoaded: buffer.storage.totalChars), buffer)
 
         while !eof {
             let n = min(chunkSize, bytes.count - sourceOffset)
             if n == 0 {
                 outBytes.removeAll(keepingCapacity: true)
                 outString.removeAll(keepingCapacity: true)
-                decoder.decode([], outBytes: &outBytes, outString: &outString,
-                               replacements: &replacements, eof: true)
+                decoder.decode(
+                    [], outBytes: &outBytes, outString: &outString,
+                    replacements: &replacements, eof: true)
                 let before = buffer.storage.totalChars
                 appendDecoded()
                 if buffer.storage.totalChars != before {
-                    progress?(LoadProgress(bytesRead: bytesRead, charsLoaded: buffer.storage.totalChars), buffer)
+                    progress?(
+                        LoadProgress(bytesRead: bytesRead, charsLoaded: buffer.storage.totalChars),
+                        buffer)
                 }
                 eof = true
             } else {
@@ -520,12 +552,15 @@ extension Buffer {
                 outString.removeAll(keepingCapacity: true)
                 let slice = Array(bytes[sourceOffset..<(sourceOffset + n)])
                 sourceOffset += n
-                decoder.decode(slice, outBytes: &outBytes, outString: &outString,
-                               replacements: &replacements, eof: false)
+                decoder.decode(
+                    slice, outBytes: &outBytes, outString: &outString,
+                    replacements: &replacements, eof: false)
                 if encoding == .utf8 && outBytes.contains(0) { sawNul = true }
                 bytesRead += UInt64(n)
                 appendDecoded()
-                progress?(LoadProgress(bytesRead: bytesRead, charsLoaded: buffer.storage.totalChars), buffer)
+                progress?(
+                    LoadProgress(bytesRead: bytesRead, charsLoaded: buffer.storage.totalChars),
+                    buffer)
             }
         }
         buffer.meta.lineEndingCounts = counter.finish()
@@ -545,49 +580,84 @@ extension Buffer {
     /// Serializes the buffer in its detected encoding, restoring BOM and line endings.
     public func toBytes() -> [UInt8] {
         var out: [UInt8] = []
-        if meta.hadBom { out.append(contentsOf: meta.encoding.bom) }
-        let allBytes = storage.chunks.flatMap { $0.bytes }
+        out.reserveCapacity(Int(meta.sourceBytes))
+        // The closure above cannot throw; `writeTo` only rethrows writer errors.
+        try! writeTo { out.append(contentsOf: $0) }
+        return out
+    }
+
+    /// Streams the encoded bytes through `write`, preserving BOM, encoding and
+    /// line endings exactly as `toBytes()` does.
+    ///
+    /// UTF-16/UTF-32 output is accumulated into an 8 KiB scratch buffer and
+    /// flushed between scalar values (never splitting a surrogate pair),
+    /// mirroring the Rust `Buffer::write_to` batching contract. UTF-8 writes
+    /// one call per rope chunk after the optional BOM.
+    public func writeTo(_ write: ([UInt8]) throws -> Void) throws {
+        if meta.hadBom { try write(meta.encoding.bom) }
         switch meta.encoding {
         case .utf8:
-            out.append(contentsOf: allBytes)
+            // core/crates/buffer/src/load.rs::utf16_write_to_mixed_scripts_byte_identical_le_and_be
+            for chunk in storage.chunks { try write(chunk.bytes) }
         case .utf16Le, .utf16Be:
             let big = meta.encoding == .utf16Be
-            var i = 0
-            while i < allBytes.count {
-                let (len, _) = Chunk.scalarInfo(allBytes, i)
-                // Decode scalar
-                let scalar = decodeScalar(allBytes, i, len)
-                if let s = UnicodeScalar(scalar) {
-                    let units = String(Character(s)).utf16
-                    for u in units {
-                        if big {
-                            out.append(UInt8(u >> 8))
-                            out.append(UInt8(u & 0xFF))
-                        } else {
-                            out.append(UInt8(u & 0xFF))
-                            out.append(UInt8(u >> 8))
+            var scratch: [UInt8] = []
+            scratch.reserveCapacity(8192 + 4)
+            for chunk in storage.chunks {
+                let allBytes = chunk.bytes
+                var i = 0
+                while i < allBytes.count {
+                    let (len, _) = Chunk.scalarInfo(allBytes, i)
+                    let scalar = decodeScalar(allBytes, i, len)
+                    if let s = UnicodeScalar(scalar) {
+                        for u in Character(s).utf16 {
+                            if big {
+                                scratch.append(UInt8(u >> 8))
+                                scratch.append(UInt8(u & 0xFF))
+                            } else {
+                                scratch.append(UInt8(u & 0xFF))
+                                scratch.append(UInt8(u >> 8))
+                            }
                         }
                     }
+                    if scratch.count >= 8192 {
+                        try write(scratch)
+                        scratch.removeAll(keepingCapacity: true)
+                    }
+                    i += len
                 }
-                i += len
             }
+            if !scratch.isEmpty { try write(scratch) }
         case .utf32Le, .utf32Be:
             let big = meta.encoding == .utf32Be
-            var i = 0
-            while i < allBytes.count {
-                let (len, _) = Chunk.scalarInfo(allBytes, i)
-                let scalar = decodeScalar(allBytes, i, len)
-                let b0 = UInt8((scalar >> 24) & 0xFF), b1 = UInt8((scalar >> 16) & 0xFF)
-                let b2 = UInt8((scalar >> 8) & 0xFF), b3 = UInt8(scalar & 0xFF)
-                if big {
-                    out.append(contentsOf: [b0, b1, b2, b3])
-                } else {
-                    out.append(contentsOf: [b3, b2, b1, b0])
+            var scratch: [UInt8] = []
+            scratch.reserveCapacity(8192 + 4)
+            for chunk in storage.chunks {
+                let allBytes = chunk.bytes
+                var i = 0
+                while i < allBytes.count {
+                    let (len, _) = Chunk.scalarInfo(allBytes, i)
+                    let scalar = decodeScalar(allBytes, i, len)
+                    if big {
+                        scratch.append(UInt8((scalar >> 24) & 0xFF))
+                        scratch.append(UInt8((scalar >> 16) & 0xFF))
+                        scratch.append(UInt8((scalar >> 8) & 0xFF))
+                        scratch.append(UInt8(scalar & 0xFF))
+                    } else {
+                        scratch.append(UInt8(scalar & 0xFF))
+                        scratch.append(UInt8((scalar >> 8) & 0xFF))
+                        scratch.append(UInt8((scalar >> 16) & 0xFF))
+                        scratch.append(UInt8((scalar >> 24) & 0xFF))
+                    }
+                    if scratch.count >= 8192 {
+                        try write(scratch)
+                        scratch.removeAll(keepingCapacity: true)
+                    }
+                    i += len
                 }
-                i += len
             }
+            if !scratch.isEmpty { try write(scratch) }
         }
-        return out
     }
 
     private func decodeScalar(_ bytes: [UInt8], _ i: Int, _ len: Int) -> UInt32 {
@@ -595,7 +665,8 @@ extension Buffer {
         case 1: return UInt32(bytes[i])
         case 2: return (UInt32(bytes[i] & 0x1F) << 6) | UInt32(bytes[i + 1] & 0x3F)
         case 3:
-            return (UInt32(bytes[i] & 0x0F) << 12) | (UInt32(bytes[i + 1] & 0x3F) << 6) | UInt32(bytes[i + 2] & 0x3F)
+            return (UInt32(bytes[i] & 0x0F) << 12) | (UInt32(bytes[i + 1] & 0x3F) << 6)
+                | UInt32(bytes[i + 2] & 0x3F)
         default:
             return (UInt32(bytes[i] & 0x07) << 18) | (UInt32(bytes[i + 1] & 0x3F) << 12)
                 | (UInt32(bytes[i + 2] & 0x3F) << 6) | UInt32(bytes[i + 3] & 0x3F)
