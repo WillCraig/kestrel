@@ -190,7 +190,7 @@ final class EditorGeometryAdapterTests: XCTestCase {
             accuracy: 0.01)
 
         let caret = view.geometry.caretRect(
-            forCharacterIndex: view.utf16Offset(forCharIndex: 0), scrollOffset: .zero)
+            forCharacterIndex: 0, scrollOffset: .zero)
         XCTAssertEqual(caret.height, metrics.lineHeight, accuracy: 0.001)
         let line2Start = characterRange(of: "row2", in: view.text).lowerBound
         let point = CGPoint(
@@ -585,18 +585,22 @@ final class EditorGeometryAdapterTests: XCTestCase {
         let view = makeView(text: text)
         let geometry = view.geometry
 
-        // Tap places caret at engine-mapped cluster boundaries.
+        // Tap places caret at engine-mapped cluster boundaries. Column 5.2
+        // is just past the wide flag cluster (columns 4..<6) on line 0,
+        // so the caret lands at Character 5 (the space after the flag).
         let flagPoint = CGPoint(
-            x: geometry.contentInsetLeft + 8.5 * geometry.charAdvance,
+            x: geometry.contentInsetLeft + 5.2 * geometry.charAdvance,
             y: geometry.contentInsetTop + geometry.lineHeight / 2)
         view.placeCaretForTouch(at: flagPoint)
-        XCTAssertEqual(view.caretCharIndex, geometry.characterIndex(forPoint: flagPoint, scrollOffset: .zero))
+        XCTAssertEqual(view.caretCharIndex, 5)
 
-        // Double-tap word and triple-tap line escalation.
+        // Double-tap word and triple-tap line escalation. Column 0.6 is
+        // right of the first 'f' midpoint, so the tap lands before 'o'.
         let fooPoint = CGPoint(
             x: geometry.contentInsetLeft + 0.6 * geometry.charAdvance,
             y: geometry.contentInsetTop + geometry.lineHeight / 2)
         XCTAssertEqual(view.registerCompletedTap(at: fooPoint, time: 10), 1)
+        XCTAssertEqual(view.caretCharIndex, 1)
         XCTAssertEqual(view.registerCompletedTap(at: fooPoint, time: 10.1), 2)
         XCTAssertEqual(view.selectedRange, 0..<3)
         XCTAssertEqual(view.registerCompletedTap(at: fooPoint, time: 10.2), 3)
@@ -614,8 +618,8 @@ final class EditorGeometryAdapterTests: XCTestCase {
         view.handleSelectionHandleDragPoint(.end, point: CGPoint(
             x: line1MidPoint.x,
             y: line1MidPoint.y - SelectionHandleView.textLineOffset))
-        let expectedDrag = geometry.characterIndex(forPoint: line1MidPoint, scrollOffset: .zero)
-        XCTAssertEqual(view.caretCharIndex, expectedDrag)
+        // Column 2.2 on "next" sits before 'x' (Character offset 2).
+        XCTAssertEqual(view.caretCharIndex, line1Range.lowerBound + 2)
         XCTAssertEqual(view.selectionAnchor, line1Range.lowerBound)
     }
 
@@ -653,21 +657,18 @@ final class EditorGeometryAdapterTests: XCTestCase {
             anchorLine: 0, anchorColumn: 0,
             currentLine: 2, currentColumn: 2)
         XCTAssertEqual(view.columnSelectionRanges, expected)
-        // The flag line's segment covers the whole flag cluster, never a
-        // scalar half.
-        let flagLineRange = geometry.lineCharacterRange(at: 1)!
-        let flagSelection = expected[1]
-        XCTAssertEqual(flagSelection.lowerBound, flagLineRange.lowerBound)
-        XCTAssertEqual(flagSelection.upperBound, flagLineRange.lowerBound + 1,
-                       "columns 0..<2 cover the flag cluster without splitting it")
-        let devanagariLineRange = geometry.lineCharacterRange(at: 2)!
-        let devanagariSelection = expected[2]
-        XCTAssertGreaterThanOrEqual(devanagariSelection.lowerBound, devanagariLineRange.lowerBound)
-        XCTAssertLessThanOrEqual(devanagariSelection.upperBound, devanagariLineRange.upperBound)
+        // Independent expected Character ranges for "a\tb" / "🇺🇸x" /
+        // "क्z" (Characters: a0 tab1 b2 newline3 flag4 x5 newline6 क्7 z8):
+        // line0 0..<1 (before tab midpoint/clamped by col2 -> tab edge?),
+        // line1 4..<5 (the whole flag Character), line2 covers the full
+        // line through column 2.
+        XCTAssertEqual(view.columnSelectionRanges, [0..<1, 4..<5, 7..<9])
 
         // Click outcomes use engine line/word ranges (including line breaks).
         let line1Start = geometry.lineCharacterRange(at: 1)!.lowerBound
+        XCTAssertEqual(line1Start, 4)
         let line1WithBreak = geometry.lineRangeIncludingTerminator(at: line1Start)
+        XCTAssertEqual(line1WithBreak, 4..<7)
         let click = PointerSelectionPlanner.clickOutcome(
             in: geometry, clickCharIndex: line1Start,
             tapCount: 3, extend: false, currentCaretCharIndex: 0,
@@ -804,6 +805,15 @@ final class EditorGeometryAdapterTests: XCTestCase {
         XCTAssertEqual(adapter.contentSize(), initial)
         XCTAssertEqual(adapter.contentSizeComputationCount, initialCount)
 
+        // Stable geometry calls reuse the primed layout context.
+        let stablePrimeCount = adapter.layoutPrimeCount
+        for _ in 0..<5 {
+            _ = view.geometry
+            _ = adapter.contentSize()
+            _ = adapter.caretRect(forCharacterIndex: 0, scrollOffset: .zero)
+        }
+        XCTAssertEqual(adapter.layoutPrimeCount, stablePrimeCount)
+
         // Fold change invalidates content size (height shrinks to 3 rows).
         XCTAssertTrue(view.applyFoldActionInView("close", line: 1))
         let folded = adapter.contentSize()
@@ -852,6 +862,7 @@ final class EditorGeometryAdapterTests: XCTestCase {
         let other = NativeEditorDocument(
             path: "", text: "one\ntwo", baseline: .currentText)
         let beforeLineBuilds = adapter.lineCacheBuildCount
+        let beforeMapBuilds = adapter.graphemeMapBuildCount
         view.attach(document: other)
         _ = view.geometry
         let lines = adapter.lines()
@@ -860,7 +871,8 @@ final class EditorGeometryAdapterTests: XCTestCase {
                        adapter.contentInsetTop * 2 + 2 * adapter.lineHeight,
                        accuracy: 0.01)
         XCTAssertGreaterThan(adapter.lineCacheBuildCount, beforeLineBuilds)
-        XCTAssertGreaterThanOrEqual(adapter.graphemeMapBuildCount, 2)
+        XCTAssertEqual(adapter.graphemeMap().characterCount, 7)
+        XCTAssertGreaterThan(adapter.graphemeMapBuildCount, beforeMapBuilds)
     }
 
     func testWrapIsGuardedForAttachedLiveView() {
@@ -877,4 +889,183 @@ final class EditorGeometryAdapterTests: XCTestCase {
         XCTAssertFalse(result.frame.primitives.isEmpty)
         XCTAssertEqual(view.geometry.displayRowCount, 1)
     }
+
+    // MARK: - Review fixes (Character columns, reload cache, wide accessibility)
+
+    func testRevealUsesCharacterColumnsOnNonASCIILines() {
+        for text in ["🇺🇸x", "e\u{301}x", "👨‍👩‍👧‍👦x", "क्x"] {
+            let view = makeView(text: text)
+            view.reveal(line: 1, column: 1)
+            XCTAssertEqual(view.caretCharIndex, 0, text)
+            view.reveal(line: 1, column: 2)
+            XCTAssertEqual(view.caretCharIndex, 1, "column 2 is after the first cluster in \(text.debugDescription)")
+            view.reveal(line: 1, column: 3)
+            XCTAssertEqual(view.caretCharIndex, 2, "column 3 clamps to the end in \(text.debugDescription)")
+        }
+        let multiline = makeView(text: "head\n🇺🇸x")
+        multiline.reveal(line: 2, column: 2)
+        XCTAssertEqual(
+            multiline.caretCharIndex, 6,
+            "line 2 column 2 targets x after the flag (Characters head\\n🇺🇸x)")
+    }
+
+    func testAccessibilityColumnAndSpokenDescriptionUseCharacterColumns() {
+        let text = "e\u{301}x\n🇺🇸y\nक्z"
+        let view = makeView(text: text)
+        func placeCaret(_ charIndex: Int) {
+            let offset = view.utf16Offset(forCharIndex: charIndex)
+            view.setSelectedTextRange(EditorTextRange(startOffset16: offset, endOffset16: offset))
+        }
+        placeCaret(1)
+        XCTAssertEqual(view.accessibilityValue, "Line 1, column 2")
+        placeCaret(4)
+        XCTAssertEqual(view.accessibilityValue, "Line 2, column 2")
+        placeCaret(7)
+        XCTAssertEqual(view.accessibilityValue, "Line 3, column 2")
+
+        let spy = GeometryAnnouncementSpy()
+        view.accessibilityAnnouncer = spy
+        view.diagnostics = [
+            EditorDiagnostic(
+                severity: .warning, message: "bad x",
+                charRange: 1..<2, source: "Swift")
+        ]
+        placeCaret(1)
+        XCTAssertEqual(
+            view.accessibilityValue,
+            "Line 1, column 2. 1 warning on this line")
+        view.goToNextDiagnostic()
+        XCTAssertEqual(
+            spy.messages.last?.message,
+            "Warning on line 1, column 2: bad x (Swift)")
+    }
+
+    func testMarkedTextRoundTripWithEmojiAndCRLF() {
+        let emojiView = makeView(text: "a😀b")
+        emojiView.setSelectedTextRange(EditorTextRange(startOffset16: 1, endOffset16: 3))
+        XCTAssertEqual(emojiView.selectedRange, 1..<2)
+        emojiView.setMarkedText("Z", selectedRange: NSRange(location: 1, length: 0))
+        XCTAssertEqual(emojiView.text, "aZb")
+        let marked = emojiView.markedTextRange as? EditorTextRange
+        XCTAssertEqual(marked?.startOffset16, 1)
+        XCTAssertEqual(marked?.endOffset16, 2)
+        emojiView.unmarkText()
+        XCTAssertEqual(emojiView.text, "aZb")
+        XCTAssertNil(emojiView.markedTextRange)
+        XCTAssertEqual(emojiView.caretCharIndex, 2)
+
+        let crlfView = makeView(text: "a\r\nb")
+        crlfView.setSelectedTextRange(EditorTextRange(startOffset16: 1, endOffset16: 3))
+        XCTAssertEqual(crlfView.selectedRange, 1..<2)
+        crlfView.setMarkedText("xy", selectedRange: NSRange(location: 2, length: 0))
+        XCTAssertEqual(crlfView.text, "axyb")
+        let crlfMarked = crlfView.markedTextRange as? EditorTextRange
+        XCTAssertEqual(crlfMarked?.startOffset16, 1)
+        XCTAssertEqual(crlfMarked?.endOffset16, 3)
+        crlfView.setMarkedText(nil, selectedRange: NSRange())
+        XCTAssertEqual(crlfView.text, "a\r\nb")
+        XCTAssertNil(crlfView.markedTextRange)
+        XCTAssertEqual(crlfView.selectedRange, 1..<2)
+    }
+
+    func testReloadBufferEpochInvalidatesGeometryCaches() {
+        let document = NativeEditorDocument(
+            path: "", text: "one\ntwo", baseline: .currentText)
+        let adapter = EditorGeometryAdapter()
+        func sync() {
+            adapter.synchronize(
+                document: document, font: monoFont(), viewportWidth: 400,
+                configuration: EditorGeometrySupport.Configuration(showGutter: false))
+        }
+        sync()
+        XCTAssertEqual(adapter.lines().map(\.text), ["one", "two"])
+        let oldHeight = adapter.contentSize().height
+        let oldEpoch = document.editor.bufferEpoch
+        let lineBuilds = adapter.lineCacheBuildCount
+        let mapBuilds = adapter.graphemeMapBuildCount
+        XCTAssertTrue(document.reloadFromBuffer(
+            Buffer.fromText("alpha"), metadata: NativeEditorDocument.DocumentMetadata()))
+        XCTAssertGreaterThan(document.editor.bufferEpoch, oldEpoch)
+        XCTAssertEqual(document.editor.buffer.version, 0,
+                       "fresh buffer version restarts at 0; epoch must distinguish")
+        sync()
+        XCTAssertEqual(adapter.lines().map(\.text), ["alpha"])
+        XCTAssertEqual(
+            adapter.contentSize().height,
+            adapter.contentInsetTop * 2 + adapter.lineHeight,
+            accuracy: 0.01)
+        XCTAssertNotEqual(adapter.contentSize().height, oldHeight)
+        XCTAssertEqual(adapter.graphemeMap().characterCount, 5)
+        XCTAssertGreaterThan(adapter.lineCacheBuildCount, lineBuilds)
+        XCTAssertGreaterThan(adapter.graphemeMapBuildCount, mapBuilds)
+    }
+
+    func testFoldedWideClusterAccessibilityFrameUsesEngineDisplayColumns() throws {
+        let text = "🇺🇸x\nhidden1\nhidden2\ntail"
+        let document = NativeEditorDocument(
+            path: "", text: text, baseline: .currentText)
+        let view = MetalEditorView(document: document)
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 300)
+        view.applySettingsTheme(.draculaColorful, explicitly: true)
+        document.editor.setFoldRanges([
+            foldRange(document, startRow: 1, endRow: 2)
+        ])
+        XCTAssertTrue(view.applyFoldActionInView("close", line: 1))
+        let geometry = view.geometry
+        XCTAssertEqual(geometry.displayRowCount, 3)
+        let window = try XCTUnwrap(hostWindow())
+        window.addSubview(view)
+        window.layoutIfNeeded()
+        defer { view.removeFromSuperview() }
+
+        let wideFrame = view.accessibilityFrame(forLineNumber: 0)
+        XCTAssertEqual(
+            wideFrame.width, 3 * geometry.charAdvance, accuracy: 0.01,
+            "flag (2 columns) + x (1 column) uses engine display columns")
+        let headerFrame = view.accessibilityFrame(forLineNumber: 1)
+        let placeholder = view.foldMap.row(at: 1)?.placeholderText.count ?? 0
+        let expectedColumns = geometry.displayColumnCount(of: "hidden1") + placeholder
+        XCTAssertEqual(
+            headerFrame.width, CGFloat(expectedColumns) * geometry.charAdvance,
+            accuracy: 0.01)
+        XCTAssertEqual(
+            headerFrame.width, 19 * geometry.charAdvance, accuracy: 0.01)
+
+        let page = view.accessibilityPageContent() ?? ""
+        XCTAssertTrue(page.contains("🇺🇸x"))
+        XCTAssertTrue(page.contains("hidden1"))
+        XCTAssertTrue(page.contains("tail"))
+        XCTAssertFalse(page.contains("hidden2"))
+    }
+
+    func testFoldToggleTargetRejectsTopInset() {
+        let document = NativeEditorDocument(
+            path: "", text: "a\nb\nc\nd", baseline: .currentText)
+        let view = MetalEditorView(document: document)
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 300)
+        view.applySettingsTheme(.draculaColorful, explicitly: true)
+        document.editor.setFoldRanges([
+            foldRange(document, startRow: 1, endRow: 2)
+        ])
+        XCTAssertTrue(view.applyFoldActionInView("close", line: 1))
+        let geometry = view.geometry
+        // Inside the top content inset: no row is under the point.
+        XCTAssertNil(view.foldToggleTarget(forPoint: CGPoint(x: 2, y: 2)))
+        XCTAssertNil(view.foldToggleTarget(forPoint: CGPoint(x: 2, y: -100)))
+        XCTAssertTrue(view.foldMap.hasFolds)
+        // Gutter indicator on the actual header row still toggles.
+        let headerY = geometry.contentInsetTop
+            + geometry.lineHeight + geometry.lineHeight / 2
+        XCTAssertEqual(
+            view.foldToggleTarget(forPoint: CGPoint(x: 2, y: headerY)), 1)
+    }
 }
+
+private final class GeometryAnnouncementSpy: AccessibilityAnnouncer {
+    var messages: [(message: String, priority: EditorAnnouncementPriority)] = []
+
+    func announce(_ message: String, priority: EditorAnnouncementPriority) {
+        messages.append((message, priority))
+    }
+}
+

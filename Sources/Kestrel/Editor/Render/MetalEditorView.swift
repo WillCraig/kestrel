@@ -479,6 +479,7 @@ public final class MetalEditorView: UIView {
         } else {
             uiFont = preferredFontFamily.scaledUIFont()
         }
+        cachedCTFont = nil
         fontMetrics = EditorFontMetrics.metrics(for: ctFont)
         directRenderer?.atlas.reset()
         legacyRenderer?.atlas.reset()
@@ -522,6 +523,9 @@ public final class MetalEditorView: UIView {
     private let signposter = OSSignposter(
         subsystem: "com.willcraig.kestrel", category: "EditorRender")
     private var uiFont: UIFont
+    /// Cached CoreText face for `uiFont`, reused by geometry/frame paths
+    /// instead of recreating a `CTFont` on every `geometry` access.
+    private var cachedCTFont: CTFont?
     private var fontMetrics: EditorFontMetrics
     private(set) var needsFrame = true
     private(set) var didRenderFirstFrame = false
@@ -680,6 +684,14 @@ public final class MetalEditorView: UIView {
             vimWorkspaceRoot = newWorkspaceRoot
             isSwitchingDocument = false
             document = newDocument
+            // Live-view wrap guard: the view's fold display map and
+            // interaction geometry assume unwrapped rows; normalize once
+            // at attach instead of mutating EditorConfig from geometry
+            // getters. Direct-frame wrap rendering stays covered by
+            // LiveEditorFrameSource tests.
+            if newDocument.editor.config.wrapEnabled {
+                newDocument.editor.setWrapEnabled(false)
+            }
             documentObserverToken = newDocument.addChangeObserver { [weak self] change in
                 self?.documentDidChange(change)
             }
@@ -1172,7 +1184,12 @@ public final class MetalEditorView: UIView {
             font.fontDescriptor as CTFontDescriptor, font.pointSize, nil)
     }
 
-    private var ctFont: CTFont { Self.ctFont(from: uiFont) }
+    private var ctFont: CTFont {
+        if let cachedCTFont { return cachedCTFont }
+        let created = Self.ctFont(from: uiFont)
+        cachedCTFont = created
+        return created
+    }
 
     var displayScale: CGFloat {
         contentScaleFactor > 0 ? contentScaleFactor : window?.screen.scale ?? 2
@@ -1328,15 +1345,13 @@ public final class MetalEditorView: UIView {
         fullRedraw: Bool,
         damage: [DisplayListDamageRect]
     ) -> LiveEditorFrameResult {
-        // U3 wrap guard: the view's fold display map and interaction
-        // geometry still assume unwrapped rows; defensively disable wrap
-        // on the attached document's editor config so a live frame and
-        // geometry can never drift (direct-frame wrap rendering remains
-        // covered by LiveEditorFrameSource tests).
-        if let document, document.editor.config.wrapEnabled {
-            document.editor.setWrapEnabled(false)
-            geometryAdapter.invalidateContentSizeCache()
-        }
+        // Attach normalized wrap off for the live view; assert the
+        // invariant so a host re-enabling wrap on an attached document is
+        // caught rather than silently mixing wrap rows with the
+        // unwrapped view fold map.
+        assert(
+            !(document?.editor.config.wrapEnabled ?? false),
+            "wrapEnabled is guarded off for the attached live view")
         let snapshotText = text
         // Memoized per exact text for the syntax highlighter's line
         // mapping only; no per-frame full-string frame layout.
@@ -1727,9 +1742,15 @@ public final class MetalEditorView: UIView {
         guard map.hasFolds, geometry.lineHeight > 0, geometry.charAdvance > 0 else {
             return nil
         }
-        let displayRow = geometry.displayRow(
-            forPoint: point, scrollOffset: scrollOffset)
-        guard let row = map.row(at: displayRow), row.isClosedHeader,
+        // Top/bottom insets and points outside the document's rows must
+        // not clamp into row 0 (a gutter tap in the top inset places the
+        // caret instead of toggling the first fold).
+        let rawRow = (point.y + scrollOffset.y - geometry.contentInsetTop)
+            / geometry.lineHeight
+        guard rawRow.isFinite else { return nil }
+        let displayRow = Int(floor(rawRow))
+        guard displayRow >= 0, displayRow < geometry.displayRowCount,
+              let row = map.row(at: displayRow), row.isClosedHeader,
               let line = geometry.line(at: row.logicalLine)
         else { return nil }
         let leftInset = geometry.textLeftInset
@@ -2016,10 +2037,17 @@ public final class MetalEditorView: UIView {
     func updateAccessibility() {
         accessibilityLabel = "Editor"
         // Issue #5/U3: caret line/column comes from the engine layout
-        // facade (cached line model, no full-text split per keystroke).
+        // facade. Read the document's scalar caret head directly so the
+        // common no-diagnostics path materializes only the caret's line
+        // (no document-wide grapheme-map rebuild per keystroke).
         let geometry = self.geometry
-        let caretLineColumn = geometry.lineAndCharacterColumn(
-            forCharacterIndex: caretCharIndex)
+        let caretLineColumn: (line: Int, column: Int)
+        if let scalarHead = document?.primarySelection?.head {
+            caretLineColumn = geometry.lineAndCharacterColumn(forScalarIndex: scalarHead)
+        } else {
+            caretLineColumn = geometry.lineAndCharacterColumn(
+                forCharacterIndex: caretCharIndex)
+        }
         var value = "Line \(caretLineColumn.line + 1), column \(caretLineColumn.column + 1)"
         let editorOnLine = geometry.diagnosticIndices(
             onLogicalLine: caretLineColumn.line, diagnostics: diagnostics)

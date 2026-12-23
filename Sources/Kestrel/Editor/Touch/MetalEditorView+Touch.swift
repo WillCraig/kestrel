@@ -350,8 +350,21 @@ extension MetalEditorView {
         } else {
             touchLoupeView.hide()
         }
+        // Read the document's scalar anchor/head to avoid building the
+        // Character map on every caret-only move just to decide whether
+        // selection handles are needed.
+        let hasSelection: Bool
+        if let document {
+            if let selection = document.primarySelection {
+                hasSelection = selection.anchor != selection.head
+            } else {
+                hasSelection = false
+            }
+        } else {
+            hasSelection = !selectedRange.isEmpty
+        }
         let showHandles = bounds.width > 0 && bounds.height > 0
-            && !selectedRange.isEmpty && !touchPressState.isActive
+            && hasSelection && !touchPressState.isActive
         selectionStartHandleView.isHidden = !showHandles
         selectionEndHandleView.isHidden = !showHandles
         guard showHandles else { return }

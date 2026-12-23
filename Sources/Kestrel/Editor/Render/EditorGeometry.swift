@@ -235,6 +235,7 @@ final class EditorGeometryAdapter {
     }
 
     private weak var document: NativeEditorDocument?
+    private var lastDocumentIdentity: ObjectIdentifier?
     private var font: CTFont?
     private var viewportWidth: Float = 0
     private var configuration = EditorGeometrySupport.Configuration()
@@ -252,16 +253,23 @@ final class EditorGeometryAdapter {
     /// Synchronizes the engine's active CoreText layout context and the
     /// adapter's viewport/theme/font inputs. Called on every geometry
     /// access from `MetalEditorView` so interaction and direct frames
-    /// share one context. Wrap is not supported by the live view yet:
-    /// disable it defensively so geometry can never drift from the
-    /// unwrapped view display rows (direct-frame wrap rendering remains
-    /// covered by `LiveEditorFrameSource` tests).
+    /// share one context. Wrap is a live-view configuration guard owned by
+    /// `MetalEditorView.attach` (this getter never mutates document
+    /// config); caches are cleared when the document identity changes so
+    /// object-address reuse cannot reuse stale entries.
     func synchronize(
         document: NativeEditorDocument?,
         font: CTFont,
         viewportWidth: CGFloat,
         configuration: EditorGeometrySupport.Configuration
     ) {
+        let identity = document.map { ObjectIdentifier($0) }
+        if lastDocumentIdentity != identity {
+            lastDocumentIdentity = identity
+            graphemeMapCache = nil
+            lineCache = nil
+            contentSizeCache = nil
+        }
         self.document = document
         self.font = font
         self.configuration = configuration
@@ -269,10 +277,6 @@ final class EditorGeometryAdapter {
             ? max(0, Float(viewportWidth)) : 0
         self.viewportWidth = width
         guard let document else { return }
-        if document.editor.config.wrapEnabled {
-            document.editor.setWrapEnabled(false)
-            contentSizeCache = nil
-        }
         if EditorGeometrySupport.synchronize(
             editor: document.editor,
             font: font,
@@ -326,6 +330,8 @@ final class EditorGeometryAdapter {
         let shaper = CoreTextMonospaceShaper()
         let metrics = shaper.fontMetrics(resolved)
         let advance = shaper.charAdvance(for: resolved)
+        let gutter: Float = configuration.showGutter
+            ? advance + 2 * max(6, advance * 0.75) : 0
         return EditorLayoutContext(
             isCoreText: true,
             fontKey: .monospace(),
@@ -338,8 +344,9 @@ final class EditorGeometryAdapter {
             lineHeight: metrics.lineHeight,
             viewportWidth: viewportWidth,
             viewportRowCount: 0,
-            gutterWidth: 0,
-            textWidth: max(0, viewportWidth - configuration.contentInsetLeft))
+            gutterWidth: gutter,
+            textWidth: max(0, viewportWidth
+                - max(0, configuration.contentInsetLeft) - gutter))
     }
 
     var lineHeight: CGFloat { CGFloat(context.lineHeight) }
@@ -367,7 +374,7 @@ final class EditorGeometryAdapter {
         if let editor {
             return CGFloat(editor.textLeftInset(options: layoutOptions))
         }
-        return contentInsetLeft
+        return contentInsetLeft + CGFloat(fallbackContext.gutterWidth)
     }
 
     func textLeftInset(options: EditorLayoutOptions) -> CGFloat {
@@ -475,7 +482,8 @@ final class EditorGeometryAdapter {
     func logicalLine(forCharacterIndex charIndex: Int) -> Int {
         guard let editor else { return 0 }
         let scalar = scalarIndex(forCharacterIndex: charIndex)
-        return editor.lineAndCharacterColumn(forCharIndex: scalar).line
+        let buffer = editor.buffer
+        return buffer.lineOfChar(max(0, min(scalar, buffer.lenChars)))
     }
 
     func lineCharacterRange(at logicalLine: Int) -> Range<Int>? {
@@ -511,10 +519,69 @@ final class EditorGeometryAdapter {
         return lineCharacterRangeIncludingTerminator(at: line) ?? 0..<0
     }
 
+    /// 0-based logical line and unexpanded **Character** column (the
+    /// shell-facing UI/accessibility contract) at a Character index. The
+    /// engine's `lineAndCharacterColumn` counts scalar offsets; flags,
+    /// combining clusters, ZWJ emoji and Devanagari conjuncts span more
+    /// than one scalar, so this boundary converts back to the Character
+    /// offset within the line (matching the pre-U3 shell column).
     func lineAndCharacterColumn(forCharacterIndex charIndex: Int) -> (line: Int, column: Int) {
+        guard editor != nil else { return (0, 0) }
+        let map = graphemeMap()
+        let clamped = map.clampCharacterIndex(charIndex)
+        let scalar = map.scalarIndex(forCharacter: clamped)
+        let line = logicalLine(forScalarIndex: scalar)
+        let lineStart = lineCharacterRange(at: line)?.lowerBound ?? 0
+        return (line, max(0, clamped - lineStart))
+    }
+
+    private func logicalLine(forScalarIndex scalar: Int) -> Int {
+        guard let editor else { return 0 }
+        let buffer = editor.buffer
+        return buffer.lineOfChar(max(0, min(scalar, buffer.lenChars)))
+    }
+
+    /// Character-based line/column at an engine scalar offset without
+    /// building the document-wide grapheme map: only the caret's own line
+    /// is materialized. Used by the per-keystroke accessibility value so
+    /// typing does not force a full-document line/grapheme rebuild when no
+    /// diagnostics need Character-range mapping.
+    func lineAndCharacterColumn(forScalarIndex scalar: Int) -> (line: Int, column: Int) {
         guard let editor else { return (0, 0) }
-        let scalar = scalarIndex(forCharacterIndex: charIndex)
-        return editor.lineAndCharacterColumn(forCharIndex: scalar)
+        let buffer = editor.buffer
+        let clamped = max(0, min(scalar, buffer.lenChars))
+        let line = buffer.lineOfChar(clamped)
+        let lineStart = buffer.lineStartChar(line)
+        let lineRange = buffer.lineRangeChar(line)
+        var contentEnd = lineRange.upperBound
+        if contentEnd > lineStart {
+            let last = buffer.slice((contentEnd - 1)..<contentEnd)
+            if last == "\n" {
+                contentEnd -= 1
+                if contentEnd > lineStart,
+                   buffer.slice((contentEnd - 1)..<contentEnd) == "\r"
+                {
+                    contentEnd -= 1
+                }
+            } else if last == "\r" {
+                contentEnd -= 1
+            }
+        }
+        let contentScalars = max(0, contentEnd - lineStart)
+        let offsetScalar = max(0, min(clamped - lineStart, contentScalars))
+        guard offsetScalar > 0, let textLine = editor.line(at: line) else {
+            return (line, 0)
+        }
+        var consumed = 0
+        var column = 0
+        for character in textLine.text {
+            let scalarCount = character.unicodeScalars.count
+            if consumed + scalarCount > offsetScalar { break }
+            consumed += scalarCount
+            column += 1
+            if consumed == offsetScalar { break }
+        }
+        return (line, column)
     }
 
     func lineAndDisplayColumn(forCharacterIndex charIndex: Int) -> (line: Int, column: Int) {
@@ -554,11 +621,19 @@ final class EditorGeometryAdapter {
         return graphemeMap().characterIndex(forScalar: scalar)
     }
 
+    /// Character index for a tap/reveal at (`displayLine`,
+    /// `characterColumn`) where the column counts unexpanded `Character`s
+    /// (the reveal/status convention). The engine helper speaks scalar
+    /// columns, so resolve the Character prefix on the engine line model
+    /// directly; combining/flag/ZWJ/Devanagari clusters count as one
+    /// Character, matching the pre-U3 reveal contract.
     func charIndex(forLine displayLine: Int, characterColumn: Int) -> Int {
         guard let editor else { return 0 }
-        let scalar = editor.charIndex(
-            forLine: displayLine, characterColumn: characterColumn)
-        return graphemeMap().characterIndex(forScalar: scalar)
+        let lineCount = max(1, editor.logicalLineCount)
+        let line = max(0, min(displayLine, lineCount - 1))
+        guard let range = lineCharacterRange(at: line) else { return 0 }
+        let offset = max(0, min(characterColumn, range.count))
+        return range.lowerBound + offset
     }
 
     func charIndex(forDisplayRow displayRow: Int, displayColumn: Double) -> Int {
