@@ -4,12 +4,13 @@ Status: **research / dispatch map only** (no production code changed).
 
 Worktree base: `710618d` (`main`, merged PR #144).
 
-Target integration branch: `rewrite/swift-core-next` (currently `6f02efe`). PR #147 native oracle
+Target integration branch: `rewrite/swift-core-next` (currently `7a8b91d`). PR #147 native oracle
 migration, PR #145 direct-frame renderer (head `60c7935`), PR #149 CoreText frame source (head
 `ffa44f6`), PR #146 smart-HTTP Git fetch (head `6de9076`), PR #150 U0-DocState baseline/IME seams
-(head `a5824a4`), PR #151 layout/hit-test facade (head `1530bf4`), and PR #152 frame overlay/theme/
-damage seam (head `5cf2426`) are merged. Remaining engine work is fallback face identity, app
-adoption of the layout/overlay/damage APIs, and NativeEditorDocument cutover.
+(head `a5824a4`), PR #151 layout/hit-test facade (head `1530bf4`), PR #152 frame overlay/theme/
+damage seam (head `5cf2426`), and PR #153 per-face glyph identity seam (head `ad91b65`) are merged.
+Remaining U0/U2 work is app renderer/atlas per-face adoption, app adoption of the layout/overlay/
+damage APIs, and NativeEditorDocument cutover.
 
 Contract: [`swift-rewrite-architecture.md`](swift-rewrite-architecture.md) §4.2, §4.4, §6.1–§6.7,
 §7.3, §9, §12; [`swift-rewrite-handoff.md`](swift-rewrite-handoff.md);
@@ -258,16 +259,16 @@ duplicate renderer implementation or describe its files as not existing. Actual 
   present/ring-slot safety. PR #145 did not modify `MetalEditorView`, `MetalEditorRepresentable`,
   project.yml, or engine package. Its coordinator simulator gate passed all 17 renderer tests and
   853 app tests (1 existing skip), and its device build succeeded. It remains pre-CoreText:
-  production frames still need CoreText glyph IDs/face identity from U0-CoreText (§2.7), and
-  `MetalEditorView` integration remains open (§3 U2).
+  #149/#153 provide the CoreText glyph-ID/face-identity seam, but the app renderer/atlas still use
+  one primary font handle (§2.7), and `MetalEditorView` integration remains open (§3 U2).
 - `Packages/KestrelEngine/Sources/KestrelEditor/Frame.swift` — `Viewport`, `HighlightSpan`,
   `FrameTheme`, `Editor.frameWithTheme(_:theme:) -> EncodedFrame`, `decodeFrame`, `encodeFrame`,
   `gutterWidth`, display-map queries (`Display.swift`: `FrameInfo`, `FrameRowInfo`, `FrameFoldInfo`,
   `lastFrameInfo`, `displayRowCount(widthPoints:)`, `logicalLineForDisplayRow`, `displayRowForLogicalLine`).
-  *Gap:* default frame glyphs still use `MonospaceShaper` scalar glyph IDs, not CoreText `CGGlyph`;
-  #152 adds the additive overlay/theme/damage seam (`EditorFrameOverlay.swift`,
-  `EditorFrameDamage.swift`) with shell visual parity, but app wiring and per-face glyph identity
-  remain; see §2.7/§7.
+  *Gap:* default frame glyphs still use `MonospaceShaper` scalar glyph IDs unless the CoreText
+  path is selected; #152 adds the overlay/theme/damage seam (`EditorFrameOverlay.swift`,
+  `EditorFrameDamage.swift`) and #153 adds opt-in per-face `GlyphFaceIdentity`/fallback CGGlyph
+  emission, but app wiring and renderer/atlas per-face consumption remain; see §2.7/§7.
 
 ### 1.5 SwiftUI chrome inventory (all must become UIKit; only static/low-frequency optional screens may remain SwiftUI)
 
@@ -316,8 +317,9 @@ Package gates at base (reference counts): `swift test --package-path Packages/Ke
 Packages/KestrelRemoteDaemon` → 4 tests. #146’s reviewed-head full gate is **1,900 XCTests green**
 (247 Git tests); #149’s combined gate was 1,865. The combined #146+integration gate on `50a1918`
 was 1,921 XCTests; combined gates through #150 on `7678f90` were 1,945 green, through #151 on
-`07e06a4` were 1,967 green, and through #152 on `6f02efe` are **1,992 XCTests green** (exact-head
-package trees at `1530bf4` and `5cf2426` verified).
+`07e06a4` were 1,967 green, through #152 on `6f02efe` were 1,992 green, and through #153 on
+`7a8b91d` are **2,006 XCTests green** (exact-head package trees at `1530bf4`, `5cf2426`, and
+`ad91b65` verified).
 
 **C-ABI oracle migration is already complete (PR #147, merged into `rewrite/swift-core-next` at
 `6522db2`).** `FindReplaceTests`, `KestrelCoreTests`, `SyntaxHighlightTests`, and
@@ -657,16 +659,15 @@ Integration contract / what remains after #145:
   explicitly untouched by #145 and still need U1/U2 integration. The coordinator must run
   `xcodegen generate` so the existing path sources discover the `.metal` and test files; no per-file
   `project.yml` entries are required.
-- **U0-CoreText blocker remains real (PR #149/#151/#152 merged, per-face seam not complete):**
+- **U2 renderer per-face adoption remains real (PR #149/#151/#152/#153 merged):**
   default `Editor` frames still use `MonospaceShaper` scalar glyph IDs unless the CoreText frame
   path is selected, and production frames need `CoreTextMonospaceShaper` with a `CTFont` matching
-  the renderer. Moreover `EncodedGlyph` only carries `glyphID/dx/dy` — no font/face identity per
-  run/glyph. `CoreTextMonospaceShaper` resolves fallback fonts for non-ASCII clusters, but
-  `MetalEditorGlyphAtlas` keys `(fontID, CGGlyph)` from the single primary `CTFont` handle and
-  rasterizes with that font; fallback faces/emoji/combining runs need explicit per-run/glyph face
-  identity (or a documented single-face constraint/fallback path) in the frame contract before
-  direct rendering is correct. The #151 layout facade and #152 overlay/theme/damage seam are now
-  merged; keep CoreText/face identity as the remaining U0 blocker and do not treat #145 as complete.
+  the renderer. #153 now provides `GlyphFaceIdentity`, per-glyph `EncodedGlyph.faceIdentity`, and
+  opt-in `perFaceGlyphs` fallback CGGlyph emission; however the app `MetalEditorGlyphAtlas` still
+  keys `(fontID, CGGlyph)` from one primary `CTFont` handle and `MetalEditorRenderer` ignores
+  `faceIdentity`. The app must adopt per-face font resolution/caching and full-identity atlas keys
+  (and keep `perFaceGlyphs=false` until it does). Keep app renderer adoption as the remaining U2
+  blocker and do not treat #145 as complete.
 - Renderer follow-ups from #145’s own gap list: replace path-based `GlyphRasterizer`/per-glyph
   `CGContext` + row reversal with reusable `CTFontDrawGlyphs` grayscale coverage context; replace
   single-page reset-on-full with multi-page/LRU eviction; add relocatable ring allocation checks and
@@ -767,18 +768,16 @@ before the dependent app PR:
    adoption still needs to map `MarkedTextState` lifecycle and delegate notifications through this
    API and decide/document grapheme snapping at layout-cluster boundaries; the engine overload snaps
    only scalar/surrogate boundaries.
-3. **CoreText glyph IDs / face identity in direct frames (PR #149 merged; PR #151 layout facade and
-   PR #152 overlay/theme seam merged; per-face atlas remains):** `KestrelEditor.Editor` currently uses concrete `MonospaceShaper` (`Editor.swift:57`)
-   whose glyph IDs are Unicode scalar values, while Metal atlas needs real `CGGlyph` for the active
-   `CTFont` (`CoreTextMonospaceShaper` exists in `KestrelText/CoreTextShaper.swift:12`). Need an
-   additive way for the app (Metal path) to produce CoreText-shaped `EncodedFrame` glyph IDs (or make
-   `Editor.frameWithTheme` use a CoreText shaper for app while preserving deterministic package
-   benchmarks/tests). Also `EncodedGlyph` only has `glyphID/dx/dy` and lacks fallback font/face
-   identity per run/glyph; CoreText cluster fallback (emoji/combining/non-primary faces) must either
-   carry face identity into the frame + atlas key (`(face, CGGlyph, scale)`) or have an explicit
-   documented single-face fallback policy. `MetalEditorGlyphAtlas` currently resolves one
-   `FontHandle` per frame from the primary `CTFont`, so this is a real correctness blocker for
-   non-primary/fallback glyphs, not just a font metrics detail. Renderer workstream blocks on this.
+3. **CoreText glyph IDs / face identity in direct frames (PR #149/#151/#152/#153 engine seams
+   merged; app renderer per-face adoption remains):** `KestrelEditor.Editor` still defaults to
+   concrete `MonospaceShaper` (`Editor.swift:57`); the CoreText frame path and #153
+   `GlyphFaceIdentity`/`perFaceGlyphs` now provide real fallback `CGGlyph`s and face identity
+   (KDL1 v1 rejects non-primary face-tagged frames explicitly). The app Metal renderer still needs
+   to resolve/cache `GlyphFaceIdentity.resolvedFont()` per glyph, key atlas entries by full face
+   identity + glyph + scale, switch font handles in `MetalEditorVertexEncoder`, and keep
+   `perFaceGlyphs=false` until then. `MetalEditorGlyphAtlas` currently resolves one `FontHandle`
+   per frame from the primary `CTFont`, so this remains a correctness blocker for non-primary/
+   fallback glyphs until the renderer adopts the seam.
 4. **Frame overlays/damage/caret shapes (PR #152 merged)**: `EditorFrameTheme`, `EditorFrameOverlay`,
    `EditorFrameOptions`, `EditorFrameRequest`, `Editor.frame(_:)`, CoreText framing overloads and
    pure `EditorFrameDamage` metadata now cover the shell overlay/theme/damage contract with
@@ -823,12 +822,13 @@ before the dependent app PR:
 
 ## 3. Staged PR plan (every merge builds and runs the app)
 
-### Stage U0 — Engine seam prep (package-only; #149/#150/#151/#152 merged, face seam active)
+### Stage U0 — Engine seam prep (package-only; #149/#150/#151/#152/#153 merged)
 
 - **Goal:** land additive engine APIs/tests from §2.7 without changing app behavior. **PRs #149
   (CoreText glyph IDs/multi-glyph clusters), #150 (baseline/IME seams), #151 (layout/hit-test/
-  document-line facade), and #152 (overlay/theme/damage seam) are merged.** Remaining U0 work is
-  fallback font/face identity/rendering and app adoption (§2.7 items 3 and 8).
+  document-line facade), #152 (overlay/theme/damage seam), and #153 (per-face glyph identity
+  seam) are merged.** Remaining work is renderer/atlas adoption and app usage of these seams
+  (§2.7 items 3 and 8).
 - **Paths:** `Packages/KestrelEngine/Sources/KestrelEditor/*`, `KestrelText/*`, `KestrelRender/*`,
   `KestrelVim/*` (only if Vim hook is chosen), and matching `Packages/KestrelEngine/Tests/*`.
 - **Implementation:** tests first (same Rust-origin comments); add saved-baseline absence,
@@ -1432,7 +1432,7 @@ have a single primary owner until their stage lands.
 | Owner | Owned paths | Do not edit concurrently |
 |---|---|---|
 | **Engine seam owner** (U0) | `Packages/KestrelEngine/Sources/KestrelEditor/**`, `KestrelText/**`, `KestrelRender/**`, `KestrelBuffer/**`, `KestrelSyntax/**`, `KestrelVim/**`, matching package tests | App shell (`Sources/Kestrel/**`), `project.yml`, generated project/Info.plist; only additive engine APIs requested by app owners |
-| **U0-CoreText/layout workstream (PR #149 + #151 layout facade + #152 overlay seam merged; per-face atlas remains)** | CoreText-shaped frame glyphs/face identity in `Packages/KestrelEngine/Sources/KestrelText/**` + `KestrelEditor/Frame.swift` (or app frame-source adapter owned jointly with renderer), layout/hit-test facade (`EditorLayout.swift`), and overlay/theme/damage seam (`EditorFrameOverlay.swift`, `EditorFrameDamage.swift`) | Do not mark complete without fallback-font/face tests and app overlay/layout parity adoption; coordinate with renderer owner for `EncodedGlyph` face metadata and with U1/U3 surface owners |
+| **U0-CoreText/layout workstream (PR #149 + #151 layout facade + #152 overlay seam + #153 per-face identity merged; app renderer/atlas adoption remains)** | CoreText-shaped frame glyphs/face identity in `Packages/KestrelEngine/Sources/KestrelText/**` + `KestrelEditor/Frame.swift`, layout/hit-test facade (`EditorLayout.swift`), and overlay/theme/damage seam (`EditorFrameOverlay.swift`, `EditorFrameDamage.swift`) | Do not mark complete without renderer/atlas per-face adoption and app overlay/layout parity adoption; coordinate with renderer owner for full-identity atlas keys and with U1/U3 surface owners |
 | **Document authority owner** (U1) | `Sources/Kestrel/Editor/Native/**` (new), `Sources/Kestrel/Scenes/EditorWindowModel.swift`, `Sources/Kestrel/Editor/Render/MetalEditorRepresentable.swift`, `Sources/Kestrel/Search/FindReplaceViewModel.swift`, `Sources/Kestrel/Bridge/CoreFindEngine.swift` callers, `Sources/Kestrel/Scenes/EditorWindowView.swift` model wiring only, tests `SceneLogicTests`/`UnsavedChangesTests`/`LargeFileTests`/`FileBrowserTests`/`WorkspaceTests`/`EditorPolishTests` model sections | `MetalEditorView` renderer internals, feature chrome views (until U4), engine package (U0 owners); coordinator moves `CoreExternalClassifier` out of `KestrelEditorHandle.swift` before retirement |
 | **Editor surface/input owner** (U1/U3) | `Sources/Kestrel/Editor/Render/MetalEditorView.swift`, `MetalEditorTextInput.swift`, `Editor/Input/**`, `Editor/Folds/**`, `Editor/Vim/**`, `Editor/Touch/**`, `Editor/Pointer/**`, `Editor/LargeFile/**`, `Editor/SmoothScroll.swift`, `Accessibility/**`, tests `EditorTextInputTests`/`FoldsTests`/`TouchSelectionTests`/`PointerSupportTests`/`AccessibilityTests`/`VimUITests`/`FindReplaceTests` view portions | Renderer files (U2/#145 owner), `EditorWindowModel.swift` (authority owner), chrome panels |
 | **Renderer owner** (U2, merged PR #145) | PR #145 files: `Sources/Kestrel/Editor/Render/MetalEditorRenderer.swift`, `MetalEditorGlyphAtlas.swift`, `MetalEditorShaders.metal`, `Tests/KestrelTests/MetalEditorDirectRendererTests.swift`; legacy `MetalDisplayListRenderer.swift`, `GlyphAtlas.swift`, renderer portions of `MetalEditorView` frame loop (coordinate with surface owner), tests `MetalEditorRenderTests`, `RenderLogicTests`, `DisplayListCodecTests` | Engine package / CoreText seam (U0-CoreText owner), `NativeEditorDocument`, input/touch/accessibility files, chrome, generated project |
@@ -1453,16 +1453,16 @@ land it in an earlier PR with tests green before later suites depend on it.
 
 ## 7. Unresolved blockers / decisions (do not invent answers)
 
-1. **CoreText per-face seam and app adoption gap (blocks complete U2; PR #145 renderer, PR #149
-   CoreText frames, PR #151 layout facade, and PR #152 overlay/theme/damage seam are merged):**
-   PR #145 adds `MetalEditorRenderer`/`MetalEditorVertexEncoder`/`MetalEditorGlyphAtlas`/
-   `MetalEditorShaders.metal` and consumes `KestrelRender.EncodedFrame`. Default
-   `KestrelEditor.Editor.frameWithTheme` still uses `MonospaceShaper` scalar glyph IDs rather than
-   CoreText `CGGlyph`s for the active `CTFont`, and `EncodedGlyph` lacks font/face identity, so
-   fallback faces (emoji/combining/non-primary faces) cannot resolve against
-   `MetalEditorGlyphAtlas`’s single primary `FontHandle` key. The #151 layout facade and #152
-   overlay/theme/damage contract are present, but the app still uses `EditorFrameBuilder`/full-String
-   helpers and must adopt them (including scalar/UTF-16 conversion, palette presets, and renderer
+1. **App renderer/atlas per-face adoption gap (blocks complete U2; PR #145 renderer, PR #149
+   CoreText frames, PR #151 layout facade, PR #152 overlay/theme/damage seam, and PR #153 per-face
+   identity seam are merged):** PR #145 adds `MetalEditorRenderer`/`MetalEditorVertexEncoder`/
+   `MetalEditorGlyphAtlas`/`MetalEditorShaders.metal` and consumes `KestrelRender.EncodedFrame`.
+   The engine now supplies opt-in per-face CoreText frames (`GlyphFaceIdentity`, fallback
+   `CGGlyph`s, `perFaceGlyphs`), but the app renderer still uses one primary `FontHandle` and
+   `MetalEditorGlyphAtlas` keys only the primary font, so fallback faces (emoji/combining/non-primary
+   faces) cannot render correctly until the app adopts full-identity atlas keys and per-glyph face
+   resolution. The app also still uses `EditorFrameBuilder`/full-String helpers and must adopt the
+   #151/#152 layout/overlay/damage seams (scalar/UTF-16 conversion, palette presets, renderer
    damage application). Until those land, `EditorFrameBuilder` cannot be retired from
    geometry/live rendering.
 2. **Vim single-document authority:** `KestrelVim.VimState` owns an independent mutable buffer and
@@ -1552,11 +1552,12 @@ land it in an earlier PR with tests green before later suites depend on it.
 
 ## 8. Suggested dispatch batches (after coordinator confirms §7 decisions)
 
-1. **Batch A (blocking seams + renderer integration):** merged PR #149 supplies the direct glyph
-   path, PR #150 the baseline/IME seams, PR #151 the CoreText-aware layout/hit-test/document-line
-   facade, and PR #152 the frame overlay/theme/damage seam. Finish fallback face identity/per-face
-   atlas keys + renderer integration with the #145 renderer (`60c7935`, 17 tests) rather than
-   starting a duplicate renderer, then hand the merged seams to U1/U2 adoption.
+1. **Batch A (renderer per-face integration + app adoption):** merged PR #149 supplies the direct
+   glyph path, PR #150 the baseline/IME seams, PR #151 the layout/hit-test/document-line facade,
+   PR #152 the frame overlay/theme/damage seam, and PR #153 the per-face glyph identity seam.
+   Integrate per-face font resolution/full-identity atlas keys with the #145 renderer (`60c7935`,
+   17 tests) rather than starting a duplicate renderer, then hand the merged seams to U1/U2 app
+   adoption.
 2. **Batch B (authority + surface):** U1 document authority/input/model cutover (including U0 layout
    seam adoption, `MetalEditorRepresentable`/`FindReplaceViewModel`, Vim conditional decision,
    saved-baseline/NUL behavior) with tests and UI smoke; then U3 touch/pointer/accessibility/

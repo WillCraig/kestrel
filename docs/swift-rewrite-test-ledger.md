@@ -12,13 +12,13 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelBuffer | buffer | 89 | 69 | green | index/anchor/load/encoding/save + randomized property sweeps; chunk-directory COW storage (persistent B+ tree optimization tracked) |
 | KestrelTheme | theme | 62 | 64 | green | color/model/defaults/builtins/core suites; JSON loader/validator/cascade/contrast audit; resources byte-identical |
 | KestrelSettings | settings | 84 | 84 | green | JSONC span parser/edits, layers/null-clear, validation, schema |
-| KestrelText | text | 87 | 98 | green | width model, greedy wrap + incremental WrapMap splice, layout/cache/shaper invariants; #149 resolved-font CoreText shaping, complete multi-glyph clusters/faces, tab/advance cache keys, controls and fallback identity |
-| KestrelRender | render | 10 | 10 | green | DisplayList + KDL1 v1 codec canonical/damage/malformed/mutation property tests; #152 overlay-compatible frame KDL1 round-trip unchanged |
+| KestrelText | text | 87 | 103 | green | width model, greedy wrap + incremental WrapMap splice, layout/cache/shaper invariants; #149 resolved-font CoreText shaping, complete multi-glyph clusters/faces, tab/advance cache keys, controls and fallback identity; #153 validated `GlyphFaceIdentity` (PostScript/size/traits/matrix/numeric variation axes) and real variable-font round-trip tests |
+| KestrelRender | render | 10 | 13 | green | DisplayList + KDL1 v1 codec canonical/damage/malformed/mutation property tests; #152 overlay-compatible frame KDL1 round-trip unchanged; #153 primary frames byte-identical and non-primary face-tagged frames rejected explicitly |
 | KestrelCommands | commands | 103 | 103 | green | keystroke grammar, registry, JSON keymaps/default/vim no-conflict, palette ranking, discoverability; resources byte-identical |
 | KestrelProject | project | 79 | 37 | amber | FakeFs/LocalFs containment+atomic save+watch, RecoveryStore v1-v3 header digest/seq/prune races, FileTree scan/ignore/rescan green; remaining corpus edge tests flagged |
 | KestrelSearch | search | 93 | 65 | amber | fuzzy DP, FinderIndex (MRU/recency/open/subtrees/events/FileTree), project search streaming/cancel/globs/preview green; some edge/property tests flagged |
 | KestrelRegex | (regex subset) | — | 40 | green | linear-time PikeVM compiled bytecode, Rust dialect subset, Unicode classes/scripts/case folding, replacement templates, fuzz/non-backtracking sweeps |
-| KestrelEditor | editor | 240 | 191 | green | selections, multi-cursor transactions, branching undo tree, folds, movement, dirty tracking, find/replace, Editor command surface, composed display map, KDL1 frame builder with wraps/folds/highlights, syntax auto-indent + theme-resolved syntax highlights; #149 CoreText direct frames/fallback spans/tab/advance invalidation; #150 saved-baseline/async-save/IME preview-commit-fold restore; #151 active CoreText-aware layout/hit-test facade, fold-hidden selection coverage, CRLF/cluster snapping, content size/visible ranges/line-column APIs and default tab sync; #152 additive frame overlay/theme/damage seam with shell parity, overlay highlights, easymotion glyph shaping, caret modes and scalar-correct CRLF damage snapshots; remaining property/fold integration tests, guarded fold/buffer access, monotonic foldVersion, fallback-face/renderer wiring flagged |
+| KestrelEditor | editor | 240 | 197 | green | selections, multi-cursor transactions, branching undo tree, folds, movement, dirty tracking, find/replace, Editor command surface, composed display map, KDL1 frame builder with wraps/folds/highlights, syntax auto-indent + theme-resolved syntax highlights; #149 CoreText direct frames/fallback spans/tab/advance invalidation; #150 saved-baseline/async-save/IME preview-commit-fold restore; #151 active CoreText-aware layout/hit-test facade, fold-hidden selection coverage, CRLF/cluster snapping, content size/visible ranges/line-column APIs and default tab sync; #152 additive frame overlay/theme/damage seam with shell parity, overlay highlights, easymotion glyph shaping, caret modes and scalar-correct CRLF damage snapshots; #153 opt-in per-face fallback CGGlyph/identity emission for frame/overlay paths with legacy byte identity and auxiliary gutter/fold/easymotion coverage; remaining property/fold integration tests, guarded fold/buffer access, monotonic foldVersion, app renderer/atlas adoption flagged |
 | KestrelSyntax | syntax | 124 | 129 | green | vendored tree-sitter 0.25.10 + 8 MIT grammars (PROVENANCE/licenses), queries byte-identical, registry/scopes/highlighter/folds/indent/brackets/outline/edit config/Blood fallback/incremental scheduler/viewport cache |
 | KestrelVim | vim | 616 | 289 (+599 corpus) | amber | full key/mode/motion/operator/visual/text-object/search/ex/register/options/keymap/plugins/easymotion/sneak/surround/commentary/which-key/ideavimrc/state port; 599/599 corpus replay green. Flagged gaps: surround tags, fold-hidden motion/remap bridge, advanced :s/:g/:normal/echo, marks edit-adjust, smart indent, editor transaction bridge, remaining Rust integration/property tests |
 | KestrelLsp | lsp | 108 (137 src tests) | 137 | green | transport/client lifecycle, diagnostics anchor/version/pull resultIds, completion/filter/snippets, navigation normalization, registry launch plans, remote plumbing; 2 external java_jdtls integration journeys deferred |
@@ -52,6 +52,9 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 - #152 exact-head full engine gate on `5cf2426`: **1,992 XCTest methods passed, 0 failures**
   across 19 targets (KestrelEditor 191, FrameOverlayTests 24, KestrelRender 10); merged package
   files identical at `6f02efe`.
+- #153 exact-head full engine gate on `ad91b65`: **2,006 XCTest methods passed, 0 failures**
+  across 19 targets (KestrelText 103, KestrelEditor 197, FaceIdentityFrameTests 7, KestrelRender 13,
+  FaceIdentityEncodeTests 3); merged package files identical at `7a8b91d`.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 daemon binary stdio integration tests pass.
 - App simulator unit tests (`KestrelTests`): **836 tests passed, 1 existing skip, 0 failures**;
   serial `KestrelUITests`: **3/3 passed** (Folds, Smoke, Scratchpad journey). Device build
@@ -165,6 +168,15 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   unchanged. Exact-head full gate: 1,992 XCTests (Editor 191, FrameOverlayTests 24, Render 10);
   merged tree matches tested head. Remaining U0: fallback-face identity/rendering, app adoption of
   layout/overlay/damage APIs, and remaining palette presets.
+- **U0 per-face glyph identity seam (#153)**: added validated `GlyphFaceIdentity` with immutable
+  normalized fields and numeric variation-axis round-trip (`resolvedFont() -> CTFont?`), real
+  fallback CTFont Identity stamped by CoreText shaper, opt-in `perFaceGlyphs` emission of fallback
+  `CGGlyph`s/identities for CoreText frames and overlays, and explicit KDL1 rejection of
+  non-primary face-tagged frames. Fixed review blockers for stringified variation axes/wrong-font
+  substitution and mutable NaN identity fields. Legacy CoreText frame bytes pinned by frozen hash;
+  auxiliary gutter/fold/easymotion per-face coverage added. Exact-head full gate: 2,006 XCTests
+  (Text 103, Editor 197, Render 13); merged tree matches tested head. Remaining U0: app
+  renderer/atlas adoption keyed by full face identity, plus app layout/overlay adoption.
 - **Pending next slices**: S4 native Metal editor surface + UIKit shell host cutover and
   CoreExternalClassifier cleanup, S9 git pull/push/SSH/local transport and shell Source Control
   parity, S8 SSH algorithm/e2e polish, S10 benchmark report + Swift 6 strict mode flip, S11
