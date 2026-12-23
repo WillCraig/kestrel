@@ -11,8 +11,10 @@ public struct LineExpr: Equatable, Sendable {
         self.offset = offset
     }
 
-    public func resolve(_ cursorLine: Int, _ lineCount: Int,
-                        _ markLines: [(Character, Int)]) -> Int {
+    public func resolve(
+        _ cursorLine: Int, _ lineCount: Int,
+        _ markLines: [(Character, Int)]
+    ) -> Int {
         let last = max(0, lineCount - 1)
         let baseValue: Int
         switch base {
@@ -51,8 +53,10 @@ public struct AddressRange: Equatable, Sendable {
         self.end = end
     }
 
-    public func resolve(_ cursorLine: Int, _ lineCount: Int,
-                        _ markLines: [(Character, Int)]) throws -> (Int, Int) {
+    public func resolve(
+        _ cursorLine: Int, _ lineCount: Int,
+        _ markLines: [(Character, Int)]
+    ) throws -> (Int, Int) {
         if start.missingMark(markLines) != nil || end.missingMark(markLines) != nil {
             throw VimError.message("E20: Mark not set")
         }
@@ -64,7 +68,9 @@ public struct AddressRange: Equatable, Sendable {
             case .dollar: base = last
             case .dot: base = min(cursorLine, last)
             case .mark(let ch):
-                base = markLines.first(where: { $0.0 == ch }).map { min(max(0, $0.1), last) } ?? min(cursorLine, last)
+                base =
+                    markLines.first(where: { $0.0 == ch }).map { min(max(0, $0.1), last) }
+                    ?? min(cursorLine, last)
             case .pattern: base = min(cursorLine, last)
             }
             return min(max(-1, base + e.offset), max(0, last))
@@ -72,7 +78,10 @@ public struct AddressRange: Equatable, Sendable {
         if signed(start) > signed(end) {
             throw VimError.message("E493: Backwards range given")
         }
-        return (start.resolve(cursorLine, lineCount, markLines), end.resolve(cursorLine, lineCount, markLines))
+        return (
+            start.resolve(cursorLine, lineCount, markLines),
+            end.resolve(cursorLine, lineCount, markLines)
+        )
     }
 }
 
@@ -99,8 +108,9 @@ public enum ExCommand: Equatable, Sendable {
     case split(vertical: Bool, path: String?)
     case windowClose, windowOnly
     case tabNext, tabPrevious, tabFirst, tabLast
-    case substitute(range: AddressRange?, pattern: String, replacement: String,
-                    flags: SubFlags, repeatLast: Bool)
+    case substitute(
+        range: AddressRange?, pattern: String, replacement: String,
+        flags: SubFlags, repeatLast: Bool)
     case delete(range: AddressRange?, register: RegisterName?)
     case move(range: AddressRange?, dest: LineExpr)
     case copy(range: AddressRange?, dest: LineExpr)
@@ -133,8 +143,10 @@ public struct ExContext {
     public var marks: [(Character, Int)]
     public var shiftwidth: Int
 
-    public init(filename: String? = nil, modified: Bool = false, lastSubstitute: String? = nil,
-                marks: [(Character, Int)] = [], shiftwidth: Int = 8) {
+    public init(
+        filename: String? = nil, modified: Bool = false, lastSubstitute: String? = nil,
+        marks: [(Character, Int)] = [], shiftwidth: Int = 8
+    ) {
         self.filename = filename
         self.modified = modified
         self.lastSubstitute = lastSubstitute
@@ -154,15 +166,17 @@ public struct ExOutcome: Equatable {
     public var yanked: (RegisterName, String)?
 
     public static func unchanged(_ text: String, _ cursor: Int) -> ExOutcome {
-        ExOutcome(text: text, cursor: cursor, effects: [], message: nil, substituted: 0,
-                  lastSubstitute: nil, deleted: nil, yanked: nil)
+        ExOutcome(
+            text: text, cursor: cursor, effects: [], message: nil, substituted: 0,
+            lastSubstitute: nil, deleted: nil, yanked: nil)
     }
 
     public static func == (a: ExOutcome, b: ExOutcome) -> Bool {
         a.text == b.text && a.cursor == b.cursor && a.effects == b.effects
             && a.message == b.message && a.substituted == b.substituted
             && a.lastSubstitute == b.lastSubstitute && a.deleted?.0 == b.deleted?.0
-            && a.deleted?.1 == b.deleted?.1 && a.yanked?.0 == b.yanked?.0 && a.yanked?.1 == b.yanked?.1
+            && a.deleted?.1 == b.deleted?.1 && a.yanked?.0 == b.yanked?.0
+            && a.yanked?.1 == b.yanked?.1
     }
 }
 
@@ -179,12 +193,18 @@ public func parseEx(_ input: String) throws -> ExCommand {
     if rest.hasPrefix(">") || rest.hasPrefix("<") {
         return try parseShift(range, rest)
     }
-    let alphaEnd = rest.unicodeScalars.firstIndex { !($0.value >= 65 && $0.value <= 90 || $0.value >= 97 && $0.value <= 122) }
+    let alphaEnd =
+        rest.unicodeScalars.firstIndex {
+            !($0.value >= 65 && $0.value <= 90 || $0.value >= 97 && $0.value <= 122)
+        }
         ?? rest.endIndex
     var name = String(rest[..<alphaEnd])
     var args = String(rest[alphaEnd...])
     var force = false
-    if name.hasSuffix("!") { name.removeLast(); force = true }
+    if name.hasSuffix("!") {
+        name.removeLast()
+        force = true
+    }
     if args.hasPrefix("!") {
         force = true
         args.removeFirst()
@@ -200,9 +220,11 @@ public func parseEx(_ input: String) throws -> ExCommand {
         if range != nil { throw VimError.message("E481: No range allowed") }
         return .quit(force: force)
     case "wq":
-        return .writeQuit(force: force, onlyIfModified: false, path: nonempty(trimmedArgs), range: range)
+        return .writeQuit(
+            force: force, onlyIfModified: false, path: nonempty(trimmedArgs), range: range)
     case "x":
-        return .writeQuit(force: force, onlyIfModified: true, path: nonempty(trimmedArgs), range: range)
+        return .writeQuit(
+            force: force, onlyIfModified: true, path: nonempty(trimmedArgs), range: range)
     case "e", "edit":
         if range != nil { throw VimError.message("E481: No range allowed") }
         return .edit(path: nonempty(trimmedArgs), force: force)
@@ -211,7 +233,8 @@ public func parseEx(_ input: String) throws -> ExCommand {
     case "b", "bu", "buf", "buff", "buffe", "buffer":
         return .bufferSwitch(range: range, name: nonempty(trimmedArgs), force: force)
     case "bn", "bne", "bnex", "bnext": return .bufferNext
-    case "bp", "bpr", "bpre", "bprev", "bprevi", "bprevio", "bpreviou", "bprevious": return .bufferPrevious
+    case "bp", "bpr", "bpre", "bprev", "bprevi", "bprevio", "bpreviou", "bprevious":
+        return .bufferPrevious
     case "bf", "bfi", "bfir", "bfirs", "bfirst": return .bufferFirst
     case "bl", "bla", "blas", "blast": return .bufferLast
     case "sp", "spl", "spli", "split":
@@ -252,7 +275,9 @@ public func parseEx(_ input: String) throws -> ExCommand {
     case "t", "co", "copy":
         return try parseMoveCopy(range, trimmedArgs, false)
     case "j", "jo", "joi", "join":
-        if !trimmedArgs.isEmpty { throw VimError.message("E488: Trailing characters: \(trimmedArgs)") }
+        if !trimmedArgs.isEmpty {
+            throw VimError.message("E488: Trailing characters: \(trimmedArgs)")
+        }
         return .join(range: range, force: force)
     case "p", "pr", "pri", "prin", "print":
         return try parsePrint(range, trimmedArgs, force)
@@ -284,7 +309,9 @@ func parseAddressRange(_ s: String) throws -> (AddressRange?, String) {
     if i < chars.count && chars[i] == "," {
         i += 1
         let rest = String(chars[i...])
-        return (AddressRange(start: LineExpr(base: .absolute(1)), end: LineExpr(base: .dollar)), rest)
+        return (
+            AddressRange(start: LineExpr(base: .absolute(1)), end: LineExpr(base: .dollar)), rest
+        )
     }
     guard let first = try parseLineExpr(chars, &i) else {
         return (nil, String(chars[i...]))
@@ -339,11 +366,15 @@ func parseLineExpr(_ chars: [Character], _ i: inout Int) throws -> LineExpr? {
                 i += 2
                 continue
             }
-            if chars[i] == c { i += 1; break }
+            if chars[i] == c {
+                i += 1
+                break
+            }
             pat.append(chars[i])
             i += 1
         }
-        base = .pattern(pattern: pat.replacingOccurrences(of: "\\\(c)", with: String(c)), backward: backward)
+        base = .pattern(
+            pattern: pat.replacingOccurrences(of: "\\\(c)", with: String(c)), backward: backward)
     } else if c == "+" || c == "-" {
         base = .dot
     } else {
@@ -380,7 +411,8 @@ func parseLineExpr(_ chars: [Character], _ i: inout Int) throws -> LineExpr? {
 
 func parseSubstitute(_ range: AddressRange?, _ args: String) throws -> ExCommand {
     if args.isEmpty {
-        return .substitute(range: range, pattern: "", replacement: "", flags: SubFlags(), repeatLast: true)
+        return .substitute(
+            range: range, pattern: "", replacement: "", flags: SubFlags(), repeatLast: true)
     }
     let chars = Array(args)
     let delim = chars[0]
@@ -419,8 +451,12 @@ func parseSubstitute(_ range: AddressRange?, _ args: String) throws -> ExCommand
     for (idx, ch) in flagsStr.enumerated() {
         switch ch {
         case "g": flags.global = true
-        case "i": flags.ignoreCase = true; flags.caseSensitive = false
-        case "I": flags.caseSensitive = true; flags.ignoreCase = false
+        case "i":
+            flags.ignoreCase = true
+            flags.caseSensitive = false
+        case "I":
+            flags.caseSensitive = true
+            flags.ignoreCase = false
         case "c": flags.confirm = true
         case "e": flags.suppressError = true
         case "n": flags.countOnly = true
@@ -429,14 +465,16 @@ func parseSubstitute(_ range: AddressRange?, _ args: String) throws -> ExCommand
         default: throw VimError.message("E488: Trailing characters: \(flagsStr)")
         }
     }
-    return .substitute(range: range, pattern: pattern, replacement: replacement,
-                       flags: flags, repeatLast: false)
+    return .substitute(
+        range: range, pattern: pattern, replacement: replacement,
+        flags: flags, repeatLast: false)
 }
 
 func parseDelete(_ range: AddressRange?, _ args: String) throws -> ExCommand {
     let reg = parseRegisterArg(args)
     if !args.isEmpty {
-        let leftover = args.replacingOccurrences(of: "\"", with: "").replacingOccurrences(of: " ", with: "")
+        let leftover = args.replacingOccurrences(of: "\"", with: "").replacingOccurrences(
+            of: " ", with: "")
         if leftover.count > 1 { throw VimError.message("E488: Trailing characters: \(args)") }
     }
     return .delete(range: range, register: reg)
@@ -447,14 +485,18 @@ func parseRegisterArg(_ args: String) -> RegisterName? {
     if t.isEmpty { return nil }
     var nameStr = t
     if nameStr.hasPrefix("\"") { nameStr.removeFirst() }
-    guard let sc = nameStr.unicodeScalars.first, nameStr.unicodeScalars.count >= 1 else { return nil }
+    guard let sc = nameStr.unicodeScalars.first, nameStr.unicodeScalars.count >= 1 else {
+        return nil
+    }
     return RegisterName.fromChar(sc)
 }
 
 func parseMoveCopy(_ range: AddressRange?, _ args: String, _ move: Bool) throws -> ExCommand {
     let chars = Array(args)
     var i = 0
-    guard let dest = try parseLineExpr(chars, &i), i >= chars.count || String(chars[i...]).trimmingCharacters(in: .whitespaces).isEmpty else {
+    guard let dest = try parseLineExpr(chars, &i),
+        i >= chars.count || String(chars[i...]).trimmingCharacters(in: .whitespaces).isEmpty
+    else {
         throw VimError.message("E14: Invalid address")
     }
     return move ? .move(range: range, dest: dest) : .copy(range: range, dest: dest)
@@ -466,9 +508,13 @@ func parseShift(_ range: AddressRange?, _ rest: String) throws -> ExCommand {
     let ch: Character = right ? ">" : "<"
     var times = 0
     for c in trimmed {
-        if c == ch { times += 1 }
-        else if c == " " || c == "\t" { continue }
-        else { throw VimError.message("E488: Trailing characters: \(trimmed)") }
+        if c == ch {
+            times += 1
+        } else if c == " " || c == "\t" {
+            continue
+        } else {
+            throw VimError.message("E488: Trailing characters: \(trimmed)")
+        }
     }
     if times == 0 { throw VimError.message("E471: Argument required") }
     return .shift(range: range, right: right, times: times)
@@ -477,7 +523,9 @@ func parseShift(_ range: AddressRange?, _ rest: String) throws -> ExCommand {
 func parsePrint(_ range: AddressRange?, _ args: String, _ force: Bool) throws -> ExCommand {
     if force { throw VimError.message("E477: No ! allowed") }
     if args.isEmpty { return .print(range: range, count: nil) }
-    guard let n = Int(args), n > 0 else { throw VimError.message("E488: Trailing characters: \(args)") }
+    guard let n = Int(args), n > 0 else {
+        throw VimError.message("E488: Trailing characters: \(args)")
+    }
     return .print(range: range, count: n)
 }
 
@@ -494,7 +542,10 @@ func parseGlobal(_ range: AddressRange?, _ args: String, _ invert: Bool) throws 
             i += 2
             continue
         }
-        if chars[i] == delim { i += 1; break }
+        if chars[i] == delim {
+            i += 1
+            break
+        }
         pat.append(chars[i])
         i += 1
     }
@@ -504,8 +555,10 @@ func parseGlobal(_ range: AddressRange?, _ args: String, _ invert: Bool) throws 
 
 // MARK: - Execution
 
-func resolveLine(_ expr: LineExpr, _ chars: VChars, _ cursor: Int, _ ctx: ExContext,
-                 _ search: inout SearchState) throws -> Int {
+func resolveLine(
+    _ expr: LineExpr, _ chars: VChars, _ cursor: Int, _ ctx: ExContext,
+    _ search: inout SearchState
+) throws -> Int {
     if expr.missingMark(ctx.marks) != nil { throw VimError.message("E20: Mark not set") }
     if case .pattern(let pat, let backward) = expr.base {
         let effective = pat.isEmpty ? search.pattern : pat
@@ -523,10 +576,12 @@ func resolveLine(_ expr: LineExpr, _ chars: VChars, _ cursor: Int, _ ctx: ExCont
         }
         let found: Int?
         if backward {
-            found = starts.last(where: { $0 < cursorLine })
+            found =
+                starts.last(where: { $0 < cursorLine })
                 ?? (search.options.wrapscan ? starts.last(where: { $0 >= cursorLine }) : nil)
         } else {
-            found = starts.first(where: { $0 > cursorLine })
+            found =
+                starts.first(where: { $0 > cursorLine })
                 ?? (search.options.wrapscan ? starts.first(where: { $0 <= cursorLine }) : nil)
         }
         try? search.setPattern(effective, backward ? .backward : .forward)
@@ -534,8 +589,10 @@ func resolveLine(_ expr: LineExpr, _ chars: VChars, _ cursor: Int, _ ctx: ExCont
             if search.options.wrapscan {
                 throw VimError.message("E486: Pattern not found: \(effective)")
             }
-            throw VimError.message(backward ? "E384: Search hit TOP without match for: \(effective)"
-                                            : "E385: Search hit BOTTOM without match for: \(effective)")
+            throw VimError.message(
+                backward
+                    ? "E384: Search hit TOP without match for: \(effective)"
+                    : "E385: Search hit BOTTOM without match for: \(effective)")
         }
         let last = max(0, lineCount - 1)
         return min(max(0, li + expr.offset), last)
@@ -547,7 +604,9 @@ func resolveLine(_ expr: LineExpr, _ chars: VChars, _ cursor: Int, _ ctx: ExCont
     case .dollar: base = last
     case .dot: base = min(lineOf(chars, cursor), last)
     case .mark(let ch):
-        base = ctx.marks.first(where: { $0.0 == ch }).map { min(max(0, $0.1), last) } ?? min(lineOf(chars, cursor), last)
+        base =
+            ctx.marks.first(where: { $0.0 == ch }).map { min(max(0, $0.1), last) }
+            ?? min(lineOf(chars, cursor), last)
     case .pattern: base = min(lineOf(chars, cursor), last)
     }
     let v = satAdd(base, expr.offset)
@@ -555,8 +614,10 @@ func resolveLine(_ expr: LineExpr, _ chars: VChars, _ cursor: Int, _ ctx: ExCont
     return max(0, v)
 }
 
-func resolveRangeLines(_ range: AddressRange?, _ chars: VChars, _ cursor: Int,
-                       _ ctx: ExContext, _ search: inout SearchState) throws -> (Int, Int) {
+func resolveRangeLines(
+    _ range: AddressRange?, _ chars: VChars, _ cursor: Int,
+    _ ctx: ExContext, _ search: inout SearchState
+) throws -> (Int, Int) {
     let lineCount = lineRanges(chars).count
     let last = max(0, lineCount - 1)
     guard let r = range else {
@@ -569,9 +630,11 @@ func resolveRangeLines(_ range: AddressRange?, _ chars: VChars, _ cursor: Int,
     return (a, b)
 }
 
-public func executeEx(_ text: String, _ cursorIn: Int, _ search: inout SearchState,
-                      _ cmd: ExCommand, _ ctx: ExContext,
-                      confirm: (Int, String, String) -> Bool = { _, _, _ in true }) -> ExOutcome {
+public func executeEx(
+    _ text: String, _ cursorIn: Int, _ search: inout SearchState,
+    _ cmd: ExCommand, _ ctx: ExContext,
+    confirm: (Int, String, String) -> Bool = { _, _, _ in true }
+) -> ExOutcome {
     let chars = toChars(text)
     let cursor = clampNormalCursor(chars, cursorIn)
     func writePath(_ path: String?) -> String? { path ?? ctx.filename }
@@ -579,11 +642,14 @@ public func executeEx(_ text: String, _ cursorIn: Int, _ search: inout SearchSta
     case .write(let path, let range):
         do {
             let r = try optionalRange(range, chars, cursor, ctx, &search)
-            return ExOutcome(text: text, cursor: cursor,
-                             effects: [.write(path: writePath(path), range: r)],
-                             message: nil, substituted: 0, lastSubstitute: nil, deleted: nil, yanked: nil)
+            return ExOutcome(
+                text: text, cursor: cursor,
+                effects: [.write(path: writePath(path), range: r)],
+                message: nil, substituted: 0, lastSubstitute: nil, deleted: nil, yanked: nil)
         } catch {
-            var o = ExOutcome.unchanged(text, cursor); o.message = (error as? VimError)?.message; return o
+            var o = ExOutcome.unchanged(text, cursor)
+            o.message = (error as? VimError)?.message
+            return o
         }
     case .quit(let force):
         if ctx.modified && !force {
@@ -591,47 +657,72 @@ public func executeEx(_ text: String, _ cursorIn: Int, _ search: inout SearchSta
             o.message = "E37: No write since last change (add ! to override)"
             return o
         }
-        var o = ExOutcome.unchanged(text, cursor); o.effects = [.quit]; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.effects = [.quit]
+        return o
     case .writeQuit(let force, let onlyIfModified, let path, let range):
         do {
             let r = try optionalRange(range, chars, cursor, ctx, &search)
             var o = ExOutcome.unchanged(text, cursor)
-            o.effects = [.writeQuit(onlyIfModified: onlyIfModified, force: force,
-                                    path: writePath(path), range: r)]
+            o.effects = [
+                .writeQuit(
+                    onlyIfModified: onlyIfModified, force: force,
+                    path: writePath(path), range: r)
+            ]
             return o
         } catch {
-            var o = ExOutcome.unchanged(text, cursor); o.message = (error as? VimError)?.message; return o
+            var o = ExOutcome.unchanged(text, cursor)
+            o.message = (error as? VimError)?.message
+            return o
         }
     case .edit(let path, let force):
         let p: String?
         if path == "%" { p = ctx.filename ?? "%" } else { p = path }
-        var o = ExOutcome.unchanged(text, cursor); o.effects = [.edit(path: p, force: force)]; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.effects = [.edit(path: p, force: force)]
+        return o
     case .bufferDelete(let range, let name, let force):
         var o = ExOutcome.unchanged(text, cursor)
-        o.effects = [.bufferDelete(range: range, name: name, force: force)]; return o
+        o.effects = [.bufferDelete(range: range, name: name, force: force)]
+        return o
     case .bufferSwitch(let range, let name, let force):
         var o = ExOutcome.unchanged(text, cursor)
-        o.effects = [.bufferSwitch(range: range, name: name, force: force)]; return o
+        o.effects = [.bufferSwitch(range: range, name: name, force: force)]
+        return o
     case .bufferNext, .tabNext:
-        var o = ExOutcome.unchanged(text, cursor); o.effects = [.command("buffer.nextTab")]; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.effects = [.command("buffer.nextTab")]
+        return o
     case .bufferPrevious, .tabPrevious:
-        var o = ExOutcome.unchanged(text, cursor); o.effects = [.command("buffer.previousTab")]; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.effects = [.command("buffer.previousTab")]
+        return o
     case .bufferFirst, .tabFirst:
-        var o = ExOutcome.unchanged(text, cursor); o.effects = [.command("buffer.firstTab")]; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.effects = [.command("buffer.firstTab")]
+        return o
     case .bufferLast, .tabLast:
-        var o = ExOutcome.unchanged(text, cursor); o.effects = [.command("buffer.lastTab")]; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.effects = [.command("buffer.lastTab")]
+        return o
     case .split(let vertical, let path):
         var o = ExOutcome.unchanged(text, cursor)
         o.effects = [.command(vertical ? "window.splitRight" : "window.splitBelow")]
         if let path = path { o.effects.append(.edit(path: path, force: false)) }
         return o
     case .windowClose:
-        var o = ExOutcome.unchanged(text, cursor); o.effects = [.command("window.close")]; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.effects = [.command("window.close")]
+        return o
     case .windowOnly:
-        var o = ExOutcome.unchanged(text, cursor); o.effects = [.command("window.closeOthers")]; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.effects = [.command("window.closeOthers")]
+        return o
     case .noHighlight:
         search.clearHighlight()
-        var o = ExOutcome.unchanged(text, cursor); o.effects = [.clearHighlight]; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.effects = [.clearHighlight]
+        return o
     case .gotoLine(let expr):
         do {
             let li = try resolveLine(expr, chars, cursor, ctx, &search)
@@ -640,7 +731,9 @@ public func executeEx(_ text: String, _ cursorIn: Int, _ search: inout SearchSta
             o.cursor = firstNonblank(chars, ranges[li])
             return o
         } catch {
-            var o = ExOutcome.unchanged(text, cursor); o.message = (error as? VimError)?.message; return o
+            var o = ExOutcome.unchanged(text, cursor)
+            o.message = (error as? VimError)?.message
+            return o
         }
     case .unknown(let name):
         var o = ExOutcome.unchanged(text, cursor)
@@ -667,20 +760,25 @@ public func executeEx(_ text: String, _ cursorIn: Int, _ search: inout SearchSta
         o.message = "E492: Not an editor command: normal"
         return o
     case .substitute(let range, let pattern, let replacement, let flags, let repeatLast):
-        return executeExSubstitute(text, cursor, &search, range, pattern, replacement, flags, repeatLast, ctx, confirm)
+        return executeExSubstitute(
+            text, cursor, &search, range, pattern, replacement, flags, repeatLast, ctx, confirm)
     }
 }
 
-func optionalRange(_ range: AddressRange?, _ chars: VChars, _ cursor: Int,
-                   _ ctx: ExContext, _ search: inout SearchState) throws -> ClosedRange<Int>? {
+func optionalRange(
+    _ range: AddressRange?, _ chars: VChars, _ cursor: Int,
+    _ ctx: ExContext, _ search: inout SearchState
+) throws -> ClosedRange<Int>? {
     guard let range = range else { return nil }
     let (a, b) = try resolveRangeLines(Optional(range), chars, cursor, ctx, &search)
     return a...b
 }
 
-func executeExDelete(_ text: String, _ cursor: Int, _ search: inout SearchState,
-                     _ range: AddressRange?, _ register: RegisterName?,
-                     _ ctx: ExContext) -> ExOutcome {
+func executeExDelete(
+    _ text: String, _ cursor: Int, _ search: inout SearchState,
+    _ range: AddressRange?, _ register: RegisterName?,
+    _ ctx: ExContext
+) -> ExOutcome {
     let chars = toChars(text)
     let ranges = lineRanges(chars)
     do {
@@ -688,7 +786,10 @@ func executeExDelete(_ text: String, _ cursor: Int, _ search: inout SearchState,
         let start = ranges[first].0
         let end = ranges[last].1
         let deleted = sliceToString(chars, start..<end)
-        let fullLinewise = ranges.count == 1 ? start..<(chars.count) : start..<min(chars.count, end + (last < ranges.count - 1 ? 1 : 0))
+        let fullLinewise =
+            ranges.count == 1
+            ? start..<(chars.count)
+            : start..<min(chars.count, end + (last < ranges.count - 1 ? 1 : 0))
         var rest = chars
         var s = start
         var e = end
@@ -703,17 +804,22 @@ func executeExDelete(_ text: String, _ cursor: Int, _ search: inout SearchState,
         let newRanges = lineRanges(rest)
         let newLine = min(first, max(0, newRanges.count - 1))
         let newCursor = rest.isEmpty ? 0 : firstNonblank(rest, newRanges[newLine])
-        return ExOutcome(text: charsToString(rest), cursor: newCursor, effects: [],
-                         message: nil, substituted: 0, lastSubstitute: nil,
-                         deleted: (register ?? .unnamed, deleted), yanked: nil)
+        return ExOutcome(
+            text: charsToString(rest), cursor: newCursor, effects: [],
+            message: nil, substituted: 0, lastSubstitute: nil,
+            deleted: (register ?? .unnamed, deleted), yanked: nil)
     } catch {
-        var o = ExOutcome.unchanged(text, cursor); o.message = (error as? VimError)?.message; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.message = (error as? VimError)?.message
+        return o
     }
 }
 
-func executeExYank(_ text: String, _ cursor: Int, _ search: inout SearchState,
-                   _ range: AddressRange?, _ register: RegisterName?,
-                   _ ctx: ExContext) -> ExOutcome {
+func executeExYank(
+    _ text: String, _ cursor: Int, _ search: inout SearchState,
+    _ range: AddressRange?, _ register: RegisterName?,
+    _ ctx: ExContext
+) -> ExOutcome {
     let chars = toChars(text)
     let ranges = lineRanges(chars)
     do {
@@ -725,13 +831,17 @@ func executeExYank(_ text: String, _ cursor: Int, _ search: inout SearchState,
         o.yanked = (register ?? .unnamed, yanked)
         return o
     } catch {
-        var o = ExOutcome.unchanged(text, cursor); o.message = (error as? VimError)?.message; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.message = (error as? VimError)?.message
+        return o
     }
 }
 
-func executeExMoveCopy(_ text: String, _ cursor: Int, _ search: inout SearchState,
-                       _ range: AddressRange?, _ dest: LineExpr, _ move: Bool,
-                       _ ctx: ExContext) -> ExOutcome {
+func executeExMoveCopy(
+    _ text: String, _ cursor: Int, _ search: inout SearchState,
+    _ range: AddressRange?, _ dest: LineExpr, _ move: Bool,
+    _ ctx: ExContext
+) -> ExOutcome {
     let chars = toChars(text)
     let ranges = lineRanges(chars)
     do {
@@ -745,19 +855,26 @@ func executeExMoveCopy(_ text: String, _ cursor: Int, _ search: inout SearchStat
         if move { lines.removeSubrange(first...last) }
         // Insert after destLine (adjusted for removed lines).
         var target = destLine + 1
-        if move && destLine >= last { target -= (last - first + 1) }
-        else if move && destLine >= first { target = first }
+        if move && destLine >= last {
+            target -= (last - first + 1)
+        } else if move && destLine >= first {
+            target = first
+        }
         target = min(max(0, target), lines.count)
         lines.insert(contentsOf: block, at: target)
         let newText = lines.joined(separator: "\n")
         let newChars = toChars(newText)
         var o = ExOutcome.unchanged(newText, min(cursor, newChars.count))
         if move {
-            o.cursor = clampNormalCursor(newChars, lineRanges(newChars)[min(target, max(0, lineRanges(newChars).count - 1))].0)
+            o.cursor = clampNormalCursor(
+                newChars,
+                lineRanges(newChars)[min(target, max(0, lineRanges(newChars).count - 1))].0)
         }
         return o
     } catch {
-        var o = ExOutcome.unchanged(text, cursor); o.message = (error as? VimError)?.message; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.message = (error as? VimError)?.message
+        return o
     }
 }
 
@@ -768,8 +885,12 @@ func joinLinesVim(_ segments: [String]) -> String {
             joined = segIn
         } else {
             let trimmed = String(segIn.drop(while: { $0 == " " || $0 == "\t" }))
-            if !joined.isEmpty && !joined.hasSuffix(" ") && !joined.hasSuffix("\t") && !trimmed.isEmpty {
-                joined += joined.hasSuffix(".") || joined.hasSuffix("!") || joined.hasSuffix("?") ? "  " : " "
+            if !joined.isEmpty && !joined.hasSuffix(" ") && !joined.hasSuffix("\t")
+                && !trimmed.isEmpty
+            {
+                joined +=
+                    joined.hasSuffix(".") || joined.hasSuffix("!") || joined.hasSuffix("?")
+                    ? "  " : " "
             }
             joined += trimmed
         }
@@ -777,8 +898,10 @@ func joinLinesVim(_ segments: [String]) -> String {
     return joined
 }
 
-func executeExJoin(_ text: String, _ cursor: Int, _ search: inout SearchState,
-                   _ range: AddressRange?, _ force: Bool, _ ctx: ExContext) -> ExOutcome {
+func executeExJoin(
+    _ text: String, _ cursor: Int, _ search: inout SearchState,
+    _ range: AddressRange?, _ force: Bool, _ ctx: ExContext
+) -> ExOutcome {
     let chars = toChars(text)
     let ranges = lineRanges(chars)
     let last = max(0, ranges.count - 1)
@@ -795,7 +918,9 @@ func executeExJoin(_ text: String, _ cursor: Int, _ search: inout SearchState,
             lastLine = min(cur + 1, last)
         }
     } catch {
-        var o = ExOutcome.unchanged(text, cursor); o.message = (error as? VimError)?.message; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.message = (error as? VimError)?.message
+        return o
     }
     if lastLine <= firstLine {
         return ExOutcome.unchanged(text, cursor)
@@ -817,9 +942,11 @@ func executeExJoin(_ text: String, _ cursor: Int, _ search: inout SearchState,
     return ExOutcome.unchanged(charsToString(out), clampNormalCursor(out, cursorPos))
 }
 
-func executeExShift(_ text: String, _ cursor: Int, _ search: inout SearchState,
-                    _ range: AddressRange?, _ right: Bool, _ times: Int,
-                    _ ctx: ExContext) -> ExOutcome {
+func executeExShift(
+    _ text: String, _ cursor: Int, _ search: inout SearchState,
+    _ range: AddressRange?, _ right: Bool, _ times: Int,
+    _ ctx: ExContext
+) -> ExOutcome {
     let chars = toChars(text)
     do {
         let (first, last) = try resolveRangeLines(range, chars, cursor, ctx, &search)
@@ -835,12 +962,16 @@ func executeExShift(_ text: String, _ cursor: Int, _ search: inout SearchState,
         o.cursor = firstNonblank(out, ranges[min(last, ranges.count - 1)])
         return o
     } catch {
-        var o = ExOutcome.unchanged(text, cursor); o.message = (error as? VimError)?.message; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.message = (error as? VimError)?.message
+        return o
     }
 }
 
-func executeExPrint(_ text: String, _ cursor: Int, _ search: inout SearchState,
-                    _ range: AddressRange?, _ count: Int?, _ ctx: ExContext) -> ExOutcome {
+func executeExPrint(
+    _ text: String, _ cursor: Int, _ search: inout SearchState,
+    _ range: AddressRange?, _ count: Int?, _ ctx: ExContext
+) -> ExOutcome {
     let chars = toChars(text)
     let ranges = lineRanges(chars)
     do {
@@ -858,14 +989,18 @@ func executeExPrint(_ text: String, _ cursor: Int, _ search: inout SearchState,
         o.cursor = ranges[min(last, ranges.count - 1)].0
         return o
     } catch {
-        var o = ExOutcome.unchanged(text, cursor); o.message = (error as? VimError)?.message; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.message = (error as? VimError)?.message
+        return o
     }
 }
 
-func executeExGlobal(_ text: String, _ cursor: Int, _ search: inout SearchState,
-                     _ range: AddressRange?, _ pattern: String, _ invert: Bool,
-                     _ cmdStr: String, _ ctx: ExContext,
-                     _ confirm: (Int, String, String) -> Bool) -> ExOutcome {
+func executeExGlobal(
+    _ text: String, _ cursor: Int, _ search: inout SearchState,
+    _ range: AddressRange?, _ pattern: String, _ invert: Bool,
+    _ cmdStr: String, _ ctx: ExContext,
+    _ confirm: (Int, String, String) -> Bool
+) -> ExOutcome {
     let chars = toChars(text)
     let lineCount = lineRanges(chars).count
     let first: Int
@@ -873,20 +1008,28 @@ func executeExGlobal(_ text: String, _ cursor: Int, _ search: inout SearchState,
     do {
         if let r = range {
             let resolved = try resolveRangeLines(r, chars, cursor, ctx, &search)
-            first = resolved.0; lastLine = resolved.1
+            first = resolved.0
+            lastLine = resolved.1
         } else {
-            first = 0; lastLine = lineCount - 1
+            first = 0
+            lastLine = lineCount - 1
         }
     } catch {
-        var o = ExOutcome.unchanged(text, cursor); o.message = (error as? VimError)?.message; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.message = (error as? VimError)?.message
+        return o
     }
     let patternEff = pattern.isEmpty ? search.pattern : pattern
     if patternEff.isEmpty {
-        var o = ExOutcome.unchanged(text, cursor); o.message = "E35: No previous regular expression"; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.message = "E35: No previous regular expression"
+        return o
     }
     let caseSens = caseSensitivity(patternEff, search.options)
     guard let re = try? compileWithCase(patternEff, caseSens) else {
-        var o = ExOutcome.unchanged(text, cursor); o.message = "invalid pattern"; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.message = "invalid pattern"
+        return o
     }
     try? search.setPattern(patternEff, .forward)
     let hay: String = charsToString(chars).replacingOccurrences(of: "\r\n", with: "\n")
@@ -905,11 +1048,15 @@ func executeExGlobal(_ text: String, _ cursor: Int, _ search: inout SearchState,
         return o
     }
     guard let inner = try? parseEx(cmdStr) else {
-        var o = ExOutcome.unchanged(text, cursor); o.message = "E492: Not an editor command: \(cmdStr)"; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.message = "E492: Not an editor command: \(cmdStr)"
+        return o
     }
     switch inner {
     case .normal, .global:
-        var o = ExOutcome.unchanged(text, cursor); o.message = "E492: Not an editor command: \(cmdStr)"; return o
+        var o = ExOutcome.unchanged(text, cursor)
+        o.message = "E492: Not an editor command: \(cmdStr)"
+        return o
     default: break
     }
     var curText = text
@@ -931,16 +1078,17 @@ func executeExGlobal(_ text: String, _ cursor: Int, _ search: inout SearchState,
         let nowLines = lineRanges(toChars(curText)).count
         delta += nowLines - curRanges.count
     }
-    return ExOutcome(text: curText, cursor: clampNormalCursor(toChars(curText), curCursor),
-                     effects: [], message: nil, substituted: 0, lastSubstitute: lastSub,
-                     deleted: deleted, yanked: yanked)
+    return ExOutcome(
+        text: curText, cursor: clampNormalCursor(toChars(curText), curCursor),
+        effects: [], message: nil, substituted: 0, lastSubstitute: lastSub,
+        deleted: deleted, yanked: yanked)
 }
 
 public func expandReplacement(_ groups: [String?], _ template: String) -> String {
     let chars = Array(template)
     var out = ""
     var i = 0
-    var mode = 0 // 0 none, 1 upper, 2 lower, 3 upperNext, 4 lowerNext
+    var mode = 0  // 0 none, 1 upper, 2 lower, 3 upperNext, 4 lowerNext
     func emit(_ s: String) {
         switch mode {
         case 1: out += s.uppercased()
@@ -1001,10 +1149,12 @@ public func expandReplacement(_ groups: [String?], _ template: String) -> String
     return out
 }
 
-func executeExSubstitute(_ text: String, _ cursorIn: Int, _ search: inout SearchState,
-                         _ range: AddressRange?, _ patternIn: String, _ replacementIn: String,
-                         _ flagsIn: SubFlags, _ repeatLast: Bool, _ ctx: ExContext,
-                         _ confirm: (Int, String, String) -> Bool) -> ExOutcome {
+func executeExSubstitute(
+    _ text: String, _ cursorIn: Int, _ search: inout SearchState,
+    _ range: AddressRange?, _ patternIn: String, _ replacementIn: String,
+    _ flagsIn: SubFlags, _ repeatLast: Bool, _ ctx: ExContext,
+    _ confirm: (Int, String, String) -> Bool
+) -> ExOutcome {
     var chars = toChars(text)
     let ranges = lineRanges(chars)
     var flags = flagsIn
@@ -1045,20 +1195,35 @@ func executeExSubstitute(_ text: String, _ cursorIn: Int, _ search: inout Search
         first = resolved.0
         last = resolved.1
     } catch {
-        var o = ExOutcome.unchanged(text, cursorIn); o.message = (error as? VimError)?.message; return o
+        var o = ExOutcome.unchanged(text, cursorIn)
+        o.message = (error as? VimError)?.message
+        return o
     }
     let effectivePattern = pattern.isEmpty ? search.pattern : pattern
     if effectivePattern.isEmpty {
-        var o = ExOutcome.unchanged(text, cursorIn); o.message = "E35: No previous regular expression"; return o
+        var o = ExOutcome.unchanged(text, cursorIn)
+        o.message = "E35: No previous regular expression"
+        return o
     }
     let cs: CaseSensitivity
-    if flags.caseSensitive { cs = .sensitive }
-    else if flags.ignoreCase { cs = .insensitive }
-    else { cs = caseSensitivity(effectivePattern, search.options) }
-    guard let re = try? compileWithCase(effectivePattern, cs) else {
-        var o = ExOutcome.unchanged(text, cursorIn); o.message = "invalid pattern"; return o
+    if flags.caseSensitive {
+        cs = .sensitive
+    } else if flags.ignoreCase {
+        cs = .insensitive
+    } else {
+        cs = caseSensitivity(effectivePattern, search.options)
     }
-    struct Planned { var start: Int; var end: Int; var repl: String; var accept: Bool }
+    guard let re = try? compileWithCase(effectivePattern, cs) else {
+        var o = ExOutcome.unchanged(text, cursorIn)
+        o.message = "invalid pattern"
+        return o
+    }
+    struct Planned {
+        var start: Int
+        var end: Int
+        var repl: String
+        var accept: Bool
+    }
     var plans: [(Int, [Planned])] = []
     var matchNo = 0
     var counted = 0
@@ -1067,27 +1232,19 @@ func executeExSubstitute(_ text: String, _ cursorIn: Int, _ search: inout Search
         let fullLine = sliceToString(chars, ls..<le)
         let hadCr = le > ls && chars[le - 1] == "\r" && le < chars.count && chars[le] == "\n"
         let lineText = hadCr ? String(fullLine.dropLast()) : fullLine
-        let ns = lineText as NSString
-        let matches = re.matches(in: lineText, options: [], range: NSRange(location: 0, length: ns.length))
+        let matches = re.findAll(in: lineText)
         var planned: [Planned] = []
         for (idx, m) in matches.enumerated() {
             if !flags.global && idx > 0 { break }
             matchNo += 1
             var groups: [String?] = []
-            for gi in 0..<m.numberOfRanges {
-                let r = m.range(at: gi)
-                if r.location == NSNotFound {
-                    groups.append(nil)
-                } else {
-                    groups.append(ns.substring(with: r))
-                }
+            for gi in 0..<m.captures.count {
+                groups.append(m.captures[gi]?.text)
             }
             let repl = expandReplacement(groups, replacement)
-            let accept = flags.confirm ? confirm(matchNo, ns.substring(with: m.range), repl) : true
+            let accept = flags.confirm ? confirm(matchNo, m.text, repl) : true
             if flags.countOnly { counted += 1 }
-            let startScalar = scalarOffset(forUTF16: m.range.location, in: lineText)
-            let endScalar = scalarOffset(forUTF16: NSMaxRange(m.range), in: lineText)
-            planned.append(Planned(start: startScalar, end: endScalar, repl: repl, accept: accept))
+            planned.append(Planned(start: m.start, end: m.end, repl: repl, accept: accept))
         }
         plans.append((li, planned))
     }
@@ -1113,7 +1270,9 @@ func executeExSubstitute(_ text: String, _ cursorIn: Int, _ search: inout Search
                 lastChangedLine = max(lastChangedLine ?? li, li)
             }
             if count > 0 {
-                if lastScalar < lineChars.count { rebuilt.append(contentsOf: lineChars[lastScalar...]) }
+                if lastScalar < lineChars.count {
+                    rebuilt.append(contentsOf: lineChars[lastScalar...])
+                }
                 substituted += count
                 let rebuiltStr = charsToString(rebuilt)
                 if flags.printLines { printed.append(rebuiltStr) }
@@ -1140,17 +1299,22 @@ func executeExSubstitute(_ text: String, _ cursorIn: Int, _ search: inout Search
     } else {
         newCursor = cursorIn
     }
-    var o = ExOutcome(text: charsToString(chars),
-                      cursor: flags.countOnly ? cursorIn : newCursor,
-                      effects: [], message: nil, substituted: substituted,
-                      lastSubstitute: remember, deleted: nil, yanked: nil)
-    if flags.countOnly { o.message = String(substituted) }
-    else if flags.printLines { o.message = printed.joined(separator: "\n") }
+    var o = ExOutcome(
+        text: charsToString(chars),
+        cursor: flags.countOnly ? cursorIn : newCursor,
+        effects: [], message: nil, substituted: substituted,
+        lastSubstitute: remember, deleted: nil, yanked: nil)
+    if flags.countOnly {
+        o.message = String(substituted)
+    } else if flags.printLines {
+        o.message = printed.joined(separator: "\n")
+    }
     return o
 }
 
 func parseSubstituteBody(_ body: String) -> (String, String, SubFlags)? {
-    guard let cmd = try? parseEx("s\(body)"), case .substitute(_, let p, let r, let f, _) = cmd else {
+    guard let cmd = try? parseEx("s\(body)"), case .substitute(_, let p, let r, let f, _) = cmd
+    else {
         return nil
     }
     return (p, r, f)

@@ -547,9 +547,9 @@ final class SearchModuleTests: XCTestCase {
     // core/crates/vim/src/search.rs::tests::translation_anchors_and_literals
     func testTranslationAnchorsAndLiterals() throws {
         let re = try compileVimRegex("a^b", SearchOptions())
-        XCTAssertNotNil(re.firstMatch(in: "a^b", options: [], range: NSRange(location: 0, length: 3)))
-        XCTAssertNil(re.firstMatch(in: "ab", options: [], range: NSRange(location: 0, length: 2)))
+        XCTAssertNotNil(re.find(in: "a^b"))
+        XCTAssertNil(re.find(in: "ab"))
         let re2 = try compileVimRegex("f(bar)", SearchOptions())
-        XCTAssertNotNil(re2.firstMatch(in: "f(bar)", options: [], range: NSRange(location: 0, length: 6)))
+        XCTAssertNotNil(re2.find(in: "f(bar)"))
     }
 }

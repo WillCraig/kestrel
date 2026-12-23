@@ -6,10 +6,13 @@ import KestrelEditor
 extension VimState {
     // MARK: - Insert / Replace
 
-    func startInsertSession(dot: DotChange?, insertStart: Int, times: Int,
-                            snapshot: (VChars, Int, Int)) {
-        insertSession = InsertSession(dot: dot, undoSnapshot: snapshot,
-                                      insertStart: insertStart, times: times, block: nil)
+    func startInsertSession(
+        dot: DotChange?, insertStart: Int, times: Int,
+        snapshot: (VChars, Int, Int)
+    ) {
+        insertSession = InsertSession(
+            dot: dot, undoSnapshot: snapshot,
+            insertStart: insertStart, times: times, block: nil)
         mode = .insert
     }
 
@@ -43,7 +46,10 @@ extension VimState {
             let ls = lineStart(chars, cursor)
             var indent: VChars = []
             var i = ls
-            while i < le && isBlank(chars[i]) { indent.append(chars[i]); i += 1 }
+            while i < le && isBlank(chars[i]) {
+                indent.append(chars[i])
+                i += 1
+            }
             let term: VChars = ce < le ? ["\r", "\n"] : ["\n"]
             chars.insert(contentsOf: term, at: ce)
             chars.insert(contentsOf: indent, at: ce + term.count)
@@ -56,7 +62,10 @@ extension VimState {
             let le = lineEnd(chars, cursor)
             var indent: VChars = []
             var i = ls
-            while i < le && isBlank(chars[i]) { indent.append(chars[i]); i += 1 }
+            while i < le && isBlank(chars[i]) {
+                indent.append(chars[i])
+                i += 1
+            }
             let term: VChars = contentEnd(chars, le) < le ? ["\r", "\n"] : ["\n"]
             chars.insert(contentsOf: indent, at: ls)
             chars.insert(contentsOf: term, at: ls + indent.count)
@@ -189,9 +198,15 @@ extension VimState {
             var cols = 0
             var removeEnd = ls
             while removeEnd < le && cols < sw {
-                if chars[removeEnd] == " " { cols += 1; removeEnd += 1 }
-                else if chars[removeEnd] == "\t" { cols += sw; removeEnd += 1 }
-                else { break }
+                if chars[removeEnd] == " " {
+                    cols += 1
+                    removeEnd += 1
+                } else if chars[removeEnd] == "\t" {
+                    cols += sw
+                    removeEnd += 1
+                } else {
+                    break
+                }
             }
             if removeEnd == ls { return }
             let removed = removeEnd - ls
@@ -209,7 +224,8 @@ extension VimState {
 
     func insertRegisterText(_ name: Unicode.Scalar) {
         guard let reg = RegisterName.fromChar(name),
-              var content = registers.get(reg) else { return }
+            var content = registers.get(reg)
+        else { return }
         if content.kind == .linewise && !content.text.isEmpty && !content.text.hasSuffix("\n") {
             content.text += "\n"
         }
@@ -434,15 +450,18 @@ extension VimState {
     }
 
     func noteLastVisual(_ v: VisualState) {
-        let lv = LastVisual(kind: v.kind, anchor: lineColOf(chars, v.anchor),
-                            head: lineColOf(chars, cursor), toEol: v.toEol)
+        let lv = LastVisual(
+            kind: v.kind, anchor: lineColOf(chars, v.anchor),
+            head: lineColOf(chars, cursor), toEol: v.toEol)
         lastVisual = lv
         let lo: (Int, Int)
         let hi: (Int, Int)
         if lv.anchor.0 < lv.head.0 || (lv.anchor.0 == lv.head.0 && lv.anchor.1 <= lv.head.1) {
-            lo = lv.anchor; hi = lv.head
+            lo = lv.anchor
+            hi = lv.head
         } else {
-            lo = lv.head; hi = lv.anchor
+            lo = lv.head
+            hi = lv.anchor
         }
         motionCtx.marks["<"] = lo
         motionCtx.marks[">"] = hi
@@ -450,8 +469,9 @@ extension VimState {
 
     func doGv() {
         guard let last = lastVisual else { return }
-        visual = VisualState(kind: last.kind, anchor: offsetOfLineCol(chars, last.anchor),
-                             toEol: last.toEol)
+        visual = VisualState(
+            kind: last.kind, anchor: offsetOfLineCol(chars, last.anchor),
+            toEol: last.toEol)
         mode = visualMode(last.kind)
         cursor = offsetOfLineCol(chars, last.head)
         clampCursor()
@@ -508,7 +528,8 @@ extension VimState {
             pendingFind = nil
             if case .char(let c) = key {
                 if find.easymotion && find.kind == .toNext && easymotionLabelsActive(true) {
-                    beginEasymotionInner(.oneChar, String(Character(c)), find.op, "f\(Character(c))")
+                    beginEasymotionInner(
+                        .oneChar, String(Character(c)), find.op, "f\(Character(c))")
                 } else {
                     let motion: Motion
                     switch find.kind {
@@ -561,22 +582,33 @@ extension VimState {
             if case .char(let c) = key {
                 switch c {
                 case "g":
-                    let spec = MotionSpec(motion: .firstLine, count: count); count = nil
+                    let spec = MotionSpec(motion: .firstLine, count: count)
+                    count = nil
                     completeMotion(spec)
                 case "e", "E":
-                    let spec = MotionSpec(motion: c == "e" ? .wordEndBackward : .wordEndBackwardBig, count: count)
+                    let spec = MotionSpec(
+                        motion: c == "e" ? .wordEndBackward : .wordEndBackwardBig, count: count)
                     count = nil
                     completeMotion(spec)
                 case "_":
-                    let spec = MotionSpec(motion: .lastNonBlank, count: count); count = nil
+                    let spec = MotionSpec(motion: .lastNonBlank, count: count)
+                    count = nil
                     completeMotion(spec)
-                case "v": count = nil; doGv()
-                case "t": count = nil; effects.append(.command("buffer.nextTab"))
-                case "T": count = nil; effects.append(.command("buffer.previousTab"))
+                case "v":
+                    count = nil
+                    doGv()
+                case "t":
+                    count = nil
+                    effects.append(.command("buffer.nextTab"))
+                case "T":
+                    count = nil
+                    effects.append(.command("buffer.previousTab"))
                 case "j": doDisplayMotion(true)
                 case "k": doDisplayMotion(false)
                 case "q", "w":
-                    exitVisual(); count = nil; effects.append(.command("lsp.format"))
+                    exitVisual()
+                    count = nil
+                    effects.append(.command("lsp.format"))
                 case "n": doGn(false)
                 case "N": doGn(true)
                 case "J": doVisualJoin(true)
@@ -584,9 +616,11 @@ extension VimState {
                 case "U": doVisualOperator(.uppercase)
                 case "~": doVisualOperator(.toggleCase)
                 case "f", "F":
-                    exitVisual(); doGf()
+                    exitVisual()
+                    doGf()
                 case "x":
-                    exitVisual(); doGx()
+                    exitVisual()
+                    doGx()
                 case "c" where options.commentary:
                     doVisualCommentary()
                 case "s" where options.surround:
@@ -649,11 +683,22 @@ extension VimState {
         }
         switch c {
         case "v":
-            if visual?.kind == .char { exitVisual() }
-            else if var v = visual { v.kind = .char; visual = v; mode = .visual }
+            if visual?.kind == .char {
+                exitVisual()
+            } else if var v = visual {
+                v.kind = .char
+                visual = v
+                mode = .visual
+            }
         case "V":
-            if visual?.kind == .line { exitVisual() }
-            else if var v = visual { v.kind = .line; v.toEol = false; visual = v; mode = .visualLine }
+            if visual?.kind == .line {
+                exitVisual()
+            } else if var v = visual {
+                v.kind = .line
+                v.toEol = false
+                visual = v
+                mode = .visualLine
+            }
         case "o":
             if var v = visual {
                 swap(&v.anchor, &cursor)
@@ -668,19 +713,24 @@ extension VimState {
             count = nil
             pendingVisualSurround = true
         case "s" where sneakEnabled:
-            pendingSneak = PendingSneak(backward: false, buf: "", op: nil,
-                                        motionCount: count, easymotion: false)
+            pendingSneak = PendingSneak(
+                backward: false, buf: "", op: nil,
+                motionCount: count, easymotion: false)
             count = nil
         case ";" where lastSneak != nil:
-            let mc = count; count = nil
+            let mc = count
+            count = nil
             doSneakRepeat(false, op: nil, motionCount: mc)
         case "," where lastSneak != nil:
-            let mc = count; count = nil
+            let mc = count
+            count = nil
             doSneakRepeat(true, op: nil, motionCount: mc)
         case ">": doVisualOperator(.indentRight)
         case "<": doVisualOperator(.indentLeft)
         case "=":
-            exitVisual(); count = nil; effects.append(.command("lsp.format"))
+            exitVisual()
+            count = nil
+            effects.append(.command("lsp.format"))
         case "u": doVisualOperator(.lowercase)
         case "U": doVisualOperator(.uppercase)
         case "~": doVisualOperator(.toggleCase)
@@ -780,7 +830,8 @@ extension VimState {
             case .delete: action = .delete
             default: action = .change
             }
-            let large = (op == .delete || op == .change)
+            let large =
+                (op == .delete || op == .change)
                 && (sel.kind == .line || content.isLarge())
             if op == .delete || op == .change || op == .yank {
                 registers.store(register, content, action, large)
@@ -812,19 +863,21 @@ extension VimState {
             visual = nil
             noteLastVisual(v)
             mode = .normal
-            startInsertSession(dot: nil, insertStart: cursor, times: 1,
-                               snapshot: (chars, cursor, undoSeq))
+            startInsertSession(
+                dot: nil, insertStart: cursor, times: 1,
+                snapshot: (chars, cursor, undoSeq))
             return
         }
         let sel = v.selection(chars, cursor)
         let lines = sel.ranges.map { lineOf(chars, $0.lowerBound) }
         let column: Int
         if right {
-            column = sel.ranges.map { r -> Int in
-                let li = lineOf(chars, r.lowerBound)
-                let (_, le) = lineRangeByIndex(chars, li)
-                return contentEnd(chars, le) - lineStart(chars, r.lowerBound)
-            }.max() ?? sel.blockLeft
+            column =
+                sel.ranges.map { r -> Int in
+                    let li = lineOf(chars, r.lowerBound)
+                    let (_, le) = lineRangeByIndex(chars, li)
+                    return contentEnd(chars, le) - lineStart(chars, r.lowerBound)
+                }.max() ?? sel.blockLeft
         } else {
             column = sel.blockLeft
         }
@@ -832,9 +885,10 @@ extension VimState {
         cursor = min(firstLs + column, lineEndContent(chars, sel.ranges[0].lowerBound))
         visual = nil
         noteLastVisual(v)
-        insertSession = InsertSession(dot: nil, undoSnapshot: (chars, cursor, undoSeq),
-                                      insertStart: cursor, times: 1,
-                                      block: BlockInsert(column: column, lines: lines, typed: ""))
+        insertSession = InsertSession(
+            dot: nil, undoSnapshot: (chars, cursor, undoSeq),
+            insertStart: cursor, times: 1,
+            block: BlockInsert(column: column, lines: lines, typed: ""))
         mode = .insert
     }
 
@@ -997,10 +1051,12 @@ extension VimState {
             return
         }
         noteLastVisual(v)
-        let blockCtx: BlockInsert? = sel.kind == .block
-            ? BlockInsert(column: sel.blockLeft,
-                          lines: sel.ranges.map { lineOf(chars, $0.lowerBound) },
-                          typed: typed.map { String(Character($0)) } ?? "")
+        let blockCtx: BlockInsert? =
+            sel.kind == .block
+            ? BlockInsert(
+                column: sel.blockLeft,
+                lines: sel.ranges.map { lineOf(chars, $0.lowerBound) },
+                typed: typed.map { String(Character($0)) } ?? "")
             : nil
         let dotBody: String? = sel.kind == .char ? "gh" : (sel.kind == .line ? "gH" : nil)
         let (_, register) = takeRegister()
@@ -1021,13 +1077,16 @@ extension VimState {
                 let (ls, le) = ranges[first]
                 cursor = min(ls + block.column, le)
             }
-            insertSession = InsertSession(dot: nil, undoSnapshot: pre,
-                                          insertStart: cursor, times: 1, block: block)
+            insertSession = InsertSession(
+                dot: nil, undoSnapshot: pre,
+                insertStart: cursor, times: 1, block: block)
             mode = .insert
             syncGoal()
             return
         }
-        let dot = dotBody.map { DotChange(prefix: "", count: nil, body: $0, insert: "", enterInsert: true) }
+        let dot = dotBody.map {
+            DotChange(prefix: "", count: nil, body: $0, insert: "", enterInsert: true)
+        }
         startInsertSession(dot: dot, insertStart: cursor, times: 1, snapshot: pre)
         if let c = typed { insertChar(c, key) }
         syncGoal()
@@ -1039,8 +1098,9 @@ extension VimState {
         let cnt = count
         count = nil
         _ = takeRegister()
-        pendingSearch = SearchInput(dir: dir, origin: cursor, buf: "", count: cnt,
-                                    histPos: nil, histSaved: "")
+        pendingSearch = SearchInput(
+            dir: dir, origin: cursor, buf: "", count: cnt,
+            histPos: nil, histSaved: "")
     }
 
     func refreshSearchPreview(_ input: SearchInput) {
@@ -1152,9 +1212,13 @@ extension VimState {
         while let last = charsArr.last, last == " " || last == "\t" { charsArr.removeLast() }
         if let last = charsArr.last {
             if last.isLetter || last.isNumber || last == "_" {
-                while let l = charsArr.last, l.isLetter || l.isNumber || l == "_" { charsArr.removeLast() }
+                while let l = charsArr.last, l.isLetter || l.isNumber || l == "_" {
+                    charsArr.removeLast()
+                }
             } else {
-                while let l = charsArr.last, !(l.isLetter || l.isNumber || l == "_" || l == " " || l == "\t") {
+                while let l = charsArr.last,
+                    !(l.isLetter || l.isNumber || l == "_" || l == " " || l == "\t")
+                {
                     charsArr.removeLast()
                 }
             }
@@ -1214,8 +1278,9 @@ extension VimState {
         }
         let range = OpRange(start: min(cursor, start), end: max(cursor, start), kind: .charwise)
         let body = "\(opCtx.op.keys)\(reverse ? "N" : "n")"
-        executeOperator(opCtx.op, range, opCtx.register,
-                        DotParts(prefix: opCtx.prefixKeys, count: opCtx.opCount, bodyAfter: body))
+        executeOperator(
+            opCtx.op, range, opCtx.register,
+            DotParts(prefix: opCtx.prefixKeys, count: opCtx.opCount, bodyAfter: body))
     }
 
     func doGn(_ backward: Bool) {
@@ -1234,10 +1299,12 @@ extension VimState {
         if let opCtx = opCtx {
             let range = OpRange(start: m.0, end: max(m.1, m.0), kind: .charwise)
             let body = "\(opCtx.op.keys)\(backward ? "gN" : "gn")"
-            executeOperator(opCtx.op, range, opCtx.register,
-                            DotParts(prefix: opCtx.prefixKeys,
-                                     count: cnt > 1 ? cnt : opCtx.opCount,
-                                     bodyAfter: body))
+            executeOperator(
+                opCtx.op, range, opCtx.register,
+                DotParts(
+                    prefix: opCtx.prefixKeys,
+                    count: cnt > 1 ? cnt : opCtx.opCount,
+                    bodyAfter: body))
             return
         }
         let visualChar = mode == .visual && visual?.kind == .char
@@ -1301,7 +1368,9 @@ extension VimState {
             } else if backward {
                 m = search.incsearchMatch(chars, cursor, pattern, .backward)
             } else {
-                if let prev = search.nextDir(chars, cursor, .backward, 1), prev.0 < cursor && prev.1 > cursor {
+                if let prev = search.nextDir(chars, cursor, .backward, 1),
+                    prev.0 < cursor && prev.1 > cursor
+                {
                     m = prev
                 } else {
                     m = search.incsearchMatch(chars, cursor, pattern, .forward)
@@ -1327,8 +1396,9 @@ extension VimState {
             }
             let target = pending.buf
             pending.buf = ""
-            completeSneak(target, pending.backward, pending.op, pending.motionCount,
-                          record: true, easymotionOrigin: pending.easymotion)
+            completeSneak(
+                target, pending.backward, pending.op, pending.motionCount,
+                record: true, easymotionOrigin: pending.easymotion)
         case .backspace:
             if !pending.buf.isEmpty { pending.buf.removeLast() }
             pendingSneak = pending
@@ -1343,11 +1413,14 @@ extension VimState {
             return
         }
         let backward = last.backward != reverse
-        completeSneak(last.target, backward, op, motionCount, record: false, easymotionOrigin: false)
+        completeSneak(
+            last.target, backward, op, motionCount, record: false, easymotionOrigin: false)
     }
 
-    func completeSneak(_ target: String, _ backward: Bool, _ op: OpCtx?, _ motionCount: Int?,
-                       record: Bool, easymotionOrigin: Bool) {
+    func completeSneak(
+        _ target: String, _ backward: Bool, _ op: OpCtx?, _ motionCount: Int?,
+        record: Bool, easymotionOrigin: Bool
+    ) {
         let total = multiplyCounts(op?.opCount, motionCount) ?? 1
         let isSurround = op?.surround != nil
         if record && !backward && easymotionLabelsActive(easymotionOrigin) && !isSurround {
@@ -1367,12 +1440,14 @@ extension VimState {
                 range = OpRange(start: start, end: cursor, kind: .charwise)
             } else {
                 let targetLen = target.unicodeScalars.count
-                range = OpRange(start: cursor, end: min(chars.count, start + targetLen), kind: .charwise)
+                range = OpRange(
+                    start: cursor, end: min(chars.count, start + targetLen), kind: .charwise)
             }
             let motionDigits = motionCount.map(String.init) ?? ""
             let body = "\(opCtx.op.keys)\(motionDigits)\(backward ? "S" : "s")\(target)"
-            executeOperator(opCtx.op, range, opCtx.register,
-                            DotParts(prefix: opCtx.prefixKeys, count: opCtx.opCount, bodyAfter: body))
+            executeOperator(
+                opCtx.op, range, opCtx.register,
+                DotParts(prefix: opCtx.prefixKeys, count: opCtx.opCount, bodyAfter: body))
             return
         }
         cursor = start
@@ -1393,8 +1468,10 @@ extension VimState {
     }
 
     @discardableResult
-    func beginEasymotionInner(_ kind: EasymotionKind, _ target: String, _ op: OpCtx?,
-                              _ bodyAfter: String) -> EasymotionBegin {
+    func beginEasymotionInner(
+        _ kind: EasymotionKind, _ target: String, _ op: OpCtx?,
+        _ bodyAfter: String
+    ) -> EasymotionBegin {
         cancelPendingCounts()
         let cands = easymotionCandidates(charsToString(chars), cursor, target, kind)
         switch cands.count {
@@ -1404,24 +1481,29 @@ extension VimState {
             resolveEasymotion(kind, target, cands[0].offset, "", op, bodyAfter)
             return .jumped
         default:
-            pendingEasymotion = PendingEasymotion(kind: kind, target: target, candidates: cands,
-                                                  typed: "", op: op, bodyAfter: bodyAfter)
+            pendingEasymotion = PendingEasymotion(
+                kind: kind, target: target, candidates: cands,
+                typed: "", op: op, bodyAfter: bodyAfter)
             return .pending
         }
     }
 
-    func resolveEasymotion(_ kind: EasymotionKind, _ target: String, _ offset: Int,
-                           _ typedLabel: String, _ op: OpCtx?, _ bodyAfter: String) {
+    func resolveEasymotion(
+        _ kind: EasymotionKind, _ target: String, _ offset: Int,
+        _ typedLabel: String, _ op: OpCtx?, _ bodyAfter: String
+    ) {
         if kind == .twoChar {
             lastSneak = LastSneak(backward: false, target: target)
         }
         if let opCtx = op {
-            let range = OpRange(start: cursor,
-                                end: min(chars.count, offset + target.unicodeScalars.count),
-                                kind: .charwise)
+            let range = OpRange(
+                start: cursor,
+                end: min(chars.count, offset + target.unicodeScalars.count),
+                kind: .charwise)
             let body = "\(opCtx.op.keys)\(bodyAfter)\(typedLabel)"
-            executeOperator(opCtx.op, range, opCtx.register,
-                            DotParts(prefix: opCtx.prefixKeys, count: opCtx.opCount, bodyAfter: body))
+            executeOperator(
+                opCtx.op, range, opCtx.register,
+                DotParts(prefix: opCtx.prefixKeys, count: opCtx.opCount, bodyAfter: body))
             return
         }
         cursor = offset
@@ -1443,8 +1525,9 @@ extension VimState {
             }
             if narrowed.count == 1 && narrowed[0].label == session.typed {
                 let cand = narrowed[0]
-                resolveEasymotion(session.kind, session.target, cand.offset,
-                                  session.typed, session.op, session.bodyAfter)
+                resolveEasymotion(
+                    session.kind, session.target, cand.offset,
+                    session.typed, session.op, session.bodyAfter)
                 return
             }
             session.candidates = narrowed
@@ -1488,7 +1571,8 @@ extension VimState {
         bumpTextVersion()
         cursor = newCursor
         modified = true
-        lastChange = DotChange(prefix: prefix, count: cnt, body: body, insert: "", enterInsert: false)
+        lastChange = DotChange(
+            prefix: prefix, count: cnt, body: body, insert: "", enterInsert: false)
         syncGoal()
         clampCursor()
     }
@@ -1524,8 +1608,10 @@ extension VimState {
         guard !undoStack.isEmpty else { return }
         // Find newest transition that changed exactly one line.
         func singleChanged(_ before: VChars, _ after: VChars) -> Int? {
-            let bl = charsToString(before).split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-            let al = charsToString(after).split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            let bl = charsToString(before).split(separator: "\n", omittingEmptySubsequences: false)
+                .map(String.init)
+            let al = charsToString(after).split(separator: "\n", omittingEmptySubsequences: false)
+                .map(String.init)
             if bl.count != al.count { return nil }
             var found: Int?
             for i in 0..<bl.count where bl[i] != al[i] {
@@ -1555,9 +1641,11 @@ extension VimState {
         }
         if boundary == stackLen { return }
         let snapText = charsToString(undoStack[boundary].0)
-        let snapLines = snapText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let snapLines = snapText.split(separator: "\n", omittingEmptySubsequences: false).map(
+            String.init)
         if t >= snapLines.count { return }
-        var lines = charsToString(chars).split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var lines = charsToString(chars).split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
         if t >= lines.count { return }
         if lines[t] == snapLines[t] { return }
         lines[t] = snapLines[t]
@@ -1624,8 +1712,9 @@ extension VimState {
             if let range = rangeForMotion(chars, cursor, eff, &ctx) {
                 motionCtx = ctx
                 let body = "\(op.op.keys)\(down ? "<C-D>" : "<C-U>")"
-                executeOperator(op.op, range, op.register,
-                                DotParts(prefix: op.prefixKeys, count: op.opCount, bodyAfter: body))
+                executeOperator(
+                    op.op, range, op.register,
+                    DotParts(prefix: op.prefixKeys, count: op.opCount, bodyAfter: body))
             }
             return
         }
@@ -1642,7 +1731,8 @@ extension VimState {
         let p = min(max(0, pos), chars.count)
         let lineEndPos = lineEndContent(chars, min(p, max(0, chars.count - 1)))
         cursor = min(p, lineEndPos)
-        startInsertSession(dot: nil, insertStart: cursor, times: 1, snapshot: (chars, cursor, undoSeq))
+        startInsertSession(
+            dot: nil, insertStart: cursor, times: 1, snapshot: (chars, cursor, undoSeq))
     }
 
     func doJumpList(_ step: Int) {
@@ -1813,7 +1903,9 @@ extension VimState {
                 case .normal, .global: needsState = true
                 default: needsState = false
                 }
-            } else { needsState = false }
+            } else {
+                needsState = false
+            }
         default:
             needsState = false
         }
@@ -1823,9 +1915,10 @@ extension VimState {
         }
         let preChars = chars
         let preCursor = cursor
-        let ctx = ExContext(filename: filename, modified: modified,
-                            lastSubstitute: lastSubstitute, marks: markLines(),
-                            shiftwidth: shiftwidth)
+        let ctx = ExContext(
+            filename: filename, modified: modified,
+            lastSubstitute: lastSubstitute, marks: markLines(),
+            shiftwidth: shiftwidth)
         var confQueue = confirmations
         confirmations = []
         let out = executeEx(charsToString(chars), cursor, &search, cmd, ctx) { _, _, _ in
@@ -1858,8 +1951,10 @@ extension VimState {
             case .quit:
                 effects.append(.quit)
             case .writeQuit(let onlyIfModified, let force, let path, let range):
-                effects.append(.writeQuit(onlyIfModified: onlyIfModified, force: force,
-                                          path: path, range: range))
+                effects.append(
+                    .writeQuit(
+                        onlyIfModified: onlyIfModified, force: force,
+                        path: path, range: range))
             case .edit(let path, let force):
                 effects.append(.edit(path: path, force: force))
             case .bufferDelete(let range, let name, let force):
@@ -1872,11 +1967,15 @@ extension VimState {
         }
         let wholeBufferWrite: Bool = {
             if case .write(_, let range) = out.effects.first ?? .clearHighlight {
-                if let r = range { return r.lowerBound == 0 && r.upperBound == chars.filter { $0 == "\n" }.count }
+                if let r = range {
+                    return r.lowerBound == 0 && r.upperBound == chars.filter { $0 == "\n" }.count
+                }
                 return true
             }
             if case .writeQuit(_, _, _, let range) = out.effects.first ?? .clearHighlight {
-                if let r = range { return r.lowerBound == 0 && r.upperBound == chars.filter { $0 == "\n" }.count }
+                if let r = range {
+                    return r.lowerBound == 0 && r.upperBound == chars.filter { $0 == "\n" }.count
+                }
                 return true
             }
             return false
@@ -1886,7 +1985,8 @@ extension VimState {
             switch first {
             case .write(_, let range), .writeQuit(_, _, _, let range):
                 let newlineCount = chars.filter { $0 == "\n" }.count
-                let whole = range == nil || (range!.lowerBound == 0 && range!.upperBound == newlineCount)
+                let whole =
+                    range == nil || (range!.lowerBound == 0 && range!.upperBound == newlineCount)
                 if whole { modified = false }
             default: break
             }
@@ -1922,9 +2022,10 @@ extension VimState {
 
     func resolveExRange(_ range: AddressRange?) throws -> (Int, Int) {
         let chars = toChars(text)
-        let ctx = ExContext(filename: filename, modified: modified,
-                            lastSubstitute: lastSubstitute, marks: markLines(),
-                            shiftwidth: shiftwidth)
+        let ctx = ExContext(
+            filename: filename, modified: modified,
+            lastSubstitute: lastSubstitute, marks: markLines(),
+            shiftwidth: shiftwidth)
         return try resolveRangeLines(range, chars, cursor, ctx, &search)
     }
 
@@ -1979,9 +2080,11 @@ extension VimState {
         do {
             if let r = range {
                 let res = try resolveExRange(r)
-                first = res.0; last = res.1
+                first = res.0
+                last = res.1
             } else {
-                first = 0; last = max(0, lineRanges(chars).count - 1)
+                first = 0
+                last = max(0, lineRanges(chars).count - 1)
             }
         } catch {
             effects.append(.message((error as? VimError)?.message ?? "\(error)"))
@@ -2003,8 +2106,7 @@ extension VimState {
         for li in first...last {
             let (ls, le) = lineRangeByIndex(chars, li)
             let line = sliceToString(chars, ls..<le)
-            let isMatch = re.firstMatch(in: line, options: [],
-                                        range: NSRange(location: 0, length: (line as NSString).length)) != nil
+            let isMatch = re.isMatch(in: line)
             if isMatch != invert { matched.append(li) }
         }
         if inner.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -2056,9 +2158,11 @@ extension VimState {
             let prefix = String(trimmed[..<nameStart])
             if !prefix.isEmpty && prefix.allSatisfy({ $0.isNumber || "%$.,+-".contains($0) }) {
                 let rest = String(trimmed[nameStart...])
-                let parts = rest.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
+                let parts = rest.split(
+                    separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
                 let namePart = String(parts[0])
-                let args = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespaces) : ""
+                let args =
+                    parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespaces) : ""
                 let name = namePart.hasSuffix("!") ? String(namePart.dropLast()) : namePart
                 if ["u", "un", "und", "undo"].contains(name) {
                     let jump = prefix.allSatisfy({ $0.isNumber }) ? Int(prefix) : nil
@@ -2072,7 +2176,8 @@ extension VimState {
             }
         }
         if let first = trimmed.unicodeScalars.first,
-           (first.value >= 48 && first.value <= 57) || first == "%" || first == "$" || first == "." {
+            (first.value >= 48 && first.value <= 57) || first == "%" || first == "$" || first == "."
+        {
             return false
         }
         let firstWS = trimmed.firstIndex(where: { $0.isWhitespace })
@@ -2109,7 +2214,8 @@ extension VimState {
                     let base = String(token.dropLast())
                     switch canonicalOption(base) {
                     case "number": effects.append(.command("editor.toggleLineNumbers"))
-                    case "relativenumber": effects.append(.command("editor.toggleRelativeLineNumbers"))
+                    case "relativenumber":
+                        effects.append(.command("editor.toggleRelativeLineNumbers"))
                     case "wrap": effects.append(.command("editor.toggleWrap"))
                     default: break
                     }
@@ -2118,7 +2224,8 @@ extension VimState {
             syncOptions()
             return true
         case "history":
-            effects.append(.command(args.hasPrefix("/") ? "vim.searchHistory" : "vim.commandHistory"))
+            effects.append(
+                .command(args.hasPrefix("/") ? "vim.searchHistory" : "vim.commandHistory"))
             return true
         case "registers":
             effects.append(.command("vim.showRegisters"))
@@ -2244,16 +2351,19 @@ extension VimState {
             let total = multiplyCounts(preCount, cnt) ?? 1
             let digits = total > 1 ? String(total) : ""
             let range = rangeBetweenDisplay(target)
-            pendingSurround = .char(.wrapRange(start: range.start, end: range.end,
-                                                dot: "gsa\(digits)\(down ? "gj" : "gk")"))
+            pendingSurround = .char(
+                .wrapRange(
+                    start: range.start, end: range.end,
+                    dot: "gsa\(digits)\(down ? "gj" : "gk")"))
             return
         }
         if let op = pendingOperator {
             pendingOperator = nil
             let range = rangeBetweenDisplay(target)
             let body = "\(op.op.keys)\(down ? "gj" : "gk")"
-            executeOperator(op.op, range, op.register,
-                            DotParts(prefix: op.prefixKeys, count: op.opCount, bodyAfter: body))
+            executeOperator(
+                op.op, range, op.register,
+                DotParts(prefix: op.prefixKeys, count: op.opCount, bodyAfter: body))
             return
         }
         cursor = target
@@ -2283,7 +2393,8 @@ extension VimState {
     func displayMotionOffset(_ down: Bool, _ cnt: Int) -> Int {
         let segs = displaySegments()
         let cur = min(cursor, chars.count)
-        let idx = segs.firstIndex { cur >= $0.0 && cur < $0.1 }
+        let idx =
+            segs.firstIndex { cur >= $0.0 && cur < $0.1 }
             ?? segs.lastIndex { cur >= $0.0 && cur <= $0.1 }
             ?? (segs.count - 1)
         let (segStart, _) = segs[idx]
@@ -2305,8 +2416,9 @@ extension VimState {
         }
         let first = min(cl, tl)
         let last = max(cl, tl)
-        return OpRange(start: lineRangeByIndex(chars, first).0,
-                       end: lineRangeByIndex(chars, last).1, kind: .linewise)
+        return OpRange(
+            start: lineRangeByIndex(chars, first).0,
+            end: lineRangeByIndex(chars, last).1, kind: .linewise)
     }
 
     func doAddSubtract(_ sign: Int) {
@@ -2327,7 +2439,9 @@ extension VimState {
             firstFrom = start
         } else {
             let li = min(lineOf(chars, cursor), ranges.count - 1)
-            firstLine = li; lastLine = li; firstFrom = cursor
+            firstLine = li
+            lastLine = li
+            firstFrom = cursor
         }
         var edits: [(Int, Int, VChars, Int)] = []
         for (off, li) in (firstLine...lastLine).enumerated() {
@@ -2355,32 +2469,43 @@ extension VimState {
             exitVisual()
         }
         clampCursor()
-        lastChange = DotChange(prefix: "", count: typedCount, body: sign > 0 ? "<C-a>" : "<C-x>",
-                               insert: "", enterInsert: false)
+        lastChange = DotChange(
+            prefix: "", count: typedCount, body: sign > 0 ? "<C-a>" : "<C-x>",
+            insert: "", enterInsert: false)
     }
 
-    func addSubtractEdit(_ ls: Int, _ le: Int, _ from: Int, _ delta: Int) -> (Int, Int, VChars, Int)? {
+    func addSubtractEdit(_ ls: Int, _ le: Int, _ from: Int, _ delta: Int) -> (
+        Int, Int, VChars, Int
+    )? {
         var i = from
         let contentEnd = contentEnd(chars, le)
         while i < contentEnd {
             let c = chars[i]
-            let isMinus = c == "-" && i + 1 < contentEnd && chars[i + 1].value >= 48 && chars[i + 1].value <= 57
+            let isMinus =
+                c == "-" && i + 1 < contentEnd && chars[i + 1].value >= 48
+                && chars[i + 1].value <= 57
                 && (i == ls || !(chars[i - 1].value >= 48 && chars[i - 1].value <= 57))
-            let isDigit = c.value >= 48 && c.value <= 57
+            let isDigit =
+                c.value >= 48 && c.value <= 57
                 && (i == ls || !(chars[i - 1].value >= 48 && chars[i - 1].value <= 57) || isMinus)
             if isDigit || isMinus {
                 let start = i
                 let negative = isMinus
                 var j = isMinus ? i + 1 : i
                 var numText: String
-                if !negative && j + 1 < contentEnd && chars[j] == "0" && (chars[j + 1] == "x" || chars[j + 1] == "X") {
+                if !negative && j + 1 < contentEnd && chars[j] == "0"
+                    && (chars[j + 1] == "x" || chars[j + 1] == "X")
+                {
                     j += 2
                     var hexDigits = ""
                     while j < contentEnd, let sc = Optional(chars[j]), sc.isASCIIHexDigit {
                         hexDigits.append(Character(sc))
                         j += 1
                     }
-                    if hexDigits.isEmpty { i += 1; continue }
+                    if hexDigits.isEmpty {
+                        i += 1
+                        continue
+                    }
                     let parsed = Int(hexDigits, radix: 16) ?? 0
                     let value = parsed + delta
                     let absVal = abs(value)
@@ -2396,8 +2521,13 @@ extension VimState {
                         digitRun.append(Character(chars[j]))
                         j += 1
                     }
-                    if digitRun.isEmpty { i += 1; continue }
-                    let octal = digitRun.count > 1 && digitRun.hasPrefix("0") && !digitRun.contains(where: { $0 == "8" || $0 == "9" })
+                    if digitRun.isEmpty {
+                        i += 1
+                        continue
+                    }
+                    let octal =
+                        digitRun.count > 1 && digitRun.hasPrefix("0")
+                        && !digitRun.contains(where: { $0 == "8" || $0 == "9" })
                     let parsed = Int(digitRun, radix: octal ? 8 : 10) ?? 0
                     let value = (negative ? -parsed : parsed) + delta
                     if octal {
