@@ -138,6 +138,18 @@ final class SSHAuthHostKeyVerifier: HostKeyVerifier, @unchecked Sendable {
 
     func verify(host: String, port: UInt16, key: SSHHostKey) throws -> Bool {
         let fingerprint = key.fingerprint
+        // Defense-in-depth: the SSH stack must verify the host/port this
+        // adapter was configured for. A mismatch is rejected fail-closed
+        // without consulting the provider (never trust a key presented for
+        // another target).
+        guard host.lowercased() == expectedHost.lowercased(), port == expectedPort else {
+            lock.lock()
+            checkCount += 1
+            lastFingerprint = fingerprint
+            rejectedFlag = true
+            lock.unlock()
+            return false
+        }
         let accepted = provider.checkHostKey(
             host: host, port: port, fingerprintSha256B64: fingerprint)
         lock.lock()
@@ -254,9 +266,16 @@ func makeSSHConnectionConfig(
 // MARK: - Timeouts / error helpers
 
 func sshDuration(_ seconds: TimeInterval) -> Duration {
+    // Non-finite/non-positive timeouts disable or fall back to zero cleanly;
+    // finite huge values are clamped well below Int64.max (Int64.max is not
+    // exactly representable as Double, so converting min(Double(Int64.max),
+    // ...) could trap).
     guard seconds.isFinite, seconds > 0 else { return .zero }
-    let nanos = min(Double(Int64.max), seconds * 1_000_000_000)
-    return .nanoseconds(Int64(max(1, nanos)))
+    let maxNanos = Double(Int64.max / 2)
+    let scaled = seconds * 1_000_000_000
+    let clamped = scaled.isFinite ? min(scaled, maxNanos) : maxNanos
+    guard clamped >= 1 else { return .nanoseconds(1) }
+    return .nanoseconds(Int64(clamped))
 }
 
 private func sshTimeoutText(_ seconds: TimeInterval) -> String {
@@ -578,8 +597,10 @@ public final class SSHRemoteTransport: GitRemoteTransport, @unchecked Sendable {
                 switch event {
                 case .data(let data):
                     try decoder.feed(data)
-                case .extendedData(_, let data):
-                    stderr.append(data)
+                case .extendedData(let type, let data):
+                    // RFC 4254 extended data type 1 is stderr; ignore other
+                    // stream types so they never pollute diagnostics.
+                    if type == 1 { stderr.append(data) }
                 case .exitStatus(let status):
                     exitStatus = status
                 case .exitSignal(let name, _, let message, _):
@@ -646,8 +667,10 @@ public final class SSHRemoteTransport: GitRemoteTransport, @unchecked Sendable {
                     if !decoder.finished {
                         try decoder.feed(data)
                     }
-                case .extendedData(_, let data):
-                    stderr.append(data)
+                case .extendedData(let type, let data):
+                    // RFC 4254 extended data type 1 is stderr; ignore other
+                    // stream types so they never pollute diagnostics.
+                    if type == 1 { stderr.append(data) }
                 case .exitStatus(let status):
                     exitStatus = status
                 case .exitSignal(let name, _, let message, _):
@@ -711,8 +734,10 @@ public final class SSHRemoteTransport: GitRemoteTransport, @unchecked Sendable {
                             "receive-pack response size exceeds the supported limit of \(packMaxResponseBytes) bytes")
                     }
                     responseBytes.append(contentsOf: data)
-                case .extendedData(_, let data):
-                    stderr.append(data)
+                case .extendedData(let type, let data):
+                    // RFC 4254 extended data type 1 is stderr; ignore other
+                    // stream types so they never pollute diagnostics.
+                    if type == 1 { stderr.append(data) }
                 case .exitStatus(let status):
                     exitStatus = status
                 case .exitSignal(let name, _, let message, _):
@@ -811,7 +836,14 @@ public final class SSHRemoteTransport: GitRemoteTransport, @unchecked Sendable {
 
         try options.cancel.check()
         let updates = try applyFetchUpdates(
-            repository: repository, planned: plan.updates, cancel: options.cancel)
+            repository: repository,
+            planned: plan.updates,
+            cancel: options.cancel,
+            finalization: FetchFinalizationContext(
+                remote: remote,
+                resolvedURL: resolved.url,
+                advertisement: advertisement,
+                refspecs: refspecs))
         options.emit("done")
         return FetchOutcome(refs: updates, receivedPack: receivedPack)
     }

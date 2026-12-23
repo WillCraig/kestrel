@@ -434,7 +434,7 @@ public final class Repository: @unchecked Sendable {
             return
         }
         for name in entries {
-            if name.hasSuffix(".lock") { continue }
+            if Self.isTransientRefEntryName(name) { continue }
             let fullPath = directory.appendingPathComponent(name)
             let fullName = prefix + "/" + name
             if lstatIsDirectory(fullPath.path) {
@@ -642,8 +642,10 @@ public final class Repository: @unchecked Sendable {
         if let symbolic = headSymbolicRefName() {
             let old = resolveRef(symbolic) ?? GitHash.zeroOid()
             try writeRefFile(symbolic, hex: hex)
-            appendReflogIfExists(ref: symbolic, old: old, new: hex, message: reflogMessage)
-            appendReflogIfExists(ref: "HEAD", old: old, new: hex, message: reflogMessage)
+            _ = try appendReflogChecked(
+                ref: symbolic, old: old, new: hex, message: reflogMessage)
+            _ = try appendReflogChecked(
+                ref: "HEAD", old: old, new: hex, message: reflogMessage)
         } else {
             let old = resolveRef("HEAD") ?? GitHash.zeroOid()
             do {
@@ -651,23 +653,169 @@ public final class Repository: @unchecked Sendable {
             } catch {
                 throw GitError.object("moving HEAD: \(error)")
             }
-            appendReflogIfExists(ref: "HEAD", old: old, new: hex, message: reflogMessage)
+            _ = try appendReflogChecked(
+                ref: "HEAD", old: old, new: hex, message: reflogMessage)
         }
     }
 
-    func appendReflogIfExists(ref: String, old: String, new: String, message: String) {
+    /// Transient files that may appear in ref directories but are never refs:
+    /// Git lock files and atomic staging temporaries.
+    static func isTransientRefEntryName(_ name: String) -> Bool {
+        name.hasSuffix(".lock")
+            || name.hasPrefix(".kestrel-git-tmp-")
+            || name.hasPrefix(".kestrel-git-fetch-tmp-")
+    }
+
+    /// Reflog file location for `ref` (HEAD lives in the per-worktree gitDir;
+    /// refs live in the common git directory like Git).
+    func reflogURL(for ref: String) -> URL {
         let base = ref == "HEAD" ? gitDir : commonDir
-        let logURL = base.appendingPathComponent("logs").appendingPathComponent(ref)
-        guard FileManager.default.fileExists(atPath: logURL.path) else { return }
-        let values = configValues()
-        let name = values["user.name"] ?? "Kestrel"
-        let email = values["user.email"] ?? "kestrel@localhost"
-        let line = "\(old) \(new) \(name) <\(email)> \(nowGitTimestamp())\t\(message)\n"
-        let fd = Darwin.open(logURL.path, O_WRONLY | O_APPEND)
-        if fd >= 0 {
-            _ = try? writeAll(fd: fd, bytes: Array(line.utf8), path: logURL.path)
-            close(fd)
+        return base.appendingPathComponent("logs").appendingPathComponent(ref)
+    }
+
+    /// Whether an update to `ref` should append a reflog entry. Mirrors
+    /// Git's core.logAllRefUpdates rules with one compatibility extension:
+    /// an already-existing reflog is always appended to (Git also keeps
+    /// writing an existing log when logAllRefUpdates is false), and
+    /// `always` enables logging for every ref including tags. Default is
+    /// enabled for non-bare repositories and disabled for bare ones.
+    func shouldWriteReflog(ref: String) -> Bool {
+        if lstatExists(reflogURL(for: ref).path) { return true }
+        let raw = configValues()["core.logallrefupdates"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let enabled: Bool
+        var always = false
+        switch raw {
+        case "always":
+            enabled = true
+            always = true
+        case "true", "yes", "on", "1":
+            enabled = true
+        case "false", "no", "off", "0":
+            enabled = false
+        default:
+            enabled = !isBare
         }
+        guard enabled else { return false }
+        if always { return ref == "HEAD" || ref.hasPrefix("refs/") }
+        return ref == "HEAD"
+            || ref.hasPrefix("refs/heads/")
+            || ref.hasPrefix("refs/remotes/")
+            || ref.hasPrefix("refs/notes/")
+    }
+
+    /// Reflog identity/message fields must be single-line; replace control
+    /// characters/line breaks (and angle brackets in identity fields) so a
+    /// crafted config value cannot inject extra reflog records.
+    func sanitizedReflogField(
+        _ raw: String,
+        fallback: String,
+        rejectAngles: Bool = false
+    ) -> String {
+        var out = String.UnicodeScalarView()
+        for scalar in raw.unicodeScalars {
+            let value = scalar.value
+            if value < 0x20 || value == 0x7f
+                || (rejectAngles && (scalar == "<" || scalar == ">"))
+            {
+                out.append(" ")
+            } else {
+                out.append(scalar)
+            }
+        }
+        let trimmed = String(out).trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? fallback : trimmed
+    }
+
+    /// Appends one reflog entry, fsyncing the log file. Returns false when
+    /// logging is disabled for this ref (no-op), throws on IO/symlink errors.
+    @discardableResult
+    func appendReflogChecked(
+        ref: String,
+        old: String,
+        new: String,
+        message: String
+    ) throws -> Bool {
+        guard shouldWriteReflog(ref: ref) else { return false }
+        let base = ref == "HEAD" ? gitDir : commonDir
+        let rel = "logs/\(ref)"
+        let logURL = base.appendingPathComponent(rel)
+        do {
+            try refuseSymlinkedParentPath(workDir: base.path, rel: rel)
+        } catch {
+            throw GitError.refEdit(
+                "refusing to append reflog \(ref) through non-normal/symlinked path: \(error)")
+        }
+        if let st = lstatPath(logURL.path) {
+            let kind = st.mode & 0o170000
+            if kind == 0o120000 || kind == 0o040000 {
+                throw GitError.refEdit("refusing to append symlinked/non-regular reflog \(ref)")
+            }
+            if kind != 0o100000 {
+                throw GitError.refEdit("refusing to append non-regular reflog \(ref)")
+            }
+        }
+        do {
+            try createDirectoryAll(logURL.deletingLastPathComponent().path)
+            try refuseSymlinkedParentPath(workDir: base.path, rel: rel)
+        } catch {
+            throw GitError.io("cannot prepare reflog directory for \(ref): \(error)")
+        }
+        let values = configValues()
+        let name = sanitizedReflogField(
+            values["user.name"] ?? "Kestrel", fallback: "Kestrel", rejectAngles: true)
+        let email = sanitizedReflogField(
+            values["user.email"] ?? "kestrel@localhost",
+            fallback: "kestrel@localhost",
+            rejectAngles: true)
+        let safeMessage = sanitizedReflogField(message, fallback: "update")
+        let line = "\(old) \(new) \(name) <\(email)> \(nowGitTimestamp())\t\(safeMessage)\n"
+        let flags = O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW
+        let fd = Darwin.open(logURL.path, flags, mode_t(0o666))
+        guard fd >= 0 else {
+            throw GitError.io("cannot open reflog \(ref): \(errnoString())")
+        }
+        var closed = false
+        do {
+            try writeAll(fd: fd, bytes: Array(line.utf8), path: logURL.path)
+            if fsync(fd) != 0 {
+                throw IOFailure("fsync \(logURL.path): \(errnoString())")
+            }
+            close(fd)
+            closed = true
+        } catch {
+            if !closed { close(fd) }
+            throw GitError.io("cannot append reflog \(ref): \(error)")
+        }
+        return true
+    }
+
+    @discardableResult
+    func appendReflog(ref: String, old: String, new: String, message: String) -> Bool {
+        (try? appendReflogChecked(ref: ref, old: old, new: new, message: message)) ?? false
+    }
+
+    func appendReflogIfExists(ref: String, old: String, new: String, message: String) {
+        _ = appendReflog(ref: ref, old: old, new: new, message: message)
+    }
+
+    /// Raw symbolic target (`refs/...`) of a symbolic ref file, without
+    /// resolving it to an object id. Nil for missing/malformed/direct refs.
+    func readSymbolicRefTarget(_ fullName: String) -> String? {
+        var seen = Set<String>()
+        for dir in [gitDir, commonDir] where seen.insert(dir.path).inserted {
+            let url = dir.appendingPathComponent(fullName)
+            guard lstatIsRegularFile(url.path),
+                  let text = try? String(contentsOf: url, encoding: .utf8)
+            else { continue }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("ref:") {
+                return String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+            }
+            return nil
+        }
+        return nil
     }
 
     // MARK: - Commit graph walks / ahead-behind

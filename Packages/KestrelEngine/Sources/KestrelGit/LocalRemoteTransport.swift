@@ -410,7 +410,14 @@ public final class LocalRemoteTransport: GitRemoteTransport, @unchecked Sendable
 
         try options.cancel.check()
         let updates = try applyFetchUpdates(
-            repository: repository, planned: plan.updates, cancel: options.cancel)
+            repository: repository,
+            planned: plan.updates,
+            cancel: options.cancel,
+            finalization: FetchFinalizationContext(
+                remote: remote,
+                resolvedURL: resolved.url,
+                advertisement: advertisement,
+                refspecs: refspecs))
         options.emit("done")
         return FetchOutcome(refs: updates, receivedPack: receivedPack)
     }
@@ -527,7 +534,8 @@ public final class LocalRemoteTransport: GitRemoteTransport, @unchecked Sendable
                 }
                 do {
                     try options.cancel.check()
-                    try remoteRepository.applyRefUpdatesTransactionally(requests)
+                    try remoteRepository.applyRefUpdatesTransactionally(
+                        requests, reflogMessage: "push")
                     for update in effectiveUpdates {
                         reportLines.append("ok \(update.dst)")
                     }

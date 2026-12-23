@@ -162,7 +162,7 @@ extension Repository {
         } catch {
             throw GitError.refEdit("\(error)")
         }
-        appendReflogIfExists(
+        _ = try appendReflogChecked(
             ref: fullName, old: GitHash.zeroOid(), new: tip, message: message)
         return BranchInfo(
             name: name,
@@ -195,6 +195,7 @@ extension Repository {
                     "branch '\(name)' is not fully merged into HEAD (use force to delete)")
             }
         }
+        let previousTip = resolveRef(fullName) ?? GitHash.zeroOid()
         do {
             for dir in [gitDir, commonDir] {
                 let url = dir.appendingPathComponent(fullName)
@@ -211,6 +212,11 @@ extension Repository {
         } catch {
             throw GitError.refEdit("\(error)")
         }
+        _ = try appendReflogChecked(
+            ref: fullName,
+            old: previousTip,
+            new: GitHash.zeroOid(),
+            message: "branch: deleted \(name)")
     }
 
     func rewritePackedRefsRemoving(_ fullName: String) throws {
@@ -379,6 +385,29 @@ extension Repository {
                 }
             }
         }
+        var priorHeadOid = GitHash.zeroOid()
+        if let head = try? headCommitOid() {
+            priorHeadOid = head
+        }
+        var priorBranchReflogData: Data?
+        var priorBranchReflogExisted = false
+        if let branchUpdate {
+            let logURL = reflogURL(for: branchUpdate.fullName)
+            if let st = lstatPath(logURL.path) {
+                let kind = st.mode & 0o170000
+                if kind == 0o120000 || kind != 0o100000 {
+                    throw GitError.io(
+                        "refusing to snapshot non-regular reflog for \(branchUpdate.fullName)")
+                }
+                priorBranchReflogExisted = true
+                do {
+                    priorBranchReflogData = try Data(contentsOf: logURL)
+                } catch {
+                    throw GitError.io(
+                        "cannot snapshot reflog for \(branchUpdate.fullName): \(error)")
+                }
+            }
+        }
 
         var branchCommitted = false
         do {
@@ -455,7 +484,8 @@ extension Repository {
                     RefUpdateRequest(
                         localRef: branchUpdate.fullName,
                         oldOid: branchUpdate.expectedOldOid,
-                        newOid: tip)
+                        newOid: tip,
+                        reflogMessage: "pull: fast-forward")
                 ])
                 branchCommitted = true
             }
@@ -472,27 +502,53 @@ extension Repository {
             } catch {
                 throw GitError.refEdit("\(error)")
             }
+            if branchUpdate != nil {
+                _ = try appendReflogChecked(
+                    ref: "HEAD",
+                    old: priorHeadOid,
+                    new: tip,
+                    message: "pull: fast-forward")
+            }
         } catch {
             if let branchUpdate {
                 var rollbackIssues: [String] = []
-                if branchCommitted {
+                // applyRefUpdatesTransactionally can throw after committing the
+                // branch ref when its reflog append fails; detect that by ref
+                // value so the worktree/index rollback also reverts the ref.
+                let branchRefMoved = branchCommitted
+                    || (resolveRef(branchUpdate.fullName) == tip)
+                if branchRefMoved {
                     do {
                         if let old = branchUpdate.expectedOldOid {
                             try applyRefUpdatesTransactionally([
                                 RefUpdateRequest(
                                     localRef: branchUpdate.fullName, oldOid: tip, newOid: old)
-                            ])
+                            ], reflogMessage: nil)
                         } else {
                             try applyRefUpdatesTransactionally([
                                 RefUpdateRequest(
                                     localRef: branchUpdate.fullName,
                                     oldOid: tip,
                                     newOid: GitHash.zeroOid())
-                            ])
+                            ], reflogMessage: nil)
                         }
                     } catch {
                         rollbackIssues.append(
                             "revert branch ref \(branchUpdate.fullName): \(error)")
+                    }
+                    let logURL = reflogURL(for: branchUpdate.fullName)
+                    do {
+                        if priorBranchReflogExisted {
+                            guard let data = priorBranchReflogData else {
+                                throw GitError.io("missing prior reflog snapshot")
+                            }
+                            try writeAtomic(logURL.path, data: data)
+                        } else {
+                            try removeFileIfExists(logURL.path)
+                        }
+                    } catch {
+                        rollbackIssues.append(
+                            "restore reflog \(branchUpdate.fullName): \(error)")
                     }
                 }
                 for (path, snapshot) in snapshots {

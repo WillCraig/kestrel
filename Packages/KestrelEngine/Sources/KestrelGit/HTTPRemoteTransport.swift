@@ -810,16 +810,21 @@ func fetchCommitIsAncestor(
     repository: Repository,
     ancestorOid: String,
     descendantOid: String,
-    localRef: String
+    localRef: String,
+    cancel: CancelToken? = nil,
+    maxVisited: Int? = nil
 ) throws -> Bool {
+    try cancel?.check()
     let ancestor = try fetchCommitOid(repository: repository, oid: ancestorOid, for: localRef)
     let descendant = try fetchCommitOid(repository: repository, oid: descendantOid, for: localRef)
     if ancestor == descendant { return true }
     var visited = Set<String>()
     var stack = [descendant]
     while let current = stack.popLast() {
+        try cancel?.check()
         if !visited.insert(current).inserted { continue }
         if current == ancestor { return true }
+        if let maxVisited, visited.count >= maxVisited { return false }
         let details: CommitDetails
         do {
             details = try repository.commitInfo(current)
@@ -834,10 +839,43 @@ func fetchCommitIsAncestor(
     return false
 }
 
+func fetchUpdateReflogMessage(
+    repository: Repository,
+    update: PlannedFetchUpdate,
+    label: String,
+    cancel: CancelToken? = nil
+) throws -> String {
+    let action: String
+    if update.oldOid == nil {
+        action = "storing head"
+    } else if update.force, let oldOid = update.oldOid {
+        try cancel?.check()
+        let isAncestor: Bool
+        do {
+            isAncestor = try fetchCommitIsAncestor(
+                repository: repository,
+                ancestorOid: oldOid,
+                descendantOid: update.newOid,
+                localRef: update.localRef,
+                cancel: cancel,
+                maxVisited: 1024)
+        } catch let error as GitError where error == .cancelled {
+            throw error
+        } catch {
+            isAncestor = false
+        }
+        action = isAncestor ? "fast-forward" : "forced-update"
+    } else {
+        action = "fast-forward"
+    }
+    return "fetch \(label): \(action)"
+}
+
 func applyFetchUpdates(
     repository: Repository,
     planned: [PlannedFetchUpdate],
-    cancel: CancelToken
+    cancel: CancelToken,
+    finalization: FetchFinalizationContext? = nil
 ) throws -> [FetchedRefUpdate] {
     for update in planned {
         try cancel.check()
@@ -863,7 +901,8 @@ func applyFetchUpdates(
                     repository: repository,
                     ancestorOid: oldOid,
                     descendantOid: update.newOid,
-                    localRef: update.localRef)
+                    localRef: update.localRef,
+                    cancel: cancel)
                 guard isAncestor else {
                     throw GitError.object(
                         "fetch would require a non-fast-forward update to \(update.localRef)")
@@ -876,14 +915,35 @@ func applyFetchUpdates(
         // deliberately; the target object and transactional CAS update are
         // still required. Non-force updates remain strictly validated above.
     }
-    let requests = planned.map {
-        RefUpdateRequest(
-            localRef: $0.localRef, oldOid: $0.oldOid, newOid: $0.newOid)
-    }
-    // Reflog/FETCH_HEAD/remote-HEAD parity is intentionally a follow-up;
-    // this foundation commits ref updates transactionally with locks + CAS.
     try cancel.check()
-    try repository.applyRefUpdatesTransactionally(requests)
+    let label = finalization?.reflogLabel ?? "fetch"
+    let requests = try planned.map {
+        RefUpdateRequest(
+            localRef: $0.localRef,
+            oldOid: $0.oldOid,
+            newOid: $0.newOid,
+            reflogMessage: try fetchUpdateReflogMessage(
+                repository: repository, update: $0, label: label, cancel: cancel))
+    }
+    try cancel.check()
+    // Stage FETCH_HEAD and remote-HEAD before touching refs so symlink or
+    // staging failures leave the repository untouched. Ref updates (and
+    // their reflogs) commit atomically first; side files commit after.
+    var sideEffects: PreparedFetchSideEffects?
+    if let finalization {
+        sideEffects = try prepareFetchSideEffects(
+            repository: repository, context: finalization, cancel: cancel)
+    }
+    try cancel.check()
+    do {
+        try repository.applyRefUpdatesTransactionally(requests, reflogMessage: nil)
+    } catch {
+        sideEffects?.abort()
+        throw error
+    }
+    if let sideEffects {
+        try sideEffects.commit()
+    }
     return planned.map {
         FetchedRefUpdate(
             localRef: $0.localRef, oldOid: $0.oldOid, newOid: $0.newOid)
@@ -958,7 +1018,14 @@ public final class SmartHTTPRemoteTransport: GitRemoteTransport, @unchecked Send
 
         try options.cancel.check()
         let updates = try applyFetchUpdates(
-            repository: repository, planned: plan.updates, cancel: options.cancel)
+            repository: repository,
+            planned: plan.updates,
+            cancel: options.cancel,
+            finalization: FetchFinalizationContext(
+                remote: remote,
+                resolvedURL: resolved.url,
+                advertisement: advertisement,
+                refspecs: refspecs))
         options.emit("done")
         return FetchOutcome(refs: updates, receivedPack: receivedPack)
     }
