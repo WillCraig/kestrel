@@ -35,9 +35,10 @@ struct MetalEditorRendererUniforms {
 struct MetalEditorVertexEncoder {
     /// Upper bound on the vertex count needed for `frame`. Every visible
     /// rect/caret contributes six vertices, every glyph contributes six
-    /// vertices; glyphs skipped by the atlas simply leave capacity
-    /// unused. Used to grow a ring slot before encoding without a
-    /// second encoding pass.
+    /// vertices; glyphs skipped by the atlas (missing outlines) or whose
+    /// non-primary `faceIdentity` cannot be resolved simply leave capacity
+    /// unused. Used to grow a ring slot before encoding without a second
+    /// encoding pass.
     static func requiredVertexCapacity(for frame: EncodedFrame) -> Int {
         var total = 0
         for primitive in frame.primitives {
@@ -65,6 +66,12 @@ struct MetalEditorVertexEncoder {
     /// Encodes `frame`'s primitives into `buffer` in frame paint order,
     /// preserving solid/atlas quad ordering, skipping zero-size rects/
     /// carets and path-less glyphs exactly like the legacy KDL1 renderer.
+    ///
+    /// Per-glyph faces: a glyph with `faceIdentity == nil` uses the
+    /// supplied primary `font`; a non-nil identity resolves/caches its
+    /// own `FontHandle` through `atlas.fontHandle(for:scale:)` and
+    /// rasterizes the entry with that face. Glyphs whose identity cannot
+    /// be resolved are skipped (never painted through the primary font).
     ///
     /// - Returns: number of vertices written (<= capacity).
     @discardableResult
@@ -148,9 +155,16 @@ struct MetalEditorVertexEncoder {
                 let a = Float(rgba & 0xFF) * inv255
                 for glyph in glyphs {
                     guard glyph.glyphID <= UInt32(UInt16.max) else { continue }
-                    guard
+                    let glyphFont: MetalEditorGlyphAtlas.FontHandle?
+                    if let identity = glyph.faceIdentity {
+                        glyphFont = atlas.fontHandle(
+                            for: identity, scale: CGFloat(scale))
+                    } else {
+                        glyphFont = font
+                    }
+                    guard let glyphFont,
                         let entry = atlas.entry(
-                            glyph: CGGlyph(glyph.glyphID), font: font),
+                            glyph: CGGlyph(glyph.glyphID), font: glyphFont),
                         !entry.isEmpty
                     else { continue }
                     let glyphX = x + glyph.dx
@@ -189,7 +203,12 @@ struct MetalEditorVertexEncoder {
 ///   the frame instead of stalling the main thread. `waitUntilCompleted`
 ///   is never called on the frame path.
 /// - One pipeline draws solid rects/carets and atlas-textured glyph
-///   quads with alpha blending in frame paint order.
+///   quads with alpha blending in frame paint order. Per-glyph fallback
+///   faces carried by `EncodedGlyph.faceIdentity` resolve/cache their own
+///   `CTFont` handle by full `GlyphFaceIdentity` + scale in the atlas
+///   (primary frames with nil identity keep using the primary `CTFont`
+///   handle unchanged); unresolvable faces are skipped instead of being
+///   drawn through the primary font.
 /// - Frames with empty damage are full redraws (clear + unclipped);
 ///   frames with damage load the retained target and replay vertices
 ///   under a scissor rect per damage region. The retained backing
@@ -209,12 +228,9 @@ struct MetalEditorVertexEncoder {
 /// - Glyph rasterization still uses the legacy path-based
 ///   `GlyphRasterizer` (CGPath + per-miss bitmap allocations) instead
 ///   of a reusable `CTFontDrawGlyphs` coverage context.
-/// - Atlas font identity is only PostScript name + point size + scale
-///   (not full CTFont descriptor/traits/variations/matrix or fallback
-///   font identity).
 /// - Engine `MonospaceShaper` vs CoreText font/shaper alignment (U0) is
 ///   not wired; engine-frame readback here checks geometry/colors, not
-///   meaningful text shaping.
+///   meaningful text shaping unless a caller supplies a CoreText frame.
 final class MetalEditorRenderer {
     /// Number of vertex/uniform ring slots (triple buffering).
     static let slotCount = 3
@@ -376,7 +392,10 @@ final class MetalEditorRenderer {
 
     // MARK: - Frame encode
 
-    /// Encodes one direct frame into `target` on `commandBuffer`.
+    /// Encodes one direct frame into `target` on `commandBuffer`. The
+    /// supplied `font` is the primary `CTFont` for glyphs without a
+    /// fallback `faceIdentity`; per-face glyphs resolve their own handle
+    /// through the atlas.
     ///
     /// - Parameter clearColor: used on full redraws (empty damage).
     /// - Returns: true when the frame was accepted and encoded (the
