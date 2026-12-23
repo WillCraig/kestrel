@@ -32,17 +32,7 @@ extension MetalEditorView {
     /// which `charIndex(forPoint:)` (a nearest-char index) loses
     /// when the point is past a short line's end.
     func lineAndDisplayColumn(forPoint point: CGPoint) -> (line: Int, column: Int) {
-        let metrics = currentFontMetrics
-        guard metrics.lineHeight > 0, metrics.charAdvance > 0 else { return (0, 0) }
-        let rawDisplayRow = Int(floor(
-            (point.y + scrollOffset.y - builder.contentInsetTop) / metrics.lineHeight))
-        let map = foldMap
-        let displayRow = max(0, min(rawDisplayRow, max(0, map.displayRowCount - 1)))
-        let line = map.logicalLine(forDisplayRow: displayRow) ?? displayRow
-        let leftInset = builder.textLeftInset(
-            lineCount: currentLineCount(), metrics: metrics, theme: theme)
-        let rawColumn = (point.x + scrollOffset.x - leftInset) / metrics.charAdvance
-        return (max(0, line), max(0, Int(rawColumn.rounded())))
+        geometry.lineAndDisplayColumn(forPoint: point, scrollOffset: scrollOffset)
     }
 
     // MARK: - Pointer clicks and drags
@@ -71,7 +61,7 @@ extension MetalEditorView {
             return
         }
         let outcome = PointerSelectionPlanner.clickOutcome(
-            in: text,
+            in: geometry,
             clickCharIndex: charIndex(forPoint: point),
             tapCount: max(1, touch.tapCount),
             extend: modifiers.contains(.shift),
@@ -109,12 +99,11 @@ extension MetalEditorView {
         defer { pointerSignposter.endInterval("ColumnSelectUpdate", interval) }
         let cell = lineAndDisplayColumn(forPoint: point)
         let ranges = PointerSelectionPlanner.columnRanges(
-            in: text,
+            in: geometry,
             anchorLine: columnDragAnchorLine,
             anchorColumn: columnDragAnchorColumn,
             currentLine: cell.line,
-            currentColumn: cell.column,
-            tabWidth: builder.tabWidth)
+            currentColumn: cell.column)
         // Setting the caret first clears any previous column ranges
         // (see `setCaret`); publishing the new ranges after is what
         // keeps this drag's rectangle alive.
@@ -264,7 +253,7 @@ extension MetalEditorView: UIPointerInteractionDelegate {
         styleFor region: UIPointerRegion
     ) -> UIPointerStyle? {
         guard (region.identifier as? String) == "kestrel.editorText" else { return nil }
-        let length = max(8, currentFontMetrics.lineHeight * 0.85)
+        let length = max(8, geometry.lineHeight * 0.85)
         return UIPointerStyle(
             shape: .verticalBeam(length: length),
             constrainedAxes: .vertical)
@@ -284,7 +273,7 @@ extension MetalEditorView: UIContextMenuInteractionDelegate {
         if columnSelectionRanges == nil {
             let index = charIndex(forPoint: location)
             if index < selectedRange.lowerBound || index > selectedRange.upperBound {
-                let word = PointerSelectionPlanner.wordRange(at: index, in: text)
+                let word = PointerSelectionPlanner.wordRange(at: index, geometry: geometry)
                 if !word.isEmpty {
                     applyCaretSelection(index: word.upperBound, anchor: word.lowerBound)
                 }

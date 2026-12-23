@@ -45,32 +45,30 @@ extension MetalEditorView {
     public func reveal(line: Int, column: Int, selectionRange: Range<Int>? = nil) {
         // Core semantics §3.4/§4.6: a programmatic jump reveals any
         // closed folds covering its target before landing there.
+        let geometry = self.geometry
+        let characterCount = geometry.characterCount
         let targetLogicalLine = max(0, line - 1)
         if foldMap.hasFolds {
             _ = revealFoldForLine(targetLogicalLine)
             if let selectionRange {
-                let count = text.count
-                let lower = max(0, min(selectionRange.lowerBound, count))
-                let upper = max(lower, min(selectionRange.upperBound, count))
-                if lower < count {
-                    let (selLine, _) = builder.lineAndCharacterColumn(
-                        forCharIndex: lower, in: text)
+                let lower = max(0, min(selectionRange.lowerBound, characterCount))
+                let upper = max(lower, min(selectionRange.upperBound, characterCount))
+                if lower < characterCount {
+                    let selLine = geometry.logicalLine(forCharacterIndex: lower)
                     _ = revealFoldForLine(selLine)
                 }
                 if upper > lower {
-                    let (selLine, _) = builder.lineAndCharacterColumn(
-                        forCharIndex: upper - 1, in: text)
+                    let selLine = geometry.logicalLine(forCharacterIndex: upper - 1)
                     _ = revealFoldForLine(selLine)
                 }
             }
         }
-        let target = builder.charIndex(
+        let target = geometry.charIndex(
             forLine: targetLogicalLine,
-            characterColumn: max(0, max(1, column) - 1),
-            in: text)
+            characterColumn: max(0, max(1, column) - 1))
         if let selectionRange,
            selectionRange.lowerBound >= 0,
-           selectionRange.upperBound <= text.count,
+           selectionRange.upperBound <= characterCount,
            selectionRange.lowerBound <= selectionRange.upperBound {
             applyCaretSelection(
                 index: selectionRange.upperBound, anchor: selectionRange.lowerBound)
@@ -81,11 +79,9 @@ extension MetalEditorView {
         guard bounds.width > 0, bounds.height > 0 else { return }
         // Caret rect in content coordinates (zero scroll offset),
         // then nudge the scroll offset to bring it into view.
-        let rect = builder.caretRect(
-            text: text, caretCharIndex: caretCharIndex,
-            scrollOffset: .zero, metrics: currentFontMetrics, theme: theme,
-            foldMap: foldMap)
-        let margin = currentFontMetrics.lineHeight
+        let rect = geometry.caretRect(
+            forCharacterIndex: caretCharIndex, scrollOffset: .zero)
+        let margin = geometry.lineHeight
         var offset = scrollOffset
         if rect.minY < offset.y + margin {
             offset.y = max(0, rect.minY - margin)

@@ -413,3 +413,98 @@ public struct TouchPressState: Equatable {
         loupeActive = false
     }
 }
+
+// MARK: - Engine geometry adapter overloads (Stage U3)
+
+@MainActor
+extension TouchSelectionPlanner {
+    /// Character index for a view point using the shared engine geometry
+    /// adapter (layout grapheme clusters, engine metrics/rows/gutter/wrap).
+    static func charIndex(
+        forPoint point: CGPoint,
+        geometry: EditorGeometryAdapter,
+        scrollOffset: CGPoint
+    ) -> Int {
+        geometry.characterIndex(forPoint: point, scrollOffset: scrollOffset)
+    }
+
+    /// Word selection range (double-tap) from the engine line model and
+    /// shared grapheme boundary map without materialising the full text.
+    static func wordRange(at charIndex: Int, geometry: EditorGeometryAdapter) -> Range<Int> {
+        let total = geometry.characterCount
+        guard total > 0 else { return 0..<0 }
+        let clamped = max(0, min(charIndex, total))
+        let probe = clamped < total ? clamped : total - 1
+        let lineIndex = geometry.logicalLine(forCharacterIndex: probe)
+        guard let lineRange = geometry.lineCharacterRange(at: lineIndex),
+              let line = geometry.line(at: lineIndex)
+        else { return 0..<0 }
+        if probe >= lineRange.upperBound {
+            // Probe sits on the line terminator (one Character for CRLF);
+            // the break selects alone, matching the existing contract.
+            return probe..<min(probe + 1, total)
+        }
+        let offset = probe - lineRange.lowerBound
+        let characters = Array(line.text)
+        guard offset >= 0, offset < characters.count else { return 0..<0 }
+        let probed = characters[offset]
+        if isLineBreak(probed) {
+            return probe..<min(probe + 1, total)
+        }
+        let category = CharacterCategory(probed)
+        var lower = offset
+        while lower > 0 {
+            let previous = characters[lower - 1]
+            guard !isLineBreak(previous),
+                  CharacterCategory(previous) == category
+            else { break }
+            lower -= 1
+        }
+        var upper = offset + 1
+        while upper < characters.count {
+            let next = characters[upper]
+            guard !isLineBreak(next),
+                  CharacterCategory(next) == category
+            else { break }
+            upper += 1
+        }
+        return (lineRange.lowerBound + lower)..<(lineRange.lowerBound + upper)
+    }
+
+    /// Full logical line containing `charIndex`, excluding its line break
+    /// (triple-tap), from the engine line model.
+    static func lineRange(at charIndex: Int, geometry: EditorGeometryAdapter) -> Range<Int> {
+        let total = geometry.characterCount
+        guard total > 0 else { return 0..<0 }
+        let clamped = max(0, min(charIndex, total))
+        let lineIndex = geometry.logicalLine(forCharacterIndex: clamped)
+        return geometry.lineCharacterRange(at: lineIndex) ?? 0..<0
+    }
+
+    /// Same-line loupe snippet around `caretCharIndex`, using the engine
+    /// line model and tab expansion; never crosses a line break.
+    static func loupeSnippet(
+        in geometry: EditorGeometryAdapter,
+        caretCharIndex: Int,
+        contextRadius: Int = 14
+    ) -> (text: String, caretOffset: Int) {
+        let total = geometry.characterCount
+        guard total > 0 else { return ("", 0) }
+        let clamped = max(0, min(caretCharIndex, total))
+        let lineIndex = geometry.logicalLine(forCharacterIndex: clamped)
+        guard let lineRange = geometry.lineCharacterRange(at: lineIndex),
+              let line = geometry.line(at: lineIndex)
+        else { return ("", 0) }
+        let lineText = line.text
+        let lineCharCount = lineText.count
+        let caretInLine = max(0, min(clamped - lineRange.lowerBound, lineCharCount))
+        let radius = max(0, contextRadius)
+        let lower = max(0, caretInLine - radius)
+        let upper = min(lineCharCount, caretInLine + radius)
+        let window = String(lineText.prefix(upper).suffix(upper - lower))
+        let expandedPrefix = geometry.expandedLine(
+            String(window.prefix(caretInLine - lower)))
+        let displayCaret = expandedPrefix.count
+        return (geometry.expandedLine(window), displayCaret)
+    }
+}

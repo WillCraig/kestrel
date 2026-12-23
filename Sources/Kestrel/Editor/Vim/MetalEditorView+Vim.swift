@@ -417,8 +417,8 @@ extension MetalEditorView {
         revealNextLanding = false
 
         _ = syncFoldsForCurrentText()
-        let (oldLogicalLine, oldDisplayColumn) = builder.lineAndDisplayColumn(
-            forCharIndex: caretCharIndex, in: text)
+        let (oldLogicalLine, oldDisplayColumn) = geometry.lineAndDisplayColumn(
+            forCharacterIndex: caretCharIndex)
 
         var appliedTextEdit = false
         if snapshot.text != text,
@@ -447,8 +447,9 @@ extension MetalEditorView {
         // closed fold to the next visible display row; any other
         // motion snaps to the closed fold's header line start.
         let currentMap = foldMap
-        let (rawLogicalLine, _) = builder.lineAndDisplayColumn(
-            forCharIndex: caret, in: snapshot.text)
+        let currentGeometry = self.geometry
+        let (rawLogicalLine, _) = currentGeometry.lineAndDisplayColumn(
+            forCharacterIndex: caret)
         if currentMap.hasFolds {
             if revealLanding, currentMap.closedHeader(covering: rawLogicalLine) != nil {
                 // Core's class-B reveal (`reveal_line`) opens every
@@ -469,20 +470,22 @@ extension MetalEditorView {
                             // Keep the pre-motion goal column: the
                             // hidden line core landed on may be
                             // shorter or tabbed differently than the
-                            // visible target row.
-                            caret = builder.charIndex(
+                            // visible target row. Display column and
+                            // Character conversion stay on the shared
+                            // engine geometry (wide clusters/tabs).
+                            caret = currentGeometry.charIndex(
                                 forLine: targetLogical,
-                                displayColumn: Double(oldDisplayColumn), in: text)
+                                displayColumn: Double(oldDisplayColumn))
                         }
                     } else if let headerRow = currentMap.displayRow(
                         forLogicalLine: rawLogicalLine),
                         let header = currentMap.logicalLine(forDisplayRow: headerRow) {
-                        caret = builder.splitLines(text)[header].startCharIndex
+                        caret = currentGeometry.lineCharacterRange(at: header)?.lowerBound ?? 0
                     }
                 } else if let headerRow = currentMap.displayRow(
                     forLogicalLine: rawLogicalLine),
                     let header = currentMap.logicalLine(forDisplayRow: headerRow) {
-                    caret = builder.splitLines(text)[header].startCharIndex
+                    caret = currentGeometry.lineCharacterRange(at: header)?.lowerBound ?? 0
                 }
             }
         }

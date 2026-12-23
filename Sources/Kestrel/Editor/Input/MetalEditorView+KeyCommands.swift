@@ -68,18 +68,13 @@ extension MetalEditorView {
     /// column. Falls back to a 20-line page before layout.
     func movePage(by delta: Int, extend: Bool) {
         let pageLines = pageLineCount
-        let (line, column) = builder.lineAndDisplayColumn(forCharIndex: caretCharIndex, in: text)
-        let map = foldMap
-        let displayRow = map.displayRow(forLogicalLine: line) ?? line
-        let targetRow = max(0, min(
-            displayRow + delta * pageLines, max(0, map.displayRowCount - 1)))
-        let target = builder.charIndex(
-            forDisplayRow: targetRow, displayColumn: Double(column), in: text, foldMap: map)
+        let target = geometry.moveVertically(
+            fromCharacterIndex: caretCharIndex, delta: delta * pageLines)
         applyCaretSelection(index: target, anchor: extend ? (selectionAnchor ?? caretCharIndex) : nil)
     }
 
     var pageLineCount: Int {
-        let lineHeight = currentFontMetrics.lineHeight
+        let lineHeight = geometry.lineHeight
         guard bounds.height > 0 else { return 20 }
         guard lineHeight > 0 else { return 20 }
         return max(1, Int(bounds.height / lineHeight))
@@ -116,9 +111,9 @@ extension MetalEditorView {
             performEdit(range: range, insertion: "")
             return
         }
-        let (line, _) = builder.lineAndCharacterColumn(forCharIndex: caretCharIndex, in: text)
-        let lines = builder.splitLines(text)
-        let lineStart = lines[max(0, min(line, lines.count - 1))].startCharIndex
+        let geometry = self.geometry
+        let line = geometry.logicalLine(forCharacterIndex: caretCharIndex)
+        let lineStart = geometry.lineCharacterRange(at: line)?.lowerBound ?? 0
         if caretCharIndex > lineStart {
             performEdit(range: lineStart..<caretCharIndex, insertion: "")
         }

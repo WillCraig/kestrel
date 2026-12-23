@@ -347,8 +347,27 @@ public final class MetalEditorView: UIView {
         MTLCreateSystemDefaultDevice() != nil
     }
 
-    /// The frame builder that turns text into display-list primitives.
+    /// Legacy display-list frame builder kept for the KDL1 fallback/parity
+    /// path and existing view tests; live geometry/frames no longer read
+    /// its layout helpers.
     public let builder = EditorFrameBuilder()
+
+    /// Shared engine layout/geometry adapter (Stage U3): metrics, rows,
+    /// caret/selection rects, hit-testing, content size, line access and
+    /// grapheme/UTF-16 conversions all come from the attached document's
+    /// `KestrelEditor.Editor` layout facade.
+    let geometryAdapter = EditorGeometryAdapter()
+
+    /// Adapter synchronized with the view's current document, font,
+    /// viewport width and theme gutter policy.
+    var geometry: EditorGeometryAdapter {
+        geometryAdapter.synchronize(
+            document: document,
+            font: ctFont,
+            viewportWidth: bounds.width,
+            configuration: EditorGeometrySupport.configuration(theme: theme))
+        return geometryAdapter
+    }
 
     /// Backing storage for `accessibilityValue` (see the override
     /// below). `updateAccessibility()` is the only writer.
@@ -384,7 +403,7 @@ public final class MetalEditorView: UIView {
             // A gutter-showing theme changes the text inset, so
             // the cached content size (scroll range) must be
             // recomputed under the new theme (issue #45).
-            cachedContentKey = nil
+            geometryAdapter.invalidateLayoutCaches()
             requestRedraw(.full)
         }
     }
@@ -460,10 +479,11 @@ public final class MetalEditorView: UIView {
         } else {
             uiFont = preferredFontFamily.scaledUIFont()
         }
+        cachedCTFont = nil
         fontMetrics = EditorFontMetrics.metrics(for: ctFont)
         directRenderer?.atlas.reset()
         legacyRenderer?.atlas.reset()
-        cachedContentKey = nil
+        geometryAdapter.invalidateLayoutCaches()
         clampScrollOffset()
         refreshTouchOverlays()
         // Issue #41: char advance/line height just changed, so
@@ -503,24 +523,15 @@ public final class MetalEditorView: UIView {
     private let signposter = OSSignposter(
         subsystem: "com.willcraig.kestrel", category: "EditorRender")
     private var uiFont: UIFont
+    /// Cached CoreText face for `uiFont`, reused by geometry/frame paths
+    /// instead of recreating a `CTFont` on every `geometry` access.
+    private var cachedCTFont: CTFont?
     private var fontMetrics: EditorFontMetrics
     private(set) var needsFrame = true
     private(set) var didRenderFirstFrame = false
     private(set) var pendingDamage: [DisplayListDamageRect] = []
     private(set) var fullRedrawPending = true
     private var caretBlinkVisible = true
-    private var cachedContentSize: CGSize = .zero
-    private var cachedContentKey: DocumentBufferKey?
-    /// Fold map snapshot the cached content size was computed with
-    /// (issue #741): fold toggles can change scroll extent with the
-    /// same text.
-    private var cachedContentFoldMap: FoldDisplayMap?
-    /// Line count for the current text, cached alongside the
-    /// content size so the per-frame visible-window computation
-    /// for highlighting (issue #39) does not re-split the document
-    /// on every vsync.
-    private var cachedLineCount = 0
-    private var cachedLineCountKey: DocumentBufferKey?
     /// Text snapshot cache keyed by buffer identity (never authority;
     /// dropped on every buffer mutation).
     private var cachedTextSnapshot: String?
@@ -542,12 +553,6 @@ public final class MetalEditorView: UIView {
     /// Derived-symbol cache (issue #5), keyed by buffer identity.
     var cachedAccessibilitySymbols: [EditorSymbol]?
     var cachedAccessibilitySymbolKey: DocumentBufferKey?
-    /// Line-split cache for the ReadingContent methods (issue #5):
-    /// VoiceOver explore-by-touch asks for line number/content/
-    /// frame on every finger move, and re-splitting the document
-    /// per call made each ask O(n).
-    var cachedAccessibilityLines: [EditorFrameBuilder.TextLine]?
-    var cachedAccessibilityLinesKey: DocumentBufferKey?
     /// Whether `theme` was set explicitly by the host (issue #5);
     /// while true, Increase Contrast does not override it.
     var themeSetExplicitly = false
@@ -679,6 +684,14 @@ public final class MetalEditorView: UIView {
             vimWorkspaceRoot = newWorkspaceRoot
             isSwitchingDocument = false
             document = newDocument
+            // Live-view wrap guard: the view's fold display map and
+            // interaction geometry assume unwrapped rows; normalize once
+            // at attach instead of mutating EditorConfig from geometry
+            // getters. Direct-frame wrap rendering stays covered by
+            // LiveEditorFrameSource tests.
+            if newDocument.editor.config.wrapEnabled {
+                newDocument.editor.setWrapEnabled(false)
+            }
             documentObserverToken = newDocument.addChangeObserver { [weak self] change in
                 self?.documentDidChange(change)
             }
@@ -821,7 +834,6 @@ public final class MetalEditorView: UIView {
             _ = try? document.setSelection(anchor: saved.anchor, head: saved.head)
         }
         columnSelectionRanges = nil
-        cachedContentKey = nil
         requestRedraw(.full)
         updateAccessibility()
         refreshTouchOverlays()
@@ -881,17 +893,13 @@ public final class MetalEditorView: UIView {
     private func invalidateBufferCaches() {
         cachedTextSnapshot = nil
         cachedTextKey = nil
-        cachedContentKey = nil
-        cachedContentFoldMap = nil
-        cachedLineCountKey = nil
         cachedUTF16Map = nil
         cachedUTF16Key = nil
         cachedAccessibilitySymbols = nil
         cachedAccessibilitySymbolKey = nil
-        cachedAccessibilityLines = nil
-        cachedAccessibilityLinesKey = nil
         cachedFoldMap = nil
         cachedFoldMapKey = nil
+        geometryAdapter.invalidateBufferCaches()
     }
 
     /// Replaces the whole document text through the attached
@@ -927,7 +935,6 @@ public final class MetalEditorView: UIView {
                 _ = try? document.setText(newValue, selectionsAfter: selection)
             }
         }
-        cachedContentKey = nil
         _ = syncFoldsForCurrentText()
         clampScrollOffset()
         requestRedraw(.full)
@@ -951,20 +958,18 @@ public final class MetalEditorView: UIView {
     }
 
     func scalarIndex(forCharIndex charIndex: Int) -> Int {
-        guard let document else { return charIndex }
-        let offset16 = utf16Offset(forCharIndex: charIndex)
-        return document.charIndex(forUTF16Offset: offset16)
+        guard document != nil else { return charIndex }
+        return geometry.scalarIndex(forCharacterIndex: charIndex)
     }
 
     func scalarRange(forCharRange range: Range<Int>) -> Range<Int> {
-        let lower = scalarIndex(forCharIndex: range.lowerBound)
-        let upper = scalarIndex(forCharIndex: range.upperBound)
-        return min(lower, upper)..<max(lower, upper)
+        guard document != nil else { return range }
+        return geometry.scalarRange(forCharacterRange: range)
     }
 
     func charIndex(forScalarIndex scalarIndex: Int) -> Int {
-        guard let document else { return scalarIndex }
-        return charIndex(forUTF16Offset: document.utf16Offset(forCharIndex: scalarIndex))
+        guard document != nil else { return scalarIndex }
+        return geometry.characterIndex(forScalarIndex: scalarIndex)
     }
 
     /// Runs a view-initiated document mutation. The document observer
@@ -1027,8 +1032,7 @@ public final class MetalEditorView: UIView {
     /// observed-state sync and a current host projection.
     func refreshAfterSilentFoldSync() {
         guard document != nil else { return }
-        cachedContentKey = nil
-        cachedContentFoldMap = nil
+        geometryAdapter.invalidateContentSizeCache()
         clampScrollOffset()
         updateAccessibility()
         refreshTouchOverlays()
@@ -1073,8 +1077,7 @@ public final class MetalEditorView: UIView {
         if foldChanged {
             cachedFoldMapKey = nil
             cachedFoldMap = nil
-            cachedContentKey = nil
-            cachedContentFoldMap = nil
+            geometryAdapter.invalidateContentSizeCache()
         }
         let selection = document.primarySelection
         let selectionChanged = selection?.anchor != lastObservedSelectionAnchor
@@ -1181,7 +1184,12 @@ public final class MetalEditorView: UIView {
             font.fontDescriptor as CTFontDescriptor, font.pointSize, nil)
     }
 
-    private var ctFont: CTFont { Self.ctFont(from: uiFont) }
+    private var ctFont: CTFont {
+        if let cachedCTFont { return cachedCTFont }
+        let created = Self.ctFont(from: uiFont)
+        cachedCTFont = created
+        return created
+    }
 
     var displayScale: CGFloat {
         contentScaleFactor > 0 ? contentScaleFactor : window?.screen.scale ?? 2
@@ -1337,11 +1345,13 @@ public final class MetalEditorView: UIView {
         fullRedraw: Bool,
         damage: [DisplayListDamageRect]
     ) -> LiveEditorFrameResult {
-        // U3 guard: the adapter renders engine wrap rows, but live view
-        // geometry/content-size/hit-testing still assume unwrapped rows.
+        // Attach normalized wrap off for the live view; assert the
+        // invariant so a host re-enabling wrap on an attached document is
+        // caught rather than silently mixing wrap rows with the
+        // unwrapped view fold map.
         assert(
             !(document?.editor.config.wrapEnabled ?? false),
-            "wrapEnabled requires the U3 layout/geometry migration")
+            "wrapEnabled is guarded off for the attached live view")
         let snapshotText = text
         // Memoized per exact text for the syntax highlighter's line
         // mapping only; no per-frame full-string frame layout.
@@ -1359,9 +1369,9 @@ public final class MetalEditorView: UIView {
             scrollOffset: scrollOffset,
             font: ctFont,
             theme: theme,
-            contentInsetTop: builder.contentInsetTop,
-            contentInsetLeft: builder.contentInsetLeft,
-            characterMap: document == nil ? UTF16OffsetMap("") : utf16Map,
+            contentInsetTop: CGFloat(EditorGeometrySupport.defaultContentInsetTop),
+            contentInsetLeft: CGFloat(EditorGeometrySupport.defaultContentInsetLeft),
+            graphemeMap: document == nil ? nil : geometry.graphemeMap(),
             additionalSelectionRanges: additional,
             showPrimarySelection: columnSelectionRanges == nil,
             syntaxSpans: [],
@@ -1569,8 +1579,6 @@ public final class MetalEditorView: UIView {
         // foldMap query clears the content cache when the map changes.
         let newMap = foldMap
         guard foldStateChanged || newMap != oldMap else { return false }
-        cachedContentKey = nil
-        cachedContentFoldMap = nil
         requestRedraw(.full)
         return true
     }
@@ -1604,15 +1612,7 @@ public final class MetalEditorView: UIView {
     }
 
     private func currentContentSize() -> CGSize {
-        let currentMap = foldMap
-        let key = documentBufferKey()
-        if cachedContentKey != key || cachedContentFoldMap != currentMap {
-            cachedContentKey = key
-            cachedContentFoldMap = currentMap
-            cachedContentSize = builder.contentSize(
-                text: text, metrics: fontMetrics, theme: theme, foldMap: currentMap)
-        }
-        return cachedContentSize
+        geometry.contentSize()
     }
 
     /// Logical line count of the current document text (highlight
@@ -1620,14 +1620,7 @@ public final class MetalEditorView: UIView {
     /// Internal (not private) since the Pointer extension's
     /// gutter-aware hit-testing shares the cache (issue #45).
     func currentLineCount() -> Int {
-        let key = documentBufferKey()
-        if let cachedLineCountKey, cachedLineCountKey == key {
-            return cachedLineCount
-        }
-        let lineCount = builder.splitLines(text).count
-        cachedLineCountKey = key
-        cachedLineCount = lineCount
-        return lineCount
+        max(1, document?.editor.logicalLineCount ?? 1)
     }
 
     func clampScrollOffset() {
@@ -1737,9 +1730,7 @@ public final class MetalEditorView: UIView {
 
     func charIndex(forPoint point: CGPoint) -> Int {
         TouchSelectionPlanner.charIndex(
-            forPoint: point, in: text, builder: builder,
-            metrics: fontMetrics, scrollOffset: scrollOffset, theme: theme,
-            foldMap: foldMap)
+            forPoint: point, geometry: geometry, scrollOffset: scrollOffset)
     }
 
     /// Logical header line of a closed fold when `point` lands on its
@@ -1747,28 +1738,33 @@ public final class MetalEditorView: UIView {
     /// Nil everywhere else, so ordinary taps still place the caret.
     func foldToggleTarget(forPoint point: CGPoint) -> Int? {
         let map = foldMap
-        guard map.hasFolds, fontMetrics.lineHeight > 0, fontMetrics.charAdvance > 0 else {
+        let geometry = self.geometry
+        guard map.hasFolds, geometry.lineHeight > 0, geometry.charAdvance > 0 else {
             return nil
         }
-        let lines = builder.splitLines(text)
-        let displayRow = Int(floor(
-            (point.y + scrollOffset.y - builder.contentInsetTop) / fontMetrics.lineHeight))
-        guard let row = map.row(at: displayRow), row.isClosedHeader,
-              row.logicalLine >= 0, row.logicalLine < lines.count
+        // Top/bottom insets and points outside the document's rows must
+        // not clamp into row 0 (a gutter tap in the top inset places the
+        // caret instead of toggling the first fold).
+        let rawRow = (point.y + scrollOffset.y - geometry.contentInsetTop)
+            / geometry.lineHeight
+        guard rawRow.isFinite, rawRow >= 0,
+              rawRow < Double(geometry.displayRowCount)
         else { return nil }
-        let leftInset = builder.textLeftInset(
-            lineCount: lines.count, metrics: fontMetrics, theme: theme)
-        let gutterW = leftInset - builder.contentInsetLeft
+        let displayRow = Int(floor(rawRow))
+        guard let row = map.row(at: displayRow), row.isClosedHeader,
+              let line = geometry.line(at: row.logicalLine)
+        else { return nil }
+        let leftInset = geometry.textLeftInset
+        let gutterW = leftInset - geometry.contentInsetLeft
         // Gutter indicator target: the gutter's fold cell for the row.
         if gutterW > 0, point.x < gutterW {
             return row.logicalLine
         }
         // Placeholder suffix target (`  ... N line(s)`).
-        let line = lines[row.logicalLine]
         let suffixStartX = leftInset
-            + CGFloat(builder.expandedLine(line.text).count) * fontMetrics.charAdvance
+            + CGFloat(geometry.displayColumnCount(of: line.text)) * geometry.charAdvance
             - scrollOffset.x
-        let suffixWidth = CGFloat(row.placeholderText.count) * fontMetrics.charAdvance
+        let suffixWidth = CGFloat(row.placeholderText.count) * geometry.charAdvance
         if point.x >= suffixStartX, point.x <= suffixStartX + suffixWidth {
             return row.logicalLine
         }
@@ -1782,11 +1778,9 @@ public final class MetalEditorView: UIView {
     @discardableResult
     func applyFoldActionInView(_ action: String, line: Int, count: Int? = nil) -> Bool {
         _ = syncFoldsForCurrentText()
-        let oldMap = foldMap
-        let metrics = currentFontMetrics
-        let oldTopRow = anchoredTopDisplayRow(in: oldMap)
+        let oldTopRow = anchoredTopDisplayRow()
         let oldTopLogical = oldTopRow.flatMap {
-            oldMap.logicalLine(forDisplayRow: $0)
+            geometry.logicalLine(forDisplayRow: $0)
         }
         var changed = false
         withSuppressedHostUpdates {
@@ -1794,14 +1788,13 @@ public final class MetalEditorView: UIView {
                 document?.applyFoldAction(action, line: line, count: count) ?? false
             }
             guard changed else { return }
-            let newMap = foldMap
+            let geometry = self.geometry
             if let oldTopLogical, let oldTopRow {
-                let newTopRow = newMap.displayRow(forLogicalLine: oldTopLogical)
-                    ?? min(oldTopRow, max(0, newMap.displayRowCount - 1))
-                scrollOffset.y += CGFloat(newTopRow - oldTopRow) * metrics.lineHeight
+                let newTopRow = geometry.displayRow(forLogicalLine: oldTopLogical)
+                    ?? min(oldTopRow, max(0, geometry.displayRowCount - 1))
+                scrollOffset.y += CGFloat(newTopRow - oldTopRow) * geometry.lineHeight
             }
-            cachedContentKey = nil
-            cachedContentFoldMap = nil
+            geometryAdapter.invalidateContentSizeCache()
             clampScrollOffset()
             snapCaretIfHidden()
             requestRedraw(.full)
@@ -1830,8 +1823,7 @@ public final class MetalEditorView: UIView {
         guard oldMap.hasFolds, oldMap.closedHeader(covering: line) != nil,
               performViewDocumentMutation({ document?.revealLine(line) ?? false })
         else { return false }
-        cachedContentKey = nil
-        cachedContentFoldMap = nil
+        geometryAdapter.invalidateContentSizeCache()
         clampScrollOffset()
         requestRedraw(.full)
         updateAccessibility()
@@ -1840,13 +1832,14 @@ public final class MetalEditorView: UIView {
         return true
     }
 
-    private func anchoredTopDisplayRow(in map: FoldDisplayMap) -> Int? {
-        guard currentFontMetrics.lineHeight > 0, map.displayRowCount > 0 else {
+    private func anchoredTopDisplayRow() -> Int? {
+        let geometry = self.geometry
+        guard geometry.lineHeight > 0, geometry.displayRowCount > 0 else {
             return nil
         }
         let row = Int(floor(
-            (scrollOffset.y - builder.contentInsetTop) / currentFontMetrics.lineHeight))
-        return max(0, min(row, map.displayRowCount - 1))
+            (scrollOffset.y - geometry.contentInsetTop) / geometry.lineHeight))
+        return max(0, min(row, geometry.displayRowCount - 1))
     }
 
     /// Snaps a caret that somehow rests on a hidden logical line to its
@@ -1855,17 +1848,17 @@ public final class MetalEditorView: UIView {
     @discardableResult
     func snapCaretIfHidden() -> Bool {
         let map = foldMap
+        let geometry = self.geometry
         guard map.hasFolds else { return false }
-        let lines = builder.splitLines(text)
         func visibleIndex(_ index: Int) -> Int? {
-            let (line, _) = builder.lineAndCharacterColumn(
-                forCharIndex: index, in: text)
+            let line = geometry.logicalLine(forCharacterIndex: index)
             guard map.isHidden(line),
                   let row = map.displayRow(forLogicalLine: line),
                   let header = map.logicalLine(forDisplayRow: row),
-                  header >= 0, header < lines.count
+                  header >= 0, header < geometry.logicalLineCount,
+                  let headerRange = geometry.lineCharacterRange(at: header)
             else { return nil }
-            return lines[header].startCharIndex
+            return headerRange.lowerBound
         }
         var target = caretCharIndex
         var changed = false
@@ -1883,7 +1876,6 @@ public final class MetalEditorView: UIView {
         let clampedAnchor = snappedAnchor.map { max(0, min($0, text.count)) }
         setCaret(targetIndex, anchor: clampedAnchor)
         columnSelectionRanges = nil
-        cachedContentKey = nil
         clampScrollOffset()
         requestRedraw(.full)
         refreshTouchOverlays()
@@ -1900,9 +1892,9 @@ public final class MetalEditorView: UIView {
     }
 
     private func caretDamageRect() -> DisplayListDamageRect {
-        let rect = builder.caretRect(text: text, caretCharIndex: caretCharIndex,
-                                     scrollOffset: scrollOffset, metrics: fontMetrics,
-                                     theme: theme, foldMap: foldMap)
+        let geometry = self.geometry
+        let rect = geometry.caretRect(
+            forCharacterIndex: caretCharIndex, scrollOffset: scrollOffset)
         // Pad horizontally so the previous caret pixels are repainted.
         let padded = rect.insetBy(dx: -2, dy: 0)
         return DisplayListDamageRect(x: Float(padded.minX), y: Float(padded.minY),
@@ -1912,18 +1904,27 @@ public final class MetalEditorView: UIView {
     private func selectionDamageRects() -> [DisplayListDamageRect] {
         let range = selectedRange
         guard range.lowerBound < range.upperBound else { return [] }
-        let metrics = fontMetrics
-        let lines = builder.splitLines(text)
-        let map = foldMap
+        let geometry = self.geometry
         var rects: [DisplayListDamageRect] = []
-        for (i, line) in lines.enumerated() {
-            if map.hasFolds, map.isHidden(i) { continue }
-            let lineEnd = line.startCharIndex + line.text.count
-            guard range.lowerBound <= lineEnd, range.upperBound > line.startCharIndex else { continue }
-            let row = map.displayRow(forLogicalLine: i) ?? i
-            let y = builder.contentInsetTop + CGFloat(row) * metrics.lineHeight - scrollOffset.y
+        var seenY = Set<Int>()
+        for selection in geometry.selectionRects(
+            forCharacterRange: range, scrollOffset: scrollOffset)
+        {
+            let yKey = Int((selection.rect.minY * 100).rounded())
+            guard seenY.insert(yKey).inserted else { continue }
             rects.append(DisplayListDamageRect(
-                x: 0, y: Float(y), w: Float(bounds.width), h: Float(metrics.lineHeight)))
+                x: 0, y: Float(selection.rect.minY),
+                w: Float(bounds.width), h: Float(selection.rect.height)))
+        }
+        if rects.isEmpty {
+            let top = Int((geometry.contentInsetTop
+                + CGFloat(geometry.displayRow(forCharacterIndex: range.lowerBound))
+                    * geometry.lineHeight - scrollOffset.y) * 100)
+            if seenY.insert(top).inserted {
+                rects.append(DisplayListDamageRect(
+                    x: 0, y: Float(CGFloat(top) / 100), w: Float(bounds.width),
+                    h: Float(geometry.lineHeight)))
+            }
         }
         return rects
     }
@@ -1933,7 +1934,7 @@ public final class MetalEditorView: UIView {
         let oldCaretDamage = caretDamageRect()
         let oldSelectionDamage = selectionDamageRects()
         notifyTextInputDelegateSelectionWillChange()
-        let count = text.count
+        let count = geometry.characterCount
         let targetIndex = max(0, min(index, count))
         let targetAnchor = anchor.map { max(0, min($0, count)) }
         let scalarHead = scalarIndex(forCharIndex: targetIndex)
@@ -1998,12 +1999,12 @@ public final class MetalEditorView: UIView {
         let newText = text
         let newCaret = caretCharIndex
         columnSelectionRanges = nil
-        cachedContentKey = nil
         clampScrollOffset()
 
+        let metrics = currentFontMetrics
         let damage = builder.damageRects(oldText: oldText, newText: newText,
                                          viewportSize: bounds.size,
-                                         scrollOffset: scrollOffset, metrics: fontMetrics,
+                                         scrollOffset: scrollOffset, metrics: metrics,
                                          theme: theme, foldMap: foldMap)
         if damage.isEmpty {
             requestRedraw(.full)
@@ -2036,11 +2037,26 @@ public final class MetalEditorView: UIView {
     /// without a caret/text edit.
     func updateAccessibility() {
         accessibilityLabel = "Editor"
-        // Issue #5: the value is the planner's — line/column plus,
-        // when the caret line has problems, their count — so focus
-        // landing in the editor announces problems immediately.
-        accessibilityValue = EditorAccessibilityPlanner.accessibilityValue(
-            caretCharIndex: caretCharIndex, in: text, diagnostics: diagnostics)
+        // Issue #5/U3: caret line/column comes from the engine layout
+        // facade. Read the document's scalar caret head directly so the
+        // common no-diagnostics path materializes only the caret's line
+        // (no document-wide grapheme-map rebuild per keystroke).
+        let geometry = self.geometry
+        let caretLineColumn: (line: Int, column: Int)
+        if let scalarHead = document?.primarySelection?.head {
+            caretLineColumn = geometry.lineAndCharacterColumn(forScalarIndex: scalarHead)
+        } else {
+            caretLineColumn = geometry.lineAndCharacterColumn(
+                forCharacterIndex: caretCharIndex)
+        }
+        var value = "Line \(caretLineColumn.line + 1), column \(caretLineColumn.column + 1)"
+        let editorOnLine = geometry.diagnosticIndices(
+            onLogicalLine: caretLineColumn.line, diagnostics: diagnostics)
+        if !editorOnLine.isEmpty {
+            value += ". " + EditorAccessibilityPlanner.summary(editorOnLine)
+                + " on this line"
+        }
+        accessibilityValue = value
         // Issue #16 (additive): VoiceOver announces the Vim mode
         // with the caret position when Vim is on.
         if vimEnabled, let snapshot = vimController?.lastSnapshot, snapshot.showMode {
@@ -2052,9 +2068,7 @@ public final class MetalEditorView: UIView {
         // observable state the UI test asserts).
         let map = foldMap
         if map.hasFolds {
-            let (line, _) = builder.lineAndCharacterColumn(
-                forCharIndex: caretCharIndex, in: text)
-            if let fold = map.closedHeader(covering: line), fold.isClosedHeader {
+            if let fold = map.closedHeader(covering: caretLineColumn.line), fold.isClosedHeader {
                 accessibilityValue = (accessibilityValue ?? "")
                     + ". Fold, \(fold.hiddenLines) line\(fold.hiddenLines == 1 ? "" : "s") hidden."
             }
@@ -2155,12 +2169,8 @@ public final class MetalEditorView: UIView {
     }
 
     func moveVertically(by delta: Int, anchor: Int?) {
-        let (line, column) = builder.lineAndDisplayColumn(forCharIndex: caretCharIndex, in: text)
-        let map = foldMap
-        let displayRow = map.displayRow(forLogicalLine: line) ?? line
-        let targetRow = max(0, min(displayRow + delta, max(0, map.displayRowCount - 1)))
-        let target = builder.charIndex(
-            forDisplayRow: targetRow, displayColumn: Double(column), in: text, foldMap: map)
+        let target = geometry.moveVertically(
+            fromCharacterIndex: caretCharIndex, delta: delta)
         setCaret(target, anchor: anchor)
     }
 
@@ -2173,18 +2183,17 @@ public final class MetalEditorView: UIView {
     }
 
     @objc func moveToLineStart(_ sender: UIKeyCommand?) {
-        let (line, _) = builder.lineAndCharacterColumn(forCharIndex: caretCharIndex, in: text)
-        let lines = builder.splitLines(text)
-        setCaret(lines[max(0, min(line, lines.count - 1))].startCharIndex,
-                 anchor: extendAnchorIfNeeded(from: sender))
+        let geometry = self.geometry
+        let line = geometry.logicalLine(forCharacterIndex: caretCharIndex)
+        let range = geometry.lineCharacterRange(at: line) ?? 0..<0
+        setCaret(range.lowerBound, anchor: extendAnchorIfNeeded(from: sender))
     }
 
     @objc func moveToLineEnd(_ sender: UIKeyCommand?) {
-        let (line, _) = builder.lineAndCharacterColumn(forCharIndex: caretCharIndex, in: text)
-        let lines = builder.splitLines(text)
-        let target = lines[max(0, min(line, lines.count - 1))]
-        setCaret(target.startCharIndex + target.text.count,
-                 anchor: extendAnchorIfNeeded(from: sender))
+        let geometry = self.geometry
+        let line = geometry.logicalLine(forCharacterIndex: caretCharIndex)
+        let range = geometry.lineCharacterRange(at: line) ?? 0..<0
+        setCaret(range.upperBound, anchor: extendAnchorIfNeeded(from: sender))
     }
 
     @objc func moveWordLeft(_ sender: UIKeyCommand?) {
@@ -2280,15 +2289,17 @@ extension MetalEditorView {
     }
 
     func utf16Offset(forCharIndex charIndex: Int) -> Int {
-        utf16Map.utf16Offset(forCharIndex: charIndex)
+        guard document != nil else { return charIndex }
+        return geometry.utf16Offset(forCharacterIndex: charIndex)
     }
 
     func charIndex(forUTF16Offset offset: Int) -> Int {
-        utf16Map.charIndex(forUTF16Offset: offset)
+        guard document != nil else { return offset }
+        return geometry.characterIndex(forUTF16Offset: offset)
     }
 
     func substring(utf16Range range: Range<Int>) -> String {
-        let charRange = utf16Map.charRange(forUTF16Range: range)
+        let charRange = charRange(forUTF16Range: range)
         return substring(charRange: charRange)
     }
 
@@ -2300,11 +2311,23 @@ extension MetalEditorView {
     }
 
     func charRange(forUTF16Range range: Range<Int>) -> Range<Int> {
-        utf16Map.charRange(forUTF16Range: range)
+        guard document != nil else { return range }
+        return geometry.characterRange(forUTF16Range: range)
     }
 
-    /// Font metrics for the `UITextInput` bridge in a sibling file.
-    var currentFontMetrics: EditorFontMetrics { fontMetrics }
+    /// Engine layout metrics (CoreText active context when available) for
+    /// the `UITextInput`/touch/pointer/accessibility bridges and tests.
+    /// The legacy KDL1 builder still keeps its shell `fontMetrics` field
+    /// privately for the fallback path.
+    var currentFontMetrics: EditorFontMetrics {
+        let context = geometry.context
+        return EditorFontMetrics(
+            lineHeight: CGFloat(context.lineHeight),
+            ascent: CGFloat(context.ascent),
+            descent: CGFloat(context.descent),
+            charAdvance: CGFloat(context.charAdvance),
+            pointSize: CGFloat(context.fontSize))
+    }
 
     func applyCaretSelection(index: Int, anchor: Int?) {
         setCaret(index, anchor: anchor)
@@ -2342,8 +2365,7 @@ extension MetalEditorView {
         // never touches hidden text.
         if foldMap.hasFolds {
             for range in ranges {
-                let (line, _) = builder.lineAndCharacterColumn(
-                    forCharIndex: range.lowerBound, in: text)
+                let line = geometry.logicalLine(forCharacterIndex: range.lowerBound)
                 // Only hidden lines require opening here: editing a
                 // closed fold's visible header may keep it closed.
                 if foldMap.isHidden(line) {
@@ -2383,12 +2405,12 @@ extension MetalEditorView {
         let newText = text
         let newCaret = caretCharIndex
         columnSelectionRanges = nil
-        cachedContentKey = nil
         clampScrollOffset()
 
+        let metrics = currentFontMetrics
         let damage = builder.damageRects(oldText: oldText, newText: newText,
                                          viewportSize: bounds.size,
-                                         scrollOffset: scrollOffset, metrics: fontMetrics,
+                                         scrollOffset: scrollOffset, metrics: metrics,
                                          theme: theme, foldMap: foldMap)
         if damage.isEmpty {
             requestRedraw(.full)
@@ -2426,12 +2448,12 @@ extension MetalEditorView {
     /// (issue #5); the caret move itself goes through
     /// `applyCaretSelection`.
     func revealCharIndexInViewport(_ index: Int) {
-        let metrics = currentFontMetrics
-        guard bounds.height > 0, metrics.lineHeight > 0 else { return }
-        let (line, _) = builder.lineAndCharacterColumn(forCharIndex: index, in: text)
-        let row = foldMap.displayRow(forLogicalLine: line) ?? line
-        let top = builder.contentInsetTop + CGFloat(row) * metrics.lineHeight - scrollOffset.y
-        let bottom = top + metrics.lineHeight
+        let geometry = self.geometry
+        guard bounds.height > 0, geometry.lineHeight > 0 else { return }
+        let rect = geometry.caretRect(
+            forCharacterIndex: index, scrollOffset: .zero)
+        let top = rect.minY - scrollOffset.y
+        let bottom = top + geometry.lineHeight
         if top < 0 {
             scrollOffset.y += top
         } else if bottom > bounds.height {
