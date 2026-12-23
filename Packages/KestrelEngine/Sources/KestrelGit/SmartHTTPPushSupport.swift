@@ -113,9 +113,9 @@ func buildReceivePackRequest(
     var body: [UInt8] = []
     for (index, update) in updates.enumerated() {
         let newHex = update.new ?? zero
-        var line = "\(update.old) \(newHex) \(update.dst)\0"
+        var line = "\(update.old) \(newHex) \(update.dst)"
         if index == 0 {
-            line += requested.joined(separator: " ")
+            line += "\0" + requested.joined(separator: " ")
         }
         line += "\n"
         body.append(contentsOf: try encodePktLine(line))

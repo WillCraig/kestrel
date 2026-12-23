@@ -66,6 +66,19 @@ public struct PktLineParser: Sendable {
         buffer.append(contentsOf: bytes)
     }
 
+    /// Drops consumed bytes so streaming callers do not retain large
+    /// already-decoded pkt-line prefixes. Remaining bytes (less than one
+    /// pkt-line packet) are preserved.
+    public mutating func compact() {
+        guard offset > 0 else { return }
+        if offset >= buffer.count {
+            buffer.removeAll(keepingCapacity: true)
+        } else {
+            buffer.removeFirst(offset)
+        }
+        offset = 0
+    }
+
     public var consumedCount: Int { offset }
 
     public var remainingCount: Int {
@@ -192,6 +205,7 @@ struct AdvertisementLimits: Equatable, Sendable {
 let uploadPackMaxAcknowledgementLines = 4_096
 let uploadPackMaxProgressLines = 4_096
 let uploadPackMaxRetainedLineBytes = 1 << 20
+private let uploadPackMagic: [UInt8] = Array("PACK".utf8)
 
 private func parseAdvertisementLine(
     _ payload: [UInt8],
@@ -296,6 +310,65 @@ private func parseAdvertisementLine(
             "ref advertisement ref count exceeds limit of \(limits.maxRefs)")
     }
     result.refs[name] = oid
+}
+
+/// Incremental ref-advertisement decoder shared by streaming transports
+/// (SSH channel events) and complete-buffer parsers. Feed raw bytes as they
+/// arrive; `finished` becomes true once the terminating flush-pkt is seen.
+struct AdvertisementStreamDecoder {
+    private var parser = PktLineParser()
+    private let limits: AdvertisementLimits
+    private let maxBytes: Int
+    private var result = RefAdvertisement()
+    private var firstLine = true
+    private var sawFlush = false
+    private var derivedBytes = 0
+    private var totalBytes = 0
+
+    init(limits: AdvertisementLimits = .default, maxBytes: Int = packMaxResponseBytes) {
+        self.limits = limits
+        self.maxBytes = maxBytes
+    }
+
+    var finished: Bool { sawFlush }
+
+    mutating func feed(_ bytes: [UInt8]) throws {
+        guard !sawFlush else { return }
+        guard !bytes.isEmpty else { return }
+        guard totalBytes <= maxBytes, bytes.count <= maxBytes - totalBytes else {
+            throw GitError.object(
+                "ref advertisement size exceeds the supported limit of \(maxBytes) bytes")
+        }
+        totalBytes += bytes.count
+        parser.append(bytes)
+        while !sawFlush {
+            guard let line = try parser.next() else { break }
+            switch line {
+            case .data(let payload):
+                guard derivedBytes <= limits.maxDerivedBytes,
+                      payload.count <= limits.maxDerivedBytes - derivedBytes else {
+                    throw GitError.object(
+                        "ref advertisement derived bytes exceed limit of \(limits.maxDerivedBytes)")
+                }
+                derivedBytes += payload.count
+                try parseAdvertisementLine(
+                    payload, firstLine: firstLine, limits: limits, into: &result)
+                firstLine = false
+            case .flush:
+                sawFlush = true
+            case .delim, .responseEnd:
+                throw GitError.object("unexpected pkt-line in ref advertisement")
+            }
+        }
+        parser.compact()
+    }
+
+    func finish() throws -> RefAdvertisement {
+        guard sawFlush else {
+            throw GitError.object("truncated ref advertisement: missing flush-pkt")
+        }
+        return result
+    }
 }
 
 private func parseAdvertisementBody(
@@ -481,6 +554,224 @@ private func progressLines(from payload: [UInt8]) -> [String] {
         .filter { !$0.isEmpty }
 }
 
+/// Incremental upload-pack response decoder shared by complete-buffer
+/// (smart HTTP) and streaming (SSH channel) fetch paths. Supports
+/// side-band/side-band-64k, raw packs after a NAK line, and direct raw pack
+/// bodies, enforcing the same response/pack/retained-line caps either way.
+struct UploadPackStreamDecoder {
+    private enum Mode {
+        case undecided
+        case pktLine
+        case rawPack
+    }
+
+    private let maxResponseBytes: Int
+    private let maxPackBytes: Int
+    private let maxAcknowledgementLines: Int
+    private let maxProgressLines: Int
+    private let maxRetainedLineBytes: Int
+    private let cancel: CancelToken?
+    private let onProgress: ((String) -> Void)?
+
+    private var mode: Mode = .undecided
+    private var prefix: [UInt8] = []
+    private var parser = PktLineParser()
+    private var pack: [UInt8] = []
+    private var acknowledgements: [String] = []
+    private var progress: [String] = []
+    private var retainedMessageBytes = 0
+    private var sawSideband = false
+    private var receivedResponseBytes = 0
+    private(set) var finished = false
+
+    init(
+        maxResponseBytes: Int = packMaxResponseBytes,
+        maxPackBytes: Int = packMaxPackBytes,
+        maxAcknowledgementLines: Int = uploadPackMaxAcknowledgementLines,
+        maxProgressLines: Int = uploadPackMaxProgressLines,
+        maxRetainedLineBytes: Int = uploadPackMaxRetainedLineBytes,
+        cancel: CancelToken? = nil,
+        onProgress: ((String) -> Void)? = nil
+    ) {
+        self.maxResponseBytes = maxResponseBytes
+        self.maxPackBytes = maxPackBytes
+        self.maxAcknowledgementLines = maxAcknowledgementLines
+        self.maxProgressLines = maxProgressLines
+        self.maxRetainedLineBytes = maxRetainedLineBytes
+        self.cancel = cancel
+        self.onProgress = onProgress
+    }
+
+    mutating func feed(_ bytes: [UInt8]) throws {
+        guard !finished else { return }
+        guard !bytes.isEmpty else { return }
+        try cancel?.check()
+        guard receivedResponseBytes <= maxResponseBytes,
+              bytes.count <= maxResponseBytes - receivedResponseBytes else {
+            throw GitError.object(
+                "upload-pack response size \(receivedResponseBytes + bytes.count) exceeds the supported limit of \(maxResponseBytes) bytes")
+        }
+        receivedResponseBytes += bytes.count
+        switch mode {
+        case .undecided:
+            let need = 4 - prefix.count
+            let take = min(need, bytes.count)
+            prefix.append(contentsOf: bytes.prefix(take))
+            let rest = Array(bytes.dropFirst(take))
+            guard prefix.count == 4 else { return }
+            if prefix == uploadPackMagic {
+                mode = .rawPack
+                let initial = prefix
+                prefix = []
+                try appendRawPack(initial)
+                try appendRawPack(rest)
+            } else {
+                mode = .pktLine
+                parser.append(prefix)
+                prefix = []
+                parser.append(rest)
+                try drainPktLines()
+                parser.compact()
+            }
+        case .rawPack:
+            try appendRawPack(bytes)
+        case .pktLine:
+            parser.append(bytes)
+            try drainPktLines()
+            parser.compact()
+        }
+    }
+
+    private mutating func appendRawPack(_ bytes: [UInt8]) throws {
+        guard !bytes.isEmpty else { return }
+        guard pack.count <= maxPackBytes, bytes.count <= maxPackBytes - pack.count else {
+            throw GitError.object(
+                "packfile size exceeds the supported limit of \(maxPackBytes) bytes")
+        }
+        pack.append(contentsOf: bytes)
+    }
+
+    private mutating func drainPktLines() throws {
+        while !finished {
+            try cancel?.check()
+            if parser.remainingCount == 0 { break }
+            if !sawSideband && parser.remainingStartsWith(uploadPackMagic) {
+                let remaining = parser.remainingBytes
+                parser = PktLineParser()
+                mode = .rawPack
+                try appendRawPack(remaining)
+                break
+            }
+            guard let line = try parser.next() else { break }
+            switch line {
+            case .flush:
+                if sawSideband {
+                    finished = true
+                } else if parser.remainingStartsWith(uploadPackMagic) {
+                    let remaining = parser.remainingBytes
+                    parser = PktLineParser()
+                    mode = .rawPack
+                    try appendRawPack(remaining)
+                } else {
+                    finished = true
+                }
+            case .delim, .responseEnd:
+                finished = true
+            case .data(let payload):
+                try consumePayload(payload)
+            }
+        }
+    }
+
+    private mutating func consumePayload(_ payload: [UInt8]) throws {
+        if let band = payload.first, band == 1 || band == 2 || band == 3 {
+            sawSideband = true
+            let body = Array(payload.dropFirst())
+            switch band {
+            case 1:
+                try appendRawPack(body)
+            case 2:
+                let lines = progressLines(from: body)
+                guard progress.count <= maxProgressLines,
+                      lines.count <= maxProgressLines - progress.count else {
+                    throw GitError.object(
+                        "upload-pack progress line count exceeds limit of \(maxProgressLines)")
+                }
+                guard retainedMessageBytes <= maxRetainedLineBytes else {
+                    throw GitError.object(
+                        "upload-pack retained acknowledgement/progress bytes exceed limit of \(maxRetainedLineBytes)")
+                }
+                let remainingBytes = maxRetainedLineBytes - retainedMessageBytes
+                var addedBytes = 0
+                for line in lines {
+                    let byteCount = line.utf8.count
+                    guard addedBytes <= remainingBytes,
+                          byteCount <= remainingBytes - addedBytes else {
+                        throw GitError.object(
+                            "upload-pack retained acknowledgement/progress bytes exceed limit of \(maxRetainedLineBytes)")
+                    }
+                    addedBytes += byteCount
+                }
+                retainedMessageBytes += addedBytes
+                progress.append(contentsOf: lines)
+                for line in lines {
+                    try cancel?.check()
+                    onProgress?(line)
+                }
+            case 3:
+                let text = String(decoding: body, as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                throw GitError.object("remote error: \(text.isEmpty ? "upload-pack failed" : text)")
+            default:
+                break
+            }
+            return
+        }
+        let text = String(decoding: payload, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return }
+        if text.hasPrefix("ERR ") {
+            throw GitError.object("remote error: \(text.dropFirst(4))")
+        }
+        if text == "NAK" || text.hasPrefix("ACK ") || text.hasPrefix("shallow ")
+            || text.hasPrefix("unshallow ") || text == "shallow" || text == "unshallow"
+        {
+            guard acknowledgements.count < maxAcknowledgementLines else {
+                throw GitError.object(
+                    "upload-pack acknowledgement line count exceeds limit of \(maxAcknowledgementLines)")
+            }
+            let byteCount = text.utf8.count
+            guard retainedMessageBytes <= maxRetainedLineBytes,
+                  byteCount <= maxRetainedLineBytes - retainedMessageBytes else {
+                throw GitError.object(
+                    "upload-pack retained acknowledgement/progress bytes exceed limit of \(maxRetainedLineBytes)")
+            }
+            retainedMessageBytes += byteCount
+            acknowledgements.append(text)
+        } else {
+            throw GitError.object("unexpected upload-pack line: \(text)")
+        }
+    }
+
+    mutating func finish() throws -> UploadPackResponse {
+        try cancel?.check()
+        if mode == .undecided {
+            if !prefix.isEmpty {
+                throw GitError.object("truncated pkt-line in upload-pack response")
+            }
+            mode = .pktLine
+        }
+        if mode == .pktLine && !finished && parser.remainingCount > 0 {
+            throw GitError.object("truncated pkt-line in upload-pack response")
+        }
+        guard !pack.isEmpty else {
+            throw GitError.object("remote returned no pack")
+        }
+        return UploadPackResponse(
+            pack: pack, acknowledgements: acknowledgements, progress: progress)
+    }
+}
+
 /// Parses an upload-pack response into pack bytes, acknowledgement lines
 /// and sideband progress messages. Supports side-band/side-band-64k,
 /// raw-pack responses after a NAK line, and direct raw pack bodies.
@@ -512,138 +803,14 @@ func parseUploadPackResponse(
         throw GitError.object(
             "upload-pack response size \(bytes.count) exceeds the supported limit of \(maxResponseBytes) bytes")
     }
-    let packMagic = Array("PACK".utf8)
-    if bytes.starts(with: packMagic) {
-        guard bytes.count <= maxPackBytes else {
-            throw GitError.object(
-                "packfile size \(bytes.count) exceeds the supported limit of \(maxPackBytes) bytes")
-        }
-        return UploadPackResponse(pack: bytes)
-    }
-
-    var parser = PktLineParser(bytes)
-    var pack: [UInt8] = []
-    var acknowledgements: [String] = []
-    var progress: [String] = []
-    var retainedMessageBytes = 0
-    var sawSideband = false
-    var finished = false
-
-    while !finished {
-        try cancel?.check()
-        if parser.remainingCount == 0 { break }
-        if !sawSideband && parser.remainingStartsWith(packMagic) {
-            guard parser.remainingCount <= maxPackBytes - pack.count else {
-                throw GitError.object(
-                    "packfile size exceeds the supported limit of \(maxPackBytes) bytes")
-            }
-            pack.append(contentsOf: parser.remainingSlice)
-            finished = true
-            break
-        }
-        let line: PktLine?
-        do {
-            line = try parser.next()
-        } catch {
-            throw error
-        }
-        guard let line else {
-            throw GitError.object("truncated pkt-line in upload-pack response")
-        }
-        switch line {
-        case .flush:
-            if sawSideband {
-                finished = true
-            } else if parser.remainingStartsWith(packMagic) {
-                guard parser.remainingCount <= maxPackBytes - pack.count else {
-                    throw GitError.object(
-                        "packfile size exceeds the supported limit of \(maxPackBytes) bytes")
-                }
-                pack.append(contentsOf: parser.remainingSlice)
-                finished = true
-            } else {
-                finished = true
-            }
-        case .delim, .responseEnd:
-            finished = true
-        case .data(let payload):
-            if let band = payload.first, band == 1 || band == 2 || band == 3 {
-                sawSideband = true
-                let body = Array(payload.dropFirst())
-                switch band {
-                case 1:
-                    guard pack.count <= maxPackBytes,
-                          body.count <= maxPackBytes - pack.count else {
-                        throw GitError.object(
-                            "packfile size exceeds the supported limit of \(maxPackBytes) bytes")
-                    }
-                    pack.append(contentsOf: body)
-                case 2:
-                    let lines = progressLines(from: body)
-                    guard progress.count <= maxProgressLines,
-                          lines.count <= maxProgressLines - progress.count else {
-                        throw GitError.object(
-                            "upload-pack progress line count exceeds limit of \(maxProgressLines)")
-                    }
-                    guard retainedMessageBytes <= maxRetainedLineBytes else {
-                        throw GitError.object(
-                            "upload-pack retained acknowledgement/progress bytes exceed limit of \(maxRetainedLineBytes)")
-                    }
-                    let remainingBytes = maxRetainedLineBytes - retainedMessageBytes
-                    var addedBytes = 0
-                    for line in lines {
-                        let byteCount = line.utf8.count
-                        guard addedBytes <= remainingBytes,
-                              byteCount <= remainingBytes - addedBytes else {
-                            throw GitError.object(
-                                "upload-pack retained acknowledgement/progress bytes exceed limit of \(maxRetainedLineBytes)")
-                        }
-                        addedBytes += byteCount
-                    }
-                    retainedMessageBytes += addedBytes
-                    progress.append(contentsOf: lines)
-                    for line in lines {
-                        try cancel?.check()
-                        onProgress?(line)
-                    }
-                case 3:
-                    let text = String(decoding: body, as: UTF8.self)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    throw GitError.object("remote error: \(text.isEmpty ? "upload-pack failed" : text)")
-                default:
-                    break
-                }
-            } else {
-                let text = String(decoding: payload, as: UTF8.self)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                if text.isEmpty { continue }
-                if text.hasPrefix("ERR ") {
-                    throw GitError.object("remote error: \(text.dropFirst(4))")
-                }
-                if text == "NAK" || text.hasPrefix("ACK ") || text.hasPrefix("shallow ")
-                    || text.hasPrefix("unshallow ") || text == "shallow" || text == "unshallow"
-                {
-                    guard acknowledgements.count < maxAcknowledgementLines else {
-                        throw GitError.object(
-                            "upload-pack acknowledgement line count exceeds limit of \(maxAcknowledgementLines)")
-                    }
-                    let byteCount = text.utf8.count
-                    guard retainedMessageBytes <= maxRetainedLineBytes,
-                          byteCount <= maxRetainedLineBytes - retainedMessageBytes else {
-                        throw GitError.object(
-                            "upload-pack retained acknowledgement/progress bytes exceed limit of \(maxRetainedLineBytes)")
-                    }
-                    retainedMessageBytes += byteCount
-                    acknowledgements.append(text)
-                } else {
-                    throw GitError.object("unexpected upload-pack line: \(text)")
-                }
-            }
-        }
-    }
-    try cancel?.check()
-    guard !pack.isEmpty else {
-        throw GitError.object("remote returned no pack")
-    }
-    return UploadPackResponse(pack: pack, acknowledgements: acknowledgements, progress: progress)
+    var decoder = UploadPackStreamDecoder(
+        maxResponseBytes: maxResponseBytes,
+        maxPackBytes: maxPackBytes,
+        maxAcknowledgementLines: maxAcknowledgementLines,
+        maxProgressLines: maxProgressLines,
+        maxRetainedLineBytes: maxRetainedLineBytes,
+        cancel: cancel,
+        onProgress: onProgress)
+    try decoder.feed(bytes)
+    return try decoder.finish()
 }
