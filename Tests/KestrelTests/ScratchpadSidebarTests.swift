@@ -5,6 +5,7 @@ import XCTest
 /// Sidebar pin plumbing, loose-file recency, timestamped new-file
 /// naming/collisions, Scratchpad autosave debounce/flush, cloud
 /// badge state, and conflict decisions (issue #73).
+@MainActor
 final class ScratchpadSidebarTests: XCTestCase {
     private var utc: TimeZone { TimeZone(secondsFromGMT: 0)! }
 

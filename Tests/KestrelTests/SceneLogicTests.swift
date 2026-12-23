@@ -4,6 +4,7 @@ import XCTest
 /// Unit tests for the multi-scene logic (issue #8): adaptive layout,
 /// per-scene restoration, open-in-new-window policy, and the generated
 /// scene manifest. No XCUITests tonight by instruction.
+@MainActor
 final class SceneLogicTests: XCTestCase {
 
     // MARK: - Adaptive layout

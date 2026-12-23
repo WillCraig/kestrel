@@ -12,7 +12,8 @@ import KestrelTheme
 /// folds, syntax highlights and IME composition. This class owns exactly
 /// one such editor per document and exposes projections/wrappers over it;
 /// it never stores a second document string or a separate fold/undo
-/// authority. The SwiftUI view/model cutover to this type is U1b2/U1c.
+/// authority. U1b2 adopts it as the window model registry authority;
+/// the MetalEditorView input/view cutover to it remains U1c.
 ///
 /// Concurrency: the document facade is `@MainActor`-confined. All shell
 /// metadata, change callbacks and calls into the single engine authority
@@ -188,9 +189,10 @@ public final class NativeEditorDocument {
         degradation: LargeFileDegradation = .none,
         largeFileAssessment: LargeFileAssessment? = nil,
         holdsFullText: Bool = true,
-        diskFingerprint: DiskFingerprint? = nil
+        diskFingerprint: DiskFingerprint? = nil,
+        id: String? = nil
     ) {
-        self.id = path.isEmpty ? "untitled-\(UUID().uuidString.lowercased())" : path
+        self.id = id ?? (path.isEmpty ? "untitled-\(UUID().uuidString.lowercased())" : path)
         self.path = path
         self.origin = origin
         self.fileBytes = fileBytes
@@ -206,7 +208,13 @@ public final class NativeEditorDocument {
             editor.clearSavedBaseline()
         case .savedText(let saved):
             if saved != text {
-                _ = editor.adoptSavedBaseline(text: saved)
+                // `adoptSavedBaseline(text:)` is total today (always true);
+                // keep explicit failure handling so a future rejecting
+                // implementation leaves an honest dirty/absent baseline
+                // instead of silently treating the initial text as saved.
+                if !editor.adoptSavedBaseline(text: saved) {
+                    editor.clearSavedBaseline()
+                }
             }
         }
         self.engine = editor
@@ -226,26 +234,27 @@ public final class NativeEditorDocument {
         degradation: LargeFileDegradation = .none,
         largeFileAssessment: LargeFileAssessment? = nil,
         holdsFullText: Bool = true,
-        diskFingerprint: DiskFingerprint? = nil
+        diskFingerprint: DiskFingerprint? = nil,
+        id: String? = nil
     ) {
         if let savedText {
             self.init(
                 path: path, text: text, baseline: .savedText(savedText), config: config,
                 origin: origin, fileBytes: fileBytes, degradation: degradation,
                 largeFileAssessment: largeFileAssessment, holdsFullText: holdsFullText,
-                diskFingerprint: diskFingerprint)
+                diskFingerprint: diskFingerprint, id: id)
         } else if isDirty {
             self.init(
                 path: path, text: text, baseline: .absent, config: config,
                 origin: origin, fileBytes: fileBytes, degradation: degradation,
                 largeFileAssessment: largeFileAssessment, holdsFullText: holdsFullText,
-                diskFingerprint: diskFingerprint)
+                diskFingerprint: diskFingerprint, id: id)
         } else {
             self.init(
                 path: path, text: text, baseline: .currentText, config: config,
                 origin: origin, fileBytes: fileBytes, degradation: degradation,
                 largeFileAssessment: largeFileAssessment, holdsFullText: holdsFullText,
-                diskFingerprint: diskFingerprint)
+                diskFingerprint: diskFingerprint, id: id)
         }
     }
 
@@ -514,6 +523,64 @@ public final class NativeEditorDocument {
     ) throws -> HandleOutcome {
         let outcome = try engine.applyReplaceHunks(
             hunks, selectionsAfter: selectionsAfter, groupableTyping: groupableTyping)
+        notifyChange()
+        return outcome
+    }
+
+    /// Transitional full-text replacement for the current SwiftUI host:
+    /// `MetalEditorView` (via `MetalEditorRepresentable`) still reports
+    /// whole-text edits through `EditorWindowModel.updateText`. This routes
+    /// the replacement through the single engine authority as one replace
+    /// transaction so undo/dirty/baseline state stay coherent without a
+    /// second stored string. Existing selections are clamped into the new
+    /// text unless the caller supplies explicit selections. Per-keystroke
+    /// command routing replaces this path in U1c.
+    ///
+    /// U1c cost gate: each non-no-op call records a full old/new replace
+    /// transaction in the undo tree, so a whole-text typing burst retains
+    /// full-buffer undo payloads (and large-file callers should not treat
+    /// this bridge as memory-efficient). The window model additionally
+    /// reuses unchanged projected text per document so a typed edit only
+    /// materializes the edited document's text.
+    ///
+    /// No-op text (`newText == text`) still applies explicit
+    /// `selectionsAfter` and commits an active composition, emitting a
+    /// `Change` whenever either alters projected state.
+    @discardableResult
+    public func setText(
+        _ newText: String,
+        selectionsAfter: SelectionSet? = nil
+    ) throws -> HandleOutcome {
+        guard newText != text else {
+            let beforeSelections = engine.selections
+            let wasComposing = engine.isComposingMarkedText
+            // An empty replace commits any active composition (same edit
+            // boundary as a real replacement) and applies/clamps the
+            // requested selection without recording an undo transaction.
+            let outcome = try engine.applyReplaceRange(
+                0..<0, "",
+                selectionsAfter: selectionsAfter ?? engine.selections,
+                groupableTyping: false)
+            if engine.selections != beforeSelections || wasComposing {
+                notifyChange()
+            }
+            return outcome
+        }
+        let after: SelectionSet
+        if let selectionsAfter {
+            after = selectionsAfter
+        } else {
+            let count = newText.unicodeScalars.count
+            let clamped = engine.selections.asSlice.map { selection in
+                Selection(
+                    anchor: min(max(0, selection.anchor), count),
+                    head: min(max(0, selection.head), count))
+            }
+            after = SelectionSet(clamped.isEmpty ? [.cursor(count)] : clamped)
+        }
+        let outcome = try engine.applyReplaceRange(
+            0..<engine.buffer.lenChars, newText,
+            selectionsAfter: after, groupableTyping: false)
         notifyChange()
         return outcome
     }
