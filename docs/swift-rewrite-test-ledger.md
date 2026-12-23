@@ -18,7 +18,7 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelProject | project | 79 | 37 | amber | FakeFs/LocalFs containment+atomic save+watch, RecoveryStore v1-v3 header digest/seq/prune races, FileTree scan/ignore/rescan green; remaining corpus edge tests flagged |
 | KestrelSearch | search | 93 | 65 | amber | fuzzy DP, FinderIndex (MRU/recency/open/subtrees/events/FileTree), project search streaming/cancel/globs/preview green; some edge/property tests flagged |
 | KestrelRegex | (regex subset) | — | 40 | green | linear-time PikeVM compiled bytecode, Rust dialect subset, Unicode classes/scripts/case folding, replacement templates, fuzz/non-backtracking sweeps |
-| KestrelEditor | editor | 240 | 197 | green | selections, multi-cursor transactions, branching undo tree, folds, movement, dirty tracking, find/replace, Editor command surface, composed display map, KDL1 frame builder with wraps/folds/highlights, syntax auto-indent + theme-resolved syntax highlights; #149 CoreText direct frames/fallback spans/tab/advance invalidation; #150 saved-baseline/async-save/IME preview-commit-fold restore; #151 active CoreText-aware layout/hit-test facade, fold-hidden selection coverage, CRLF/cluster snapping, content size/visible ranges/line-column APIs and default tab sync; #152 additive frame overlay/theme/damage seam with shell parity, overlay highlights, easymotion glyph shaping, caret modes and scalar-correct CRLF damage snapshots; #153 opt-in per-face fallback CGGlyph/identity emission for frame/overlay paths with legacy byte identity and auxiliary gutter/fold/easymotion coverage; remaining property/fold integration tests, guarded fold/buffer access, monotonic foldVersion, app renderer/atlas adoption flagged |
+| KestrelEditor | editor | 240 | 206 | green | selections, multi-cursor transactions, branching undo tree, folds, movement, dirty tracking, find/replace, Editor command surface, composed display map, KDL1 frame builder with wraps/folds/highlights, syntax auto-indent + theme-resolved syntax highlights; #149 CoreText direct frames/fallback spans/tab/advance invalidation; #150 saved-baseline/async-save/IME preview-commit-fold restore; #151 active CoreText-aware layout/hit-test facade, fold-hidden selection coverage, CRLF/cluster snapping, content size/visible ranges/line-column APIs and default tab sync; #152 additive frame overlay/theme/damage seam with shell parity, overlay highlights, easymotion glyph shaping, caret modes and scalar-correct CRLF damage snapshots; #153 opt-in per-face fallback CGGlyph/identity emission; #155 guarded buffer/fold/wrap state, monotonic foldVersion on cancel, non-committing unchanged fold refresh, save typing-group flush; remaining property/fold integration tests, facade/live adoption flagged |
 | KestrelSyntax | syntax | 124 | 129 | green | vendored tree-sitter 0.25.10 + 8 MIT grammars (PROVENANCE/licenses), queries byte-identical, registry/scopes/highlighter/folds/indent/brackets/outline/edit config/Blood fallback/incremental scheduler/viewport cache |
 | KestrelVim | vim | 616 | 289 (+599 corpus) | amber | full key/mode/motion/operator/visual/text-object/search/ex/register/options/keymap/plugins/easymotion/sneak/surround/commentary/which-key/ideavimrc/state port; 599/599 corpus replay green. Flagged gaps: surround tags, fold-hidden motion/remap bridge, advanced :s/:g/:normal/echo, marks edit-adjust, smart indent, editor transaction bridge, remaining Rust integration/property tests |
 | KestrelLsp | lsp | 108 (137 src tests) | 137 | green | transport/client lifecycle, diagnostics anchor/version/pull resultIds, completion/filter/snippets, navigation normalization, registry launch plans, remote plumbing; 2 external java_jdtls integration journeys deferred |
@@ -59,6 +59,9 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   (MetalEditorDirectRendererTests 23, focused renderer/codec 35/35); serial UI **3/3 passed** after
   an initial `FoldsUITests` simulator flake reran green; generic iOS device build succeeded; merged
   app files identical at `e208a9f`.
+- #155 exact-head full engine gate on `cb474af`: **2,015 XCTest methods passed, 0 failures**
+  across 19 targets (KestrelEditor 206, DocStateHardeningTests 9); merged package files identical
+  at `a12a847`.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 daemon binary stdio integration tests pass.
 - App simulator unit tests (`KestrelTests`): **836 tests passed, 1 existing skip, 0 failures**;
   serial `KestrelUITests`: **3/3 passed** (Folds, Smoke, Scratchpad journey). Device build
@@ -156,8 +159,7 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   capture/re-baseline race handling (#642/#723), and IME marked-text preview/cancel/single-undo
   commit. Fold state is snapshotted/restored on cancel; fold/save/find/hunk entry points commit
   active composition first. Clean full gate: 1,889 XCTest methods (KestrelEditor 145). Cutover
-  follow-ups: guarded mutable fold/buffer access, monotonic foldVersion across cancel, non-committing
-  syntax-fold refresh during composition, save flush of pending typing groups, facade adoption.
+  follow-ups: facade adoption; the state-hardening items were completed by #155.
 - **U0 CoreText-aware layout/hit-test facade (#151)**: added active frame layout context and
   additive geometry/hit-test/document-line APIs covering caret/selection/firstRect, fold+wrap display
   rows, visible ranges, content size, point/line/column/scalar conversions, shell vs frame gutter
@@ -189,6 +191,12 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   renderer/codec tests, UI 3/3 after one flaky initial rerun, device build succeeded; merged files
   match tested head. Remaining U2: live `MetalEditorView`/frame-source wiring (`perFaceGlyphs` off
   on the legacy path), app layout/overlay/damage adoption, and bitmap/color emoji rasterization.
+- **U0 document-state hardening (#155)**: made `Editor.buffer`/`foldState`/`wrapMap` externally
+  read-only with Buffer COW docs; added `FoldState.restoreSnapshot`/`installedFolds`; composition
+  cancel restores semantic fold state with monotonic version; unchanged `setFoldRanges` refresh
+  skips composition commit; `captureSaveBytes`/`markSaved` flush pending typing undo groups. Nine
+  new hardening tests; exact-head full gate: 2,015 XCTests (Editor 206); merged tree matches tested
+  head. Remaining gap: `NativeEditorDocument` adoption/live view wiring.
 - **Pending next slices**: S4 native Metal editor surface + UIKit shell host cutover and
   CoreExternalClassifier cleanup, S9 git pull/push/SSH/local transport and shell Source Control
   parity, S8 SSH algorithm/e2e polish, S10 benchmark report + Swift 6 strict mode flip, S11

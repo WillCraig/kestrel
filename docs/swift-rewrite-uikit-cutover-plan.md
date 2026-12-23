@@ -4,14 +4,14 @@ Status: **research / dispatch map only** (no production code changed).
 
 Worktree base: `710618d` (`main`, merged PR #144).
 
-Target integration branch: `rewrite/swift-core-next` (currently `e208a9f`). PR #147 native oracle
+Target integration branch: `rewrite/swift-core-next` (currently `a12a847`). PR #147 native oracle
 migration, PR #145 direct-frame renderer (head `60c7935`), PR #149 CoreText frame source (head
 `ffa44f6`), PR #146 smart-HTTP Git fetch (head `6de9076`), PR #150 U0-DocState baseline/IME seams
 (head `a5824a4`), PR #151 layout/hit-test facade (head `1530bf4`), PR #152 frame overlay/theme/
-damage seam (head `5cf2426`), PR #153 per-face glyph identity seam (head `ad91b65`), and PR #154
-direct renderer/atlas per-face adoption (head `5a08e29`) are merged. Remaining U0/U2 work is live
-`MetalEditorView`/frame-source wiring, app adoption of the layout/overlay/damage APIs, and
-NativeEditorDocument cutover.
+damage seam (head `5cf2426`), PR #153 per-face glyph identity seam (head `ad91b65`), PR #154
+direct renderer/atlas per-face adoption (head `5a08e29`), and PR #155 document-state hardening
+(head `cb474af`) are merged. Remaining U0/U2 work is live `MetalEditorView`/frame-source wiring,
+app adoption of the layout/overlay/damage APIs, and NativeEditorDocument cutover.
 
 Contract: [`swift-rewrite-architecture.md`](swift-rewrite-architecture.md) §4.2, §4.4, §6.1–§6.7,
 §7.3, §9, §12; [`swift-rewrite-handoff.md`](swift-rewrite-handoff.md);
@@ -324,7 +324,8 @@ was 1,921 XCTests; combined gates through #150 on `7678f90` were 1,945 green, th
 `7a8b91d` were 2,006 engine XCTests green (exact-head package trees at `1530bf4`, `5cf2426`, and
 `ad91b65` verified). #154’s exact-head app gate on `5a08e29` passed 859 unit tests (1 skip),
 35 focused renderer/codec tests, UI 3/3 after one flake rerun, and the device build; merged app
-files match tested head at `e208a9f`.
+files match tested head at `e208a9f`. #155’s exact-head engine gate on `cb474af` passed **2,015
+XCTests** (Editor 206); merged package tree matches tested head at `a12a847`.
 
 **C-ABI oracle migration is already complete (PR #147, merged into `rewrite/swift-core-next` at
 `6522db2`).** `FindReplaceTests`, `KestrelCoreTests`, `SyntaxHighlightTests`, and
@@ -762,16 +763,17 @@ before the dependent app PR:
    external truth table, async-save capture/`markSaved` race handling). Facade adoption must use
    `savedBaselineFingerprint`, discard/refresh stale pending captures before synchronous saves, and
    preserve recovered-with-readable-disk baseline while clearing carried-text/ missing-disk baselines
-   after reseed. Cutover follow-ups: make fully guarded fold/buffer access, ensure foldVersion stays
-   monotonic if externally observed, avoid committing composition on unchanged syntax-fold refresh,
-   and decide whether save flushes a pending typing group. Large-file version-only dirty tests are
-   preserved.
+   after reseed. PR #155 completed the engine follow-ups: buffer/fold/wrap state is externally
+   read-only, foldVersion stays monotonic across cancel, unchanged syntax-fold refresh does not
+   commit composition, and save boundaries flush pending typing groups. Large-file version-only
+   dirty tests are preserved.
 2. **IME composition transaction**: PR #150 merged the engine seam
    (`updateMarkedComposition`, `commitMarkedComposition`, `cancelMarkedComposition`, UTF-16
-   overload, fold snapshot/restore, and flush-on-conflict/save/fold/find/hunk rules). Facade
-   adoption still needs to map `MarkedTextState` lifecycle and delegate notifications through this
-   API and decide/document grapheme snapping at layout-cluster boundaries; the engine overload snaps
-   only scalar/surrogate boundaries.
+   overload, monotonic fold snapshot/restore (#155), non-committing unchanged fold refresh, and
+   flush-on-conflict/save/fold/find/hunk rules). Facade adoption still needs to map
+   `MarkedTextState` lifecycle and delegate notifications through this API and decide/document
+   grapheme snapping at layout-cluster boundaries; the engine overload snaps only scalar/surrogate
+   boundaries.
 3. **CoreText glyph IDs / face identity in direct frames (PR #149/#151/#152/#153 engine seams
    and #154 renderer/atlas adoption merged; live-view wiring remains):** `KestrelEditor.Editor`
    still defaults to concrete `MonospaceShaper` (`Editor.swift:57`); the CoreText frame path and
@@ -825,13 +827,13 @@ before the dependent app PR:
 
 ## 3. Staged PR plan (every merge builds and runs the app)
 
-### Stage U0 — Engine seam prep (package-only; #149/#150/#151/#152/#153 merged; #154 renderer adoption)
+### Stage U0 — Engine seam prep (package-only; #149/#150/#151/#152/#153/#155 merged; #154 renderer adoption)
 
 - **Goal:** land additive engine APIs/tests from §2.7 without changing app behavior. **PRs #149
   (CoreText glyph IDs/multi-glyph clusters), #150 (baseline/IME seams), #151 (layout/hit-test/
   document-line facade), #152 (overlay/theme/damage seam), #153 (per-face glyph identity seam),
-  and #154 (direct renderer/atlas per-face adoption) are merged.** Remaining work is live-view
-  wiring and app usage of these seams (§2.7 items 3 and 8).
+  #154 (direct renderer/atlas per-face adoption), and #155 (document-state hardening) are merged.**
+  Remaining work is live-view wiring and app usage of these seams (§2.7 items 3 and 8).
 - **Paths:** `Packages/KestrelEngine/Sources/KestrelEditor/*`, `KestrelText/*`, `KestrelRender/*`,
   `KestrelVim/*` (only if Vim hook is chosen), and matching `Packages/KestrelEngine/Tests/*`.
 - **Implementation:** tests first (same Rust-origin comments); add saved-baseline absence,

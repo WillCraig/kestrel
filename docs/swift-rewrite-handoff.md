@@ -40,9 +40,8 @@ Integration increments:
 - [#150](https://github.com/WillCraig/kestrel/pull/150) added U0 document-state seams: optional
   saved-baseline absence with no-baseline external verdicts, async-save capture/re-baseline race
   handling, and IME marked-text preview/cancel/one-undo commit with fold-state restore and
-  composition flushing on folds/save/find/hunks. Remaining cutover follow-ups: facade adoption;
-  guarded access to mutable fold/buffer state; monotonic fold-version handling on cancel;
-  avoid committing composition on unchanged syntax-fold refresh; save flush of pending typing groups.
+  composition flushing on folds/save/find/hunks. Remaining cutover follow-up: `NativeEditorDocument`
+  facade adoption; the state-hardening items were completed by #155.
 - [#151](https://github.com/WillCraig/kestrel/pull/151) added the CoreText-aware engine layout and
   hit-test facade: active frame layout context, caret/selection/firstRect geometry, fold/wrap display
   rows, visible ranges, content size, point/line/column/scalar conversions, line/text access, and
@@ -68,6 +67,13 @@ Integration increments:
   Remaining gaps: `MetalEditorView` still uses the legacy builder/live path (`perFaceGlyphs` not
   enabled there yet), app wiring of layout/overlay/damage, emoji bitmap rasterization, remaining
   shell palette presets, and U1 facade/coordinate cutover.
+- [#155](https://github.com/WillCraig/kestrel/pull/155) hardened document state before U1:
+  `Editor.buffer`/`foldState`/`wrapMap` are externally read-only with COW snapshot docs; composition
+  cancel restores semantic fold state while keeping `foldState.version` monotonic; unchanged
+  `setFoldRanges` syntax refreshes no longer commit active compositions; and `captureSaveBytes`/
+  `markSaved` flush pending typing undo groups. Nine new hardening tests cover value snapshots,
+  reveal/remap/no-op cancel versions, unchanged/changed fold refresh, and save/stale-async undo
+  boundaries. Remaining gap: `NativeEditorDocument` adoption and live view wiring.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
@@ -172,6 +178,9 @@ Latest recorded results:
   (including 23/23 direct-renderer tests; focused 35/35); serial UI **3/3 passed** after one
   `FoldsUITests` simulator flake reran green; generic iOS device build succeeded; merged app tree
   verified identical at `e208a9f`.
+- #155 exact-head full engine gate at `cb474af`: **2,015 XCTest methods passed, 0 failures**
+  across 19 targets (KestrelEditor 206, DocStateHardeningTests 9); merged package tree verified
+  identical at `a12a847`.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 binary stdio integration tests pass
   (CLI/startup errors, token gate, session journey, capability/protocol gates, EOF shutdown).
 - App simulator `KestrelTests`: **836 passed, 1 existing skip, 0 failures**.
@@ -212,9 +221,9 @@ Rebuilding from `core/` takes ~1.5–2 minutes after clean; always delete `core/
 The bridge layer is done; the production surface still follows the old shell. Use the staged
 U0–U6 ownership and gate plan in `docs/swift-rewrite-uikit-cutover-plan.md` (#148). The baseline/IME
 (#150), layout/hit-test (#151), frame overlay/theme/damage (#152), per-face glyph identity (#153),
-and direct renderer/atlas per-face adoption (#154) are in place; next work is wiring the live
-`MetalEditorView`/frame source to the CoreText/overlay/layout seams (`perFaceGlyphs` enabled),
-and guarded facade adoption (`NativeEditorDocument`).
+direct renderer/atlas per-face adoption (#154), and document-state hardening (#155) are in place;
+next work is `NativeEditorDocument`/one-document authority cutover and wiring the live
+`MetalEditorView`/frame source to the CoreText/overlay/layout seams (`perFaceGlyphs` enabled).
 
 - New `MetalEditorView` (`UIView` + `CAMetalLayer`) backed directly by `KestrelEditor.Editor`.
   Implement `UITextInput`/`UIKeyInput`/`UITextInputTraits` over the cached UTF-16↔char bridge,
