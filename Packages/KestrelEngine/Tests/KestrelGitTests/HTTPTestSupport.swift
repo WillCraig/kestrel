@@ -139,7 +139,7 @@ func runUploadPack(bareDir: String, body: [UInt8]) throws -> [UInt8] {
 /// Builds a static v0/v1 receive-pack advertisement for protocol-edge tests.
 func makeReceiveAdvertisement(
     capabilities: String,
-    refs: [(name: String, oid: String)] = []
+    refs: [(String, String)] = []
 ) throws -> [UInt8] {
     var bytes = try encodePktLine("# service=git-receive-pack\n") + flushPktLine
     let zero = GitHash.zeroOid()
@@ -149,7 +149,7 @@ func makeReceiveAdvertisement(
     } else {
         for (index, ref) in refs.enumerated() {
             let suffix = index == 0 && !capabilities.isEmpty ? "\0\(capabilities)" : ""
-            bytes.append(contentsOf: try encodePktLine("\(ref.oid) \(ref.name)\(suffix)\n"))
+            bytes.append(contentsOf: try encodePktLine("\(ref.1) \(ref.0)\(suffix)\n"))
         }
     }
     bytes.append(contentsOf: flushPktLine)
