@@ -12,10 +12,11 @@ damage seam (head `5cf2426`), PR #153 per-face glyph identity seam (head `ad91b6
 direct renderer/atlas per-face adoption (head `5a08e29`), PR #155 document-state hardening (head
 `cb474af`), PR #156 U1a NativeEditorDocument foundation (head `4617242`), PR #157 U1b1
 NativeEditorDocument hardening (head `dd27a015`), PR #158 U1b2 EditorWindowModel authority
-adoption (head `e0a52ec`), and PR #159 S9 local Git remote transport (head `92d84f6`) are merged.
-Remaining U0/U1/U2 work is U1c view/controller wiring, live `MetalEditorView`/frame-source wiring,
-and app adoption of the layout/overlay/damage APIs; remaining S9 is SSH/smart-HTTP push-pull/auth,
-reflog/FETCH_HEAD parity and shell Source Control wiring.
+adoption (head `e0a52ec`), PR #159 S9 local Git remote transport (head `92d84f6`), and PR #160
+U1c1 live `MetalEditorView` document attachment (head `7b475ee`) are merged. Remaining U0/U1/U2
+work is U1c2 live `MetalEditorView` direct CoreText/per-face frame source with overlay/layout
+adoption plus deeper Vim/find/syntax-controller migration; remaining S9 is SSH/smart-HTTP
+push-pull/auth, reflog/FETCH_HEAD parity and shell Source Control wiring.
 
 Contract: [`swift-rewrite-architecture.md`](swift-rewrite-architecture.md) §4.2, §4.4, §6.1–§6.7,
 §7.3, §9, §12; [`swift-rewrite-handoff.md`](swift-rewrite-handoff.md);
@@ -338,7 +339,9 @@ merged files match tested head at `f5e9135`. #158’s exact-head gates on `e0a52
 **903 unit tests** (1 skip, 17 model-authority + 27 NativeEditorDocument tests), UI 3/3, and the
 device build; merged files match tested head at `774ada2`. #159’s exact-head engine gate on
 `92d84f6` passed **2,047 XCTests** (KestrelGit 273, 26 local-transport tests); merged files match
-tested head at `b146aa7`.
+tested head at `b146aa7`. #160’s exact-head gates on `7b475ee` passed app **925 unit tests**
+(1 skip, 22 MetalEditorDocumentCutoverTests), UI 3/3, and the device build; merged files match
+tested head at `7677cd1`.
 
 **C-ABI oracle migration is already complete (PR #147, merged into `rewrite/swift-core-next` at
 `6522db2`).** `FindReplaceTests`, `KestrelCoreTests`, `SyntaxHighlightTests`, and
@@ -884,8 +887,15 @@ before the dependent app PR:
   reconciled `EditorDocument` projection for SwiftUI/tests; lifecycle/save/recovery/external
   verdicts route through native documents (`CoreExternalClassifier` production caller removed),
   with large-file dirty, late-`apply` carried baselines, and recovery-store serialization fixed
-  across review rounds; 17 model-authority tests. U1c still must wire the view/representable
-  command path and Vim/find/syntax controllers, and relocate `CoreExternalClassifier` (below).
+  across review rounds; 17 model-authority tests.
+- **U1c1 live view attachment merged (#160, `7b475ee`):** `MetalEditorRepresentable` passes the
+  selected `NativeEditorDocument`; `MetalEditorView` routes edits/caret/selection/undo/clipboard/
+  IME/touch/pointer/find/reveal/Vim edits through the single authority with no view text, local
+  Snapshot undo, duplicate fold `Editor`, or whole-text binding round-trip. Review rounds fixed host
+  callbacks/deferred SwiftUI updates, IME safety across fold/Vim snapshots, Vim selection across
+  vimrc/switch, observer final fold version delivery, preview guards; 22 cutover tests. U1c2 still
+  must wire live CoreText/per-face frames and migrate remaining Vim-mirror/find/syntax snapshot
+  consumers, and relocate `CoreExternalClassifier` (below).
 - **Goal:** realize §6.7 one-document-authority rule in production: one `KestrelEditor.Editor` per
   open document; wire editing, undo, dirty/external, folds, syntax, find, Vim to it; remove
   `EditorWindowModel`’s stored text array and `MetalEditorRepresentable`’s `Binding<String>`
