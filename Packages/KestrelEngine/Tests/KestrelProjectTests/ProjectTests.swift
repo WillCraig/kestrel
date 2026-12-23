@@ -1,4 +1,5 @@
 import XCTest
+
 @testable import KestrelProject
 
 final class ProjectFsTests: XCTestCase {
@@ -10,7 +11,9 @@ final class ProjectFsTests: XCTestCase {
         XCTAssertEqual(try fs.read("src/main.rs"), Array("hello\n".utf8))
         XCTAssertEqual(try fs.readString("/src/main.rs"), "hello\n")
         let md = try fs.metadata("src/main.rs")
-        XCTAssertFalse(md.isDir); XCTAssertTrue(md.isFile); XCTAssertEqual(md.len, 6)
+        XCTAssertFalse(md.isDir)
+        XCTAssertTrue(md.isFile)
+        XCTAssertEqual(md.len, 6)
         let entries = try fs.readDir("src")
         XCTAssertEqual(entries.map { $0.name }, ["main.rs", "sub"])
         XCTAssertTrue(entries[1].isDir)
@@ -36,9 +39,12 @@ final class ProjectFsTests: XCTestCase {
             XCTAssertEqual((e as? FsError)?.kind, .notFound)
         }
         // Determinism.
-        let a = FakeFs(); let b = FakeFs()
-        try a.createDirAll("x"); try b.createDirAll("x")
-        try a.writeAtomic("x/f", [1, 2]); try b.writeAtomic("x/f", [1, 2])
+        let a = FakeFs()
+        let b = FakeFs()
+        try a.createDirAll("x")
+        try b.createDirAll("x")
+        try a.writeAtomic("x/f", [1, 2])
+        try b.writeAtomic("x/f", [1, 2])
         XCTAssertEqual(try a.metadata("x/f").modified, try b.metadata("x/f").modified)
     }
 
@@ -65,7 +71,8 @@ final class ProjectFsTests: XCTestCase {
         try fs.createDirAll("src")
         try fs.writeAtomic("src/main.rs", Array("hello\r\n".utf8))
         XCTAssertEqual(try fs.read("src/main.rs"), Array("hello\r\n".utf8))
-        XCTAssertEqual(try fs.readString(URL(fileURLWithPath: temp).path + "/src/main.rs"), "hello\r\n")
+        XCTAssertEqual(
+            try fs.readString(URL(fileURLWithPath: temp).path + "/src/main.rs"), "hello\r\n")
         XCTAssertThrowsError(try fs.read("../../etc/passwd")) { e in
             XCTAssertEqual((e as? FsError)?.kind, .outsideRoot)
         }
@@ -87,7 +94,8 @@ final class ProjectFsTests: XCTestCase {
         XCTAssertEqual(names, ["main.rs"])
         // Rename/remove act on symlink itself.
         let link = temp + "/src/link"
-        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: temp + "/src/main.rs")
+        try FileManager.default.createSymbolicLink(
+            atPath: link, withDestinationPath: temp + "/src/main.rs")
         try fs.remove("src/link")
         XCTAssertFalse(fs.exists("src/link"))
         XCTAssertTrue(fs.exists("src/main.rs"))
@@ -111,7 +119,8 @@ final class ProjectFsTests: XCTestCase {
         XCTAssertEqual(detectLineEnding(Array("a\r\nb".utf8)), .crlf)
         XCTAssertEqual(detectLineEnding(Array("a\rb".utf8)), .cr)
         XCTAssertEqual(detectLineEnding(Array("a\r\nb\nc".utf8)), .mixed)
-        XCTAssertEqual(convertLineEndings(Array("a\r\nb\nc\rd".utf8), target: .lf), Array("a\nb\nc\nd".utf8))
+        XCTAssertEqual(
+            convertLineEndings(Array("a\r\nb\nc\rd".utf8), target: .lf), Array("a\nb\nc\nd".utf8))
         XCTAssertEqual(convertLineEndings(Array("a\nb".utf8), target: .crlf), Array("a\r\nb".utf8))
         XCTAssertEqual(convertLineEndings(Array("a\nb".utf8), target: .mixed), Array("a\nb".utf8))
     }
@@ -136,8 +145,9 @@ final class RecoveryTests: XCTestCase {
         let (fs, store) = fakeStore()
         try fs.createDirAll("src")
         try fs.writeAtomic("src/main.rs", Array("saved".utf8))
-        let id = try store.save(key: "src/main.rs", targetPath: "src/main.rs",
-                                payload: Array("saved + unsaved edit".utf8), savedFingerprint: nil)
+        let id = try store.save(
+            key: "src/main.rs", targetPath: "src/main.rs",
+            payload: Array("saved + unsaved edit".utf8), savedFingerprint: nil)
         let entries = try store.list()
         XCTAssertEqual(entries.count, 1)
         XCTAssertTrue(entries[0].differsFromTarget)
@@ -152,7 +162,8 @@ final class RecoveryTests: XCTestCase {
         let (fs, store) = fakeStore()
         try fs.createDirAll("src")
         try fs.writeAtomic("src/a", Array("same".utf8))
-        _ = try store.save(key: "src/a", targetPath: "src/a", payload: Array("same".utf8), savedFingerprint: nil)
+        _ = try store.save(
+            key: "src/a", targetPath: "src/a", payload: Array("same".utf8), savedFingerprint: nil)
         XCTAssertFalse(try store.list()[0].differsFromTarget)
     }
 
@@ -169,8 +180,10 @@ final class RecoveryTests: XCTestCase {
     // recovery.rs::resaving_same_key_overwrites_in_place
     func testResaveOverwrites() throws {
         let (_fs, store) = fakeStore()
-        let id1 = try store.save(key: "k", targetPath: "t", payload: [1], savedFingerprint: nil, atMs: 100)
-        let id2 = try store.save(key: "k", targetPath: "t", payload: [2], savedFingerprint: "fp", atMs: 200)
+        let id1 = try store.save(
+            key: "k", targetPath: "t", payload: [1], savedFingerprint: nil, atMs: 100)
+        let id2 = try store.save(
+            key: "k", targetPath: "t", payload: [2], savedFingerprint: "fp", atMs: 200)
         XCTAssertEqual(id1, id2)
         XCTAssertEqual(try store.list().count, 1)
         XCTAssertEqual(try store.restore(id1), [2])
@@ -206,7 +219,9 @@ final class RecoveryTests: XCTestCase {
     // recovery.rs::empty_key_is_rejected
     func testEmptyKeyRejected() {
         let (_fs, store) = fakeStore()
-        XCTAssertThrowsError(try store.save(key: "", targetPath: "", payload: [], savedFingerprint: nil)) { e in
+        XCTAssertThrowsError(
+            try store.save(key: "", targetPath: "", payload: [], savedFingerprint: nil)
+        ) { e in
             XCTAssertEqual(e as? RecoveryError, .invalidInput("key must not be empty"))
         }
     }
@@ -231,7 +246,9 @@ final class RecoveryTests: XCTestCase {
     func testPruneEntryCap() throws {
         let (_fs, store) = fakeStore(RecoveryConfig(maxEntries: 2, maxTotalBytes: 1 << 20))
         for i in 0..<5 {
-            _ = try store.save(key: "k\(i)", targetPath: "", payload: [UInt8(i)], savedFingerprint: nil, atMs: UInt64(i))
+            _ = try store.save(
+                key: "k\(i)", targetPath: "", payload: [UInt8(i)], savedFingerprint: nil,
+                atMs: UInt64(i))
         }
         let entries = try store.list()
         XCTAssertEqual(entries.count, 2)
@@ -241,8 +258,12 @@ final class RecoveryTests: XCTestCase {
     // recovery.rs::prune_enforces_byte_cap_oldest_first
     func testPruneByteCap() throws {
         let (_fs, store) = fakeStore(RecoveryConfig(maxEntries: 10, maxTotalBytes: 10))
-        _ = try store.save(key: "a", targetPath: "", payload: Array(repeating: 1, count: 6), savedFingerprint: nil, atMs: 1)
-        _ = try store.save(key: "b", targetPath: "", payload: Array(repeating: 2, count: 6), savedFingerprint: nil, atMs: 2)
+        _ = try store.save(
+            key: "a", targetPath: "", payload: Array(repeating: 1, count: 6), savedFingerprint: nil,
+            atMs: 1)
+        _ = try store.save(
+            key: "b", targetPath: "", payload: Array(repeating: 2, count: 6), savedFingerprint: nil,
+            atMs: 2)
         let entries = try store.list()
         XCTAssertEqual(entries.map { $0.key }, ["b"])
     }
@@ -257,9 +278,12 @@ final class RecoveryTests: XCTestCase {
     // recovery.rs::prune_orders_by_save_sequence_not_wall_clock
     func testPruneOrdersBySequence() throws {
         let (_fs, store) = fakeStore(RecoveryConfig(maxEntries: 2, maxTotalBytes: 1 << 20))
-        _ = try store.save(key: "old", targetPath: "", payload: [1], savedFingerprint: nil, atMs: 5_000)
-        _ = try store.save(key: "mid", targetPath: "", payload: [2], savedFingerprint: nil, atMs: 1_000)
-        _ = try store.save(key: "new", targetPath: "", payload: [3], savedFingerprint: nil, atMs: 500)
+        _ = try store.save(
+            key: "old", targetPath: "", payload: [1], savedFingerprint: nil, atMs: 5_000)
+        _ = try store.save(
+            key: "mid", targetPath: "", payload: [2], savedFingerprint: nil, atMs: 1_000)
+        _ = try store.save(
+            key: "new", targetPath: "", payload: [3], savedFingerprint: nil, atMs: 500)
         XCTAssertEqual(try store.list().map { $0.key }, ["mid", "new"])
     }
 
@@ -292,7 +316,8 @@ final class RecoveryTests: XCTestCase {
     // recovery.rs::corrupt_entries_restore_as_typed_errors_never_panics
     func testCorruptEntries() throws {
         let (fs, store) = fakeStore()
-        let id = try store.save(key: "k", targetPath: "", payload: Array("payload".utf8), savedFingerprint: nil)
+        let id = try store.save(
+            key: "k", targetPath: "", payload: Array("payload".utf8), savedFingerprint: nil)
         let path = "recovery/\(id).kestrel-recovery"
         let bytes = try fs.read(path)
         // Truncate payload.
@@ -323,7 +348,8 @@ final class RecoveryTests: XCTestCase {
         let path = "recovery/\(id).kestrel-recovery"
         let bytes = try fs.read(path)
         let text = String(decoding: bytes, as: UTF8.self)
-        let tampered = text.replacingOccurrences(of: "\"target_path\":\"a\"", with: "\"target_path\":\"b\"")
+        let tampered = text.replacingOccurrences(
+            of: "\"target_path\":\"a\"", with: "\"target_path\":\"b\"")
         try fs.writeAtomic(path, Array(tampered.utf8))
         XCTAssertThrowsError(try store.restore(id))
     }
@@ -334,14 +360,16 @@ final class RecoveryTests: XCTestCase {
         let key = "old-key"
         let id = idForKey(key)
         let payload: [UInt8] = [1, 2, 3]
-        let header = "{\"version\":1,\"id\":\"\(id)\",\"key\":\"\(key)\",\"target_path\":\"\",\"saved_at_ms\":5,\"payload_len\":3,\"payload_hash\":\"\(contentHash(payload))\",\"saved_fingerprint\":null}"
+        let header =
+            "{\"version\":1,\"id\":\"\(id)\",\"key\":\"\(key)\",\"target_path\":\"\",\"saved_at_ms\":5,\"payload_len\":3,\"payload_hash\":\"\(contentHash(payload))\",\"saved_fingerprint\":null}"
         try fs.createDirAll("recovery")
         try fs.writeAtomic("recovery/\(id).kestrel-recovery", Array(header.utf8) + [0x0A] + payload)
         XCTAssertEqual(try store.restore(id), payload)
         XCTAssertEqual(try store.list().count, 1)
         // Swapped key binding fails.
-        try fs.writeAtomic("recovery/\(id).kestrel-recovery",
-                           Array(header.replacingOccurrences(of: key, with: "other").utf8) + [0x0A] + payload)
+        try fs.writeAtomic(
+            "recovery/\(id).kestrel-recovery",
+            Array(header.replacingOccurrences(of: key, with: "other").utf8) + [0x0A] + payload)
         XCTAssertThrowsError(try store.restore(id))
     }
 
@@ -361,7 +389,8 @@ final class RecoveryTests: XCTestCase {
         try FileManager.default.createDirectory(atPath: temp, withIntermediateDirectories: true)
         let fs = try LocalFs(root: temp)
         let store = RecoveryStore(fs: fs, dir: "recovery")
-        let id = try store.save(key: "k", targetPath: "", payload: Array("data".utf8), savedFingerprint: "fp")
+        let id = try store.save(
+            key: "k", targetPath: "", payload: Array("data".utf8), savedFingerprint: "fp")
         let reopened = RecoveryStore(fs: try LocalFs(root: temp), dir: "recovery")
         XCTAssertEqual(try reopened.restore(id), Array("data".utf8))
         XCTAssertEqual(try reopened.list()[0].savedFingerprint, "fp")
