@@ -208,7 +208,13 @@ public final class NativeEditorDocument {
             editor.clearSavedBaseline()
         case .savedText(let saved):
             if saved != text {
-                _ = editor.adoptSavedBaseline(text: saved)
+                // `adoptSavedBaseline(text:)` is total today (always true);
+                // keep explicit failure handling so a future rejecting
+                // implementation leaves an honest dirty/absent baseline
+                // instead of silently treating the initial text as saved.
+                if !editor.adoptSavedBaseline(text: saved) {
+                    editor.clearSavedBaseline()
+                }
             }
         }
         self.engine = editor
@@ -529,16 +535,36 @@ public final class NativeEditorDocument {
     /// second stored string. Existing selections are clamped into the new
     /// text unless the caller supplies explicit selections. Per-keystroke
     /// command routing replaces this path in U1c.
+    ///
+    /// U1c cost gate: each non-no-op call records a full old/new replace
+    /// transaction in the undo tree, so a whole-text typing burst retains
+    /// full-buffer undo payloads (and large-file callers should not treat
+    /// this bridge as memory-efficient). The window model additionally
+    /// reuses unchanged projected text per document so a typed edit only
+    /// materializes the edited document's text.
+    ///
+    /// No-op text (`newText == text`) still applies explicit
+    /// `selectionsAfter` and commits an active composition, emitting a
+    /// `Change` whenever either alters projected state.
     @discardableResult
     public func setText(
         _ newText: String,
         selectionsAfter: SelectionSet? = nil
     ) throws -> HandleOutcome {
         guard newText != text else {
-            // Public no-op path: an empty replace returns the engine's
-            // HandleOutcome with bufferChanged false and no undo entry.
-            return try engine.applyReplaceRange(
-                0..<0, "", selectionsAfter: engine.selections, groupableTyping: false)
+            let beforeSelections = engine.selections
+            let wasComposing = engine.isComposingMarkedText
+            // An empty replace commits any active composition (same edit
+            // boundary as a real replacement) and applies/clamps the
+            // requested selection without recording an undo transaction.
+            let outcome = try engine.applyReplaceRange(
+                0..<0, "",
+                selectionsAfter: selectionsAfter ?? engine.selections,
+                groupableTyping: false)
+            if engine.selections != beforeSelections || wasComposing {
+                notifyChange()
+            }
+            return outcome
         }
         let after: SelectionSet
         if let selectionsAfter {

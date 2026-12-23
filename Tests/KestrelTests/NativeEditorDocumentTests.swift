@@ -1380,4 +1380,48 @@ final class NativeEditorDocumentTests: XCTestCase {
         XCTAssertEqual(document.primarySelectionRange, 8..<11)
         XCTAssertFalse(document.isDirty)
     }
+
+    func testSetTextNoOpAppliesExplicitSelectionsAndCommitsCompositionWithChangeEvents() throws {
+        let document = NativeEditorDocument(path: "/tmp/noop", text: "hello")
+        try cursor(document, 2)
+        var changes: [NativeEditorDocument.Change] = []
+        document.onChange = { changes.append($0) }
+
+        // Same text, no explicit selection/composition: true no-op.
+        let same = try document.setText("hello")
+        XCTAssertFalse(same.bufferChanged)
+        XCTAssertEqual(changes.count, 0)
+        XCTAssertEqual(document.primarySelectionRange, 2..<2)
+        XCTAssertEqual(document.undoTree.transactionCount, 0)
+
+        // Same text with explicit selection: selection updates and emits.
+        let selected = try document.setText(
+            "hello", selectionsAfter: SelectionSet([.cursor(4)]))
+        XCTAssertFalse(selected.bufferChanged)
+        XCTAssertEqual(document.primarySelectionRange, 4..<4)
+        XCTAssertEqual(changes.count, 1)
+        XCTAssertEqual(changes.last?.selectedRange, 4..<4)
+        XCTAssertEqual(document.undoTree.transactionCount, 0)
+
+        // Re-applying the current selection is another no-op (no event).
+        _ = try document.setText("hello", selectionsAfter: SelectionSet([.cursor(4)]))
+        XCTAssertEqual(changes.count, 1)
+
+        // No-op text while composing commits the composition (one undo
+        // transaction) and emits so hosts observe the committed state.
+        let composing = NativeEditorDocument(path: "/tmp/noop-ime", text: "ab")
+        try cursor(composing, 2)
+        _ = try composing.updateMarkedComposition(
+            with: "に", selectedRange16: NSRange(location: 1, length: 0))
+        XCTAssertTrue(composing.isComposingMarkedText)
+        XCTAssertEqual(composing.undoTree.transactionCount, 0)
+        var composingChanges: [NativeEditorDocument.Change] = []
+        composing.onChange = { composingChanges.append($0) }
+        let committed = try composing.setText(composing.text)
+        XCTAssertFalse(committed.bufferChanged)
+        XCTAssertFalse(composing.isComposingMarkedText)
+        XCTAssertEqual(composing.text, "abに")
+        XCTAssertEqual(composing.undoTree.transactionCount, 1)
+        XCTAssertEqual(composingChanges.count, 1)
+    }
 }

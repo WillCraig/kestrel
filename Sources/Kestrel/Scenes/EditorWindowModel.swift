@@ -35,7 +35,7 @@ public struct EditorDocument: Identifiable, Equatable {
     public var savedText: String?
 
     /// Whether the live text diverges from the saved baseline.
-    public var isDirty: Bool { savedText != text }
+    public var isDirty: Bool { projectedIsDirty ?? (savedText != text) }
     /// Backing store for this document (issue #24). Local by default;
     /// remote documents save through the host, never the local disk.
     public var origin: DocumentOrigin = .local
@@ -59,6 +59,13 @@ public struct EditorDocument: Identifiable, Equatable {
     /// clobbering the external edit. Nil for documents with no
     /// known on-disk base (samples, restored buffers, remote).
     public var diskFingerprint: DiskFingerprint?
+
+    /// Native-authority dirty snapshot for projections produced by
+    /// `EditorWindowModel`. Nil means this is a standalone value and
+    /// `isDirty` derives from `savedText != text`. Model projections set
+    /// this explicitly because large-file dirty state is version/history
+    /// based in the engine and cannot be reconstructed from text equality.
+    var projectedIsDirty: Bool? = nil
 
     public var id: String { path }
 
@@ -197,6 +204,7 @@ public final class EditorWindowModel: ObservableObject {
     /// Quiet period before an edit lands in the swap store.
     public let recoveryDebounce: TimeInterval
     private var recoveryTasks: [String: Task<Void, Never>] = [:]
+    private var recoveryTaskIDs: [String: UUID] = [:]
 
     /// Root of the Scratchpad folder when this window has resolved
     /// it (issue #73), installed by the window view. Documents at or
@@ -228,6 +236,15 @@ public final class EditorWindowModel: ObservableObject {
     /// Last projected path per native stable id (rename bookkeeping for
     /// preserving the value projection's informational `savedText`).
     private var lastProjectedPathByID: [String: String] = [:]
+    private struct ProjectedBufferKey: Equatable {
+        var path: String
+        var epoch: UInt64
+        var version: UInt64
+    }
+    /// Buffer identity per native id last materialized into the projection,
+    /// so unchanged documents reuse their projected text instead of copying
+    /// another full String on every edit to a different document/tab.
+    private var lastProjectedBufferKeyByID: [String: ProjectedBufferKey] = [:]
 
     private var cancellables = Set<AnyCancellable>()
     private let signposter = OSSignposter(
@@ -282,10 +299,22 @@ public final class EditorWindowModel: ObservableObject {
         // banner appears) before jetsam instead of after (issue #13).
         memoryWatchdog.$level
             .sink { [weak self] level in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.applyMemoryPressure(
-                        level: level, availableBytes: self.memoryWatchdog.availableBytes)
+                // Tests and the app publish level on the main thread and
+                // expect synchronous memory-pressure application. If a
+                // future caller publishes off-main, hop explicitly rather
+                // than trapping in `assumeIsolated`.
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.applyMemoryPressure(
+                            level: level, availableBytes: self.memoryWatchdog.availableBytes)
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.applyMemoryPressure(
+                            level: level, availableBytes: self.memoryWatchdog.availableBytes)
+                    }
                 }
             }
             .store(in: &cancellables)
@@ -294,11 +323,21 @@ public final class EditorWindowModel: ObservableObject {
     // MARK: - Native document registry
 
     /// The live authority for the document at `path`, if open.
+    ///
+    /// U1c wiring gate: NativeEditorDocument is main-actor confined and its
+    /// Change-emitting mutations refresh the model projection, but direct
+    /// shell-metadata assignments or direct `editor` mutations do not emit
+    /// Change and will not reconcile `@Published documents`. Until U1c wires
+    /// the document-backed view/controllers, hosts should mutate through the
+    /// model APIs (or explicitly reconcile) and treat direct access as
+    /// read/test/transitional-adapter access.
     public func nativeDocument(forPath path: String) -> NativeEditorDocument? {
         nativeDocuments.first { $0.path == path }
     }
 
-    /// The live authority with stable `id`, if open.
+    /// The live authority with stable `id`, if open. See the U1c gate on
+    /// `nativeDocument(forPath:)` regarding direct metadata/editor mutations
+    /// and projection reconciliation.
     public func nativeDocument(withID id: String) -> NativeEditorDocument? {
         nativeDocumentsByID[id]
     }
@@ -373,6 +412,10 @@ public final class EditorWindowModel: ObservableObject {
     /// `savedTextOverrides` carries informational baseline text known to a
     /// lifecycle operation (for example recovered readable disk text) for
     /// dirty documents whose engine baseline stores a fingerprint only.
+    /// Direct `adoptSavedBaseline(text:)` on a native document changes the
+    /// engine baseline while dirty without carrying baseline text in
+    /// `Change`, so the informational `savedText` field is best-effort
+    /// until U1c routes baseline updates through model-owned APIs.
     private func refreshProjection(savedTextOverrides: [String: String] = [:]) {
         let previousByPath = Dictionary(
             documents.map { ($0.path, $0) },
@@ -380,10 +423,22 @@ public final class EditorWindowModel: ObservableObject {
         var projected: [EditorDocument] = []
         projected.reserveCapacity(nativeDocuments.count)
         var pathByID: [String: String] = [:]
+        var bufferKeyByID: [String: ProjectedBufferKey] = [:]
         for document in nativeDocuments {
             let previousPath = lastProjectedPathByID[document.id] ?? document.path
             let previous = previousByPath[previousPath] ?? previousByPath[document.path]
-            let text = document.text
+            let bufferKey = ProjectedBufferKey(
+                path: document.path,
+                epoch: document.editor.bufferEpoch,
+                version: document.editor.buffer.version)
+            let text: String
+            if let previous, lastProjectedBufferKeyByID[document.id] == bufferKey {
+                // Text is unchanged (selection/fold/metadata/save/baseline
+                // transitions do not create a new Rope copy).
+                text = previous.text
+            } else {
+                text = document.text
+            }
             let savedText: String?
             if !document.hasSavedBaseline {
                 savedText = nil
@@ -407,10 +462,15 @@ public final class EditorWindowModel: ObservableObject {
             // Preserve absence exactly; the convenience initializer maps a
             // nil savedText to the clean initial-text baseline.
             value.savedText = savedText
+            // Authoritative dirty state can differ from savedText != text for
+            // large files (engine version-only rule) and absent baselines.
+            value.projectedIsDirty = document.isDirty
             projected.append(value)
             pathByID[document.id] = document.path
+            bufferKeyByID[document.id] = bufferKey
         }
         lastProjectedPathByID = pathByID
+        lastProjectedBufferKeyByID = bufferKeyByID
         documents = projected
     }
 
@@ -437,6 +497,7 @@ public final class EditorWindowModel: ObservableObject {
             holdsFullText: document.holdsFullText,
             diskFingerprint: document.diskFingerprint)
         value.savedText = savedText
+        value.projectedIsDirty = document.isDirty
         return value
     }
 
@@ -1020,6 +1081,7 @@ public final class EditorWindowModel: ObservableObject {
         guard let recoveryStore else { return }
         recoveryTasks[path]?.cancel()
         recoveryTasks.removeValue(forKey: path)
+        recoveryTaskIDs.removeValue(forKey: path)
         guard let document = nativeDocument(forPath: path) else { return }
         guard document.isDirty,
               !document.isRemote,
@@ -1031,12 +1093,21 @@ public final class EditorWindowModel: ObservableObject {
         }
         let text = document.text
         let debounce = recoveryDebounce
-        recoveryTasks[path] = Task { [weak self] in
+        let taskID = UUID()
+        recoveryTaskIDs[path] = taskID
+        // Detached so UTF-8 payload creation and swap-store IO do not run
+        // on the main actor; the debounce cancellation and dictionary
+        // bookkeeping remain main-actor isolated.
+        recoveryTasks[path] = Task.detached(priority: .utility) { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(debounce * 1_000_000_000))
             guard !Task.isCancelled else { return }
-            _ = recoveryStore.save(
-                key: path, targetPath: path, payload: Data(text.utf8))
-            self?.recoveryTasks.removeValue(forKey: path)
+            let payload = Data(text.utf8)
+            _ = recoveryStore.save(key: path, targetPath: path, payload: payload)
+            await MainActor.run { [weak self] in
+                guard let self, self.recoveryTaskIDs[path] == taskID else { return }
+                self.recoveryTasks.removeValue(forKey: path)
+                self.recoveryTaskIDs.removeValue(forKey: path)
+            }
         }
     }
 
@@ -1046,6 +1117,7 @@ public final class EditorWindowModel: ObservableObject {
         guard let recoveryStore else { return }
         for path in Array(recoveryTasks.keys) {
             recoveryTasks.removeValue(forKey: path)?.cancel()
+            recoveryTaskIDs.removeValue(forKey: path)
             guard let document = nativeDocument(forPath: path),
                   document.isDirty,
                   !document.isRemote,
@@ -1063,6 +1135,7 @@ public final class EditorWindowModel: ObservableObject {
     /// buffer closes or re-keys — issue #50).
     public func discardRecovery(forPath path: String) {
         recoveryTasks.removeValue(forKey: path)?.cancel()
+        recoveryTaskIDs.removeValue(forKey: path)
         _ = recoveryStore?.discard(key: path)
     }
 
@@ -1287,10 +1360,19 @@ public final class EditorWindowModel: ObservableObject {
     }
 
     /// Dirty local documents the unsaved-changes policy counts
-    /// under `workspaceURL` (nil = anywhere) — issue #43.
+    /// under `workspaceURL` (nil = anywhere) — issue #43. Filters the
+    /// native documents directly so large-file version-only dirty state
+    /// is never lost in the value projection.
     public func dirtyDocuments(under workspaceURL: URL?) -> [EditorDocument] {
-        let live = nativeDocuments.map(projection(of:))
-        return UnsavedChangesPolicy.dirtyLocalDocuments(live, under: workspaceURL)
+        let rootPath = workspaceURL?.standardizedFileURL.path
+        return nativeDocuments.filter { document in
+            guard document.isDirty,
+                  !document.isRemote,
+                  document.path.hasPrefix("/")
+            else { return false }
+            guard let rootPath else { return true }
+            return document.path == rootPath || document.path.hasPrefix(rootPath + "/")
+        }.map(projection(of:))
     }
 
     // MARK: - File-browser operations on open documents (issue #43)
@@ -1548,10 +1630,31 @@ public final class EditorWindowModel: ObservableObject {
                 registerNativeDocument(placeholder)
             }
         }
+        var scheduledPaths: [String] = []
         for (path, text) in restoration.documentTexts {
             if let existing = nativeDocument(forPath: path) {
-                updateText(text, forPath: path)
-                _ = existing
+                guard !existing.isPreviewOnly else { continue }
+                // A genuinely pre-existing dirty buffer wins over carried
+                // restoration text (data safety); the default production
+                // model only has clean sample/initialFile documents here.
+                guard !existing.isDirty else { continue }
+                let previousText = existing.text
+                let metadata = NativeEditorDocument.DocumentMetadata(
+                    origin: existing.origin,
+                    fileBytes: existing.fileBytes,
+                    degradation: existing.degradation,
+                    largeFileAssessment: existing.largeFileAssessment,
+                    holdsFullText: existing.holdsFullText,
+                    diskFingerprint: existing.diskFingerprint,
+                    baseline: .absent)
+                // Carried text is an unsaved edit with no saved baseline
+                // (issue #50; plan §2.3): reseed clears undo/folds and
+                // deliberately leaves the document dirty even if edited
+                // back to its previous clean text.
+                mutateNative {
+                    _ = existing.reloadFromBuffer(Buffer.fromText(text), metadata: metadata)
+                }
+                if previousText != text { scheduledPaths.append(path) }
             } else {
                 let restored = makeNativeDocument(
                     from: EditorDocument(path: path, text: text, isDirty: true),
@@ -1560,6 +1663,10 @@ public final class EditorWindowModel: ObservableObject {
             }
         }
         refreshProjection()
+        for path in scheduledPaths {
+            scheduleRecoveryWrite(forPath: path)
+            scheduleAutosave(forPath: path)
+        }
         if let selected = restoration.selectedFilePath, nativeDocument(forPath: selected) != nil {
             selectedFileID = selected
         }

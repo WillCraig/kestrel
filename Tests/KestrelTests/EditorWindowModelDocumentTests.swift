@@ -251,6 +251,50 @@ final class EditorWindowModelDocumentTests: XCTestCase {
         XCTAssertEqual(native.text, projected.text)
     }
 
+    func testLargeFileVersionOnlyDirtySurvivesProjectionUndoAndBackToSaved() throws {
+        let line = "0123456789abcdef\n"
+        let original = String(
+            repeating: line, count: (8 * 1024 * 1024) / line.utf8.count + 2)
+        let file = try write(original, to: "large-version-dirty.log")
+        let box = MemoryBox(8 * 1024 * 1024 * 1024)
+        let model = EditorWindowModel(memoryWatchdog: makeWatchdog(box))
+        XCTAssertTrue(model.openTextFile(at: file))
+        let native = try XCTUnwrap(model.nativeDocument(forPath: file.path))
+        XCTAssertTrue(native.editor.buffer.isLargeFile)
+        XCTAssertFalse(native.isDirty)
+        XCTAssertFalse(try XCTUnwrap(model.document(forPath: file.path)).isDirty)
+
+        let edited = original + "!"
+        model.updateText(edited, forPath: file.path)
+        XCTAssertTrue(native.isDirty)
+        XCTAssertTrue(try XCTUnwrap(model.document(forPath: file.path)).isDirty)
+        XCTAssertEqual(model.dirtyDocuments(under: nil).map(\.path), [file.path])
+        XCTAssertEqual(model.documents(atOrUnder: tempRoot.path).map(\.path), [file.path])
+
+        // Edit -> undo back to the exact saved content: engine large-file
+        // dirty is version-only, so both native and projection stay dirty.
+        _ = try native.undo()
+        XCTAssertEqual(native.text, original)
+        XCTAssertTrue(native.isDirty)
+        let afterUndo = try XCTUnwrap(model.document(forPath: file.path))
+        XCTAssertEqual(afterUndo.text, original)
+        XCTAssertEqual(afterUndo.savedText, original)
+        XCTAssertTrue(afterUndo.isDirty, "projected large-file dirty must preserve native state")
+        XCTAssertEqual(model.dirtyDocuments(under: nil).map(\.path), [file.path])
+        XCTAssertTrue(
+            try XCTUnwrap(model.documents(atOrUnder: tempRoot.path).first).isDirty)
+
+        // updateText back to the exact saved content also stays dirty.
+        model.updateText(edited, forPath: file.path)
+        model.updateText(original, forPath: file.path)
+        XCTAssertEqual(native.text, original)
+        XCTAssertTrue(native.isDirty)
+        let afterBackToSaved = try XCTUnwrap(model.document(forPath: file.path))
+        XCTAssertEqual(afterBackToSaved.text, original)
+        XCTAssertTrue(afterBackToSaved.isDirty)
+        XCTAssertEqual(model.dirtyDocuments(under: nil).map(\.path), [file.path])
+    }
+
     // MARK: - Recovery and restoration
 
     func testRecoveryRestoreUsesReadableDiskAsNativeBaselineAndMissingDiskAsAbsent() throws {
@@ -319,6 +363,89 @@ final class EditorWindowModelDocumentTests: XCTestCase {
         XCTAssertEqual(restored.document(forPath: SampleProject.solutionPath)?.text, "carried edit\n")
         XCTAssertNil(restored.document(forPath: SampleProject.solutionPath)?.savedText)
         XCTAssertTrue(restored.document(forPath: SampleProject.solutionPath)?.isDirty ?? false)
+    }
+
+    func testLateApplyCarriedTextUsesAbsentBaselineForDefaultSampleAndInitialFile() throws {
+        let originalSample = try XCTUnwrap(
+            SampleProject.documents(documentTexts: [:])
+                .first { $0.path == SampleProject.solutionPath }?.text)
+        let carriedSample = "carried sample edit\n"
+
+        // Production shape: default model first (clean sample docs), then
+        // apply(restoration:) carries dirty text for an existing sample path.
+        let model = EditorWindowModel()
+        XCTAssertFalse(try XCTUnwrap(model.document(forPath: SampleProject.solutionPath)).isDirty)
+        model.apply(EditorSceneRestorationState(
+            selectedFilePath: SampleProject.solutionPath,
+            openFilePaths: [SampleProject.solutionPath],
+            documentTexts: [SampleProject.solutionPath: carriedSample]))
+        let sampleNative = try XCTUnwrap(
+            model.nativeDocument(forPath: SampleProject.solutionPath))
+        XCTAssertEqual(sampleNative.text, carriedSample)
+        XCTAssertFalse(sampleNative.hasSavedBaseline)
+        XCTAssertTrue(sampleNative.isDirty)
+        let sampleProjected = try XCTUnwrap(
+            model.document(forPath: SampleProject.solutionPath))
+        XCTAssertEqual(sampleProjected.text, carriedSample)
+        XCTAssertNil(sampleProjected.savedText)
+        XCTAssertTrue(sampleProjected.isDirty)
+        XCTAssertEqual(
+            model.restorationState().documentTexts[SampleProject.solutionPath], carriedSample)
+        // Editing back to the old clean sample text stays dirty (no baseline).
+        model.updateText(originalSample, forPath: SampleProject.solutionPath)
+        XCTAssertEqual(sampleNative.text, originalSample)
+        XCTAssertFalse(sampleNative.hasSavedBaseline)
+        XCTAssertTrue(sampleNative.isDirty)
+        XCTAssertTrue(
+            try XCTUnwrap(model.document(forPath: SampleProject.solutionPath)).isDirty)
+
+        // Production shape: initialFile opens clean from disk, then late
+        // apply() carries restored dirty text for that same absolute path.
+        let diskText = "disk text\n"
+        let file = try write(diskText, to: "late-apply.py")
+        let initialModel = EditorWindowModel(
+            initialFile: FileReference(path: file.path),
+            memoryWatchdog: MemoryWatchdog(
+                availableMemoryProvider: { 8 * 1024 * 1024 * 1024 },
+                observeMemoryWarnings: false))
+        XCTAssertFalse(try XCTUnwrap(initialModel.document(forPath: file.path)).isDirty)
+        let carriedDisk = "restored carried edit\n"
+        initialModel.apply(EditorSceneRestorationState(
+            selectedFilePath: file.path,
+            openFilePaths: [file.path],
+            documentTexts: [file.path: carriedDisk]))
+        let fileNative = try XCTUnwrap(initialModel.nativeDocument(forPath: file.path))
+        XCTAssertEqual(fileNative.text, carriedDisk)
+        XCTAssertFalse(fileNative.hasSavedBaseline)
+        XCTAssertTrue(fileNative.isDirty)
+        XCTAssertNil(initialModel.document(forPath: file.path)?.savedText)
+        XCTAssertTrue(initialModel.document(forPath: file.path)?.isDirty ?? false)
+        // No-baseline truth table: differing disk conflicts (not localOnly).
+        XCTAssertEqual(initialModel.externalChangeVerdict(forPath: file.path), .conflict)
+        // Editing back to the original disk text stays dirty and unchanged.
+        initialModel.updateText(diskText, forPath: file.path)
+        XCTAssertEqual(fileNative.text, diskText)
+        XCTAssertFalse(fileNative.hasSavedBaseline)
+        XCTAssertTrue(fileNative.isDirty)
+        XCTAssertTrue(initialModel.document(forPath: file.path)?.isDirty ?? false)
+        XCTAssertEqual(initialModel.externalChangeVerdict(forPath: file.path), .unchanged)
+    }
+
+    func testLateApplyPreservesPreExistingDirtyEdits() {
+        let model = EditorWindowModel()
+        model.updateText("live unsaved edit\n", forPath: SampleProject.solutionPath)
+        let native = model.nativeDocument(forPath: SampleProject.solutionPath)
+        XCTAssertTrue(native?.isDirty ?? false)
+        model.apply(EditorSceneRestorationState(
+            selectedFilePath: SampleProject.solutionPath,
+            openFilePaths: [SampleProject.solutionPath],
+            documentTexts: [SampleProject.solutionPath: "stale carried edit\n"]))
+        XCTAssertEqual(native?.text, "live unsaved edit\n")
+        XCTAssertEqual(
+            model.document(forPath: SampleProject.solutionPath)?.text,
+            "live unsaved edit\n")
+        XCTAssertTrue(native?.isDirty ?? false)
+        XCTAssertTrue(model.document(forPath: SampleProject.solutionPath)?.isDirty ?? false)
     }
 
     // MARK: - Rename and identity
