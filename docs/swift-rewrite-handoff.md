@@ -74,6 +74,13 @@ Integration increments:
   `markSaved` flush pending typing undo groups. Nine new hardening tests cover value snapshots,
   reveal/remap/no-op cancel versions, unchanged/changed fold refresh, and save/stale-async undo
   boundaries. Remaining gap: `NativeEditorDocument` adoption and live view wiring.
+- [#156](https://github.com/WillCraig/kestrel/pull/156) added the U1a `NativeEditorDocument`
+  foundation and minimal `Editor.adoptSavedBaseline(text:)`/`bytes(:)` engine API. The document
+  owns exactly one `Editor` with computed text/selection projections, UTF-16 bridges, edit/undo,
+  save/dirty/external verdicts, folds, syntax/find hooks, and IME wrappers; no second text/fold/
+  undo authority. 5 new engine baseline tests and 16 app document tests pass. Remaining U1b/U1c:
+  `@MainActor`/confinement contract, shell metadata/change notifications/reload wrapper, strict
+  UTF-8 no-baseline external parity decision, and model/view/Vim/find/syntax wiring.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
@@ -181,6 +188,10 @@ Latest recorded results:
 - #155 exact-head full engine gate at `cb474af`: **2,015 XCTest methods passed, 0 failures**
   across 19 targets (KestrelEditor 206, DocStateHardeningTests 9); merged package tree verified
   identical at `a12a847`.
+- #156 exact-head gates at `4617242`: engine **2,020/2,020** (KestrelEditor 211, 5 baseline tests);
+  app **875 KestrelTests passed, 1 existing skip, 0 failures** (including 16 NativeEditorDocument
+  tests); serial UI **3/3 passed**; generic iOS device build succeeded; merged files verified
+  identical at `0f83fc5`.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 binary stdio integration tests pass
   (CLI/startup errors, token gate, session journey, capability/protocol gates, EOF shutdown).
 - App simulator `KestrelTests`: **836 passed, 1 existing skip, 0 failures**.
@@ -221,9 +232,10 @@ Rebuilding from `core/` takes ~1.5–2 minutes after clean; always delete `core/
 The bridge layer is done; the production surface still follows the old shell. Use the staged
 U0–U6 ownership and gate plan in `docs/swift-rewrite-uikit-cutover-plan.md` (#148). The baseline/IME
 (#150), layout/hit-test (#151), frame overlay/theme/damage (#152), per-face glyph identity (#153),
-direct renderer/atlas per-face adoption (#154), and document-state hardening (#155) are in place;
-next work is `NativeEditorDocument`/one-document authority cutover and wiring the live
-`MetalEditorView`/frame source to the CoreText/overlay/layout seams (`perFaceGlyphs` enabled).
+direct renderer/atlas per-face adoption (#154), document-state hardening (#155), and the
+`NativeEditorDocument` foundation (#156) are in place; next work is U1b/U1c model+view wiring
+(including `@MainActor` confinement, metadata/reload, and live `MetalEditorView`/frame source
+adoption of the CoreText/overlay/layout seams with `perFaceGlyphs` enabled).
 
 - New `MetalEditorView` (`UIView` + `CAMetalLayer`) backed directly by `KestrelEditor.Editor`.
   Implement `UITextInput`/`UIKeyInput`/`UITextInputTraits` over the cached UTF-16↔char bridge,

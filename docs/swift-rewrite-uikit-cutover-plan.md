@@ -4,14 +4,15 @@ Status: **research / dispatch map only** (no production code changed).
 
 Worktree base: `710618d` (`main`, merged PR #144).
 
-Target integration branch: `rewrite/swift-core-next` (currently `a12a847`). PR #147 native oracle
+Target integration branch: `rewrite/swift-core-next` (currently `0f83fc5`). PR #147 native oracle
 migration, PR #145 direct-frame renderer (head `60c7935`), PR #149 CoreText frame source (head
 `ffa44f6`), PR #146 smart-HTTP Git fetch (head `6de9076`), PR #150 U0-DocState baseline/IME seams
 (head `a5824a4`), PR #151 layout/hit-test facade (head `1530bf4`), PR #152 frame overlay/theme/
 damage seam (head `5cf2426`), PR #153 per-face glyph identity seam (head `ad91b65`), PR #154
-direct renderer/atlas per-face adoption (head `5a08e29`), and PR #155 document-state hardening
-(head `cb474af`) are merged. Remaining U0/U2 work is live `MetalEditorView`/frame-source wiring,
-app adoption of the layout/overlay/damage APIs, and NativeEditorDocument cutover.
+direct renderer/atlas per-face adoption (head `5a08e29`), PR #155 document-state hardening (head
+`cb474af`), and PR #156 U1a NativeEditorDocument foundation (head `4617242`) are merged. Remaining
+U0/U1/U2 work is U1b/U1c model/view wiring, live `MetalEditorView`/frame-source wiring, and app
+adoption of the layout/overlay/damage APIs.
 
 Contract: [`swift-rewrite-architecture.md`](swift-rewrite-architecture.md) §4.2, §4.4, §6.1–§6.7,
 §7.3, §9, §12; [`swift-rewrite-handoff.md`](swift-rewrite-handoff.md);
@@ -325,7 +326,10 @@ was 1,921 XCTests; combined gates through #150 on `7678f90` were 1,945 green, th
 `ad91b65` verified). #154’s exact-head app gate on `5a08e29` passed 859 unit tests (1 skip),
 35 focused renderer/codec tests, UI 3/3 after one flake rerun, and the device build; merged app
 files match tested head at `e208a9f`. #155’s exact-head engine gate on `cb474af` passed **2,015
-XCTests** (Editor 206); merged package tree matches tested head at `a12a847`.
+XCTests** (Editor 206); merged package tree matches tested head at `a12a847`. #156’s exact-head
+gates on `4617242` passed engine **2,020 XCTests** (Editor 211), app **875 unit tests** (1 skip,
+16 NativeEditorDocument tests), UI 3/3, and the device build; merged files match tested head at
+`0f83fc5`.
 
 **C-ABI oracle migration is already complete (PR #147, merged into `rewrite/swift-core-next` at
 `6522db2`).** `FindReplaceTests`, `KestrelCoreTests`, `SyntaxHighlightTests`, and
@@ -856,6 +860,12 @@ before the dependent app PR:
 
 ### Stage U1 — One-document authority + editor model/input cutover (SwiftUI host retained temporarily)
 
+- **U1a merged (#156, `4617242`):** `NativeEditorDocument` foundation wraps one `Editor` with
+  baseline adoption (`Editor.adoptSavedBaseline(text:/bytes:)`), computed text/selection/UTF-16
+  projections, edit/undo, save/dirty/external, fold/display rows, syntax/find hooks, and IME
+  wrappers; 16 app tests. U1b/U1c still must add `@MainActor` confinement, shell metadata/change
+  notifications/reload wrapper, strict-UTF-8 no-baseline external parity, and wire the model/view
+  (below).
 - **Goal:** realize §6.7 one-document-authority rule in production: one `KestrelEditor.Editor` per
   open document; wire editing, undo, dirty/external, folds, syntax, find, Vim to it; remove
   `EditorWindowModel`’s stored text array and `MetalEditorRepresentable`’s `Binding<String>`
