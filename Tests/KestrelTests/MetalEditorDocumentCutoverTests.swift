@@ -338,4 +338,299 @@ final class MetalEditorDocumentCutoverTests: XCTestCase {
         XCTAssertEqual(view.selectedRange, 1..<2,
                        "undo restores the flag selection without splitting it")
     }
+
+    // MARK: - Host change callbacks (B1)
+
+    func testHostDocumentChangeFiresForViewEditsCaretMovesAndSwitch() throws {
+        let document = NativeEditorDocument(
+            path: "/tmp/host.txt", text: "one\ntwo", baseline: .currentText)
+        let view = MetalEditorView(document: document)
+        var changes: [NativeEditorDocument.Change] = []
+        view.onDocumentChange = { changes.append($0) }
+
+        placedCaret(at: 5, in: view)
+        let caretChange = try XCTUnwrap(changes.last)
+        XCTAssertEqual(caretChange.selectedRange, 5..<5)
+        XCTAssertEqual(caretChange.caretLine, 2)
+        XCTAssertEqual(caretChange.caretColumn, 2)
+        XCTAssertEqual(view.caretCharIndex, 5)
+
+        view.insertText("!")
+        let editChange = try XCTUnwrap(changes.last)
+        XCTAssertEqual(document.text, "one\nt!wo")
+        XCTAssertEqual(editChange.selectedRange, 6..<6)
+        XCTAssertEqual(editChange.caretLine, 2)
+        XCTAssertEqual(editChange.caretColumn, 3)
+        XCTAssertEqual(view.caretCharIndex, 6)
+
+        view.deleteBackward()
+        let deleteChange = try XCTUnwrap(changes.last)
+        XCTAssertEqual(document.text, "one\ntwo")
+        XCTAssertEqual(deleteChange.selectedRange, 5..<5)
+        XCTAssertEqual(deleteChange.caretLine, 2)
+        XCTAssertEqual(deleteChange.caretColumn, 2)
+
+        // Text setter also emits a current host projection.
+        view.text = "alpha\nbeta"
+        let setterChange = try XCTUnwrap(changes.last)
+        XCTAssertEqual(setterChange.selectedRange, document.primarySelectionRange)
+        XCTAssertEqual(setterChange.caretLine, document.currentChange().caretLine)
+        XCTAssertEqual(setterChange.caretColumn, document.currentChange().caretColumn)
+
+        // IME commit emits even though the composed text was already
+        // previewed and no fold/text field changed at commit boundary.
+        var commitChanges: [NativeEditorDocument.Change] = []
+        view.onDocumentChange = { commitChanges.append($0) }
+        placedCaret(at: 2, in: view)
+        commitChanges.removeAll()
+        view.setMarkedText("に", selectedRange: NSRange(location: 1, length: 0))
+        XCTAssertEqual(commitChanges.last?.caretColumn, 4)
+        commitChanges.removeAll()
+        view.unmarkText()
+        let commitChange = try XCTUnwrap(commitChanges.last)
+        XCTAssertEqual(commitChange.id, document.id)
+        XCTAssertEqual(commitChange.caretLine, 1)
+        XCTAssertEqual(commitChange.caretColumn, 4)
+
+        // Attach/switch emits the selected document's caret/line/column.
+        let other = NativeEditorDocument(
+            path: "/tmp/other.txt", text: "gamma\ndelta", baseline: .currentText)
+        _ = try other.setSelection(anchor: 6, head: 11)
+        var switched: [NativeEditorDocument.Change] = []
+        view.onDocumentChange = { switched.append($0) }
+        view.attach(document: other)
+        let switchChange = try XCTUnwrap(switched.last)
+        XCTAssertEqual(switchChange.id, "/tmp/other.txt")
+        XCTAssertEqual(switchChange.selectedRange, 6..<11)
+        XCTAssertEqual(switchChange.caretLine, 2)
+        XCTAssertEqual(switchChange.caretColumn, 6)
+    }
+
+    func testDeferredHostBatchCoalescesUntilNextMainTurn() {
+        let (view, document) = makeView("ab")
+        var changes: [NativeEditorDocument.Change] = []
+        view.onDocumentChange = { changes.append($0) }
+        view.withDeferredHostDocumentChange {
+            view.insertText("X")
+            viewedCaretMove(view)
+        }
+        XCTAssertEqual(document.text, "Xab")
+        XCTAssertTrue(changes.isEmpty,
+                      "no synchronous host state mutation inside a view update batch")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(changes.count, 1,
+                       "coalesced batch emits one current projection")
+        XCTAssertEqual(changes.last?.selectedRange, document.primarySelectionRange)
+        XCTAssertEqual(view.caretCharIndex, 1)
+    }
+
+    private func viewedCaretMove(_ view: MetalEditorView) {
+        placedCaret(at: 1, in: view)
+    }
+
+    func testHostTextSetterClampsScrollAndNotifies() {
+        let longText = (0..<100).map { "line \($0)" }.joined(separator: "\n")
+        let (view, document) = makeView(longText)
+        view.frame = CGRect(x: 0, y: 0, width: 200, height: 1000)
+        view.applyPointerScrollOffset(CGPoint(x: 0, y: 500))
+        XCTAssertGreaterThan(view.scrollOffset.y, 0)
+        var changes: [NativeEditorDocument.Change] = []
+        view.onDocumentChange = { changes.append($0) }
+        view.text = "short"
+        XCTAssertEqual(document.text, "short")
+        XCTAssertEqual(view.text, "short")
+        XCTAssertEqual(view.scrollOffset, .zero,
+                       "host text setter clamps scroll after content shrinks")
+        XCTAssertEqual(changes.last?.selectedRange, document.primarySelectionRange)
+    }
+
+    // MARK: - IME fold-sync safety (B2)
+
+    func testFoldSyncDuringCompositionDoesNotCommitUntilUnmark() throws {
+        let source = "class A {\n    int alpha = 1;\n    int beta = 2;\n}\n"
+        let document = NativeEditorDocument(
+            path: "/tmp/Compose.java", text: source, baseline: .currentText)
+        let view = MetalEditorView(document: document)
+        view.highlightFilename = "/tmp/Compose.java"
+        _ = view.syncFoldsForCurrentText()
+        XCTAssertFalse(document.foldRanges.isEmpty)
+        XCTAssertTrue(view.applyFoldActionInView("close", line: 0))
+        XCTAssertFalse(document.foldState.hiddenLines.isEmpty)
+
+        placedCaret(at: 0, in: view)
+        view.setMarkedText("X", selectedRange: NSRange(location: 1, length: 0))
+        XCTAssertTrue(document.isComposingMarkedText)
+        XCTAssertNotNil(view.markedTextRange)
+        let foldVersionDuringPreview = document.foldVersion
+
+        // Display-link / filename / Vim callers share syncFolds and must
+        // not terminate the active composition or install folds.
+        XCTAssertFalse(view.syncFoldsForCurrentText())
+        view.highlightFilename = "/tmp/Other.java"
+        view.vimFilename = "/tmp/Other.java"
+        XCTAssertTrue(document.isComposingMarkedText)
+        XCTAssertNotNil(view.markedTextRange)
+        XCTAssertEqual(document.foldVersion, foldVersionDuringPreview)
+        XCTAssertEqual(document.undoTree.transactionCount, 0)
+
+        // Commit clears marked text, records one undo step, refreshes
+        // folds and notifies delegate/host observers.
+        let spy = CutoverInputDelegateSpy()
+        view.inputDelegate = spy
+        var textChanges = 0
+        var hostChanges: [NativeEditorDocument.Change] = []
+        view.onTextChange = { _, _ in textChanges += 1 }
+        view.onDocumentChange = { hostChanges.append($0) }
+        view.unmarkText()
+
+        XCTAssertFalse(document.isComposingMarkedText)
+        XCTAssertNil(view.markedTextRange)
+        XCTAssertEqual(document.text, "X" + source)
+        XCTAssertEqual(document.undoTree.transactionCount, 1)
+        XCTAssertGreaterThanOrEqual(spy.textChangeCount, 1)
+        XCTAssertGreaterThanOrEqual(textChanges, 1)
+        XCTAssertEqual(hostChanges.last?.selectedRange, document.primarySelectionRange)
+        XCTAssertEqual(hostChanges.last?.foldVersion, document.foldVersion)
+    }
+
+    // MARK: - Priority follow-ups
+
+    func testPreviewOnlyDocumentFailsClosedForAllViewMutations() {
+        let document = NativeEditorDocument(
+            path: "/tmp/preview.txt",
+            text: "bounded excerpt",
+            baseline: .currentText,
+            degradation: .previewOnly,
+            holdsFullText: false)
+        XCTAssertTrue(document.isPreviewOnly)
+        let view = MetalEditorView(document: document)
+        var hostChanges: [NativeEditorDocument.Change] = []
+        view.onDocumentChange = { hostChanges.append($0) }
+
+        view.insertText("X")
+        view.deleteBackward()
+        view.applyFindReplace(EditorFindReplaceRequest(range: 0..<1, insertion: "Y"))
+        view.performColumnEdit(ranges: [0..<1], insertions: ["Z"])
+        view.setMarkedText("に", selectedRange: NSRange(location: 1, length: 0))
+        view.text = "changed"
+
+        XCTAssertEqual(document.text, "bounded excerpt")
+        XCTAssertEqual(view.text, "bounded excerpt")
+        XCTAssertFalse(document.isComposingMarkedText)
+        XCTAssertNil(view.markedTextRange)
+        XCTAssertFalse(document.canUndo)
+        XCTAssertEqual(document.undoTree.transactionCount, 0)
+        XCTAssertTrue(hostChanges.isEmpty)
+    }
+
+    func testVimEnabledToggleAndDocumentSwitchPreserveSelectionAnchor() throws {
+        let a = NativeEditorDocument(
+            path: "/tmp/a.txt", text: "alpha beta", baseline: .currentText)
+        let view = MetalEditorView(document: a)
+        view.setSelectedTextRange(EditorTextRange(startOffset16: 0, endOffset16: 5))
+        XCTAssertEqual(view.selectedRange, 0..<5)
+
+        view.vimEnabled = true
+        XCTAssertEqual(view.selectedRange, 0..<5,
+                       "enabling Vim preserves the existing selection anchor")
+        XCTAssertEqual(view.selectionAnchor, 0)
+        XCTAssertEqual(view.caretCharIndex, 5)
+
+        let b = NativeEditorDocument(
+            path: "/tmp/b.txt", text: "gamma delta", baseline: .currentText)
+        _ = try b.setSelection(anchor: 6, head: 11)
+        view.attach(document: b)
+        XCTAssertEqual(view.selectedRange, 6..<11,
+                       "Vim-enabled attach preserves the new document's anchor")
+        XCTAssertEqual(view.selectionAnchor, 6)
+        XCTAssertEqual(view.caretCharIndex, 11)
+
+        view.attach(document: a)
+        XCTAssertEqual(view.selectedRange, 0..<5,
+                       "switching back restores the preserved anchor with Vim on")
+        XCTAssertEqual(view.selectionAnchor, 0)
+    }
+
+    func testDocumentObserverRemovalAndReentrantMutationCoalesce() throws {
+        let document = NativeEditorDocument(
+            path: "/tmp/obs.txt", text: "abc", baseline: .currentText)
+        var firstChanges: [NativeEditorDocument.Change] = []
+        var secondCalls = 0
+        var secondToken: UUID?
+        let firstToken = document.addChangeObserver { change in
+            firstChanges.append(change)
+            if let token = secondToken {
+                document.removeChangeObserver(token)
+                secondToken = nil
+            }
+            if firstChanges.count == 1 {
+                // Reentrant mutation from inside an observer must not
+                // recurse; it coalesces into the trailing notification.
+                _ = try? document.insertText("!")
+            }
+        }
+        secondToken = document.addChangeObserver { _ in
+            secondCalls += 1
+        }
+        _ = try document.insertText("X")
+
+        XCTAssertEqual(document.text, "X!abc")
+        XCTAssertEqual(firstChanges.count, 2,
+                       "outer change plus one coalesced trailing change")
+        XCTAssertEqual(secondCalls, 0,
+                       "observer removed during notification is skipped")
+        XCTAssertEqual(firstChanges.last?.selectedRange,
+                       document.primarySelectionRange)
+
+        document.removeChangeObserver(firstToken)
+        let emitted = firstChanges.count
+        _ = try document.setCursor(at: 0)
+        XCTAssertEqual(firstChanges.count, emitted,
+                       "removed observer receives no later change")
+        XCTAssertEqual(document.currentChange().selectedRange, 0..<0)
+    }
+
+    func testViewEditEmitsOneDocumentChangeWithoutRecursiveFoldSync() throws {
+        let source = "class A {\n    int alpha = 1;\n    int beta = 2;\n}\n"
+        let document = NativeEditorDocument(
+            path: "/tmp/One.java", text: source, baseline: .currentText)
+        let view = MetalEditorView(document: document)
+        view.highlightFilename = "/tmp/One.java"
+        _ = view.syncFoldsForCurrentText()
+        XCTAssertFalse(document.foldRanges.isEmpty)
+        placedCaret(at: 0, in: view)
+        var observerChanges: [NativeEditorDocument.Change] = []
+        let token = document.addChangeObserver { observerChanges.append($0) }
+        defer { document.removeChangeObserver(token) }
+        var hostChanges: [NativeEditorDocument.Change] = []
+        view.onDocumentChange = { hostChanges.append($0) }
+
+        view.insertText("X")
+
+        XCTAssertEqual(observerChanges.count, 1,
+                       "syntax fold install coalesces into the edit change")
+        XCTAssertEqual(hostChanges.count, 1)
+        XCTAssertEqual(hostChanges.last?.foldVersion, document.foldVersion,
+                       "host projection carries the final fold version")
+        XCTAssertEqual(hostChanges.last?.selectedRange, document.primarySelectionRange)
+    }
+}
+
+private final class CutoverInputDelegateSpy: NSObject, UITextInputDelegate {
+    private(set) var textChangeCount = 0
+    private(set) var selectionChangeCount = 0
+
+    func textWillChange(_ textInput: UITextInput?) {}
+    func selectionWillChange(_ textInput: UITextInput?) {}
+
+    func textDidChange(_ textInput: UITextInput?) {
+        textChangeCount += 1
+    }
+
+    func selectionDidChange(_ textInput: UITextInput?) {
+        selectionChangeCount += 1
+    }
+
+    @available(iOS 18.4, *)
+    func conversationContext(_ context: UIConversationContext?, didChange textInput: UITextInput?) {}
 }

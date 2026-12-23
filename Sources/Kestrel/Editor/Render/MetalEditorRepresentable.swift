@@ -157,6 +157,9 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         }
         wireVimCallbacks(to: view, context: context)
         context.coordinator.parent = self
+        view.vimFilename = vimFilename
+        view.highlightFilename = highlightFilename
+        view.vimWorkspaceRoot = vimWorkspaceRoot
         if uiViewVimEnabled {
             view.vimEnabled = true
         }
@@ -177,68 +180,74 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         context.coordinator.parent = self
         wireDocumentCallbacks(to: uiView, context: context)
         wireVimCallbacks(to: uiView, context: context)
-        let switchedDocument: Bool
-        if let document {
-            if uiView.document !== document {
-                uiView.attach(document: document)
+        // Batch the whole SwiftUI update so attach/reveal/find-replace
+        // observer callbacks never mutate host @State synchronously
+        // inside a view update; coalesced updates run on the next main
+        // turn.
+        uiView.withDeferredHostDocumentChange {
+            var switchedDocument = false
+            if let document {
+                if uiView.document !== document {
+                    context.coordinator.resetForDocumentSwitch()
+                    uiView.attach(
+                        document: document,
+                        vimFilename: vimFilename,
+                        highlightFilename: highlightFilename,
+                        vimWorkspaceRoot: vimWorkspaceRoot)
+                    switchedDocument = true
+                }
+            } else if uiView.document != nil {
                 context.coordinator.resetForDocumentSwitch()
+                uiView.detach()
                 switchedDocument = true
-            } else {
-                switchedDocument = false
             }
-        } else if uiView.document != nil {
-            uiView.detach()
-            context.coordinator.resetForDocumentSwitch()
-            switchedDocument = true
-        } else {
-            switchedDocument = false
-        }
-        uiView.vimFilename = vimFilename
-        uiView.highlightFilename = highlightFilename
-        uiView.vimWorkspaceRoot = vimWorkspaceRoot
-        if uiView.vimEnabled != uiViewVimEnabled {
-            uiView.vimEnabled = uiViewVimEnabled
-        }
-        context.coordinator.applyPendingVimrcIfNeeded(to: uiView)
-        if switchedDocument {
-            _ = uiView.syncFoldsForCurrentText()
-        }
-        if uiView.findHighlightRanges != findHighlights {
-            uiView.findHighlightRanges = findHighlights
-        }
-        if uiView.problemUnderlines != problemUnderlines {
-            uiView.problemUnderlines = problemUnderlines
-        }
-        if uiView.diagnostics != problemDiagnostics {
-            uiView.diagnostics = problemDiagnostics
-        }
-        if uiView.preferredPointSize != fontSize {
-            uiView.preferredPointSize = fontSize
-        }
-        if uiView.preferredFontFamily != fontFamily {
-            uiView.preferredFontFamily = fontFamily
-        }
-        // Re-applying the theme on every SwiftUI update would mark
-        // `.automatic` explicit (or fight the trait resolver), so
-        // only a real settings change goes through.
-        if theme != context.coordinator.lastAppliedTheme
-            || themeIsExplicit != context.coordinator.lastThemeExplicit {
-            uiView.applySettingsTheme(theme, explicitly: themeIsExplicit)
-            context.coordinator.lastAppliedTheme = theme
-            context.coordinator.lastThemeExplicit = themeIsExplicit
-        }
-        if uiView.smoothScrollingEnabled != smoothScrollingEnabled {
-            uiView.smoothScrollingEnabled = smoothScrollingEnabled
-        }
-        if let pendingReveal, pendingReveal.token != context.coordinator.lastRevealToken {
-            context.coordinator.lastRevealToken = pendingReveal.token
-            uiView.reveal(
-                line: pendingReveal.line, column: pendingReveal.column,
-                selectionRange: pendingReveal.selectionRange)
-        }
-        if let pendingFindReplace, pendingFindReplace.token != context.coordinator.lastFindReplaceToken {
-            context.coordinator.lastFindReplaceToken = pendingFindReplace.token
-            uiView.applyFindReplace(pendingFindReplace)
+            uiView.vimFilename = vimFilename
+            uiView.highlightFilename = highlightFilename
+            uiView.vimWorkspaceRoot = vimWorkspaceRoot
+            if uiView.vimEnabled != uiViewVimEnabled {
+                uiView.vimEnabled = uiViewVimEnabled
+            }
+            context.coordinator.applyPendingVimrcIfNeeded(to: uiView)
+            if switchedDocument {
+                _ = uiView.syncFoldsForCurrentText()
+            }
+            if uiView.findHighlightRanges != findHighlights {
+                uiView.findHighlightRanges = findHighlights
+            }
+            if uiView.problemUnderlines != problemUnderlines {
+                uiView.problemUnderlines = problemUnderlines
+            }
+            if uiView.diagnostics != problemDiagnostics {
+                uiView.diagnostics = problemDiagnostics
+            }
+            if uiView.preferredPointSize != fontSize {
+                uiView.preferredPointSize = fontSize
+            }
+            if uiView.preferredFontFamily != fontFamily {
+                uiView.preferredFontFamily = fontFamily
+            }
+            // Re-applying the theme on every SwiftUI update would mark
+            // `.automatic` explicit (or fight the trait resolver), so
+            // only a real settings change goes through.
+            if theme != context.coordinator.lastAppliedTheme
+                || themeIsExplicit != context.coordinator.lastThemeExplicit {
+                uiView.applySettingsTheme(theme, explicitly: themeIsExplicit)
+                context.coordinator.lastAppliedTheme = theme
+                context.coordinator.lastThemeExplicit = themeIsExplicit
+            }
+            if uiView.smoothScrollingEnabled != smoothScrollingEnabled {
+                uiView.smoothScrollingEnabled = smoothScrollingEnabled
+            }
+            if let pendingReveal, pendingReveal.token != context.coordinator.lastRevealToken {
+                context.coordinator.lastRevealToken = pendingReveal.token
+                uiView.reveal(
+                    line: pendingReveal.line, column: pendingReveal.column,
+                    selectionRange: pendingReveal.selectionRange)
+            }
+            if let pendingFindReplace, pendingFindReplace.token != context.coordinator.lastFindReplaceToken {
+                context.coordinator.lastFindReplaceToken = pendingFindReplace.token
+                uiView.applyFindReplace(pendingFindReplace)
+            }
         }
     }
 

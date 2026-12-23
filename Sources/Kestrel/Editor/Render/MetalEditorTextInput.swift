@@ -135,7 +135,7 @@ extension MetalEditorView: UITextInput {
         // the attached NativeEditorDocument's single Editor: each
         // update replaces the previously marked span (never appends)
         // without an undo branch; the single undo step lands at commit.
-        guard let document else { return }
+        guard let document, !document.isPreviewOnly else { return }
         guard let string else {
             cancelMarkedText()
             return
@@ -376,11 +376,18 @@ extension MetalEditorView: UITextInput {
         performViewDocumentMutation {
             document.commitMarkedCompositionIfNeeded()
         }
-        // Marked composition was kept out of the Vim mirror; sync the
-        // committed text once and refresh syntax folds that were held
-        // back from committing the active composition.
+        // Marked composition was kept out of the Vim mirror and syntax
+        // fold sync; sync the committed text once and refresh folds,
+        // accessibility, overlays and the host projection/repaint.
         _ = syncFoldsForCurrentText()
+        clampScrollOffset()
         syncTextToVimIfNeeded()
+        requestRedraw(.full)
+        updateAccessibility()
+        refreshTouchOverlays()
+        notifyTextInputDelegateTextDidChange()
+        onTextChange?(text, caretCharIndex)
+        emitHostDocumentChange()
     }
 
     /// Cancels the composition (`setMarkedText(nil)`): the document
@@ -392,7 +399,8 @@ extension MetalEditorView: UITextInput {
         notifyTextInputDelegateSelectionWillChange()
         _ = document.cancelMarkedComposition()
         // Observer refreshes text/selection/accessibility/overlays and
-        // routes the restored text to the Vim mirror.
+        // routes the restored text to the Vim mirror; fold sync was
+        // skipped while composing and runs now in the observer.
     }
 
     /// Forwards a text change to the stored `UITextInputDelegate`.

@@ -21,6 +21,7 @@ extension MetalEditorView {
     /// windows that never enable Vim pay nothing at launch (#9).
     func handleVimEnabledChanged(from oldValue: Bool) {
         guard vimEnabled != oldValue else { return }
+        let preservedSelection = document?.primarySelection
         pendingMarkLanding = false
         revealNextLanding = false
         if vimEnabled {
@@ -39,6 +40,7 @@ extension MetalEditorView {
                 // Bounds/font may have changed while disabled.
                 syncVimViewportIfNeeded(force: true)
             }
+            restoreVimPreservedSelection(preservedSelection)
         } else {
             stopVimPollTimer()
         }
@@ -50,6 +52,7 @@ extension MetalEditorView {
 
     func installVimControllerIfNeeded() {
         guard vimController == nil else { return }
+        let preservedSelection = document?.primarySelection
         let controller = VimController(text: text, filename: vimFilename)
         vimController = controller
         guard controller.isAlive, let snapshot = controller.lastSnapshot else {
@@ -60,10 +63,12 @@ extension MetalEditorView {
         }
         // Seed the engine cursor from the document's authoritative
         // selection before applying the snapshot so attaching/re-enabling
-        // Vim never resets a preserved caret to offset 0.
+        // Vim never resets a preserved caret or selection anchor to
+        // offset 0 / collapsed.
         _ = controller.syncExternalCursor(caretCharIndex, in: text)
         let seeded = controller.refresh() ?? snapshot
         applyVimSnapshot(seeded)
+        restoreVimPreservedSelection(preservedSelection)
         // Issue #56: seed the workspace root for `gf`
         // resolution (core #617); later changes arrive via the
         // `vimWorkspaceRoot` didSet.

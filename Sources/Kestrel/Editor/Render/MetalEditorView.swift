@@ -28,24 +28,44 @@ final class DocumentUndoManager: UndoManager {
     weak var view: MetalEditorView?
 
     override var canUndo: Bool {
-        MainActor.assumeIsolated { view?.document?.canUndo ?? false }
+        guard Thread.isMainThread else { return false }
+        return MainActor.assumeIsolated { view?.document?.canUndo ?? false }
     }
 
     override var canRedo: Bool {
-        MainActor.assumeIsolated { view?.document?.canRedo ?? false }
+        guard Thread.isMainThread else { return false }
+        return MainActor.assumeIsolated { view?.document?.canRedo ?? false }
     }
 
     override func undo() {
-        MainActor.assumeIsolated {
-            guard let document = view?.document else { return }
-            _ = try? document.undo()
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                guard let document = view?.document else { return }
+                _ = try? document.undo()
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let document = self?.view?.document else { return }
+                    _ = try? document.undo()
+                }
+            }
         }
     }
 
     override func redo() {
-        MainActor.assumeIsolated {
-            guard let document = view?.document else { return }
-            _ = try? document.redo()
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                guard let document = view?.document else { return }
+                _ = try? document.redo()
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let document = self?.view?.document else { return }
+                    _ = try? document.redo()
+                }
+            }
         }
     }
 }
@@ -85,6 +105,9 @@ public final class MetalEditorView: UIView {
     private var documentObserverToken: UUID?
     private var handlingDocumentChange = false
     private var viewMutationDepth = 0
+    private var hostCallbackSuppressionDepth = 0
+    private var pendingHostDocumentChange = false
+    private var isSwitchingDocument = false
     private var lastObservedBufferKey: DocumentBufferKey?
     private var lastObservedFoldVersion: UInt64 = 0
     private var lastObservedSelectionAnchor: Int?
@@ -211,9 +234,10 @@ public final class MetalEditorView: UIView {
     /// effective highlight designator (see `highlightFilename`).
     public var vimFilename: String? {
         didSet {
+            guard !isSwitchingDocument else { return }
             if oldValue != vimFilename {
                 syntaxHighlighter.invalidate()
-                syncFoldsForCurrentText()
+                _ = syncFoldsForCurrentText()
                 if let controller = vimController {
                     _ = controller.bridge.setFilename(vimFilename ?? "")
                 }
@@ -230,9 +254,10 @@ public final class MetalEditorView: UIView {
     /// editor, exactly like a document switch.
     public var highlightFilename: String? {
         didSet {
+            guard !isSwitchingDocument else { return }
             if oldValue != highlightFilename {
                 syntaxHighlighter.invalidate()
-                syncFoldsForCurrentText()
+                _ = syncFoldsForCurrentText()
             }
         }
     }
@@ -242,6 +267,7 @@ public final class MetalEditorView: UIView {
     /// on change (and at controller install). Nil clears it.
     public var vimWorkspaceRoot: String? {
         didSet {
+            guard !isSwitchingDocument else { return }
             if oldValue != vimWorkspaceRoot {
                 vimController?.syncWorkspaceRoot(vimWorkspaceRoot)
             }
@@ -583,10 +609,34 @@ public final class MetalEditorView: UIView {
     /// `updateUIView` on every tab/document switch; calling with the
     /// already-attached document is a no-op.
     public func attach(document newDocument: NativeEditorDocument) {
+        attach(
+            document: newDocument,
+            vimFilename: vimFilename,
+            highlightFilename: highlightFilename,
+            vimWorkspaceRoot: vimWorkspaceRoot)
+    }
+
+    /// Metadata-aware attach used by `MetalEditorRepresentable` so a
+    /// document switch applies the new document's filename/language
+    /// before parsing folds or creating the Vim controller (no stale
+    /// old-document parse/controller and no extra reparse). All host
+    /// updates are coalesced through the deferred callback wrapper.
+    func attach(
+        document newDocument: NativeEditorDocument,
+        vimFilename newVimFilename: String?,
+        highlightFilename newHighlightFilename: String?,
+        vimWorkspaceRoot newWorkspaceRoot: String?
+    ) {
         if self.document === newDocument {
             return
         }
+        let preservedSelection = newDocument.primarySelection
         tearDownAttachedDocument(commitComposition: true, resetPresentation: true)
+        isSwitchingDocument = true
+        vimFilename = newVimFilename
+        highlightFilename = newHighlightFilename
+        vimWorkspaceRoot = newWorkspaceRoot
+        isSwitchingDocument = false
         document = newDocument
         documentObserverToken = newDocument.addChangeObserver { [weak self] change in
             self?.documentDidChange(change)
@@ -597,12 +647,16 @@ public final class MetalEditorView: UIView {
         invalidateBufferCaches()
         syntaxHighlighter.invalidate()
         scrollOffset = .zero
-        _ = syncFoldsForCurrentText()
+        performViewDocumentMutation {
+            _ = syncFoldsForCurrentText()
+        }
         installVimForAttachedDocument()
+        restoreVimPreservedSelection(preservedSelection)
         updateAccessibility()
         accessibilityCustomActions = makeEditorAccessibilityActions()
         refreshTouchOverlays()
         requestRedraw(.full)
+        emitHostDocumentChange()
     }
 
     /// Detaches the current document authority, restoring this view to
@@ -674,12 +728,26 @@ public final class MetalEditorView: UIView {
 
     private func installVimForAttachedDocument() {
         guard vimEnabled else { return }
+        let preservedSelection = document?.primarySelection
         installVimControllerIfNeeded()
         guard let controller = vimController else { return }
         if let snapshot = controller.refresh() {
             applyVimSnapshot(snapshot)
         }
+        restoreVimPreservedSelection(preservedSelection)
         syncVimViewportIfNeeded(force: true)
+    }
+
+    /// Vim normal-mode snapshots are collapsed; preserve an existing
+    /// document selection anchor across Vim installation/re-attach so a
+    /// document switch or enabling Vim never drops a saved selection.
+    func restoreVimPreservedSelection(_ saved: Selection?) {
+        guard let saved, saved.anchor != saved.head, let document else { return }
+        guard let current = document.primarySelection,
+              current.anchor == current.head else { return }
+        performViewDocumentMutation {
+            _ = try? document.setSelection(anchor: saved.anchor, head: saved.head)
+        }
     }
 
     private func resetFoldCoordinator() {
@@ -747,8 +815,10 @@ public final class MetalEditorView: UIView {
 
     /// Replaces the whole document text through the attached
     /// document's transaction path (host/tests compatibility setter).
+    /// Preview-only documents fail closed and keep their bounded
+    /// excerpt immutable.
     private func setDocumentTextFromHost(_ newValue: String) {
-        guard let document else { return }
+        guard let document, !document.isPreviewOnly else { return }
         guard newValue != text else { return }
         let oldCaret = caretCharIndex
         let oldAnchor = selectionAnchor
@@ -765,22 +835,27 @@ public final class MetalEditorView: UIView {
         let selection = SelectionSet([Selection(
             anchor: scalarAnchor ?? scalarCaret, head: scalarCaret)])
         let oldText = text
-        if let diff = VimTextDiff.edit(old: oldText, new: newValue) {
-            let scalarRange = scalarRange(forCharRange: diff.range)
-            performViewDocumentMutation {
+        performViewDocumentMutation {
+            if let diff = VimTextDiff.edit(old: oldText, new: newValue) {
+                let scalarRange = scalarRange(forCharRange: diff.range)
                 _ = try? document.replaceRange(
                     scalarRange, with: diff.insertion,
                     selectionsAfter: selection,
                     groupableTyping: false)
+            } else {
+                _ = try? document.setText(newValue, selectionsAfter: selection)
             }
-        } else {
-            _ = try? document.setText(newValue, selectionsAfter: selection)
         }
+        cachedContentKey = nil
+        clampScrollOffset()
+        _ = syncFoldsForCurrentText()
         requestRedraw(.full)
         updateAccessibility()
         refreshTouchOverlays()
-        syncFoldsForCurrentText()
+        notifyTextInputDelegateTextDidChange()
         syncTextToVimIfNeeded()
+        onTextChange?(text, caretCharIndex)
+        emitHostDocumentChange()
     }
 
     static func scalarIndex(forUTF16Offset offset: Int, in text: String) -> Int {
@@ -823,6 +898,40 @@ public final class MetalEditorView: UIView {
         return try body()
     }
 
+    /// Emits the latest compact document projection to the host.
+    /// Suppressed/coalesced during SwiftUI `updateUIView` batches so
+    /// host @State/@Published mutations never happen synchronously
+    /// inside a SwiftUI view update.
+    func emitHostDocumentChange() {
+        guard let document, onDocumentChange != nil else { return }
+        if hostCallbackSuppressionDepth > 0 {
+            pendingHostDocumentChange = true
+            return
+        }
+        onDocumentChange?(document.currentChange())
+    }
+
+    func withDeferredHostDocumentChange<T>(_ body: () -> T) -> T {
+        hostCallbackSuppressionDepth += 1
+        defer {
+            hostCallbackSuppressionDepth -= 1
+            if hostCallbackSuppressionDepth == 0, pendingHostDocumentChange {
+                pendingHostDocumentChange = false
+                scheduleDeferredHostDocumentChange()
+            }
+        }
+        return body()
+    }
+
+    private func scheduleDeferredHostDocumentChange() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.hostCallbackSuppressionDepth == 0,
+                  let document = self.document, let handler = self.onDocumentChange
+            else { return }
+            handler(document.currentChange())
+        }
+    }
+
     /// Handles document change events (both local view mutations and
     /// external reload/restore/direct-document updates). Local
     /// mutations only refresh caches; external mutations refresh the
@@ -838,9 +947,6 @@ public final class MetalEditorView: UIView {
         let bufferChanged = previousBuffer != newBuffer
         let previousFold = lastObservedFoldVersion
         var foldChanged = change.foldVersion != previousFold
-        let selection = document.primarySelection
-        let selectionChanged = selection?.anchor != lastObservedSelectionAnchor
-            || selection?.head != lastObservedSelectionHead
 
         if bufferChanged {
             invalidateBufferCaches()
@@ -859,7 +965,10 @@ public final class MetalEditorView: UIView {
             cachedContentKey = nil
             cachedContentFoldMap = nil
         }
-        lastObservedBufferKey = newBuffer
+        let selection = document.primarySelection
+        let selectionChanged = selection?.anchor != lastObservedSelectionAnchor
+            || selection?.head != lastObservedSelectionHead
+        lastObservedBufferKey = documentBufferKey()
         lastObservedFoldVersion = document.foldVersion
         lastObservedSelectionAnchor = selection?.anchor
         lastObservedSelectionHead = selection?.head
@@ -891,7 +1000,7 @@ public final class MetalEditorView: UIView {
         }
         if bufferChanged || selectionChanged || foldChanged {
             onTextChange?(text, caretCharIndex)
-            onDocumentChange?(change)
+            emitHostDocumentChange()
         }
     }
 
@@ -901,6 +1010,20 @@ public final class MetalEditorView: UIView {
     }
 
     deinit {
+        if let token = documentObserverToken {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    document?.removeChangeObserver(token)
+                }
+            } else {
+                let ownedDocument = document
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        ownedDocument?.removeChangeObserver(token)
+                    }
+                }
+            }
+        }
         NotificationCenter.default.removeObserver(self)
         displayLink?.invalidate()
         vimYankFlashWorkItem?.cancel()
@@ -1160,13 +1283,19 @@ public final class MetalEditorView: UIView {
     }
 
     /// Installs the current text's syntax folds into the document's
-    /// single Editor fold authority. Parsing runs only when the buffer
-    /// identity or language designator changed; fold actions and
-    /// selection updates never reparse. Returns true when the resulting
-    /// display mapping changed.
+    /// single Editor fold authority. Parsing runs once per committed
+    /// buffer identity (and when the language designator changes);
+    /// fold actions/selection updates never reparse, active IME
+    /// composition is never interrupted (synced once on commit/cancel),
+    /// and the display-link tick is a no-op while the buffer identity is
+    /// unchanged. Syntax fold installs do not emit a separate document
+    /// Change, so one edit produces one coalesced host change carrying
+    /// the final fold version via `currentChange()`. Returns true when
+    /// the resulting display mapping changed.
     @discardableResult
     func syncFoldsForCurrentText() -> Bool {
         guard let document, !isSyncingFoldRanges,
+              !document.isComposingMarkedText,
               let bufferKey = documentBufferKey()
         else { return false }
         let filename = highlightFilename ?? vimFilename
@@ -1182,14 +1311,14 @@ public final class MetalEditorView: UIView {
         }
         let snapshot = text
         if snapshot.utf8.count > SyntaxHighlighter.maximumHighlightBytes {
-            _ = document.setFoldRanges([])
+            _ = document.installSyntaxFoldRangesForView([])
         } else if let foldParser, let foldFolder {
             let bytes = Array(snapshot.utf8)
             let ranges: [FoldRange] = (try? foldParser.parse(bytes))
                 .map { foldFolder.foldRanges($0, bytes) } ?? []
-            _ = document.setFoldRanges(ranges)
+            _ = document.installSyntaxFoldRangesForView(ranges)
         } else {
-            _ = document.setFoldRanges([])
+            _ = document.installSyntaxFoldRangesForView([])
         }
         installedFoldBufferKey = bufferKey
         cachedFoldMap = nil
@@ -1258,7 +1387,7 @@ public final class MetalEditorView: UIView {
         return lineCount
     }
 
-    private func clampScrollOffset() {
+    func clampScrollOffset() {
         guard bounds.width > 0, bounds.height > 0 else { return }
         let content = currentContentSize()
         let maxX = max(0, content.width - bounds.width)
@@ -1433,6 +1562,7 @@ public final class MetalEditorView: UIView {
         requestRedraw(.full)
         updateAccessibility()
         refreshTouchOverlays()
+        emitHostDocumentChange()
         return true
     }
 
@@ -1458,6 +1588,7 @@ public final class MetalEditorView: UIView {
         clampScrollOffset()
         requestRedraw(.full)
         refreshTouchOverlays()
+        emitHostDocumentChange()
         return true
     }
 
@@ -1591,6 +1722,7 @@ public final class MetalEditorView: UIView {
             onTextChange?(text, caretCharIndex)
         }
         notifyTextInputDelegateSelectionDidChange()
+        emitHostDocumentChange()
     }
 
     /// Applies one edit transaction through the attached document
@@ -1600,7 +1732,7 @@ public final class MetalEditorView: UIView {
     private func applyEdit(
         range: Range<Int>, insertion: String, groupableTyping: Bool = false
     ) {
-        guard let document else { return }
+        guard let document, !document.isPreviewOnly else { return }
         let oldText = text
         let lower = max(0, min(range.lowerBound, oldText.count))
         let upper = max(lower, min(range.upperBound, oldText.count))
@@ -1637,6 +1769,7 @@ public final class MetalEditorView: UIView {
         // Issue #16 (additive): edits that bypassed the Vim mirror
         // sync back here (documented interim single-writer adapter).
         syncTextToVimIfNeeded()
+        emitHostDocumentChange()
     }
 
     // MARK: - Dynamic Type
@@ -1954,6 +2087,7 @@ extension MetalEditorView {
     /// `ranges` must be ascending and non-overlapping — the shape
     /// `PointerSelectionPlanner.columnRanges` produces.
     func performColumnEdit(ranges: [Range<Int>], insertions: [String]) {
+        guard let document, !document.isPreviewOnly else { return }
         guard !ranges.isEmpty, insertions.count == ranges.count else { return }
         // Core semantics for visual-block over folds: reveal covering
         // closed folds before materializing column segments so an edit
@@ -1969,7 +2103,6 @@ extension MetalEditorView {
                 }
             }
         }
-        guard let document else { return }
         let oldText = text
         let oldCount = oldText.count
         var scalarRanges: [Range<Int>] = []
@@ -2020,6 +2153,7 @@ extension MetalEditorView {
         notifyTextInputDelegateTextDidChange()
         // Issue #16 (additive): column edits sync to the engine.
         syncTextToVimIfNeeded()
+        emitHostDocumentChange()
     }
 
     /// `offset` clamped to the scrollable content bounds, without

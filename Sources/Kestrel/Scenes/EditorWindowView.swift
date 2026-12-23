@@ -1542,8 +1542,17 @@ public struct EditorWindowView: View {
                 MetalEditorRepresentable(
                     document: nativeDocument,
                     onDocumentChange: { change in
-                        caretCharIndex = metalEditorRef.view?.caretCharIndex
-                            ?? change.selectedRange.upperBound
+                        if let editorView = metalEditorRef.view {
+                            caretCharIndex = editorView.caretCharIndex
+                        } else if let nativeDocument {
+                            let map = UTF16OffsetMap(nativeDocument.text)
+                            let scalarHead = nativeDocument.primarySelection?.head
+                                ?? change.selectedRange.upperBound
+                            caretCharIndex = map.charIndex(forUTF16Offset:
+                                nativeDocument.utf16Offset(forCharIndex: scalarHead))
+                        } else {
+                            caretCharIndex = 0
+                        }
                         model.cursorLine = change.caretLine
                         model.cursorColumn = change.caretColumn
                     },

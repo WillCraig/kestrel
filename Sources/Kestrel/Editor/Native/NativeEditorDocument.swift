@@ -177,8 +177,10 @@ public final class NativeEditorDocument {
     /// overwriting it). Observers are invoked synchronously on the
     /// main actor after `onChange`, in registration order, with the
     /// same compact Change projection and never document text.
-    public typealias ChangeObserver = (Change) -> Void
+    public typealias ChangeObserver = @MainActor (Change) -> Void
     private var changeObservers: [(id: UUID, observer: ChangeObserver)] = []
+    private var isNotifyingChange = false
+    private var pendingChangeNotification = false
 
     @discardableResult
     public func addChangeObserver(_ observer: @escaping ChangeObserver) -> UUID {
@@ -189,6 +191,14 @@ public final class NativeEditorDocument {
 
     public func removeChangeObserver(_ id: UUID) {
         changeObservers.removeAll { $0.id == id }
+    }
+
+    /// Current compact document projection (identity/path/versions/
+    /// dirty/selection/1-based caret line-column, never text). Used by
+    /// host/view bridges that emit a fresh projection after a local
+    /// view mutation or attach/switch.
+    public func currentChange() -> Change {
+        makeChange()
     }
 
     private let engine: KestrelEditor.Editor
@@ -385,13 +395,22 @@ public final class NativeEditorDocument {
     }
 
     private func notifyChange() {
-        let change = makeChange()
-        onChange?(change)
-        guard !changeObservers.isEmpty else { return }
-        let observers = changeObservers
-        for entry in observers {
-            entry.observer(change)
+        if isNotifyingChange {
+            pendingChangeNotification = true
+            return
         }
+        isNotifyingChange = true
+        defer { isNotifyingChange = false }
+        repeat {
+            pendingChangeNotification = false
+            let change = makeChange()
+            onChange?(change)
+            let observers = changeObservers
+            for entry in observers
+            where changeObservers.contains(where: { $0.id == entry.id }) {
+                entry.observer(change)
+            }
+        } while pendingChangeNotification
     }
 
     // MARK: - Text projection
@@ -782,6 +801,19 @@ public final class NativeEditorDocument {
         let changed = foldVersion != before
         if changed { notifyChange() }
         return changed
+    }
+
+    /// Installs syntax-derived fold ranges from the live view's fold
+    /// coordinator without emitting a separate Change. The view's
+    /// document observer runs inside an in-flight edit notification;
+    /// installing folds silently keeps one coalesced host Change per
+    /// edit and avoids recursive observer/model refreshes. The fold
+    /// version still advances and is reflected by `currentChange()`.
+    @discardableResult
+    func installSyntaxFoldRangesForView(_ ranges: [FoldRange]) -> Bool {
+        let before = foldVersion
+        engine.setFoldRanges(ranges)
+        return foldVersion != before
     }
 
     @discardableResult
