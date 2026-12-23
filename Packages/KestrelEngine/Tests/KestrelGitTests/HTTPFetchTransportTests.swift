@@ -322,7 +322,7 @@ final class HTTPFetchTransportTests: XCTestCase {
     }
 
     // core/crates/git/src/transport.rs (cancellation and explicit unsupported transport errors)
-    func testFetchCancellationUnsupportedTransportsAndPullPushAreHonest() throws {
+    func testFetchCancellationUnsupportedTransportsAndHonestDefaults() throws {
         let fixture = try RemoteFetchFixture(label: "cancel")
         let server = try TestHTTPServer(handler: fixture.makeHandler())
         defer { server.stop() }
@@ -366,25 +366,6 @@ final class HTTPFetchTransportTests: XCTestCase {
             }
         }
 
-        XCTAssertThrowsError(
-            try repo.pull(remote: .url(url), options: RemoteOptions(cancel: CancelToken()))
-        ) { error in
-            guard case GitError.object(let message) = error else {
-                return XCTFail("expected GitError.object, got \(error)")
-            }
-            XCTAssertTrue(message.contains("not implemented"), message)
-            XCTAssertTrue(message.contains("pull"), message)
-        }
-        XCTAssertThrowsError(
-            try repo.push(
-                remote: .url(url), refspecs: [], options: RemoteOptions(cancel: CancelToken()))
-        ) { error in
-            guard case GitError.object(let message) = error else {
-                return XCTFail("expected GitError.object, got \(error)")
-            }
-            XCTAssertTrue(message.contains("not implemented"), message)
-            XCTAssertTrue(message.contains("push"), message)
-        }
         XCTAssertThrowsError(
             try repo.fetch(
                 remote: .named("missing"), options: RemoteOptions(cancel: CancelToken()))

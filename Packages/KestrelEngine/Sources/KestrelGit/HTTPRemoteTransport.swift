@@ -125,12 +125,18 @@ private func redactedURLString(_ raw: String) -> String {
     if let url = URL(string: raw) {
         return redactedURLString(url)
     }
-    // Best-effort fallback for malformed URLs containing userinfo.
+    // Best-effort fallback for malformed URLs containing userinfo: strip
+    // everything between the scheme separator and the last `@` in the
+    // authority component (stopping at the first path/query/fragment).
     if let schemeRange = raw.range(of: "://") {
         let afterScheme = raw[schemeRange.upperBound...]
-        if let at = afterScheme.firstIndex(of: "@") {
-            return String(raw[..<schemeRange.upperBound])
-                + String(afterScheme[afterScheme.index(after: at)...])
+        let authorityEnd = afterScheme.firstIndex(where: {
+            $0 == "/" || $0 == "?" || $0 == "#"
+        }) ?? afterScheme.endIndex
+        let authority = afterScheme[..<authorityEnd]
+        if let at = authority.lastIndex(of: "@") {
+            let rest = afterScheme[authority.index(after: at)...]
+            return String(raw[..<schemeRange.upperBound]) + String(rest)
         }
     }
     return raw
@@ -145,7 +151,7 @@ private func redactedURLString(_ url: URL) -> String {
     return components.string ?? "<redacted-url>"
 }
 
-private struct HTTPOrigin: Equatable {
+private struct HTTPOrigin: Equatable, Hashable, Sendable {
     let scheme: String
     let host: String
     let port: Int?
@@ -162,11 +168,114 @@ private struct HTTPOrigin: Equatable {
     }
 }
 
+private final class HTTPAuthChallengeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var scheme: String?
+
+    func markChallenged(scheme: String) {
+        lock.lock()
+        self.scheme = scheme
+        lock.unlock()
+    }
+
+    var challengedScheme: String? {
+        lock.lock(); defer { lock.unlock() }
+        return scheme
+    }
+}
+
+/// Checks whether a WWW-Authenticate header offers the Basic scheme (the only
+/// scheme this transport retries with, case-insensitive, quote-aware).
+private func isBasicAuthChallenge(_ value: String?) -> Bool {
+    guard let value, !value.isEmpty else { return false }
+    let bytes = Array(value.lowercased().utf8)
+    var index = 0
+    var inQuotes = false
+    var escaped = false
+    var atSegmentStart = true
+    while index < bytes.count {
+        if atSegmentStart {
+            while index < bytes.count, bytes[index] == 32 || bytes[index] == 9 {
+                index += 1
+            }
+            if index >= bytes.count { break }
+            let token = Array("basic".utf8)
+            if index + token.count <= bytes.count,
+               Array(bytes[index..<(index + token.count)]) == token
+            {
+                let next = index + token.count
+                if next == bytes.count || bytes[next] == 32 || bytes[next] == 9
+                    || bytes[next] == 44
+                {
+                    return true
+                }
+            }
+            atSegmentStart = false
+        }
+        let byte = bytes[index]
+        if escaped {
+            escaped = false
+            index += 1
+            continue
+        }
+        if inQuotes, byte == 92 {
+            escaped = true
+            index += 1
+            continue
+        }
+        if byte == 34 {
+            inQuotes.toggle()
+        } else if byte == 44, !inQuotes {
+            atSegmentStart = true
+        }
+        index += 1
+    }
+    return false
+}
+
 private final class SameOriginRedirectPolicy: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let origin: HTTPOrigin?
+    private let authorization: String?
+    private let challengeBox: HTTPAuthChallengeBox
 
-    init(originURL: URL) {
+    init(
+        originURL: URL,
+        authorization: String? = nil,
+        challengeBox: HTTPAuthChallengeBox = HTTPAuthChallengeBox()
+    ) {
         self.origin = HTTPOrigin(url: originURL)
+        self.authorization = authorization
+        self.challengeBox = challengeBox
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        let method = challenge.protectionSpace.authenticationMethod
+        let scheme: String
+        switch method {
+        case NSURLAuthenticationMethodHTTPBasic:
+            scheme = "Basic"
+        case NSURLAuthenticationMethodHTTPDigest:
+            scheme = "Digest"
+        case NSURLAuthenticationMethodNTLM:
+            scheme = "NTLM"
+        case NSURLAuthenticationMethodNegotiate:
+            scheme = "Negotiate"
+        default:
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        // The client performs its own bounded Basic-auth retry loop so it can
+        // control credential lookup, same-origin redirect protection and
+        // error redaction. Cancelling URLSession's managed challenge avoids a
+        // duplicate unauthenticated retry request and preserves the scheme so
+        // non-Basic servers are never sent Basic credentials.
+        challengeBox.markChallenged(scheme: scheme)
+        completionHandler(.cancelAuthenticationChallenge, nil)
     }
 
     func urlSession(
@@ -177,6 +286,8 @@ private final class SameOriginRedirectPolicy: NSObject, URLSessionTaskDelegate, 
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         guard let origin, let target = request.url, HTTPOrigin(url: target) == origin else {
+            // Never follow a cross-origin redirect (and therefore never leak
+            // an Authorization header or credentials to another origin).
             completionHandler(nil)
             return
         }
@@ -192,6 +303,7 @@ private final class SameOriginRedirectPolicy: NSObject, URLSessionTaskDelegate, 
             }
             safeRequest.url = sanitized
         }
+        safeRequest.setValue(authorization, forHTTPHeaderField: "Authorization")
         completionHandler(safeRequest)
     }
 }
@@ -219,20 +331,114 @@ private final class HTTPResultBox: @unchecked Sendable {
     }
 }
 
+private struct SmartHTTPEndpoint {
+    let url: URL
+    let origin: HTTPOrigin
+    let usernameHint: String?
+    let urlCredential: Credential?
+    let redactedBase: String
+}
+
 // NOTE: Foundation's `URLSession.dataTask` completion API buffers the entire
 // HTTP response body before the advertisement/pack parsers and object-size
 // caps run. Response limits are enforced after receipt, not as streaming
 // backpressure; incremental size-limited streaming remains a follow-up.
 private final class SmartHTTPClient {
     let timeout: TimeInterval
+    private let credentials: CredentialProvider?
+    private let authLock = NSLock()
+    private var cachedCredentials: [HTTPOrigin: Credential] = [:]
 
-    init(timeout: TimeInterval) {
+    init(timeout: TimeInterval, credentials: CredentialProvider? = nil) {
         self.timeout = timeout
+        self.credentials = credentials
     }
 
-    private func performHTTP(
+    private func cachedCredential(for origin: HTTPOrigin) -> Credential? {
+        authLock.lock()
+        defer { authLock.unlock() }
+        return cachedCredentials[origin]
+    }
+
+    private func cacheCredential(_ credential: Credential, for origin: HTTPOrigin) {
+        authLock.lock()
+        cachedCredentials[origin] = credential
+        authLock.unlock()
+    }
+
+    private func removeCachedCredential(for origin: HTTPOrigin) {
+        authLock.lock()
+        cachedCredentials.removeValue(forKey: origin)
+        authLock.unlock()
+    }
+
+    private func authorizationValue(for credential: Credential) -> String {
+        let raw = "\(credential.username):\(credential.password)"
+        let token = Data(raw.utf8).base64EncodedString()
+        return "Basic \(token)"
+    }
+
+    private func applyAuthorization(_ credential: Credential?, to request: inout URLRequest) {
+        if let credential {
+            request.setValue(
+                authorizationValue(for: credential), forHTTPHeaderField: "Authorization")
+        } else {
+            request.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+    }
+
+    private func redactionSecrets(for credential: Credential?) -> [String] {
+        guard let credential else { return [] }
+        let raw = "\(credential.username):\(credential.password)"
+        let token = Data(raw.utf8).base64EncodedString()
+        var secrets = [credential.password, raw, token, "Basic \(token)"]
+        if let user = credential.username.isEmpty ? nil : credential.username {
+            secrets.append(user)
+        }
+        return secrets.filter { !$0.isEmpty }
+    }
+
+    private func makeEndpoint(
+        baseURL: String,
+        suffix: String,
+        query: String? = nil
+    ) throws -> SmartHTTPEndpoint {
+        let safeBase = redactedURLString(baseURL)
+        guard var components = URLComponents(string: baseURL) else {
+            throw GitError.object("invalid smart HTTP URL for \(safeBase)")
+        }
+        let rawUser = components.user
+        let rawPassword = components.password
+        // URLComponents.user/password are already percent-decoded once; do
+        // not decode again (that would corrupt literal %HH sequences).
+        let user = rawUser
+        let password = rawPassword
+        let urlCredential: Credential?
+        if let user, let password {
+            urlCredential = Credential(username: user, password: password)
+        } else {
+            urlCredential = nil
+        }
+        components.user = nil
+        components.password = nil
+        components.path = components.path + suffix
+        components.query = query
+        components.fragment = nil
+        guard let url = components.url, let origin = HTTPOrigin(url: url) else {
+            throw GitError.object("invalid smart HTTP URL for \(safeBase)")
+        }
+        return SmartHTTPEndpoint(
+            url: url,
+            origin: origin,
+            usernameHint: user,
+            urlCredential: urlCredential,
+            redactedBase: safeBase)
+    }
+
+    private func sendOnce(
         _ request: URLRequest,
-        cancel: CancelToken
+        cancel: CancelToken,
+        redactionSecrets: [String]
     ) throws -> (Data, HTTPURLResponse) {
         try cancel.check()
         let configuration = URLSessionConfiguration.ephemeral
@@ -240,7 +446,11 @@ private final class SmartHTTPClient {
         configuration.timeoutIntervalForResource = timeout
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.urlCache = nil
-        let redirectPolicy = SameOriginRedirectPolicy(originURL: request.url ?? URL(string: "http://invalid")!)
+        let challengeBox = HTTPAuthChallengeBox()
+        let redirectPolicy = SameOriginRedirectPolicy(
+            originURL: request.url ?? URL(string: "http://invalid")!,
+            authorization: request.value(forHTTPHeaderField: "Authorization"),
+            challengeBox: challengeBox)
         let session = URLSession(
             configuration: configuration,
             delegate: redirectPolicy,
@@ -264,8 +474,27 @@ private final class SmartHTTPClient {
         try cancel.check()
         let (data, response, error) = box.get()
         if let error {
+            if let challengedScheme = challengeBox.challengedScheme,
+               let url = request.url
+            {
+                // URLSession cancelled the native auth challenge while
+                // completing a single 401 exchange. Surface a synthetic 401
+                // preserving the advertised scheme so only Basic challenges
+                // enter the bounded credential retry path.
+                let synthetic = HTTPURLResponse(
+                    url: url,
+                    statusCode: 401,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: [
+                        "WWW-Authenticate":
+                            "\(challengedScheme) realm=\"kestrel\""
+                    ])!
+                return (Data(), synthetic)
+            }
             let nsError = error as NSError
-            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled,
+               cancel.isCancelled
+            {
                 throw GitError.cancelled
             }
             let safeURL = request.url.map(redactedURLString) ?? "<url>"
@@ -281,6 +510,9 @@ private final class SmartHTTPClient {
                     }
                 }
             }
+            for secret in redactionSecrets where !secret.isEmpty {
+                detail = detail.replacingOccurrences(of: secret, with: "***")
+            }
             throw GitError.object(
                 "HTTP request to \(safeURL) failed: \(detail)")
         }
@@ -288,6 +520,70 @@ private final class SmartHTTPClient {
             throw GitError.object("HTTP request returned no response")
         }
         return (data ?? Data(), response)
+    }
+
+    private func performHTTP(
+        _ request: URLRequest,
+        endpoint: SmartHTTPEndpoint,
+        cancel: CancelToken
+    ) throws -> (Data, HTTPURLResponse) {
+        try cancel.check()
+        let cached = cachedCredential(for: endpoint.origin)
+        let activeCredential: Credential? = cached ?? endpoint.urlCredential
+        var outgoing = request
+        applyAuthorization(activeCredential, to: &outgoing)
+        var (data, response) = try sendOnce(
+            outgoing,
+            cancel: cancel,
+            redactionSecrets: redactionSecrets(for: activeCredential))
+        guard response.statusCode == 401,
+              isBasicAuthChallenge(response.value(forHTTPHeaderField: "WWW-Authenticate"))
+        else {
+            try cancel.check()
+            return (data, response)
+        }
+
+        // A 401 Basic challenge: drop any stale cached credential and retry at
+        // most once using the credential provider. Never log credentials or
+        // response bodies, and never send Basic to non-Basic-only servers.
+        removeCachedCredential(for: endpoint.origin)
+        guard let credentials else {
+            let reason = activeCredential == nil
+                ? "authentication required"
+                : "authentication failed"
+            throw GitError.object(
+                "remote returned HTTP 401 for \(endpoint.redactedBase) (\(reason))")
+        }
+        try cancel.check()
+        let credentialRequest = CredentialRequest(
+            url: endpoint.redactedBase,
+            username: endpoint.usernameHint ?? activeCredential?.username)
+        guard let provided = credentials.getCredentials(credentialRequest) else {
+            let reason = activeCredential == nil
+                ? "authentication required (no credentials returned)"
+                : "authentication failed (no credentials returned)"
+            throw GitError.object(
+                "remote returned HTTP 401 for \(endpoint.redactedBase) (\(reason))")
+        }
+        try cancel.check()
+        var retryRequest = request
+        applyAuthorization(provided, to: &retryRequest)
+        let (retryData, retryResponse) = try sendOnce(
+            retryRequest,
+            cancel: cancel,
+            redactionSecrets: redactionSecrets(for: provided))
+        if retryResponse.statusCode == 401 {
+            throw GitError.object(
+                "remote returned HTTP 401 for \(endpoint.redactedBase) (authentication failed)")
+        }
+        if (200..<300).contains(retryResponse.statusCode) {
+            cacheCredential(provided, for: endpoint.origin)
+            credentials.storeCredentials(endpoint.redactedBase, provided)
+        }
+        data = retryData
+        response = retryResponse
+        try cancel.check()
+        return (data, response)
     }
 
     private func validateResponse(
@@ -299,9 +595,13 @@ private final class SmartHTTPClient {
     ) throws -> [UInt8] {
         let safeURL = redactedURLString(url)
         guard response.statusCode == 200 else {
-            if response.statusCode == 401 || response.statusCode == 403 {
+            if response.statusCode == 401 {
                 throw GitError.object(
-                    "remote returned HTTP \(response.statusCode) for \(safeURL) (HTTP authentication is not implemented in this fetch foundation)")
+                    "remote returned HTTP 401 for \(safeURL) (authentication required)")
+            }
+            if response.statusCode == 403 {
+                throw GitError.object(
+                    "remote returned HTTP 403 for \(safeURL) (authentication failed or forbidden)")
             }
             throw GitError.object(
                 "remote returned HTTP \(response.statusCode) for \(safeURL)")
@@ -329,44 +629,89 @@ private final class SmartHTTPClient {
     }
 
     func fetchAdvertisement(baseURL: String, cancel: CancelToken) throws -> RefAdvertisement {
-        guard let url = URL(string: baseURL + "/info/refs?service=git-upload-pack") else {
-            throw GitError.object(
-                "invalid smart HTTP discovery URL for \(redactedURLString(baseURL))")
-        }
-        var request = URLRequest(url: url)
+        let endpoint = try makeEndpoint(
+            baseURL: baseURL,
+            suffix: "/info/refs",
+            query: "service=git-upload-pack")
+        var request = URLRequest(url: endpoint.url)
         request.httpMethod = "GET"
         request.setValue(
             "application/x-git-upload-pack-advertisement", forHTTPHeaderField: "Accept")
         request.setValue("kestrel-git/0.1", forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = timeout
-        let (data, response) = try performHTTP(request, cancel: cancel)
+        let (data, response) = try performHTTP(request, endpoint: endpoint, cancel: cancel)
         let bytes = try validateResponse(
             response,
             data: data,
-            url: url,
+            url: endpoint.url,
             expectedContentType: "application/x-git-upload-pack-advertisement",
             cancel: cancel)
         return try parseSmartHTTPAdvertisement(bytes, expectedService: "git-upload-pack")
     }
 
     func postUploadPack(baseURL: String, body: [UInt8], cancel: CancelToken) throws -> [UInt8] {
-        guard let url = URL(string: baseURL + "/git-upload-pack") else {
-            throw GitError.object(
-                "invalid smart HTTP upload-pack URL for \(redactedURLString(baseURL))")
-        }
-        var request = URLRequest(url: url)
+        let endpoint = try makeEndpoint(baseURL: baseURL, suffix: "/git-upload-pack")
+        var request = URLRequest(url: endpoint.url)
         request.httpMethod = "POST"
         request.httpBody = Data(body)
         request.setValue("application/x-git-upload-pack-request", forHTTPHeaderField: "Content-Type")
         request.setValue("application/x-git-upload-pack-result", forHTTPHeaderField: "Accept")
         request.setValue("kestrel-git/0.1", forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = timeout
-        let (data, response) = try performHTTP(request, cancel: cancel)
+        let (data, response) = try performHTTP(request, endpoint: endpoint, cancel: cancel)
         return try validateResponse(
             response,
             data: data,
-            url: url,
+            url: endpoint.url,
             expectedContentType: "application/x-git-upload-pack-result",
+            cancel: cancel)
+    }
+
+    func fetchReceiveAdvertisement(
+        baseURL: String,
+        cancel: CancelToken
+    ) throws -> RefAdvertisement {
+        let endpoint = try makeEndpoint(
+            baseURL: baseURL,
+            suffix: "/info/refs",
+            query: "service=git-receive-pack")
+        var request = URLRequest(url: endpoint.url)
+        request.httpMethod = "GET"
+        request.setValue(
+            "application/x-git-receive-pack-advertisement", forHTTPHeaderField: "Accept")
+        request.setValue("kestrel-git/0.1", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = timeout
+        let (data, response) = try performHTTP(request, endpoint: endpoint, cancel: cancel)
+        let bytes = try validateResponse(
+            response,
+            data: data,
+            url: endpoint.url,
+            expectedContentType: "application/x-git-receive-pack-advertisement",
+            cancel: cancel)
+        return try parseSmartHTTPAdvertisement(bytes, expectedService: "git-receive-pack")
+    }
+
+    func postReceivePack(
+        baseURL: String,
+        body: [UInt8],
+        cancel: CancelToken
+    ) throws -> [UInt8] {
+        let endpoint = try makeEndpoint(baseURL: baseURL, suffix: "/git-receive-pack")
+        var request = URLRequest(url: endpoint.url)
+        request.httpMethod = "POST"
+        request.httpBody = Data(body)
+        request.setValue(
+            "application/x-git-receive-pack-request", forHTTPHeaderField: "Content-Type")
+        request.setValue(
+            "application/x-git-receive-pack-result", forHTTPHeaderField: "Accept")
+        request.setValue("kestrel-git/0.1", forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = timeout
+        let (data, response) = try performHTTP(request, endpoint: endpoint, cancel: cancel)
+        return try validateResponse(
+            response,
+            data: data,
+            url: endpoint.url,
+            expectedContentType: "application/x-git-receive-pack-result",
             cancel: cancel)
     }
 }
@@ -575,7 +920,7 @@ public final class SmartHTTPRemoteTransport: GitRemoteTransport, @unchecked Send
         }
         let baseURL = try validateSmartHTTPBaseURL(resolved.url)
         let refspecs = try parseFetchRefspecs(resolved.refspecStrings)
-        let client = SmartHTTPClient(timeout: timeout)
+        let client = SmartHTTPClient(timeout: timeout, credentials: options.credentials)
 
         options.emit("handshake")
         try options.cancel.check()
@@ -623,8 +968,13 @@ public final class SmartHTTPRemoteTransport: GitRemoteTransport, @unchecked Send
         remote: RemoteRef,
         options: RemoteOptions
     ) throws -> PullOutcome {
-        throw GitError.object(
-            "pull is not implemented for the smart HTTP transport (fetch-only foundation; pull lands with the full S9 transport)")
+        try options.cancel.check()
+        if repository.isBare {
+            throw GitError.object("cannot pull into a bare repository")
+        }
+        _ = try fetch(repository: repository, remote: remote, options: options)
+        try options.cancel.check()
+        return try finishLocalPull(repository: repository, options: options)
     }
 
     public func push(
@@ -633,7 +983,112 @@ public final class SmartHTTPRemoteTransport: GitRemoteTransport, @unchecked Send
         refspecs: [String],
         options: RemoteOptions
     ) throws -> PushOutcome {
-        throw GitError.object(
-            "push is not implemented for the smart HTTP transport (fetch-only foundation; push lands with the full S9 transport)")
+        try options.cancel.check()
+        let url = try resolveRemoteURL(repository: repository, remote: remote, forPush: true)
+        switch transportForUrl(url) {
+        case .ssh:
+            throw GitError.object(
+                "SSH remote transport is not implemented for smart HTTP push (only smart HTTP(S) push is supported)")
+        case .local:
+            throw GitError.object(
+                "local path remote transport is not implemented for smart HTTP push (only smart HTTP(S) push is supported; no process spawning on iOS)")
+        case .https:
+            break
+        }
+        let baseURL = try validateSmartHTTPBaseURL(url)
+        let specs: [PushSpec]
+        if refspecs.isEmpty {
+            specs = [try defaultPushSpec(repo: repository)]
+        } else {
+            specs = try parsePushRefspecs(repo: repository, refspecs: refspecs)
+        }
+        for spec in specs {
+            guard Repository.isValidRefFullName(spec.dst) else {
+                throw GitError.invalidRefName(
+                    "push destination \"\(spec.dst)\" is not a valid ref name")
+            }
+        }
+        let client = SmartHTTPClient(timeout: timeout, credentials: options.credentials)
+        let zero = GitHash.zeroOid()
+
+        options.emit("handshake")
+        try options.cancel.check()
+        let advertisement = try client.fetchReceiveAdvertisement(
+            baseURL: baseURL, cancel: options.cancel)
+        try options.cancel.check()
+        guard advertisement.capabilities.contains("report-status") else {
+            throw GitError.object(
+                "remote receive-pack does not advertise report-status capability")
+        }
+        let plan = try planSmartHTTPPush(
+            repository: repository, specs: specs, advertisement: advertisement)
+        let upToDateOutcomes = plan.upToDateUpdates.map {
+            PushRefOutcome(refName: $0.dst, accepted: true, message: nil)
+        }
+        if plan.commandUpdates.isEmpty {
+            if !plan.upToDateUpdates.isEmpty {
+                options.emit("done")
+            }
+            return PushOutcome(
+                unpackOk: true,
+                refs: plan.localRejects + upToDateOutcomes,
+                packBytes: 0)
+        }
+
+        let pack: [UInt8]
+        if plan.commandUpdates.contains(where: { $0.new != nil }) {
+            var prepared = try preparePushPack(
+                repository: repository,
+                updates: plan.commandUpdates,
+                advertisedValues: Array(advertisement.refs.values),
+                zero: zero,
+                options: options)
+            if prepared.isEmpty {
+                // Any non-deletion receive-pack command requires a pack
+                // stream; when every needed object is already present on the
+                // remote, send a valid empty pack rather than EOF.
+                options.emit("building pack")
+                try options.cancel.check()
+                prepared = try buildPack(repo: repository, objects: [])
+            }
+            pack = prepared
+        } else {
+            // Deletion-only commands carry no pack bytes.
+            try options.cancel.check()
+            options.emit("counting objects")
+            try options.cancel.check()
+            pack = []
+        }
+        try options.cancel.check()
+        options.emit("sending pack")
+        try options.cancel.check()
+        let frame = try buildReceivePackRequest(
+            updates: plan.commandUpdates,
+            capabilities: advertisement.capabilities)
+        var requestBody = frame.body
+        requestBody.append(contentsOf: pack)
+        let responseBytes = try client.postReceivePack(
+            baseURL: baseURL, body: requestBody, cancel: options.cancel)
+        try options.cancel.check()
+        if responseBytes.isEmpty {
+            throw GitError.object(
+                "push failed: server returned no report-status (empty response)")
+        }
+        let report = try parseReceivePackReport(
+            responseBytes,
+            sideband: frame.sideband,
+            cancel: options.cancel
+        ) { message in
+            options.progress?.progress(ProgressEvent(phase: message))
+        }
+        try options.cancel.check()
+        let serverRefs = try pushReportOutcomes(
+            updates: plan.commandUpdates,
+            report: report)
+        options.emit("done")
+        return PushOutcome(
+            unpackOk: report.unpackOk,
+            refs: plan.localRejects + serverRefs + upToDateOutcomes,
+            packBytes: UInt64(pack.count))
     }
 }
