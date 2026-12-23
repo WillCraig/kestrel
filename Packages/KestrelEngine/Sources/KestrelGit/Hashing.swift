@@ -1,8 +1,8 @@
+import Compression
+import CryptoKit
+import Darwin
 // SHA-1 / zlib helpers and low-level filesystem support for KestrelGit.
 import Foundation
-import CryptoKit
-import Compression
-import Darwin
 
 // MARK: - Hashing
 
@@ -245,10 +245,10 @@ func lstatPath(_ path: String) -> POSIXStat? {
 func isModeType(_ mode: UInt32, _ type: UInt32) -> Bool {
     (mode & 0o170000) == type
 }
-private let modeTypeMask: UInt32 = 0o170000
-private let modeDirectory: UInt32 = 0o040000
-private let modeSymlink: UInt32 = 0o120000
-private let modeRegular: UInt32 = 0o100000
+let modeTypeMask: UInt32 = 0o170000
+let modeDirectory: UInt32 = 0o040000
+let modeSymlink: UInt32 = 0o120000
+let modeRegular: UInt32 = 0o100000
 
 func lstatExists(_ path: String) -> Bool { lstatPath(path) != nil }
 func lstatIsSymlink(_ path: String) -> Bool {
@@ -304,7 +304,8 @@ func readLinkBytes(_ path: String) throws -> [UInt8] {
         var buf = [UInt8](repeating: 0, count: capacity)
         let n = buf.withUnsafeMutableBytes { ptr in
             path.withCString { cpath in
-                Darwin.readlink(cpath, ptr.baseAddress!.assumingMemoryBound(to: CChar.self), ptr.count)
+                Darwin.readlink(
+                    cpath, ptr.baseAddress!.assumingMemoryBound(to: CChar.self), ptr.count)
             }
         }
         if n < 0 { throw IOFailure("readlink \(path): \(errnoString())") }
@@ -361,7 +362,7 @@ func nextAtomicCounter() -> UInt64 {
     return value
 }
 
-private func atomicTempName(fileName: String) -> String {
+func atomicTempName(fileName: String) -> String {
     var name = ".kestrel-git-tmp-\(getpid())-\(nextAtomicCounter())-\(fileName)"
     let bytes = Array(name.utf8)
     if bytes.count > 200 {
@@ -406,7 +407,7 @@ public func writeAtomicWithMode(_ path: String, bytes: [UInt8], modeOverride: UI
     var fd: Int32 = -1
     for _ in 0..<4096 {
         let candidate = parent + "/" + atomicTempName(fileName: fileName)
-        let opened = open(candidate, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o666))
+        let opened = open(candidate, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o666))
         if opened >= 0 {
             fd = opened
             createdPath = candidate
@@ -420,7 +421,10 @@ public func writeAtomicWithMode(_ path: String, bytes: [UInt8], modeOverride: UI
     }
 
     func cleanup() {
-        if fd >= 0 { close(fd); fd = -1 }
+        if fd >= 0 {
+            close(fd)
+            fd = -1
+        }
         _ = Darwin.unlink(tempPath)
     }
 
@@ -487,7 +491,8 @@ func pruneEmptyParents(root: String, dir: String?) {
     guard var current = dir else { return }
     let rootNorm = root.count > 1 && root.hasSuffix("/") ? String(root.dropLast()) : root
     while true {
-        let currentNorm = current.count > 1 && current.hasSuffix("/") ? String(current.dropLast()) : current
+        let currentNorm =
+            current.count > 1 && current.hasSuffix("/") ? String(current.dropLast()) : current
         if currentNorm == rootNorm { break }
         let prefix = rootNorm == "/" ? "/" : rootNorm + "/"
         if !currentNorm.hasPrefix(prefix) { break }
@@ -514,4 +519,116 @@ func writeBlobPath(abs: String, data: [UInt8], modeBits: UInt32) throws {
         let adjusted = wantExec ? (mode | 0o111) : (mode & ~0o111)
         _ = chmodPath(abs, adjusted)
     }
+}
+
+/// Byte-path counterpart of `write_blob_path` in transport.rs.
+func writeBlobPathBytes(abs: [UInt8], data: [UInt8], modeBits: UInt32) throws {
+    if modeBits == 0o120000 {
+        _ = try? removeFileIfExistsBytes(abs)
+        try createSymlinkBytesRaw(target: data, at: abs)
+        return
+    }
+    try writeAtomicBytes(abs, bytes: data)
+    guard let st = lstatBytes(abs), isModeType(st.mode, modeRegular) else { return }
+    let mode = st.permissions & 0o7777
+    let wantExec = modeBits == 0o100755
+    let hasExec = (mode & 0o111) != 0
+    if wantExec != hasExec {
+        let adjusted = wantExec ? (mode | 0o111) : (mode & ~0o111)
+        _ = chmodPathBytes(abs, adjusted)
+    }
+}
+
+// MARK: - Lock ownership / stale-lock policy
+
+/// Extended attribute recording the PID that created a Kestrel lock file.
+/// Locks without this attribute are treated as foreign/unknown and are
+/// never deleted. Locks carrying it are reclaimed only when that PID is
+/// no longer alive (ESRCH). A lock owned by a live PID (including our own)
+/// is always preserved and surfaced as locked.
+let lockOwnerXattrName = "com.willcraig.kestrel.lock.pid"
+
+enum LockOpenFailure: Error, Equatable {
+    case exists
+    case failed(Int32)
+}
+
+func setLockOwnerPid(_ path: String, pid: Int32 = getpid()) {
+    let value = String(pid)
+    _ = path.withCString { cpath in
+        value.withCString { cvalue in
+            setxattr(cpath, lockOwnerXattrName, cvalue, strlen(cvalue), 0, 0)
+        }
+    }
+}
+
+func lockOwnerPid(_ path: String) -> Int32? {
+    let size = path.withCString { cpath in
+        getxattr(cpath, lockOwnerXattrName, nil, 0, 0, 0)
+    }
+    guard size > 0, size < 64 else { return nil }
+    var buffer = [CChar](repeating: 0, count: size + 1)
+    let read = path.withCString { cpath in
+        buffer.withUnsafeMutableBufferPointer { pointer in
+            getxattr(cpath, lockOwnerXattrName, pointer.baseAddress, size, 0, 0)
+        }
+    }
+    guard read == size else { return nil }
+    let text = String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
+    return Int32(text)
+}
+
+func clearLockOwnerPid(_ path: String) {
+    _ = path.withCString { cpath in
+        removexattr(cpath, lockOwnerXattrName, 0)
+    }
+}
+
+func isProcessAlive(_ pid: Int32) -> Bool {
+    guard pid > 0 else { return false }
+    if kill(pid, 0) == 0 { return true }
+    return errno == EPERM
+}
+
+/// Reclaims `path` only when it is our lock file (regular file carrying
+/// the Kestrel owner xattr) whose recorded PID is dead. Returns true when
+/// the stale lock was removed. Never touches symlinks, directories,
+/// foreign lock files, or locks owned by a live process.
+func reclaimStaleLock(_ path: String) -> Bool {
+    guard let first = lstatPath(path), isModeType(first.mode, modeRegular) else {
+        return false
+    }
+    guard let pid = lockOwnerPid(path), pid > 0, !isProcessAlive(pid) else {
+        return false
+    }
+    // Re-check the inode before unlinking so a lock file that was already
+    // reclaimed and re-created by a live process is left alone.
+    guard let second = lstatPath(path), isModeType(second.mode, modeRegular),
+        second.ino == first.ino, second.dev == first.dev
+    else {
+        return false
+    }
+    if Darwin.unlink(path) == 0 { return true }
+    return errno == ENOENT
+}
+
+/// Opens `path` as an exclusive `.lock` file (`O_CREAT|O_EXCL|O_NOFOLLOW`),
+/// reclaims a proven-stale Kestrel lock once, and tags ownership with the
+/// current PID. Existing symlinks/foreign locks/live-PID locks fail with
+/// `.exists` and are left untouched.
+func openExclusiveLock(path: String, mode: mode_t = 0o666) -> Result<Int32, LockOpenFailure> {
+    for attempt in 0..<2 {
+        let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode)
+        if fd >= 0 {
+            setLockOwnerPid(path)
+            return .success(fd)
+        }
+        let code = errno
+        if code == EEXIST {
+            if attempt == 0, reclaimStaleLock(path) { continue }
+            return .failure(.exists)
+        }
+        return .failure(.failed(code))
+    }
+    return .failure(.exists)
 }

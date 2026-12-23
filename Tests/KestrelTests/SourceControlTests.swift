@@ -1,17 +1,16 @@
 import XCTest
+import KestrelGit
 
 @testable import Kestrel
 
-/// Unit tests for issue #12 (source-control panel engine):
-/// `LineDiffer` hunk semantics mirroring kestrel-core's diff/stage
-/// text transforms, `.gitignore` matching, index parse/serialize,
-/// and end-to-end repository flows against real-git fixture repos
-/// (created with the `git` CLI and committed under `Fixtures/`,
-/// loose-object and `git gc`-packed variants — the `.git` dirs are
-/// stored as `dotgit` so this repo can track them).
-///
-/// UI tests for the panel are deferred per tonight's "unit tests
-/// only" constraint and tracked as follow-up in the PR.
+/// Unit tests for issue #12 (source-control panel engine), migrated in
+/// the S9 cutover onto the pure-Swift KestrelGit engine: `LineDiffer`
+/// hunk semantics mirroring kestrel-core's diff/stage text transforms,
+/// `.gitignore` matching, index parse/serialize, and end-to-end
+/// repository flows against real-git fixture repos (created with the
+/// `git` CLI and committed under `Fixtures/`, loose-object and
+/// `git gc`-packed variants — the `.git` dirs are stored as `dotgit`
+/// so this repo can track them).
 final class SourceControlTests: XCTestCase {
     private var tempRoot: URL!
 
@@ -73,6 +72,27 @@ final class SourceControlTests: XCTestCase {
             }
         }
         return destination
+    }
+
+    private func displayDiffs(
+        _ repository: Repository,
+        _ entry: FileStatusEntry
+    ) throws -> (staged: [DiffHunk], unstaged: [DiffHunk], binary: Bool) {
+        let texts = try repository.fileDiffTexts(for: entry)
+        if texts.binary {
+            return ([], [], true)
+        }
+        if texts.isGitlink {
+            return ([], [], false)
+        }
+        let head = texts.headText ?? ""
+        let index = texts.indexText ?? ""
+        let worktree = texts.worktreeText ?? ""
+        return (
+            staged: LineDiffer.displayHunks(old: head, new: index),
+            unstaged: LineDiffer.displayHunks(old: index, new: worktree),
+            binary: false
+        )
     }
 
     // MARK: - LineDiffer
@@ -296,11 +316,11 @@ final class SourceControlTests: XCTestCase {
 
     private func runRepositoryFlow(fixture: String) throws {
         let root = try copyFixture(fixture)
-        let repo = try GitRepository.discover(from: root)
+        let repo = try Repository.discover(root.path)
 
         // Status: staged added, unstaged modified, untracked ×2, ignores hidden.
-        let report = try repo.status()
-        let byPath = Dictionary(uniqueKeysWithValues: report.entries.map { ($0.path, $0) })
+        let entries = try repo.status()
+        let byPath = Dictionary(uniqueKeysWithValues: entries.map { ($0.path, $0) })
         XCTAssertEqual(byPath["a.txt"]?.worktreeStatus, .modified)
         XCTAssertEqual(byPath["a.txt"]?.indexStatus, .unmodified)
         XCTAssertEqual(byPath["staged.txt"]?.indexStatus, .added)
@@ -317,21 +337,21 @@ final class SourceControlTests: XCTestCase {
 
         // Discovery from a subdirectory finds the same root.
         let subdir = root.appendingPathComponent("build", isDirectory: true)
-        let fromSubdir = try GitRepository.discover(from: subdir)
+        let fromSubdir = try Repository.discover(subdir.path)
         XCTAssertEqual(fromSubdir.worktreeRoot.path, repo.worktreeRoot.path)
 
         // Diff for a.txt: one added line at the end.
-        let aDiffs = try repo.diffs(for: XCTUnwrap(byPath["a.txt"]))
+        let aDiffs = try displayDiffs(repo, XCTUnwrap(byPath["a.txt"]))
         XCTAssertFalse(aDiffs.binary)
         XCTAssertEqual(aDiffs.unstaged.map(\.header), ["@@ -4,0 +5,1 @@"])
 
         // Stage a.txt and commit (with staged.txt).
-        try repo.stageFile(path: "a.txt")
-        let commitHex = try repo.commit(message: "Stage via Kestrel", amend: false)
+        try repo.stageFile("a.txt")
+        let commitHex = try repo.commit(CommitOptions(message: "Stage via Kestrel"))
         XCTAssertEqual(commitHex.count, 40)
         XCTAssertTrue(try repo.commitInfo(commitHex).message.contains("Stage via Kestrel"))
         let afterCommit = try repo.status()
-        XCTAssertEqual(Set(afterCommit.entries.map(\.path)), ["untracked.txt", ".gitignore"])
+        XCTAssertEqual(Set(afterCommit.map(\.path)), ["untracked.txt", ".gitignore"])
 
         // Hunk-level staging on code.py.
         let codeURL = root.appendingPathComponent("code.py")
@@ -341,87 +361,87 @@ final class SourceControlTests: XCTestCase {
         try code.write(to: codeURL, atomically: true, encoding: .utf8)
 
         var statusNow = try repo.status()
-        let codeEntry = try XCTUnwrap(statusNow.entries.first(where: { $0.path == "code.py" }))
-        let codeDiffs = try repo.diffs(for: codeEntry)
+        let codeEntry = try XCTUnwrap(statusNow.first(where: { $0.path == "code.py" }))
+        let codeDiffs = try displayDiffs(repo, codeEntry)
         XCTAssertEqual(codeDiffs.unstaged.count, 2)
-        try repo.stageHunks(path: "code.py", hunks: [codeDiffs.unstaged[0].core])
+        try repo.stageHunk("code.py", codeDiffs.unstaged[0].core)
 
         statusNow = try repo.status()
-        let partial = try XCTUnwrap(statusNow.entries.first(where: { $0.path == "code.py" }))
+        let partial = try XCTUnwrap(statusNow.first(where: { $0.path == "code.py" }))
         XCTAssertEqual(partial.indexStatus, .modified)
         XCTAssertEqual(partial.worktreeStatus, .modified)
-        let stagedView = try repo.diffs(for: partial)
+        let stagedView = try displayDiffs(repo, partial)
         XCTAssertEqual(stagedView.staged.count, 1)
         XCTAssertEqual(stagedView.unstaged.count, 1)
 
         // Unstage that hunk, then discard the second hunk.
-        try repo.unstageHunks(path: "code.py", hunks: stagedView.staged.map(\.core))
+        try repo.unstageHunks("code.py", stagedView.staged.map(\.core))
         statusNow = try repo.status()
-        let afterUnstage = try XCTUnwrap(statusNow.entries.first(where: { $0.path == "code.py" }))
+        let afterUnstage = try XCTUnwrap(statusNow.first(where: { $0.path == "code.py" }))
         XCTAssertEqual(afterUnstage.indexStatus, .unmodified)
         XCTAssertEqual(afterUnstage.worktreeStatus, .modified)
 
-        let fresh = try repo.diffs(for: afterUnstage)
-        try repo.discardHunks(path: "code.py", hunks: [fresh.unstaged[1].core])
+        let fresh = try displayDiffs(repo, afterUnstage)
+        try repo.discardHunk("code.py", fresh.unstaged[1].core, confirmed: true)
         let finalCode = try String(contentsOf: codeURL, encoding: .utf8)
         XCTAssertTrue(finalCode.contains("TWO\n"))
         XCTAssertTrue(finalCode.contains("seven\n"))
         XCTAssertFalse(finalCode.contains("SEVEN"))
 
         // Amend rewords HEAD (stage code.py first so the tree changes too).
-        try repo.stageFile(path: "code.py")
-        let amended = try repo.commit(message: "Reworded subject", amend: true)
+        try repo.stageFile("code.py")
+        let amended = try repo.amend(CommitOptions(message: "Reworded subject"))
         XCTAssertTrue(try repo.commitInfo(amended).message.contains("Reworded subject"))
 
         // Checkout refuses when an affected path is dirty…
-        try repo.checkoutBranch(name: "feature/day-1")
-        XCTAssertEqual(repo.headBranchName, "feature/day-1")
+        try repo.checkoutBranch("feature/day-1")
+        XCTAssertEqual(repo.branchName, "feature/day-1")
         let aContent = try String(contentsOf: root.appendingPathComponent("a.txt"), encoding: .utf8)
         XCTAssertTrue(aContent.contains("feature line"))
         try (aContent + "dirty\n").write(
             to: root.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
-        XCTAssertThrowsError(try repo.checkoutBranch(name: "main")) { error in
+        XCTAssertThrowsError(try repo.checkoutBranch("main")) { error in
             guard case GitError.checkoutConflict(let paths) = error else {
                 return XCTFail("expected checkoutConflict, got \(error)")
             }
             XCTAssertEqual(paths, ["a.txt"])
         }
         // …and succeeds once the dirty file is restored.
-        try repo.restoreFile(path: "a.txt")
-        try repo.checkoutBranch(name: "main")
-        XCTAssertEqual(repo.headBranchName, "main")
+        try repo.discardFile("a.txt", confirmed: true)
+        try repo.checkoutBranch("main")
+        XCTAssertEqual(repo.branchName, "main")
 
         // Branch create/delete and name validation.
-        _ = try repo.createBranch(name: "tmp/branch")
-        try repo.deleteBranch(name: "tmp/branch", force: false)
-        XCTAssertThrowsError(try repo.createBranch(name: "bad..name"))
-        XCTAssertThrowsError(try repo.createBranch(name: "has space"))
-        XCTAssertTrue(GitRepository.isValidBranchName("feature/day-1"))
+        _ = try repo.createBranch("tmp/branch")
+        try repo.deleteBranch("tmp/branch", force: false)
+        XCTAssertThrowsError(try repo.createBranch("bad..name"))
+        XCTAssertThrowsError(try repo.createBranch("has space"))
+        XCTAssertTrue(Repository.isValidBranchName("feature/day-1"))
     }
 
     func testDiscoverThrowsForNonRepository() throws {
         let plain = tempRoot.appendingPathComponent("plain", isDirectory: true)
         try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: true)
-        XCTAssertThrowsError(try GitRepository.discover(from: plain)) { error in
-            guard case GitError.notARepository = error else {
-                return XCTFail("expected notARepository, got \(error)")
+        XCTAssertThrowsError(try Repository.discover(plain.path)) { error in
+            guard case GitError.discover = error else {
+                return XCTFail("expected discover failure, got \(error)")
             }
         }
     }
 
     func testBranchNameValidation() {
-        XCTAssertTrue(GitRepository.isValidBranchName("main"))
-        XCTAssertTrue(GitRepository.isValidBranchName("feature/day-1"))
-        XCTAssertTrue(GitRepository.isValidBranchName("release-1.2.3"))
-        XCTAssertFalse(GitRepository.isValidBranchName(""))
-        XCTAssertFalse(GitRepository.isValidBranchName("a..b"))
-        XCTAssertFalse(GitRepository.isValidBranchName("a b"))
-        XCTAssertFalse(GitRepository.isValidBranchName("a~b"))
-        XCTAssertFalse(GitRepository.isValidBranchName("/a"))
-        XCTAssertFalse(GitRepository.isValidBranchName("a/"))
-        XCTAssertFalse(GitRepository.isValidBranchName("a.lock"))
-        XCTAssertFalse(GitRepository.isValidBranchName(".hidden"))
-        XCTAssertFalse(GitRepository.isValidBranchName("a//b"))
+        XCTAssertTrue(Repository.isValidBranchName("main"))
+        XCTAssertTrue(Repository.isValidBranchName("feature/day-1"))
+        XCTAssertTrue(Repository.isValidBranchName("release-1.2.3"))
+        XCTAssertFalse(Repository.isValidBranchName(""))
+        XCTAssertFalse(Repository.isValidBranchName("a..b"))
+        XCTAssertFalse(Repository.isValidBranchName("a b"))
+        XCTAssertFalse(Repository.isValidBranchName("a~b"))
+        XCTAssertFalse(Repository.isValidBranchName("/a"))
+        XCTAssertFalse(Repository.isValidBranchName("a/"))
+        XCTAssertFalse(Repository.isValidBranchName("a.lock"))
+        XCTAssertFalse(Repository.isValidBranchName(".hidden"))
+        XCTAssertFalse(Repository.isValidBranchName("a//b"))
     }
 
     // MARK: - Model (async, MainActor)
@@ -449,7 +469,7 @@ final class SourceControlTests: XCTestCase {
     }
 
     @MainActor
-    func testModelReportsMissingRepositoryAndUnavailableRemote() async throws {
+    func testModelReportsMissingRepositoryAndNoRemote() async throws {
         let plain = tempRoot.appendingPathComponent("plain2", isDirectory: true)
         try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: true)
         let model = SourceControlModel()
@@ -459,8 +479,11 @@ final class SourceControlTests: XCTestCase {
         let root = try copyFixture("PackedRepo")
         await model.load(root: root)
         XCTAssertEqual(model.loadState, .ready)
-        XCTAssertFalse(model.remoteTransport.isAvailable)
+        // No remote configured: controls are honestly disabled with a reason.
+        XCTAssertNil(model.remoteName)
+        XCTAssertFalse(model.canSyncRemote)
+        XCTAssertNotNil(model.remoteUnavailableMessage)
         await model.pull()
-        XCTAssertTrue(model.errorMessage?.contains("core git transport") == true)
+        XCTAssertTrue(model.errorMessage?.contains("No remote is configured") == true)
     }
 }

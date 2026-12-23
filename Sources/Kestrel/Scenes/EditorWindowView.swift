@@ -910,6 +910,13 @@ public struct EditorWindowView: View {
             }
         }
         .remoteHostKeyPromptSheet(coordinator: hostKeyPrompts)
+        .onAppear {
+            // S9 source-control cutover: wire the app's Keychain SSH
+            // identities, known-hosts pins and host-key prompt into the
+            // pure-Swift git transport.
+            sourceControl.attach(
+                remoteStore: remoteStore, promptCoordinator: hostKeyPrompts)
+        }
         .onChange(of: workspaceSession.openWorkspace?.url) { _, newURL in
             refreshAvailableTasks()
             // Issue #43: a new folder starts with an empty tree and

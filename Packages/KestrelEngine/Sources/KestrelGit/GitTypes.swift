@@ -260,17 +260,63 @@ public enum FileWorktreeStatus: String, Equatable, Hashable, Sendable {
     }
 }
 
-public struct FileStatusEntry: Equatable, Hashable, Sendable {
-    public var path: String
+public struct FileStatusEntry: Equatable, Hashable, Sendable, Identifiable {
+    /// Raw repository-relative path bytes (lossless for non-UTF-8 names).
+    public var pathBytes: [UInt8]
     public var indexStatus: FileIndexStatus
     public var worktreeStatus: FileWorktreeStatus
-    public var renameFrom: String?
+    /// Raw rename source bytes when `indexStatus == .renamed`.
+    public var renameFromBytes: [UInt8]?
+    /// Git mode observed on the index/HEAD axis (e.g. 0o160000 gitlink).
+    public var indexMode: UInt32?
+    /// Git mode observed on the worktree axis (0o160000 for a present
+    /// gitlink directory; nil when absent/untracked).
+    public var worktreeMode: UInt32?
 
-    public init(path: String, indexStatus: FileIndexStatus, worktreeStatus: FileWorktreeStatus, renameFrom: String? = nil) {
-        self.path = path
+    /// Lossy display view of `pathBytes`; use `pathBytes` for lossless
+    /// round-trips of non-UTF-8 names.
+    public var path: String {
+        get { String(decoding: pathBytes, as: UTF8.self) }
+        set { pathBytes = Array(newValue.utf8) }
+    }
+
+    public var renameFrom: String? {
+        get { renameFromBytes.map { String(decoding: $0, as: UTF8.self) } }
+        set { renameFromBytes = newValue.map { Array($0.utf8) } }
+    }
+
+    public var id: String { path }
+
+    public init(
+        path: String, indexStatus: FileIndexStatus, worktreeStatus: FileWorktreeStatus,
+        renameFrom: String? = nil
+    ) {
+        self.pathBytes = Array(path.utf8)
         self.indexStatus = indexStatus
         self.worktreeStatus = worktreeStatus
-        self.renameFrom = renameFrom
+        self.renameFromBytes = renameFrom.map { Array($0.utf8) }
+        self.indexMode = nil
+        self.worktreeMode = nil
+    }
+
+    public init(
+        pathBytes: [UInt8],
+        indexStatus: FileIndexStatus,
+        worktreeStatus: FileWorktreeStatus,
+        renameFromBytes: [UInt8]? = nil,
+        indexMode: UInt32? = nil,
+        worktreeMode: UInt32? = nil
+    ) {
+        self.pathBytes = pathBytes
+        self.indexStatus = indexStatus
+        self.worktreeStatus = worktreeStatus
+        self.renameFromBytes = renameFromBytes
+        self.indexMode = indexMode
+        self.worktreeMode = worktreeMode
+    }
+
+    public var isGitlink: Bool {
+        indexMode == 0o160000 || worktreeMode == 0o160000
     }
 
     public var isConflicted: Bool {
@@ -314,12 +360,14 @@ final class ResultBox: @unchecked Sendable {
     private var stored: Result<[FileStatusEntry], GitError>?
 
     var finished: Bool {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         return done
     }
 
     var result: Result<[FileStatusEntry], GitError>? {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         return stored
     }
 
@@ -454,7 +502,7 @@ public struct AheadBehind: Equatable, Hashable, Sendable {
     }
 }
 
-public struct BranchInfo: Equatable, Hashable, Sendable {
+public struct BranchInfo: Equatable, Hashable, Sendable, Identifiable {
     public var name: String
     public var fullName: String
     public var isRemote: Bool
@@ -463,6 +511,8 @@ public struct BranchInfo: Equatable, Hashable, Sendable {
     public var upstream: String?
     public var upstreamRemote: String?
     public var aheadBehind: AheadBehind?
+
+    public var id: String { fullName }
 
     public init(
         name: String,
@@ -517,8 +567,8 @@ public protocol CredentialProvider: AnyObject {
     func storeCredentials(_ url: String, _ credential: Credential)
 }
 
-public extension CredentialProvider {
-    func storeCredentials(_ url: String, _ credential: Credential) {}
+extension CredentialProvider {
+    public func storeCredentials(_ url: String, _ credential: Credential) {}
 }
 
 public protocol SshAuthProvider: AnyObject {
@@ -642,9 +692,12 @@ public struct SshTarget: Equatable, Sendable {
 /// rather than faking progress.
 public protocol GitRemoteTransport: AnyObject {
     var isAvailable: Bool { get }
-    func fetch(repository: Repository, remote: RemoteRef, options: RemoteOptions) throws -> FetchOutcome
-    func pull(repository: Repository, remote: RemoteRef, options: RemoteOptions) throws -> PullOutcome
-    func push(repository: Repository, remote: RemoteRef, refspecs: [String], options: RemoteOptions) throws -> PushOutcome
+    func fetch(repository: Repository, remote: RemoteRef, options: RemoteOptions) throws
+        -> FetchOutcome
+    func pull(repository: Repository, remote: RemoteRef, options: RemoteOptions) throws
+        -> PullOutcome
+    func push(repository: Repository, remote: RemoteRef, refspecs: [String], options: RemoteOptions)
+        throws -> PushOutcome
 }
 
 public final class UnavailableRemoteTransport: GitRemoteTransport, @unchecked Sendable {
@@ -652,18 +705,26 @@ public final class UnavailableRemoteTransport: GitRemoteTransport, @unchecked Se
     public var isAvailable: Bool { false }
 
     private func unavailable() -> GitError {
-        .object("remote transport is unavailable: push/pull/fetch arrive with the pure-Swift git transport (S9)")
+        .object(
+            "remote transport is unavailable: push/pull/fetch arrive with the pure-Swift git transport (S9)"
+        )
     }
 
-    public func fetch(repository: Repository, remote: RemoteRef, options: RemoteOptions) throws -> FetchOutcome {
+    public func fetch(repository: Repository, remote: RemoteRef, options: RemoteOptions) throws
+        -> FetchOutcome
+    {
         throw unavailable()
     }
 
-    public func pull(repository: Repository, remote: RemoteRef, options: RemoteOptions) throws -> PullOutcome {
+    public func pull(repository: Repository, remote: RemoteRef, options: RemoteOptions) throws
+        -> PullOutcome
+    {
         throw unavailable()
     }
 
-    public func push(repository: Repository, remote: RemoteRef, refspecs: [String], options: RemoteOptions) throws -> PushOutcome {
+    public func push(
+        repository: Repository, remote: RemoteRef, refspecs: [String], options: RemoteOptions
+    ) throws -> PushOutcome {
         throw unavailable()
     }
 }

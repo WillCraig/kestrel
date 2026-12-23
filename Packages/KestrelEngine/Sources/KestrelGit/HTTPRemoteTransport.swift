@@ -1,5 +1,5 @@
 // Smart HTTP(S) transport for KestrelGit using Foundation's URLSession
-// (no processes, no libgit2, no new dependencies).
+// (no process spawning, no third-party git library, no new dependencies).
 //
 // Implements bounded smart-HTTP v0/v1 fetch, push and pull: discovery
 // (info/refs), ref advertisement/capabilities, upload-pack want/have/done
@@ -35,12 +35,12 @@ func parseFetchRefspecs(_ refspecs: [String]) throws -> [FetchRefspec] {
         let sourceStars = source.filter { $0 == "*" }.count
         let destinationStars = destination.filter { $0 == "*" }.count
         guard sourceStars <= 1, destinationStars <= 1,
-              (sourceStars == 1) == (destinationStars == 1)
+            (sourceStars == 1) == (destinationStars == 1)
         else {
             throw GitError.invalidRefName("invalid wildcard refspec \"\(raw)\"")
         }
         guard Repository.isValidRefspecPattern(source),
-              Repository.isValidRefspecPattern(destination)
+            Repository.isValidRefspecPattern(destination)
         else {
             throw GitError.invalidRefName("invalid refspec \"\(raw)\"")
         }
@@ -51,8 +51,8 @@ func parseFetchRefspecs(_ refspecs: [String]) throws -> [FetchRefspec] {
 
 func mapFetchRefspec(_ spec: FetchRefspec, remoteRef: String) -> String? {
     guard Repository.isValidRefFullName(remoteRef),
-          Repository.isValidRefspecPattern(spec.source),
-          Repository.isValidRefspecPattern(spec.destination)
+        Repository.isValidRefspecPattern(spec.source),
+        Repository.isValidRefspecPattern(spec.destination)
     else {
         return nil
     }
@@ -62,7 +62,7 @@ func mapFetchRefspec(_ spec: FetchRefspec, remoteRef: String) -> String? {
     let prefix = String(spec.source[..<star])
     let suffix = String(spec.source[spec.source.index(after: star)...])
     guard remoteRef.hasPrefix(prefix), remoteRef.hasSuffix(suffix),
-          remoteRef.count >= prefix.count + suffix.count
+        remoteRef.count >= prefix.count + suffix.count
     else {
         return nil
     }
@@ -70,7 +70,8 @@ func mapFetchRefspec(_ spec: FetchRefspec, remoteRef: String) -> String? {
     let end = remoteRef.index(remoteRef.endIndex, offsetBy: -suffix.count)
     let captured = String(remoteRef[start..<end])
     guard let destinationStar = spec.destination.firstIndex(of: "*") else { return nil }
-    let mapped = String(spec.destination[..<destinationStar]) + captured
+    let mapped =
+        String(spec.destination[..<destinationStar]) + captured
         + String(spec.destination[spec.destination.index(after: destinationStar)...])
     return Repository.isValidRefFullName(mapped) ? mapped : nil
 }
@@ -110,12 +111,13 @@ func resolveFetchRemote(repository: Repository, remote: RemoteRef) throws -> Res
 private func validateSmartHTTPBaseURL(_ raw: String) throws -> String {
     let trimmed = raw.hasSuffix("/") ? String(raw.dropLast()) : raw
     guard let components = URLComponents(string: trimmed),
-          let scheme = components.scheme?.lowercased(),
-          scheme == "http" || scheme == "https",
-          let host = components.host, !host.isEmpty
+        let scheme = components.scheme?.lowercased(),
+        scheme == "http" || scheme == "https",
+        let host = components.host, !host.isEmpty
     else {
         throw GitError.object(
-            "remote transport for \(redactedURLString(raw)) is not implemented in this fetch foundation (only smart HTTP(S) fetch is supported)")
+            "remote transport for \(redactedURLString(raw)) is not implemented in this fetch foundation (only smart HTTP(S) fetch is supported)"
+        )
     }
     guard components.query == nil, components.fragment == nil else {
         throw GitError.object("invalid smart HTTP remote URL: \(redactedURLString(raw))")
@@ -132,9 +134,10 @@ private func redactedURLString(_ raw: String) -> String {
     // authority component (stopping at the first path/query/fragment).
     if let schemeRange = raw.range(of: "://") {
         let afterScheme = raw[schemeRange.upperBound...]
-        let authorityEnd = afterScheme.firstIndex(where: {
-            $0 == "/" || $0 == "?" || $0 == "#"
-        }) ?? afterScheme.endIndex
+        let authorityEnd =
+            afterScheme.firstIndex(where: {
+                $0 == "/" || $0 == "?" || $0 == "#"
+            }) ?? afterScheme.endIndex
         let authority = afterScheme[..<authorityEnd]
         if let at = authority.lastIndex(of: "@") {
             let rest = afterScheme[authority.index(after: at)...]
@@ -160,7 +163,8 @@ private struct HTTPOrigin: Equatable, Hashable, Sendable {
 
     init?(url: URL) {
         guard let scheme = url.scheme?.lowercased(),
-              let host = url.host?.lowercased(), !host.isEmpty else {
+            let host = url.host?.lowercased(), !host.isEmpty
+        else {
             return nil
         }
         let defaultPort = scheme == "https" ? 443 : (scheme == "http" ? 80 : nil)
@@ -181,7 +185,8 @@ private final class HTTPAuthChallengeBox: @unchecked Sendable {
     }
 
     var challengedScheme: String? {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         return scheme
     }
 }
@@ -203,7 +208,7 @@ private func isBasicAuthChallenge(_ value: String?) -> Bool {
             if index >= bytes.count { break }
             let token = Array("basic".utf8)
             if index + token.count <= bytes.count,
-               Array(bytes[index..<(index + token.count)]) == token
+                Array(bytes[index..<(index + token.count)]) == token
             {
                 let next = index + token.count
                 if next == bytes.count || bytes[next] == 32 || bytes[next] == 9
@@ -235,7 +240,9 @@ private func isBasicAuthChallenge(_ value: String?) -> Bool {
     return false
 }
 
-private final class SmartHTTPSessionDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+private final class SmartHTTPSessionDelegate: NSObject, URLSessionDataDelegate,
+    URLSessionTaskDelegate, @unchecked Sendable
+{
     private let origin: HTTPOrigin?
     private let authorization: String?
     private let challengeBox: HTTPAuthChallengeBox
@@ -304,7 +311,7 @@ private final class SmartHTTPSessionDelegate: NSObject, URLSessionDataDelegate, 
         }
         var safeRequest = request
         if var components = URLComponents(url: target, resolvingAgainstBaseURL: false),
-           components.user != nil || components.password != nil
+            components.user != nil || components.password != nil
         {
             components.user = nil
             components.password = nil
@@ -330,11 +337,12 @@ private final class SmartHTTPSessionDelegate: NSObject, URLSessionDataDelegate, 
         self.response = http
         let expected = response.expectedContentLength
         if let http, !(300..<400).contains(http.statusCode),
-           expected >= 0, expected > Int64(maxResponseBytes)
+            expected >= 0, expected > Int64(maxResponseBytes)
         {
             if limitError == nil {
                 limitError = GitError.object(
-                    "HTTP response size \(expected) exceeds the supported limit of \(maxResponseBytes) bytes")
+                    "HTTP response size \(expected) exceeds the supported limit of \(maxResponseBytes) bytes"
+                )
             }
             overflow = true
         }
@@ -353,7 +361,8 @@ private final class SmartHTTPSessionDelegate: NSObject, URLSessionDataDelegate, 
             if data.count > maxResponseBytes - self.data.count {
                 let total = Int64(self.data.count) + Int64(data.count)
                 limitError = GitError.object(
-                    "HTTP response size \(total) exceeds the supported limit of \(maxResponseBytes) bytes")
+                    "HTTP response size \(total) exceeds the supported limit of \(maxResponseBytes) bytes"
+                )
                 overflow = true
             } else {
                 self.data.append(data)
@@ -382,7 +391,9 @@ private final class SmartHTTPSessionDelegate: NSObject, URLSessionDataDelegate, 
         completionSemaphore.wait(timeout: timeout) == .success
     }
 
-    func snapshot() -> (data: Data, response: HTTPURLResponse?, error: Error?, limitError: GitError?) {
+    func snapshot() -> (
+        data: Data, response: HTTPURLResponse?, error: Error?, limitError: GitError?
+    ) {
         lock.lock()
         defer { lock.unlock() }
         return (data, response, taskError, limitError)
@@ -408,17 +419,20 @@ private final class SmartHTTPClient {
     let timeout: TimeInterval
     let maxResponseBytes: Int
     private let credentials: CredentialProvider?
+    private let protocolClasses: [AnyClass]?
     private let authLock = NSLock()
     private var cachedCredentials: [HTTPOrigin: Credential] = [:]
 
     init(
         timeout: TimeInterval,
         credentials: CredentialProvider? = nil,
-        maxResponseBytes: Int = packMaxResponseBytes
+        maxResponseBytes: Int = packMaxResponseBytes,
+        protocolClasses: [AnyClass]? = nil
     ) {
         self.timeout = timeout
         self.credentials = credentials
         self.maxResponseBytes = max(1, maxResponseBytes)
+        self.protocolClasses = protocolClasses
     }
 
     private func cachedCredential(for origin: HTTPOrigin) -> Credential? {
@@ -513,6 +527,9 @@ private final class SmartHTTPClient {
         configuration.timeoutIntervalForResource = timeout
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.urlCache = nil
+        if let protocolClasses {
+            configuration.protocolClasses = protocolClasses
+        }
         let challengeBox = HTTPAuthChallengeBox()
         let delegate = SmartHTTPSessionDelegate(
             originURL: request.url ?? URL(string: "http://invalid")!,
@@ -541,7 +558,7 @@ private final class SmartHTTPClient {
         }
         if let error = result.error {
             if let challengedScheme = challengeBox.challengedScheme,
-               let url = request.url
+                let url = request.url
             {
                 // URLSession cancelled the native auth challenge while
                 // completing a single 401 exchange. Surface a synthetic 401
@@ -559,7 +576,7 @@ private final class SmartHTTPClient {
             }
             let nsError = error as NSError
             if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled,
-               cancel.isCancelled
+                cancel.isCancelled
             {
                 throw GitError.cancelled
             }
@@ -606,7 +623,7 @@ private final class SmartHTTPClient {
             cancel: cancel,
             redactionSecrets: redactionSecrets(for: activeCredential))
         guard response.statusCode == 401,
-              isBasicAuthChallenge(response.value(forHTTPHeaderField: "WWW-Authenticate"))
+            isBasicAuthChallenge(response.value(forHTTPHeaderField: "WWW-Authenticate"))
         else {
             try cancel.check()
             return (data, response)
@@ -617,7 +634,8 @@ private final class SmartHTTPClient {
         // response bodies, and never send Basic to non-Basic-only servers.
         removeCachedCredential(for: endpoint.origin)
         guard let credentials else {
-            let reason = activeCredential == nil
+            let reason =
+                activeCredential == nil
                 ? "authentication required"
                 : "authentication failed"
             throw GitError.object(
@@ -628,7 +646,8 @@ private final class SmartHTTPClient {
             url: endpoint.redactedBase,
             username: endpoint.usernameHint ?? activeCredential?.username)
         guard let provided = credentials.getCredentials(credentialRequest) else {
-            let reason = activeCredential == nil
+            let reason =
+                activeCredential == nil
                 ? "authentication required (no credentials returned)"
                 : "authentication failed (no credentials returned)"
             throw GitError.object(
@@ -679,7 +698,8 @@ private final class SmartHTTPClient {
             throw GitError.object(
                 "missing content type for \(safeURL) (expected \(expectedContentType))")
         }
-        let mediaType = contentType
+        let mediaType =
+            contentType
             .split(separator: ";", maxSplits: 1, omittingEmptySubsequences: false)
             .first
             .map(String.init)?
@@ -687,12 +707,14 @@ private final class SmartHTTPClient {
             .lowercased() ?? ""
         guard mediaType == expectedContentType.lowercased() else {
             throw GitError.object(
-                "unexpected content type \"\(contentType)\" for \(safeURL) (expected \(expectedContentType))")
+                "unexpected content type \"\(contentType)\" for \(safeURL) (expected \(expectedContentType))"
+            )
         }
         try cancel.check()
         guard data.count <= maxResponseBytes else {
             throw GitError.object(
-                "HTTP response size \(data.count) exceeds the supported limit of \(maxResponseBytes) bytes")
+                "HTTP response size \(data.count) exceeds the supported limit of \(maxResponseBytes) bytes"
+            )
         }
         return [UInt8](data)
     }
@@ -723,7 +745,8 @@ private final class SmartHTTPClient {
         var request = URLRequest(url: endpoint.url)
         request.httpMethod = "POST"
         request.httpBody = Data(body)
-        request.setValue("application/x-git-upload-pack-request", forHTTPHeaderField: "Content-Type")
+        request.setValue(
+            "application/x-git-upload-pack-request", forHTTPHeaderField: "Content-Type")
         request.setValue("application/x-git-upload-pack-result", forHTTPHeaderField: "Accept")
         request.setValue("kestrel-git/0.1", forHTTPHeaderField: "User-Agent")
         request.timeoutInterval = timeout
@@ -816,7 +839,8 @@ func planFetchUpdates(
             guard let localRef = mapFetchRefspec(spec, remoteRef: remoteRef) else { continue }
             guard Repository.isValidRefFullName(localRef) else {
                 throw GitError.invalidRefName(
-                    "refspec mapping for \"\(remoteRef)\" produced invalid local ref \"\(localRef)\"")
+                    "refspec mapping for \"\(remoteRef)\" produced invalid local ref \"\(localRef)\""
+                )
             }
             let oldOid = repository.resolveRef(localRef)
             if oldOid == newOid { continue }
@@ -830,7 +854,7 @@ func planFetchUpdates(
     var seenWants = Set<String>()
     for update in updates {
         if !repository.objectStore.hasObject(update.newOid),
-           seenWants.insert(update.newOid).inserted
+            seenWants.insert(update.newOid).inserted
         {
             wants.append(update.newOid)
         }
@@ -899,7 +923,8 @@ func fetchCommitIsAncestor(
             details = try repository.commitInfo(current)
         } catch {
             throw GitError.object(
-                "fetch fast-forward check for \(localRef) failed on missing/malformed commit \(current): \(error)")
+                "fetch fast-forward check for \(localRef) failed on missing/malformed commit \(current): \(error)"
+            )
         }
         for parent in details.parents where !visited.contains(parent) {
             stack.append(parent)
@@ -1025,13 +1050,18 @@ public final class SmartHTTPRemoteTransport: GitRemoteTransport, @unchecked Send
     public static let defaultMaxResponseBytes: Int = packMaxResponseBytes
     public let timeout: TimeInterval
     public let maxResponseBytes: Int
+    /// Optional URLProtocol classes installed on the ephemeral
+    /// URLSession configuration (tests use this to stub HTTP).
+    public let urlProtocolClasses: [AnyClass]?
 
     public init(
         timeout: TimeInterval = 60,
-        maxResponseBytes: Int = SmartHTTPRemoteTransport.defaultMaxResponseBytes
+        maxResponseBytes: Int = SmartHTTPRemoteTransport.defaultMaxResponseBytes,
+        urlProtocolClasses: [AnyClass]? = nil
     ) {
         self.timeout = timeout
         self.maxResponseBytes = max(1, maxResponseBytes)
+        self.urlProtocolClasses = urlProtocolClasses
     }
 
     public var isAvailable: Bool { true }
@@ -1046,10 +1076,12 @@ public final class SmartHTTPRemoteTransport: GitRemoteTransport, @unchecked Send
         switch transportForUrl(resolved.url) {
         case .ssh:
             throw GitError.object(
-                "SSH remote transport is not implemented in this fetch foundation (only smart HTTP(S) fetch is supported)")
+                "SSH remote transport is not implemented in this fetch foundation (only smart HTTP(S) fetch is supported)"
+            )
         case .local:
             throw GitError.object(
-                "local path remote transport is not implemented in this fetch foundation (only smart HTTP(S) fetch is supported; no process spawning on iOS)")
+                "local path remote transport is not implemented in this fetch foundation (only smart HTTP(S) fetch is supported; no process spawning on iOS)"
+            )
         case .https:
             break
         }
@@ -1058,7 +1090,8 @@ public final class SmartHTTPRemoteTransport: GitRemoteTransport, @unchecked Send
         let client = SmartHTTPClient(
             timeout: timeout,
             credentials: options.credentials,
-            maxResponseBytes: maxResponseBytes)
+            maxResponseBytes: maxResponseBytes,
+            protocolClasses: urlProtocolClasses)
 
         options.emit("handshake")
         try options.cancel.check()
@@ -1133,10 +1166,12 @@ public final class SmartHTTPRemoteTransport: GitRemoteTransport, @unchecked Send
         switch transportForUrl(url) {
         case .ssh:
             throw GitError.object(
-                "SSH remote transport is not implemented for smart HTTP push (only smart HTTP(S) push is supported)")
+                "SSH remote transport is not implemented for smart HTTP push (only smart HTTP(S) push is supported)"
+            )
         case .local:
             throw GitError.object(
-                "local path remote transport is not implemented for smart HTTP push (only smart HTTP(S) push is supported; no process spawning on iOS)")
+                "local path remote transport is not implemented for smart HTTP push (only smart HTTP(S) push is supported; no process spawning on iOS)"
+            )
         case .https:
             break
         }
@@ -1156,7 +1191,8 @@ public final class SmartHTTPRemoteTransport: GitRemoteTransport, @unchecked Send
         let client = SmartHTTPClient(
             timeout: timeout,
             credentials: options.credentials,
-            maxResponseBytes: maxResponseBytes)
+            maxResponseBytes: maxResponseBytes,
+            protocolClasses: urlProtocolClasses)
         let zero = GitHash.zeroOid()
 
         options.emit("handshake")

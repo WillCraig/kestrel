@@ -1,7 +1,7 @@
+import Darwin
 // Branch listing, creation, checkout, deletion and revision resolution.
 // Ported from core/crates/git/src/branch.rs.
 import Foundation
-import Darwin
 
 private enum HeadTarget {
     case symbolic(String)
@@ -35,7 +35,8 @@ extension Repository {
     public static func isValidRefFullName(_ full: String) -> Bool {
         if !full.hasPrefix("refs/") { return false }
         if full.hasSuffix("/") || full.hasSuffix(".") || full.contains("..")
-            || full.contains("@{") || full.contains("//") || full.contains(" ") {
+            || full.contains("@{") || full.contains("//") || full.contains(" ")
+        {
             return false
         }
         for scalar in full.unicodeScalars {
@@ -44,7 +45,8 @@ extension Repository {
         }
         for component in full.split(separator: "/", omittingEmptySubsequences: false) {
             if component.isEmpty || component == "." || component == ".."
-                || component.hasPrefix(".") || component.hasSuffix(".lock") {
+                || component.hasPrefix(".") || component.hasSuffix(".lock")
+            {
                 return false
             }
         }
@@ -56,7 +58,8 @@ extension Repository {
     static func isValidRefspecPattern(_ pattern: String) -> Bool {
         let starCount = pattern.filter { $0 == "*" }.count
         guard starCount <= 1 else { return false }
-        let concrete = starCount == 1
+        let concrete =
+            starCount == 1
             ? pattern.replacingOccurrences(of: "*", with: "x")
             : pattern
         return isValidRefFullName(concrete)
@@ -77,33 +80,37 @@ extension Repository {
         let cancel = CancelToken()
         var out: [BranchInfo] = []
         for fullName in allRefNames(prefix: "refs/heads") {
-            let short = fullName.hasPrefix("refs/heads/")
+            let short =
+                fullName.hasPrefix("refs/heads/")
                 ? String(fullName.dropFirst("refs/heads/".count))
                 : fullName
             let tip = directRefTarget(fullName)
             let info = try upstreamInfo(fullName, tip: tip, cancel: cancel)
-            out.append(BranchInfo(
-                name: short,
-                fullName: fullName,
-                isRemote: false,
-                tipOid: tip,
-                isCurrent: current == fullName,
-                upstream: info.name,
-                upstreamRemote: info.remote,
-                aheadBehind: info.aheadBehind))
+            out.append(
+                BranchInfo(
+                    name: short,
+                    fullName: fullName,
+                    isRemote: false,
+                    tipOid: tip,
+                    isCurrent: current == fullName,
+                    upstream: info.name,
+                    upstreamRemote: info.remote,
+                    aheadBehind: info.aheadBehind))
         }
         out.sort { lexicographicallyPrecedesBytes(Array($0.name.utf8), Array($1.name.utf8)) }
         var remotes: [BranchInfo] = []
         for fullName in allRefNames(prefix: "refs/remotes") {
-            let short = fullName.hasPrefix("refs/remotes/")
+            let short =
+                fullName.hasPrefix("refs/remotes/")
                 ? String(fullName.dropFirst("refs/remotes/".count))
                 : fullName
-            remotes.append(BranchInfo(
-                name: short,
-                fullName: fullName,
-                isRemote: true,
-                tipOid: directRefTarget(fullName),
-                isCurrent: false))
+            remotes.append(
+                BranchInfo(
+                    name: short,
+                    fullName: fullName,
+                    isRemote: true,
+                    tipOid: directRefTarget(fullName),
+                    isCurrent: false))
         }
         remotes.sort { lexicographicallyPrecedesBytes(Array($0.name.utf8), Array($1.name.utf8)) }
         out.append(contentsOf: remotes)
@@ -130,7 +137,8 @@ extension Repository {
             if tipHex == upstreamTip {
                 aheadBehind = AheadBehind(ahead: 0, behind: 0)
             } else if let counts = try? aheadBehindCounts(
-                local: tipHex, upstream: upstreamTip, cancel: cancel) {
+                local: tipHex, upstream: upstreamTip, cancel: cancel)
+            {
                 aheadBehind = counts
             }
         }
@@ -187,7 +195,8 @@ extension Repository {
             let tip = directRefTarget(fullName) ?? resolveRef(fullName)
             var merged = false
             if let tip, let head = try? headCommitOid(),
-               let ancestors = try? ancestorSet(head) {
+                let ancestors = try? ancestorSet(head)
+            {
                 merged = ancestors.contains(tip)
             }
             if !merged {
@@ -199,11 +208,17 @@ extension Repository {
         do {
             for dir in [gitDir, commonDir] {
                 let url = dir.appendingPathComponent(fullName)
-                if lstatExists(url.path) {
-                    try removeFileIfExists(url.path)
-                    pruneEmptyParents(
-                        root: dir.appendingPathComponent("refs/heads").path,
-                        dir: url.deletingLastPathComponent().path)
+                if let st = lstatPath(url.path) {
+                    let kind = st.mode & 0o170000
+                    if kind == 0o120000 {
+                        throw GitError.refEdit("refusing to delete symlinked ref \(fullName)")
+                    }
+                    if kind == 0o100000 {
+                        try removeFileIfExists(url.path)
+                        pruneEmptyParents(
+                            root: dir.appendingPathComponent("refs/heads").path,
+                            dir: url.deletingLastPathComponent().path)
+                    }
                 }
             }
             if packedRefs()[fullName] != nil {
@@ -221,6 +236,12 @@ extension Repository {
 
     func rewritePackedRefsRemoving(_ fullName: String) throws {
         let url = commonDir.appendingPathComponent("packed-refs")
+        if lstatIsSymlink(url.path) {
+            throw GitError.refEdit("refusing to rewrite symlinked packed-refs")
+        }
+        if let st = lstatPath(url.path), (st.mode & 0o170000) != 0o100000 {
+            throw GitError.refEdit("refusing to rewrite non-regular packed-refs")
+        }
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
         var lines = text.components(separatedBy: "\n")
         if lines.last == "" { lines.removeLast() }
@@ -245,7 +266,9 @@ extension Repository {
         }
         let content = out.isEmpty ? "" : out.joined(separator: "\n") + "\n"
         do {
-            try writeAtomic(url.path, bytes: Array(content.utf8))
+            try refuseSymlinkedParentPathBytes(
+                workDir: Array(commonDir.path.utf8), rel: Array("packed-refs".utf8))
+            try writeAtomicBytes(Array(url.path.utf8), bytes: Array(content.utf8))
         } catch {
             throw GitError.refEdit("\(error)")
         }
@@ -308,15 +331,16 @@ extension Repository {
         guard let workDir = workDir else {
             throw GitError.object("bare repository has no worktree")
         }
+        let workDirBytes = Array(workDir.utf8)
         let targetTree = try peelToTree(tip)
-        let newEntries = try treeEntryMap(targetTree)
-        var oldEntries: [String: (oid: String, mode: UInt32)] = [:]
+        let newEntries = try treeEntryMapBytes(targetTree)
+        var oldEntries: [[UInt8]: (oid: String, mode: UInt32)] = [:]
         if let headOid = try headCommitOid() {
             let oldTree = try peelToTree(headOid)
-            oldEntries = try treeEntryMap(oldTree)
+            oldEntries = try treeEntryMapBytes(oldTree)
         }
 
-        var affectedSet = Set<String>()
+        var affectedSet = Set<[UInt8]>()
         for (path, new) in newEntries {
             try cancel.check()
             if let old = oldEntries[path], old.oid == new.oid, old.mode == new.mode { continue }
@@ -327,17 +351,21 @@ extension Repository {
             affectedSet.insert(path)
         }
         let affected = affectedSet.sorted {
-            lexicographicallyPrecedesBytes(Array($0.utf8), Array($1.utf8))
+            lexicographicallyPrecedesBytes($0, $1)
         }
 
         // Refuse symlinked parents before mutating anything.
-        for path in oldEntries.keys.sorted() {
+        for path in oldEntries.keys.sorted(by: {
+            lexicographicallyPrecedesBytes($0, $1)
+        }) {
             try cancel.check()
-            try refuseSymlinkedParentPath(workDir: workDir, rel: path)
+            try refuseSymlinkedParentPathBytes(workDir: workDirBytes, rel: path)
         }
-        for path in newEntries.keys.sorted() {
+        for path in newEntries.keys.sorted(by: {
+            lexicographicallyPrecedesBytes($0, $1)
+        }) {
             try cancel.check()
-            try refuseSymlinkedParentPath(workDir: workDir, rel: path)
+            try refuseSymlinkedParentPathBytes(workDir: workDirBytes, rel: path)
         }
 
         let status = try statusWithOptions(
@@ -346,51 +374,53 @@ extension Repository {
         var conflicts: [String] = []
         for entry in status where entry.hasUncommittedChanges {
             try cancel.check()
-            let touched = affectedSet.contains(entry.path)
-                || (entry.renameFrom.map { affectedSet.contains($0) } ?? false)
-                || affectedSet.contains { affected in
-                    affected.hasPrefix(entry.path + "/")
-                        || entry.path.hasPrefix(affected + "/")
+            let entrySlash = entry.pathBytes + [UInt8(ascii: "/")]
+            let touched =
+                affectedSet.contains(entry.pathBytes)
+                || (entry.renameFromBytes.map { affectedSet.contains($0) } ?? false)
+                || affectedSet.contains { affectedPath in
+                    let affectedSlash = affectedPath + [UInt8(ascii: "/")]
+                    return affectedPath.starts(with: entrySlash)
+                        || entry.pathBytes.starts(with: affectedSlash)
                 }
             if touched { conflicts.append(entry.path) }
         }
         if !conflicts.isEmpty {
-            conflicts = Array(Set(conflicts)).sorted {
-                lexicographicallyPrecedesBytes(Array($0.utf8), Array($1.utf8))
-            }
+            conflicts = Array(Set(conflicts)).sorted()
             throw GitError.checkoutConflict(conflicts)
         }
 
         // Snapshot dirty worktree files on unaffected paths before any
         // mutation so they carry over (and capture failures abort).
-        var snapshots: [(String, WorktreeSnapshot)] = []
+        var snapshots: [([UInt8], WorktreeSnapshot)] = []
         for entry in status {
             try cancel.check()
-            if affectedSet.contains(entry.path) { continue }
+            if affectedSet.contains(entry.pathBytes) { continue }
             switch entry.worktreeStatus {
             case .modified, .typeChanged, .deleted:
-                try refuseSymlinkedParentPath(workDir: workDir, rel: entry.path)
-                let abs = joinPath(workDir, entry.path)
-                snapshots.append((entry.path, try WorktreeSnapshot.of(abs)))
+                try refuseSymlinkedParentPathBytes(workDir: workDirBytes, rel: entry.pathBytes)
+                let abs = joinBytes(workDirBytes, entry.pathBytes)
+                snapshots.append((entry.pathBytes, try WorktreeSnapshot.ofBytes(abs)))
             default:
                 break
             }
         }
 
-        // A pull fast-forward updates the branch ref as well as the
-        // worktree/index. Snapshot the index; affected worktree paths are
-        // restored from the old tree objects during rollback (which also
-        // handles file<->directory transitions without pre-mutation reads of
-        // paths whose ancestors are currently files).
+        // Checkout (and pull fast-forward) mutates worktree files, the
+        // index and possibly the branch ref. Snapshot the index; affected
+        // worktree paths are restored from the old tree objects during
+        // rollback (which also handles file<->directory transitions without
+        // pre-mutation reads of paths whose ancestors are currently files).
         var priorIndexData: Data?
-        if branchUpdate != nil {
-            let indexURL = gitDir.appendingPathComponent("index")
-            if FileManager.default.fileExists(atPath: indexURL.path) {
-                do {
-                    priorIndexData = try Data(contentsOf: indexURL)
-                } catch {
-                    throw GitError.io("cannot snapshot index before checkout: \(error)")
-                }
+        let indexURL = gitDir.appendingPathComponent("index")
+        if let st = lstatPath(indexURL.path) {
+            guard isModeType(st.mode, modeRegular) else {
+                throw GitError.io("cannot snapshot symlinked or non-regular index before checkout")
+            }
+            do {
+                priorIndexData = try Data(contentsOf: indexURL)
+            } catch {
+                throw GitError.io("cannot snapshot index before checkout: \(error)")
             }
         }
         var priorHeadOid = GitHash.zeroOid()
@@ -420,16 +450,18 @@ extension Repository {
         var branchCommitted = false
         do {
             // Remove files that exist in old tree but not in new.
-            for path in oldEntries.keys.sorted() where newEntries[path] == nil {
+            for path in oldEntries.keys.sorted(by: {
+                lexicographicallyPrecedesBytes($0, $1)
+            }) where newEntries[path] == nil {
                 if branchUpdate != nil { try cancel.check() }
-                let abs = joinPath(workDir, path)
-                if let st = lstatPath(abs) {
+                let abs = joinBytes(workDirBytes, path)
+                if let st = lstatBytes(abs) {
                     let kind = st.mode & 0o170000
                     if kind == 0o100000 || kind == 0o120000 {
-                        _ = try? removeFileIfExists(abs)
+                        _ = try? removeFileIfExistsBytes(abs)
                     }
                 }
-                pruneEmptyParents(root: workDir, dir: (abs as NSString).deletingLastPathComponent)
+                pruneEmptyParentsBytes(root: workDirBytes, dir: parentPathBytes(abs))
             }
 
             // Remove affected final paths involving a symlink on either side.
@@ -438,11 +470,11 @@ extension Repository {
                 let oldMode = oldEntries[path]?.mode
                 let newMode = newEntries[path]?.mode
                 if oldMode == 0o120000 || newMode == 0o120000 {
-                    let abs = joinPath(workDir, path)
-                    if let st = lstatPath(abs) {
+                    let abs = joinBytes(workDirBytes, path)
+                    if let st = lstatBytes(abs) {
                         let kind = st.mode & 0o170000
                         if kind == 0o100000 || kind == 0o120000 {
-                            _ = try? removeFileIfExists(abs)
+                            _ = try? removeFileIfExistsBytes(abs)
                         }
                     }
                 }
@@ -450,10 +482,11 @@ extension Repository {
 
             // Start from actual index, drop affected entries, add target ones.
             var index = (try? loadIndexState()) ?? GitIndex()
-            for path in affected { index.removeAll(forPath: path) }
+            for path in affected { index.removeAll(forPathBytes: path) }
             for path in affected {
                 guard let new = newEntries[path] else { continue }
-                var entry = GitIndexEntry(oidHex: new.oid, path: path, mode: new.mode, stage: 0)
+                var entry = GitIndexEntry(
+                    oidHex: new.oid, pathBytes: path, mode: new.mode, stage: 0)
                 entry.zeroStat()
                 index.entries.append(entry)
             }
@@ -463,21 +496,21 @@ extension Repository {
             for path in affected {
                 if branchUpdate != nil { try cancel.check() }
                 guard let new = newEntries[path] else { continue }
-                let abs = joinPath(workDir, path)
+                let abs = joinBytes(workDirBytes, path)
                 let data: [UInt8]
                 do {
                     data = try [UInt8](readBlobData(new.oid))
                 } catch {
                     throw GitError.object("\(error)")
                 }
-                let parent = (abs as NSString).deletingLastPathComponent
+                let parent = parentPathBytes(abs)
                 do {
-                    if !parent.isEmpty { try createDirectoryAll(parent) }
+                    if !parent.isEmpty { try createDirectoryAllBytes(parent) }
                 } catch {
                     throw GitError.object("\(error)")
                 }
                 do {
-                    try writeBlobPath(abs: abs, data: data, modeBits: new.mode)
+                    try writeBlobPathBytes(abs: abs, data: data, modeBits: new.mode)
                 } catch {
                     throw GitError.object("\(error)")
                 }
@@ -485,7 +518,7 @@ extension Repository {
 
             // Restore snapshots (errors propagate before index/HEAD move).
             for (path, snapshot) in snapshots {
-                try snapshot.restore(abs: joinPath(workDir, path))
+                try snapshot.restoreBytes(joinBytes(workDirBytes, path))
             }
 
             if branchUpdate != nil { try cancel.check() }
@@ -512,7 +545,7 @@ extension Repository {
                 headBytes = Array("\(id)\n".utf8)
             }
             do {
-                try writeAtomic(gitDir.appendingPathComponent("HEAD").path, bytes: headBytes)
+                try writeHeadFile(headBytes)
             } catch {
                 throw GitError.refEdit("\(error)")
             }
@@ -524,27 +557,30 @@ extension Repository {
                     message: "pull: fast-forward")
             }
         } catch {
+            var rollbackIssues: [String] = []
             if let branchUpdate {
-                var rollbackIssues: [String] = []
                 // applyRefUpdatesTransactionally can throw after committing the
                 // branch ref when its reflog append fails; detect that by ref
                 // value so the worktree/index rollback also reverts the ref.
-                let branchRefMoved = branchCommitted
+                let branchRefMoved =
+                    branchCommitted
                     || (resolveRef(branchUpdate.fullName) == tip)
                 if branchRefMoved {
                     do {
                         if let old = branchUpdate.expectedOldOid {
-                            try applyRefUpdatesTransactionally([
-                                RefUpdateRequest(
-                                    localRef: branchUpdate.fullName, oldOid: tip, newOid: old)
-                            ], reflogMessage: nil)
+                            try applyRefUpdatesTransactionally(
+                                [
+                                    RefUpdateRequest(
+                                        localRef: branchUpdate.fullName, oldOid: tip, newOid: old)
+                                ], reflogMessage: nil)
                         } else {
-                            try applyRefUpdatesTransactionally([
-                                RefUpdateRequest(
-                                    localRef: branchUpdate.fullName,
-                                    oldOid: tip,
-                                    newOid: GitHash.zeroOid())
-                            ], reflogMessage: nil)
+                            try applyRefUpdatesTransactionally(
+                                [
+                                    RefUpdateRequest(
+                                        localRef: branchUpdate.fullName,
+                                        oldOid: tip,
+                                        newOid: GitHash.zeroOid())
+                                ], reflogMessage: nil)
                         }
                     } catch {
                         rollbackIssues.append(
@@ -565,31 +601,32 @@ extension Repository {
                             "restore reflog \(branchUpdate.fullName): \(error)")
                     }
                 }
-                for (path, snapshot) in snapshots {
-                    do {
-                        try snapshot.restore(abs: joinPath(workDir, path))
-                    } catch {
-                        rollbackIssues.append("restore dirty \(path): \(error)")
-                    }
+            }
+            for (path, snapshot) in snapshots {
+                do {
+                    try snapshot.restoreBytes(joinBytes(workDirBytes, path))
+                } catch {
+                    rollbackIssues.append("restore dirty \(displayPath(path)): \(error)")
                 }
-                rollbackIssues.append(contentsOf: restoreAffectedWorktreeForRollback(
-                    workDir: workDir,
+            }
+            rollbackIssues.append(
+                contentsOf: restoreAffectedWorktreeForRollback(
+                    workDirBytes: workDirBytes,
                     oldEntries: oldEntries,
                     affected: affected))
-                let indexPath = gitDir.appendingPathComponent("index").path
-                do {
-                    if let priorIndexData {
-                        try writeAtomic(indexPath, data: priorIndexData)
-                    } else {
-                        try removeFileIfExists(indexPath)
-                    }
-                } catch {
-                    rollbackIssues.append("restore index: \(error)")
+            let indexPath = gitDir.appendingPathComponent("index").path
+            do {
+                if let priorIndexData {
+                    try writeAtomic(indexPath, data: priorIndexData)
+                } else {
+                    try removeFileIfExists(indexPath)
                 }
-                if !rollbackIssues.isEmpty {
-                    throw GitError.refEdit(
-                        "\(error); rollback failed: \(rollbackIssues.joined(separator: "; "))")
-                }
+            } catch {
+                rollbackIssues.append("restore index: \(error)")
+            }
+            if !rollbackIssues.isEmpty {
+                throw GitError.refEdit(
+                    "\(error); rollback failed: \(rollbackIssues.joined(separator: "; "))")
             }
             throw error
         }
@@ -597,21 +634,20 @@ extension Repository {
 
     /// Best-effort per-path rollback still aggregates failures for the caller.
     private func restoreAffectedWorktreeForRollback(
-        workDir: String,
-        oldEntries: [String: (oid: String, mode: UInt32)],
-        affected: [String]
+        workDirBytes: [UInt8],
+        oldEntries: [[UInt8]: (oid: String, mode: UInt32)],
+        affected: [[UInt8]]
     ) -> [String] {
         var issues: [String] = []
         // Remove paths introduced only by the new tree (including partial
         // writes) and prune any empty parent directories they leave behind.
         for path in affected where oldEntries[path] == nil {
-            let abs = joinPath(workDir, path)
+            let abs = joinBytes(workDirBytes, path)
             do {
-                try removeWorktreeEntryForRollback(abs)
-                pruneEmptyParents(
-                    root: workDir, dir: (abs as NSString).deletingLastPathComponent)
+                try removeWorktreeEntryForRollbackBytes(abs)
+                pruneEmptyParentsBytes(root: workDirBytes, dir: parentPathBytes(abs))
             } catch {
-                issues.append("remove \(path): \(error)")
+                issues.append("remove \(displayPath(path)): \(error)")
             }
         }
         // Reconstruct old paths from the object store; this restores
@@ -619,37 +655,38 @@ extension Repository {
         // on-disk snapshots that may be blocked by the new tree shape.
         for path in affected {
             guard let old = oldEntries[path] else { continue }
-            let abs = joinPath(workDir, path)
+            let abs = joinBytes(workDirBytes, path)
             do {
-                try removeWorktreeEntryForRollback(abs)
-                let parent = (abs as NSString).deletingLastPathComponent
-                if !parent.isEmpty { try createDirectoryAll(parent) }
+                try removeWorktreeEntryForRollbackBytes(abs)
+                let parent = parentPathBytes(abs)
+                if !parent.isEmpty { try createDirectoryAllBytes(parent) }
                 let data = try [UInt8](readBlobData(old.oid))
-                try writeBlobPath(abs: abs, data: data, modeBits: old.mode)
+                try writeBlobPathBytes(abs: abs, data: data, modeBits: old.mode)
             } catch {
-                issues.append("restore \(path): \(error)")
+                issues.append("restore \(displayPath(path)): \(error)")
             }
         }
         return issues
     }
 
-    private func removeWorktreeEntryForRollback(_ abs: String) throws {
-        guard let st = lstatPath(abs) else { return }
+    private func removeWorktreeEntryForRollbackBytes(_ abs: [UInt8]) throws {
+        guard let st = lstatBytes(abs) else { return }
         let kind = st.mode & 0o170000
         if kind == 0o040000 {
             do {
-                try FileManager.default.removeItem(atPath: abs)
+                try removeDirectoryTreeBytes(abs)
             } catch {
-                throw GitError.io("cannot remove blocking directory \(abs): \(error)")
+                throw GitError.io("cannot remove blocking directory \(displayPath(abs)): \(error)")
             }
         } else if kind == 0o100000 || kind == 0o120000 {
             do {
-                try removeFileIfExists(abs)
+                try removeFileIfExistsBytes(abs)
             } catch {
-                throw GitError.io("cannot remove \(abs): \(error)")
+                throw GitError.io("cannot remove \(displayPath(abs)): \(error)")
             }
         } else {
-            throw GitError.io("cannot remove non-regular path \(abs) during rollback")
+            throw GitError.io(
+                "cannot remove non-regular path \(displayPath(abs)) during rollback")
         }
     }
 

@@ -1,5 +1,5 @@
-// Fast line diff engine (resync scan + LCS/histogram-style fallback).
-// Ported from core/crates/git/src/diff.rs.
+// Fast line diff engine (resync scan + imara-diff Histogram/postprocess
+// fallback). Ported from core/crates/git/src/diff.rs.
 import Foundation
 
 private let confirmRun = 3
@@ -101,10 +101,12 @@ public func diffWindow(_ old: [String], _ new: [String], window: EditWindow) -> 
         Array(old[oldRange.lowerBound..<oldRange.upperBound]),
         Array(new[newRange.lowerBound..<newRange.upperBound]))
     for i in hunks.indices {
-        hunks[i].oldRange = (hunks[i].oldRange.lowerBound + oldRange.lowerBound)
-            ..< (hunks[i].oldRange.upperBound + oldRange.lowerBound)
-        hunks[i].newRange = (hunks[i].newRange.lowerBound + newRange.lowerBound)
-            ..< (hunks[i].newRange.upperBound + newRange.lowerBound)
+        let oldStart = hunks[i].oldRange.lowerBound + oldRange.lowerBound
+        let oldEnd = hunks[i].oldRange.upperBound + oldRange.lowerBound
+        hunks[i].oldRange = oldStart..<oldEnd
+        let newStart = hunks[i].newRange.lowerBound + newRange.lowerBound
+        let newEnd = hunks[i].newRange.upperBound + newRange.lowerBound
+        hunks[i].newRange = newStart..<newEnd
     }
     return hunks
 }
@@ -135,8 +137,9 @@ private func mergeAdjacent(_ hunks: inout [Hunk]) {
     merged.reserveCapacity(hunks.count)
     for hunk in hunks {
         if var last = merged.last,
-           last.oldRange.upperBound == hunk.oldRange.lowerBound,
-           last.newRange.upperBound == hunk.newRange.lowerBound {
+            last.oldRange.upperBound == hunk.oldRange.lowerBound,
+            last.newRange.upperBound == hunk.newRange.lowerBound
+        {
             last.oldRange = last.oldRange.lowerBound..<hunk.oldRange.upperBound
             last.newRange = last.newRange.lowerBound..<hunk.newRange.upperBound
             merged[merged.count - 1] = last
@@ -163,30 +166,35 @@ private func scanDiff(
         }
         if i == old.count && j == new.count { break }
         if i == old.count {
-            hunks.append(Hunk(
-                oldRange: (oldOffset + i)..<(oldOffset + i),
-                newRange: (newOffset + j)..<(newOffset + new.count)))
+            hunks.append(
+                Hunk(
+                    oldRange: (oldOffset + i)..<(oldOffset + i),
+                    newRange: (newOffset + j)..<(newOffset + new.count)))
             break
         }
         if j == new.count {
-            hunks.append(Hunk(
-                oldRange: (oldOffset + i)..<(oldOffset + old.count),
-                newRange: (newOffset + j)..<(newOffset + j)))
+            hunks.append(
+                Hunk(
+                    oldRange: (oldOffset + i)..<(oldOffset + old.count),
+                    newRange: (newOffset + j)..<(newOffset + j)))
             break
         }
         if let (di, dj) = findResync(old, new, i, j) {
-            hunks.append(Hunk(
-                oldRange: (oldOffset + i)..<(oldOffset + i + di),
-                newRange: (newOffset + j)..<(newOffset + j + dj)))
+            hunks.append(
+                Hunk(
+                    oldRange: (oldOffset + i)..<(oldOffset + i + di),
+                    newRange: (newOffset + j)..<(newOffset + j + dj)))
             i += di
             j += dj
         } else {
             var rest = histogramHunks(Array(old[i...]), Array(new[j...]))
             for index in rest.indices {
-                rest[index].oldRange = (rest[index].oldRange.lowerBound + oldOffset + i)
-                    ..< (rest[index].oldRange.upperBound + oldOffset + i)
-                rest[index].newRange = (rest[index].newRange.lowerBound + newOffset + j)
-                    ..< (rest[index].newRange.upperBound + newOffset + j)
+                let oldStart = rest[index].oldRange.lowerBound + oldOffset + i
+                let oldEnd = rest[index].oldRange.upperBound + oldOffset + i
+                rest[index].oldRange = oldStart..<oldEnd
+                let newStart = rest[index].newRange.lowerBound + newOffset + j
+                let newEnd = rest[index].newRange.upperBound + newOffset + j
+                rest[index].newRange = newStart..<newEnd
             }
             hunks.append(contentsOf: rest)
             break
@@ -229,9 +237,10 @@ private func confirmsResync(_ old: [String], _ new: [String], _ a: Int, _ b: Int
         || (matched >= 1 && (x == old.count || y == new.count))
 }
 
-/// LCS-based fallback for hard regions (replaces imara-diff's Histogram
-/// in the pure-Swift port; hunks reconstruct the new text exactly).
-private func histogramHunks(_ old: [String], _ new: [String]) -> [Hunk] {
+/// Hard-region fallback: imara-diff's Histogram algorithm with line\
+/// post-processing (the same engine kestrel-core's `diff.rs` calls),
+/// so hunk attribution matches Rust for ambiguous repeated-line regions.
+func histogramHunks(_ old: [String], _ new: [String]) -> [Hunk] {
     var prefix = 0
     while prefix < old.count && prefix < new.count && old[prefix] == new[prefix] { prefix += 1 }
     let maxSuffix = min(old.count - prefix, new.count - prefix)
@@ -243,67 +252,42 @@ private func histogramHunks(_ old: [String], _ new: [String]) -> [Hunk] {
     let newMid = Array(new[prefix..<(new.count - suffix)])
     if oldMid.isEmpty && newMid.isEmpty { return [] }
     if oldMid.isEmpty || newMid.isEmpty {
-        return [Hunk(
-            oldRange: prefix..<(prefix + oldMid.count),
-            newRange: prefix..<(prefix + newMid.count))]
+        return [
+            Hunk(
+                oldRange: prefix..<(prefix + oldMid.count),
+                newRange: prefix..<(prefix + newMid.count))
+        ]
     }
 
-    let n = oldMid.count
-    let m = newMid.count
-    if n > 4000 || m > 4000 || n * m > 4_000_000 {
-        return [Hunk(
-            oldRange: prefix..<(prefix + n),
-            newRange: prefix..<(prefix + m))]
-    }
-
-    // Suffix LCS lengths: dp[i][j] = LCS(oldMid[i...], newMid[j...]).
-    let width = m + 1
-    var dp = [Int](repeating: 0, count: (n + 1) * width)
-    if n > 0 && m > 0 {
-        var i = n - 1
-        while i >= 0 {
-            var j = m - 1
-            while j >= 0 {
-                if oldMid[i] == newMid[j] {
-                    dp[i * width + j] = dp[(i + 1) * width + (j + 1)] + 1
-                } else {
-                    dp[i * width + j] = max(dp[(i + 1) * width + j], dp[i * width + (j + 1)])
-                }
-                j -= 1
-            }
-            i -= 1
-        }
-    }
-
+    let flags = imaraDiffLines(oldLines: oldMid, newLines: newMid)
     var hunks: [Hunk] = []
     var i = 0
     var j = 0
-    var runOld: Int?
-    var runNew: Int?
-    func closeRun(atOld oi: Int, atNew ni: Int) {
-        if let startOld = runOld, let startNew = runNew {
-            hunks.append(Hunk(
-                oldRange: (prefix + startOld)..<(prefix + oi),
-                newRange: (prefix + startNew)..<(prefix + ni)))
-        }
-        runOld = nil
-        runNew = nil
-    }
-    while i < n || j < m {
-        if i < n && j < m && oldMid[i] == newMid[j] {
-            closeRun(atOld: i, atNew: j)
+    while i < oldMid.count || j < newMid.count {
+        if i < oldMid.count && j < newMid.count
+            && !flags.removed[i] && !flags.added[j]
+        {
             i += 1
             j += 1
-        } else if j == m || (i < n && (j >= m || dp[(i + 1) * width + j] >= dp[i * width + (j + 1)])) {
-            if runOld == nil { runOld = i; runNew = j }
-            i += 1
-        } else {
-            if runOld == nil { runOld = i; runNew = j }
-            j += 1
+            continue
         }
+        let startOld = i + prefix
+        let startNew = j + prefix
+        while (i < oldMid.count && flags.removed[i])
+            || (j < newMid.count && flags.added[j])
+        {
+            if i < oldMid.count && flags.removed[i] { i += 1 }
+            if j < newMid.count && flags.added[j] { j += 1 }
+        }
+        if i + prefix == startOld && j + prefix == startNew {
+            // Unreachable for a valid edit script; bail rather than spin.
+            break
+        }
+        hunks.append(
+            Hunk(
+                oldRange: startOld..<(i + prefix),
+                newRange: startNew..<(j + prefix)))
     }
-    closeRun(atOld: i, atNew: j)
-    mergeAdjacent(&hunks)
     return hunks
 }
 
@@ -353,9 +337,11 @@ public struct LineDiffer: Equatable, Sendable {
         }
         let oldRange = clampRange(window.oldRange, baseLines.count)
         let newRange = clampRange(window.newRange, newLines.count)
-        let delta = (newRange.upperBound - newRange.lowerBound)
+        let delta =
+            (newRange.upperBound - newRange.lowerBound)
             - (oldRange.upperBound - oldRange.lowerBound)
-        let reachesEOF = oldRange.upperBound == baseLines.count
+        let reachesEOF =
+            oldRange.upperBound == baseLines.count
             && newRange.upperBound == newLines.count
 
         var out: [Hunk] = []
@@ -363,13 +349,15 @@ public struct LineDiffer: Equatable, Sendable {
         var after: [Hunk] = []
         for hunk in hunks {
             if hunk.oldRange.upperBound <= oldRange.lowerBound
-                && hunk.newRange.upperBound <= newRange.lowerBound {
+                && hunk.newRange.upperBound <= newRange.lowerBound
+            {
                 out.append(hunk)
             } else if hunk.oldRange.lowerBound >= oldRange.upperBound
                 && hunk.newRange.lowerBound >= newRange.upperBound
                 && !(reachesEOF
                     && hunk.oldRange.lowerBound == oldRange.upperBound
-                    && hunk.newRange.lowerBound == newRange.upperBound) {
+                    && hunk.newRange.lowerBound == newRange.upperBound)
+            {
                 let ns = max(0, hunk.newRange.lowerBound + delta)
                 let ne = max(ns, hunk.newRange.upperBound + delta)
                 after.append(Hunk(oldRange: hunk.oldRange, newRange: ns..<ne))
@@ -379,10 +367,12 @@ public struct LineDiffer: Equatable, Sendable {
             Array(baseLines[oldRange.lowerBound..<oldRange.upperBound]),
             Array(newLines[newRange.lowerBound..<newRange.upperBound]))
         for index in windowHunks.indices {
-            windowHunks[index].oldRange = (windowHunks[index].oldRange.lowerBound + oldRange.lowerBound)
-                ..< (windowHunks[index].oldRange.upperBound + oldRange.lowerBound)
-            windowHunks[index].newRange = (windowHunks[index].newRange.lowerBound + newRange.lowerBound)
-                ..< (windowHunks[index].newRange.upperBound + newRange.lowerBound)
+            let oldStart = windowHunks[index].oldRange.lowerBound + oldRange.lowerBound
+            let oldEnd = windowHunks[index].oldRange.upperBound + oldRange.lowerBound
+            windowHunks[index].oldRange = oldStart..<oldEnd
+            let newStart = windowHunks[index].newRange.lowerBound + newRange.lowerBound
+            let newEnd = windowHunks[index].newRange.upperBound + newRange.lowerBound
+            windowHunks[index].newRange = newStart..<newEnd
         }
         out.append(contentsOf: windowHunks)
         out.append(contentsOf: after)
