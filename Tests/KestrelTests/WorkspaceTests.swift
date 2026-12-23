@@ -7,6 +7,7 @@ import XCTest
 /// restore, and directory enumeration. UI tests (empty state / recents
 /// flows) are deferred per tonight's "unit tests only" constraint and
 /// tracked as follow-up in the PR.
+@MainActor
 final class WorkspaceTests: XCTestCase {
     private var suiteName: String!
     private var defaults: UserDefaults!

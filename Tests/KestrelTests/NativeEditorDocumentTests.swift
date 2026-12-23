@@ -1345,4 +1345,39 @@ final class NativeEditorDocumentTests: XCTestCase {
         XCTAssertEqual(document.undoTree.transactionCount, 1)
         XCTAssertEqual(other.undoTree.transactionCount, 0)
     }
+
+    // MARK: - Stable id override and transitional full-text replacement
+
+    func testExplicitStableIDSurvivesRenameAndSetTextReplacementPreservesContract() throws {
+        let document = NativeEditorDocument(
+            path: "/tmp/old", text: "hello world", id: "/tmp/old#stable")
+        XCTAssertEqual(document.id, "/tmp/old#stable")
+        document.rename(to: "/tmp/new")
+        XCTAssertEqual(document.id, "/tmp/old#stable")
+        XCTAssertEqual(document.path, "/tmp/new")
+        XCTAssertFalse(document.isDirty)
+
+        try select(document, 8, 11)
+        // Transitional whole-text replacement keeps clamped selection and
+        // participates in the same undo/baseline authority.
+        let outcome = try document.setText("HI")
+        XCTAssertTrue(outcome.bufferChanged)
+        XCTAssertEqual(document.text, "HI")
+        XCTAssertEqual(document.primarySelectionRange, 2..<2,
+                       "selection clamps to the new text length")
+        XCTAssertTrue(document.isDirty)
+        XCTAssertEqual(document.undoTree.transactionCount, 1)
+        XCTAssertTrue(document.canUndo)
+
+        // No-op replacement leaves undo/dirty/selection untouched.
+        let noOp = try document.setText("HI")
+        XCTAssertFalse(noOp.bufferChanged)
+        XCTAssertEqual(document.undoTree.transactionCount, 1)
+        XCTAssertTrue(document.isDirty)
+
+        _ = try document.undo()
+        XCTAssertEqual(document.text, "hello world")
+        XCTAssertEqual(document.primarySelectionRange, 8..<11)
+        XCTAssertFalse(document.isDirty)
+    }
 }

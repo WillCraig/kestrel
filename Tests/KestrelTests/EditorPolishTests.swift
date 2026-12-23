@@ -9,6 +9,7 @@ import XCTest
 /// switching/closing in the window model, and the smooth-scroll
 /// planner. No XCUITests tonight by design — the same logic paths
 /// are exercised here without UI automation.
+@MainActor
 final class EditorPolishTests: XCTestCase {
     private var suiteName: String!
     private var defaults: UserDefaults!

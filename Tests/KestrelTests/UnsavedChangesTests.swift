@@ -11,6 +11,7 @@ import KestrelProject
 /// store round-trip. S4-T migrated the former KestrelEditorHandle
 /// C-ABI oracle assertions onto KestrelEditor.Editor /
 /// KestrelBuffer.Buffer and LocalFs atomic saves.
+@MainActor
 final class UnsavedChangesTests: XCTestCase {
 
     // MARK: - Native editor helpers (shared with the former C-ABI oracle)

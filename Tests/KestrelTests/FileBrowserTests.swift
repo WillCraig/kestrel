@@ -7,6 +7,7 @@ import XCTest
 /// writes, external-change detection and refresh, unsaved-changes
 /// policy, and the async/windowed tree store behind large folders.
 /// No XCUITests tonight, per coordinator instruction.
+@MainActor
 final class FileBrowserTests: XCTestCase {
     private var tempRoot: URL!
 
