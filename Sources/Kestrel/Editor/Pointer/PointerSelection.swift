@@ -185,6 +185,7 @@ public enum PointerSelectionPlanner {
 
 // MARK: - Engine geometry adapter overloads (Stage U3)
 
+@MainActor
 extension PointerSelectionPlanner {
     private enum GeometryWordKind: Equatable {
         case word

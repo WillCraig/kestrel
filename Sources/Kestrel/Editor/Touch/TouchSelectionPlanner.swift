@@ -416,6 +416,7 @@ public struct TouchPressState: Equatable {
 
 // MARK: - Engine geometry adapter overloads (Stage U3)
 
+@MainActor
 extension TouchSelectionPlanner {
     /// Character index for a view point using the shared engine geometry
     /// adapter (layout grapheme clusters, engine metrics/rows/gutter/wrap).

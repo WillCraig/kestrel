@@ -84,8 +84,8 @@ extension MetalEditorView {
     func handleEditorDiagnosticsChanged(oldValue: [EditorDiagnostic]) {
         updateAccessibility()
         accessibilityCustomActions = makeEditorAccessibilityActions()
-        guard let announcement = EditorAccessibilityPlanner.changeAnnouncement(
-            old: oldValue, new: diagnostics, in: text)
+        guard let announcement = geometry.changeAnnouncement(
+            old: oldValue, new: diagnostics)
         else { return }
         accessibilityAnnouncer.announce(
             announcement.message,
@@ -477,5 +477,47 @@ extension EditorGeometryAdapter {
         let lower = max(0, min(symbol.charRange.lowerBound, count))
         let line = logicalLine(forCharacterIndex: lower)
         return "\(symbol.kind.spokenName) \(symbol.name), line \(line + 1)"
+    }
+}
+
+extension EditorGeometryAdapter {
+    private func problemCount(_ diagnostics: [EditorDiagnostic]) -> Int {
+        diagnostics.count {
+            $0.severity == .error || $0.severity == .warning
+        }
+    }
+
+    /// Cached-line equivalent of
+    /// `EditorAccessibilityPlanner.changeAnnouncement` (same wording/
+    /// priority rules, spoken description from engine line/column).
+    func changeAnnouncement(
+        old: [EditorDiagnostic],
+        new: [EditorDiagnostic]
+    ) -> EditorAccessibilityPlanner.Announcement? {
+        let oldProblems = problemCount(old)
+        let newProblems = problemCount(new)
+        if newProblems > oldProblems {
+            let known = Set(old.map { "\($0.severity.rawValue)|\($0.message)" })
+            let sorted = new.sorted { lhs, rhs in
+                lhs.charRange.lowerBound != rhs.charRange.lowerBound
+                    ? lhs.charRange.lowerBound < rhs.charRange.lowerBound
+                    : lhs.charRange.upperBound < rhs.charRange.upperBound
+            }
+            let firstNew = sorted.first {
+                !known.contains("\($0.severity.rawValue)|\($0.message)")
+            } ?? sorted.first
+            var message = EditorAccessibilityPlanner.summary(new) + "."
+            if let firstNew {
+                message += " " + spokenDescription(for: firstNew)
+            }
+            return EditorAccessibilityPlanner.Announcement(
+                message: message,
+                isUrgent: new.contains { $0.severity == .error })
+        }
+        if oldProblems > 0, newProblems == 0 {
+            return EditorAccessibilityPlanner.Announcement(
+                message: "All problems resolved.", isUrgent: false)
+        }
+        return nil
     }
 }

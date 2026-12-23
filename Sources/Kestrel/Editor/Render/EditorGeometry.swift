@@ -216,6 +216,7 @@ struct EditorGraphemeMap: Equatable {
 /// this boundary to engine scalar offsets and uses the engine layout
 /// facade for metrics, display rows, caret/selection rects, hit-testing,
 /// content size, visible ranges and line text.
+@MainActor
 final class EditorGeometryAdapter {
     private struct ContentSizeKey: Equatable {
         var documentID: ObjectIdentifier
@@ -384,8 +385,8 @@ final class EditorGeometryAdapter {
         editor?.expandedLine(atLogicalLine: line)
     }
 
-    /// Unexpanded scalar character column count of a line's content
-    /// measured as display columns with tabs expanded to engine stops.
+    /// Display-column width of a line's content (tabs expanded to engine
+    /// stops, wide/emoji clusters counted by the KestrelText width model).
     func displayColumnCount(of line: String) -> Int {
         editor?.displayColumnCount(of: line) ?? line.count
     }

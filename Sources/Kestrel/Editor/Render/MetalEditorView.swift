@@ -528,18 +528,6 @@ public final class MetalEditorView: UIView {
     private(set) var pendingDamage: [DisplayListDamageRect] = []
     private(set) var fullRedrawPending = true
     private var caretBlinkVisible = true
-    private var cachedContentSize: CGSize = .zero
-    private var cachedContentKey: DocumentBufferKey?
-    /// Fold map snapshot the cached content size was computed with
-    /// (issue #741): fold toggles can change scroll extent with the
-    /// same text.
-    private var cachedContentFoldMap: FoldDisplayMap?
-    /// Line count for the current text, cached alongside the
-    /// content size so the per-frame visible-window computation
-    /// for highlighting (issue #39) does not re-split the document
-    /// on every vsync.
-    private var cachedLineCount = 0
-    private var cachedLineCountKey: DocumentBufferKey?
     /// Text snapshot cache keyed by buffer identity (never authority;
     /// dropped on every buffer mutation).
     private var cachedTextSnapshot: String?
@@ -561,12 +549,6 @@ public final class MetalEditorView: UIView {
     /// Derived-symbol cache (issue #5), keyed by buffer identity.
     var cachedAccessibilitySymbols: [EditorSymbol]?
     var cachedAccessibilitySymbolKey: DocumentBufferKey?
-    /// Line-split cache for the ReadingContent methods (issue #5):
-    /// VoiceOver explore-by-touch asks for line number/content/
-    /// frame on every finger move, and re-splitting the document
-    /// per call made each ask O(n).
-    var cachedAccessibilityLines: [EditorFrameBuilder.TextLine]?
-    var cachedAccessibilityLinesKey: DocumentBufferKey?
     /// Whether `theme` was set explicitly by the host (issue #5);
     /// while true, Increase Contrast does not override it.
     var themeSetExplicitly = false
@@ -840,7 +822,6 @@ public final class MetalEditorView: UIView {
             _ = try? document.setSelection(anchor: saved.anchor, head: saved.head)
         }
         columnSelectionRanges = nil
-        cachedContentKey = nil
         requestRedraw(.full)
         updateAccessibility()
         refreshTouchOverlays()
@@ -900,15 +881,10 @@ public final class MetalEditorView: UIView {
     private func invalidateBufferCaches() {
         cachedTextSnapshot = nil
         cachedTextKey = nil
-        cachedContentKey = nil
-        cachedContentFoldMap = nil
-        cachedLineCountKey = nil
         cachedUTF16Map = nil
         cachedUTF16Key = nil
         cachedAccessibilitySymbols = nil
         cachedAccessibilitySymbolKey = nil
-        cachedAccessibilityLines = nil
-        cachedAccessibilityLinesKey = nil
         cachedFoldMap = nil
         cachedFoldMapKey = nil
         geometryAdapter.invalidateBufferCaches()
@@ -947,7 +923,6 @@ public final class MetalEditorView: UIView {
                 _ = try? document.setText(newValue, selectionsAfter: selection)
             }
         }
-        cachedContentKey = nil
         _ = syncFoldsForCurrentText()
         clampScrollOffset()
         requestRedraw(.full)
@@ -1045,8 +1020,6 @@ public final class MetalEditorView: UIView {
     /// observed-state sync and a current host projection.
     func refreshAfterSilentFoldSync() {
         guard document != nil else { return }
-        cachedContentKey = nil
-        cachedContentFoldMap = nil
         geometryAdapter.invalidateContentSizeCache()
         clampScrollOffset()
         updateAccessibility()
@@ -1092,8 +1065,6 @@ public final class MetalEditorView: UIView {
         if foldChanged {
             cachedFoldMapKey = nil
             cachedFoldMap = nil
-            cachedContentKey = nil
-            cachedContentFoldMap = nil
             geometryAdapter.invalidateContentSizeCache()
         }
         let selection = document.primarySelection
@@ -1357,11 +1328,15 @@ public final class MetalEditorView: UIView {
         fullRedraw: Bool,
         damage: [DisplayListDamageRect]
     ) -> LiveEditorFrameResult {
-        // U3 guard: the adapter renders engine wrap rows, but live view
-        // geometry/content-size/hit-testing still assume unwrapped rows.
-        assert(
-            !(document?.editor.config.wrapEnabled ?? false),
-            "wrapEnabled requires the U3 layout/geometry migration")
+        // U3 wrap guard: the view's fold display map and interaction
+        // geometry still assume unwrapped rows; defensively disable wrap
+        // on the attached document's editor config so a live frame and
+        // geometry can never drift (direct-frame wrap rendering remains
+        // covered by LiveEditorFrameSource tests).
+        if let document, document.editor.config.wrapEnabled {
+            document.editor.setWrapEnabled(false)
+            geometryAdapter.invalidateContentSizeCache()
+        }
         let snapshotText = text
         // Memoized per exact text for the syntax highlighter's line
         // mapping only; no per-frame full-string frame layout.
@@ -1589,8 +1564,6 @@ public final class MetalEditorView: UIView {
         // foldMap query clears the content cache when the map changes.
         let newMap = foldMap
         guard foldStateChanged || newMap != oldMap else { return false }
-        cachedContentKey = nil
-        cachedContentFoldMap = nil
         requestRedraw(.full)
         return true
     }
@@ -1799,8 +1772,6 @@ public final class MetalEditorView: UIView {
                     ?? min(oldTopRow, max(0, geometry.displayRowCount - 1))
                 scrollOffset.y += CGFloat(newTopRow - oldTopRow) * geometry.lineHeight
             }
-            cachedContentKey = nil
-            cachedContentFoldMap = nil
             geometryAdapter.invalidateContentSizeCache()
             clampScrollOffset()
             snapCaretIfHidden()
@@ -1830,8 +1801,6 @@ public final class MetalEditorView: UIView {
         guard oldMap.hasFolds, oldMap.closedHeader(covering: line) != nil,
               performViewDocumentMutation({ document?.revealLine(line) ?? false })
         else { return false }
-        cachedContentKey = nil
-        cachedContentFoldMap = nil
         geometryAdapter.invalidateContentSizeCache()
         clampScrollOffset()
         requestRedraw(.full)
@@ -1885,7 +1854,6 @@ public final class MetalEditorView: UIView {
         let clampedAnchor = snappedAnchor.map { max(0, min($0, text.count)) }
         setCaret(targetIndex, anchor: clampedAnchor)
         columnSelectionRanges = nil
-        cachedContentKey = nil
         clampScrollOffset()
         requestRedraw(.full)
         refreshTouchOverlays()
@@ -2009,7 +1977,6 @@ public final class MetalEditorView: UIView {
         let newText = text
         let newCaret = caretCharIndex
         columnSelectionRanges = nil
-        cachedContentKey = nil
         clampScrollOffset()
 
         let metrics = currentFontMetrics
@@ -2409,7 +2376,6 @@ extension MetalEditorView {
         let newText = text
         let newCaret = caretCharIndex
         columnSelectionRanges = nil
-        cachedContentKey = nil
         clampScrollOffset()
 
         let metrics = currentFontMetrics
