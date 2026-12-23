@@ -141,6 +141,20 @@ Integration increments:
   Remaining: builder-based geometry/hit-test/content-size/touch/accessibility (U3), emoji/bitmap
   rasterization, single-page atlas reset/rasterizer hardening, Vim mirror/find/syntax snapshot
   migration, and `CoreExternalClassifier` relocation.
+- [#163](https://github.com/WillCraig/kestrel/pull/163) completed U3 interaction geometry
+  migration: `EditorGeometryAdapter`/`EditorGeometrySupport`/`EditorGraphemeMap` drive
+  caret/selection/first rects, hit-testing, content size, scroll clamping, touch/pointer planners,
+  loupe/handles/hover, reveal, UITextInput, Vim fold/goal-column geometry, and accessibility from
+  the engine layout facade instead of shell `EditorFrameMetrics`/builder helpers; public view
+  caret/selection APIs remain Character-indexed with explicit scalar/UTF-16/grapheme boundary
+  conversion. Review rounds fixed Character-vs-scalar columns for reveal, accessibility, spoken
+  diagnostics and status bar (`NativeEditorDocument.Change.caretColumn`), cached CTFont, identity
+  cache clearing, wrap guard at attach (removed getter mutation), fold-inset clamping, and
+  Vim/wide-line parity. 19 geometry-adapter tests + 1 native change-column test; app gate 959
+  tests (1 skip), UI 3/3, device build. Remaining U3/U2 gaps: wrap-aware interaction geometry and
+  guarded wrap, emoji/bitmap rasterization, atlas/rasterizer hardening, legacy builder edit
+  damage/syntax line mapping/fallback, Vim mirror/find/syntax snapshot migration, and
+  `CoreExternalClassifier` relocation.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
@@ -270,6 +284,9 @@ Latest recorded results:
   **939 KestrelTests passed, 1 existing skip, 0 failures** (14 MetalEditorLiveFrameTests); serial
   UI **3/3 passed**; generic iOS device build succeeded; merged files verified identical at
   `1634949`.
+- #163 exact-head gates at `f2568e5`: app **959 KestrelTests passed, 1 existing skip, 0 failures**
+  (19 EditorGeometryAdapterTests, 28 NativeEditorDocumentTests); serial UI **3/3 passed**; generic
+  iOS device build succeeded; merged files verified identical at `23de6a5`.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 binary stdio integration tests pass
   (CLI/startup errors, token gate, session journey, capability/protocol gates, EOF shutdown).
 - App simulator `KestrelTests`: **836 passed, 1 existing skip, 0 failures**.
@@ -313,10 +330,11 @@ U0–U6 ownership and gate plan in `docs/swift-rewrite-uikit-cutover-plan.md` (#
 direct renderer/atlas per-face adoption (#154), document-state hardening (#155), the
 `NativeEditorDocument` foundation (#156) and hardening (#157), U1b2 `EditorWindowModel` authority
 adoption (#158), U1c1 `MetalEditorView`/`MetalEditorRepresentable` document attachment (#160),
-and U1c2 live direct CoreText/per-face frame rendering (#162) are in place; next work is U3
-geometry/touch/pointer/accessibility migration off `EditorFrameBuilder`, emoji/bitmap rasterization
-and atlas/rasterizer hardening, deeper Vim/find/syntax-controller snapshot migration, and
-relocating `CoreExternalClassifier` out of the C-ABI bridge file.
+U1c2 live direct CoreText/per-face frame rendering (#162), and U3 interaction
+geometry/touch/pointer/accessibility migration onto the engine layout facade (#163) are in place;
+next work is wrap-aware interaction geometry, emoji/bitmap rasterization and atlas/rasterizer
+hardening, deeper Vim/find/syntax-controller snapshot migration, relocating `CoreExternalClassifier`
+out of the C-ABI bridge file, and U4+ UIKit chrome/scene cutover.
 
 - New `MetalEditorView` (`UIView` + `CAMetalLayer`) backed directly by `KestrelEditor.Editor`.
   Implement `UITextInput`/`UIKeyInput`/`UITextInputTraits` over the cached UTF-16↔char bridge,

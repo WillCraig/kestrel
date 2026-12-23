@@ -14,12 +14,12 @@ direct renderer/atlas per-face adoption (head `5a08e29`), PR #155 document-state
 NativeEditorDocument hardening (head `dd27a015`), PR #158 U1b2 EditorWindowModel authority
 adoption (head `e0a52ec`), PR #159 S9 local Git remote transport (head `92d84f6`), PR #160 U1c1
 live `MetalEditorView` document attachment (head `7b475ee`), PR #161 S9b smart-HTTP
-push/pull/auth (head `9f5a5f5`), and PR #162 U1c2 live direct CoreText/per-face frame rendering
-(head `a68c592`) are merged. Remaining U0/U1/U2 work is U3 geometry/touch/pointer/accessibility
-migration off `EditorFrameBuilder`, emoji/bitmap rasterization and atlas/rasterizer hardening,
-plus deeper Vim/find/syntax-controller migration; remaining S9 is SSH transport,
-reflog/FETCH_HEAD parity, streaming body limits/quarantine cleanup, and shell Source Control
-wiring.
+push/pull/auth (head `9f5a5f5`), PR #162 U1c2 live direct CoreText/per-face frame rendering
+(head `a68c592`), and PR #163 U3 interaction geometry migration (head `f2568e5`) are merged.
+Remaining U0/U1/U2/U3 work is wrap-aware interaction geometry, emoji/bitmap rasterization and
+atlas/rasterizer hardening, legacy edit-damage/syntax-line fallback migration, and deeper
+Vim/find/syntax-controller migration; remaining S9 is SSH transport, reflog/FETCH_HEAD parity,
+streaming body limits/quarantine cleanup, and shell Source Control wiring.
 
 Contract: [`swift-rewrite-architecture.md`](swift-rewrite-architecture.md) §4.2, §4.4, §6.1–§6.7,
 §7.3, §9, §12; [`swift-rewrite-handoff.md`](swift-rewrite-handoff.md);
@@ -348,6 +348,9 @@ tested head at `7677cd1`. #161’s exact-head engine gate on `9f5a5f5` passed **
 (KestrelGit 302); merged files match tested head at `b1a9326`. #162’s exact-head gates on
 `a68c592` passed engine **2,080 XCTests** (KestrelEditor 216), app **939 unit tests** (1 skip,
 14 live-frame tests), UI 3/3, and the device build; merged files match tested head at `1634949`.
+#163’s exact-head gates on `f2568e5` passed app **959 unit tests** (1 skip, 19 geometry-adapter +
+28 NativeEditorDocument tests), UI 3/3, and the device build; merged files match tested head at
+`23de6a5`.
 
 **C-ABI oracle migration is already complete (PR #147, merged into `rewrite/swift-core-next` at
 `6522db2`).** `FindReplaceTests`, `KestrelCoreTests`, `SyntaxHighlightTests`, and
@@ -1038,6 +1041,16 @@ before the dependent app PR:
   selection/line/column/loupe/handle/context-menu/VoiceOver hit-testing must call the U0 layout/
   hit-test/document-line facade over the live Editor/layout clusters (no `EditorFrameBuilder`
   dependency); keep planners pure where possible but adapt inputs/outputs to the facade contract.
+- **Merged (#163, `f2568e5`):** `EditorGeometryAdapter`/`EditorGeometrySupport`/
+  `EditorGraphemeMap` now drive caret/selection/first rects, hit-testing, content size, scroll
+  clamping, touch/pointer planners, loupe/handles/hover, reveal, UITextInput, Vim fold/goal
+  columns, accessibility and status columns from the engine layout facade; view APIs remain
+  Character-indexed at the boundary. Review rounds fixed Character-vs-scalar reveal/
+  accessibility/diagnostic/status columns, cached CTFont, identity cache clearing, wrap guard at
+  attach, fold-inset bounds, and Vim/wide-line parity. 19 geometry-adapter tests + 1 native column
+  test; app gate 959 tests (1 skip), UI 3/3, device build. Remaining: wrap-aware interaction
+  geometry, emoji/bitmap rasterization, atlas/rasterizer hardening, builder-based edit-damage/
+  syntax-line helpers/fallback, and Vim/find/syntax snapshot migration.
 - **Tests:** `TouchSelectionTests` (36), `PointerSupportTests` (28), `AccessibilityTests` (36),
   `LargeFileTests` (24), `ThemeFontSettingsTests` (34), `EditorPolishTests` (27),
   `EditorTextInputTests` (22 if input changes), `FoldsTests` (37 if fold view changes); serial UI
