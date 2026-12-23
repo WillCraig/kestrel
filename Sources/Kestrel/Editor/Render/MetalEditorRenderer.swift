@@ -158,7 +158,7 @@ struct MetalEditorVertexEncoder {
                     let glyphFont: MetalEditorGlyphAtlas.FontHandle?
                     if let identity = glyph.faceIdentity {
                         glyphFont = atlas.fontHandle(
-                            for: identity, scale: CGFloat(scale))
+                            for: identity, scale: font.scale)
                     } else {
                         glyphFont = font
                     }

@@ -1,6 +1,7 @@
 import CoreText
 import KestrelEditor
 import KestrelRender
+import KestrelText
 import Metal
 import XCTest
 
@@ -49,6 +50,167 @@ final class MetalEditorDirectRendererTests: XCTestCase {
             }
         }
         return EncodedFrame(damage: damage, primitives: primitives)
+    }
+
+    // MARK: - Per-face CoreText frame helpers
+
+    private struct RunGlyphRecord {
+        var x: Float
+        var y: Float
+        var glyph: KestrelRender.EncodedGlyph
+    }
+
+    private func monoFont(_ size: CGFloat = 14) -> CTFont {
+        CTFontCreateWithName("Menlo-Regular" as CFString, size, nil)
+    }
+
+    private func glyphRecords(in frame: EncodedFrame) -> [RunGlyphRecord] {
+        var records: [RunGlyphRecord] = []
+        for primitive in frame.primitives {
+            if case .glyphRun(let x, let y, _, let glyphs) = primitive {
+                for glyph in glyphs {
+                    records.append(RunGlyphRecord(x: x, y: y, glyph: glyph))
+                }
+            }
+        }
+        return records
+    }
+
+    private func encodeVertices(
+        frame: EncodedFrame,
+        atlas: MetalEditorGlyphAtlas,
+        primaryHandle: MetalEditorGlyphAtlas.FontHandle,
+        scale: Float
+    ) -> [MetalEditorRendererVertex] {
+        let capacity = MetalEditorVertexEncoder.requiredVertexCapacity(for: frame)
+        var vertices = [MetalEditorRendererVertex](
+            repeating: MetalEditorRendererVertex(
+                x: 0, y: 0, r: 0, g: 0, b: 0, a: 0, u: 0, v: 0, textured: 0),
+            count: max(1, capacity))
+        let count = vertices.withUnsafeMutableBufferPointer { buffer in
+            MetalEditorVertexEncoder.encode(
+                frame: frame, atlas: atlas, font: primaryHandle, scale: scale,
+                caretWidthPoints: 1.4, into: buffer.baseAddress!, capacity: capacity)
+        }
+        return Array(vertices.prefix(count))
+    }
+
+    private func expectedVertexCount(
+        frame: EncodedFrame,
+        atlas: MetalEditorGlyphAtlas,
+        primaryHandle: MetalEditorGlyphAtlas.FontHandle,
+        scale: Float
+    ) -> Int {
+        var total = 0
+        for primitive in frame.primitives {
+            switch primitive {
+            case .rect(_, _, let w, let h, _):
+                if w > 0, h > 0 { total += 6 }
+            case .caret(_, _, let h, _):
+                if h > 0 { total += 6 }
+            case .glyphRun(_, _, _, let glyphs):
+                for glyph in glyphs {
+                    guard glyph.glyphID <= UInt32(UInt16.max) else { continue }
+                    let handle: MetalEditorGlyphAtlas.FontHandle?
+                    if let identity = glyph.faceIdentity {
+                        handle = atlas.fontHandle(
+                            for: identity, scale: primaryHandle.scale)
+                    } else {
+                        handle = primaryHandle
+                    }
+                    guard let handle,
+                        let entry = atlas.entry(
+                            glyph: CGGlyph(glyph.glyphID), font: handle),
+                        !entry.isEmpty
+                    else { continue }
+                    total += 6
+                }
+            }
+        }
+        return total
+    }
+
+    private func containsVertex(
+        entry: GlyphAtlasEntry,
+        atlasSize: Int,
+        in vertices: [MetalEditorRendererVertex]
+    ) -> Bool {
+        let u0 = Float(entry.x) / Float(atlasSize)
+        let v0 = Float(entry.y) / Float(atlasSize)
+        return vertices.contains { vertex in
+            vertex.textured == 1
+                && abs(vertex.u - u0) <= 1e-6
+                && abs(vertex.v - v0) <= 1e-6
+        }
+    }
+
+    private func strippingFaceIdentities(from frame: EncodedFrame) -> EncodedFrame {
+        let primitives = frame.primitives.map { primitive -> KestrelRender.EncodedPrimitive in
+            switch primitive {
+            case .rect(let x, let y, let w, let h, let rgba):
+                return .rect(x: x, y: y, w: w, h: h, rgba: rgba)
+            case .glyphRun(let x, let y, let rgba, let glyphs):
+                return .glyphRun(
+                    x: x, y: y, rgba: rgba,
+                    glyphs: glyphs.map {
+                        KestrelRender.EncodedGlyph(
+                            glyphID: $0.glyphID, dx: $0.dx, dy: $0.dy)
+                    })
+            case .caret(let x, let y, let h, let rgba):
+                return .caret(x: x, y: y, h: h, rgba: rgba)
+            }
+        }
+        return EncodedFrame(damage: frame.damage, primitives: primitives)
+    }
+
+    private func fallbackGlyphCells(
+        in frame: EncodedFrame,
+        atlas: MetalEditorGlyphAtlas,
+        scale: Float
+    ) -> [(entry: GlyphAtlasEntry, rect: (x0: Int, y0: Int, x1: Int, y1: Int))] {
+        var cells: [(entry: GlyphAtlasEntry, rect: (x0: Int, y0: Int, x1: Int, y1: Int))] = []
+        for record in glyphRecords(in: frame) {
+            guard let identity = record.glyph.faceIdentity,
+                record.glyph.glyphID <= UInt32(UInt16.max),
+                let handle = atlas.fontHandle(for: identity, scale: CGFloat(scale)),
+                let entry = atlas.entry(
+                    glyph: CGGlyph(record.glyph.glyphID), font: handle),
+                !entry.isEmpty
+            else { continue }
+            let glyphX = record.x + record.glyph.dx
+            let glyphY = record.y + record.glyph.dy
+            let x0 = Int(((glyphX + Float(entry.offsetX)) * scale).rounded())
+            let y0 = Int(((glyphY - Float(entry.topAboveBaseline)) * scale).rounded())
+            cells.append(
+                (entry, (x0: x0, y0: y0, x1: x0 + entry.width, y1: y0 + entry.height)))
+        }
+        return cells
+    }
+
+    private func differingPixelCount(
+        _ a: [UInt8],
+        _ b: [UInt8],
+        in rect: (x0: Int, y0: Int, x1: Int, y1: Int),
+        textureWidth: Int,
+        textureHeight: Int
+    ) -> Int {
+        let x0 = max(0, min(rect.x0, textureWidth))
+        let x1 = max(0, min(rect.x1, textureWidth))
+        let y0 = max(0, min(rect.y0, textureHeight))
+        let y1 = max(0, min(rect.y1, textureHeight))
+        guard x0 < x1, y0 < y1 else { return 0 }
+        var count = 0
+        for y in y0..<y1 {
+            for x in x0..<x1 {
+                let offset = (y * textureWidth + x) * 4
+                if a[offset] != b[offset] || a[offset + 1] != b[offset + 1]
+                    || a[offset + 2] != b[offset + 2] || a[offset + 3] != b[offset + 3]
+                {
+                    count += 1
+                }
+            }
+        }
+        return count
     }
 
     // MARK: - Pure vertex encoding and atlas tests (no Metal device)
@@ -192,6 +354,340 @@ final class MetalEditorDirectRendererTests: XCTestCase {
         let space = try glyphID(" ", font: font)
         let empty = try XCTUnwrap(direct.entry(glyph: CGGlyph(space), font: handle))
         XCTAssertTrue(empty.isEmpty)
+    }
+
+    // Full GlyphFaceIdentity key: same PostScript name/size but a different
+    // matrix/size/scale gets a distinct font ID/handle; repeated identity+
+    // scale is stable, and reset keeps IDs/handles stable while clearing
+    // glyph entries.
+    func testAtlasKeysHandlesByFullGlyphFaceIdentityAndScale() throws {
+        let font = monoFont(14)
+        let identity = GlyphFaceIdentity(font: font)
+        XCTAssertEqual(identity.postScriptName, "Menlo-Regular")
+        let differentMatrix = GlyphFaceIdentity(
+            postScriptName: identity.postScriptName,
+            pointSize: identity.pointSize,
+            symbolicTraits: identity.symbolicTraits,
+            matrix: GlyphFaceIdentity.Matrix(a: 2, b: 0.5, c: -0.25, d: 1.5),
+            variations: identity.variations)
+        let differentSize = GlyphFaceIdentity(
+            postScriptName: identity.postScriptName,
+            pointSize: 16,
+            symbolicTraits: identity.symbolicTraits,
+            matrix: identity.matrix,
+            variations: identity.variations)
+        XCTAssertNotEqual(differentMatrix, identity)
+        XCTAssertNotEqual(differentSize, identity)
+
+        let atlas = MetalEditorGlyphAtlas(device: nil)
+        let primary = atlas.fontHandle(for: font, scale: 2)
+        let fromIdentity = try XCTUnwrap(
+            atlas.fontHandle(for: identity, scale: 2))
+        XCTAssertEqual(
+            fromIdentity.id, primary.id,
+            "primary font and its captured identity share one cached handle")
+        let matrixHandle = try XCTUnwrap(
+            atlas.fontHandle(for: differentMatrix, scale: 2))
+        let sizeHandle = try XCTUnwrap(
+            atlas.fontHandle(for: differentSize, scale: 2))
+        XCTAssertNotEqual(matrixHandle.id, primary.id)
+        XCTAssertNotEqual(sizeHandle.id, primary.id)
+        XCTAssertNotEqual(matrixHandle.id, sizeHandle.id)
+        XCTAssertFalse(CFEqual(matrixHandle.font, primary.font))
+        let actualMatrix = CTFontGetMatrix(matrixHandle.font)
+        XCTAssertEqual(Float(actualMatrix.a), 2, accuracy: 1e-4)
+        XCTAssertEqual(Float(actualMatrix.b), 0.5, accuracy: 1e-4)
+        XCTAssertEqual(Float(actualMatrix.c), -0.25, accuracy: 1e-4)
+        XCTAssertEqual(Float(actualMatrix.d), 1.5, accuracy: 1e-4)
+
+        XCTAssertEqual(
+            atlas.fontHandle(for: differentMatrix, scale: 2)?.id,
+            matrixHandle.id)
+        XCTAssertEqual(
+            atlas.fontHandle(for: differentSize, scale: 2)?.id,
+            sizeHandle.id)
+        let scaled = try XCTUnwrap(atlas.fontHandle(for: identity, scale: 3))
+        XCTAssertNotEqual(scaled.id, primary.id)
+        XCTAssertEqual(
+            atlas.fontHandle(for: identity, scale: 3)?.id, scaled.id)
+
+        let glyphA = try glyphID("A", font: font)
+        let primaryEntry = try XCTUnwrap(
+            atlas.entry(glyph: CGGlyph(glyphA), font: primary))
+        let matrixEntry = try XCTUnwrap(
+            atlas.entry(glyph: CGGlyph(glyphA), font: matrixHandle))
+        XCTAssertNotEqual(primaryEntry, matrixEntry)
+        XCTAssertEqual(atlas.cachedGlyphCount, 2)
+
+        atlas.reset()
+        XCTAssertEqual(atlas.cachedGlyphCount, 0)
+        XCTAssertEqual(
+            atlas.fontHandle(for: differentMatrix, scale: 2)?.id,
+            matrixHandle.id,
+            "font handles/IDs stay stable across atlas reset")
+        XCTAssertEqual(
+            atlas.fontHandle(for: identity, scale: 2)?.id, primary.id)
+    }
+
+    // Real variable font (KefaIII is installed on macOS): distinct captured
+    // variation instances resolve/cache to distinct atlas handles/IDs.
+    // Skips gracefully on hosts without KefaIII.
+    func testAtlasKeysVariableFontVariationInstancesByFullIdentity() throws {
+        let base = CTFontCreateWithName(
+            "KefaIII-Regular" as CFString, 14, nil)
+        guard (CTFontCopyPostScriptName(base) as String) == "KefaIII-Regular"
+        else {
+            throw XCTSkip("KefaIII variable font not installed")
+        }
+        let bold = CTFontCreateWithName("KefaIII-Bold" as CFString, 14, nil)
+        guard (CTFontCopyPostScriptName(bold) as String) == "KefaIII-Bold"
+        else {
+            throw XCTSkip("KefaIII variable font not installed")
+        }
+        let axis = NSNumber(value: UInt32(0x7767_6874))  // "wght"
+        let attributes: [String: Any] = [
+            kCTFontVariationAttribute as String: [axis: NSNumber(value: 350.0)]
+        ]
+        let descriptor = CTFontDescriptorCreateWithAttributes(
+            attributes as CFDictionary)
+        let custom = CTFontCreateCopyWithAttributes(base, 14, nil, descriptor)
+
+        let boldIdentity = GlyphFaceIdentity(font: bold)
+        let customIdentity = GlyphFaceIdentity(font: custom)
+        XCTAssertEqual(boldIdentity.variations.first?.axisIdentifier, axis.uint32Value)
+        XCTAssertEqual(boldIdentity.variations.first?.value ?? .nan, 700, accuracy: 1e-5)
+        XCTAssertEqual(customIdentity.variations.first?.axisIdentifier, axis.uint32Value)
+        XCTAssertEqual(customIdentity.variations.first?.value ?? .nan, 350, accuracy: 1e-5)
+        XCTAssertNotEqual(boldIdentity, customIdentity)
+
+        let atlas = MetalEditorGlyphAtlas(device: nil)
+        let boldHandle = try XCTUnwrap(
+            atlas.fontHandle(for: boldIdentity, scale: 2))
+        let customHandle = try XCTUnwrap(
+            atlas.fontHandle(for: customIdentity, scale: 2))
+        XCTAssertNotEqual(boldHandle.id, customHandle.id)
+        XCTAssertEqual(
+            atlas.fontHandle(for: boldIdentity, scale: 2)?.id, boldHandle.id)
+        XCTAssertEqual(
+            atlas.fontHandle(for: customIdentity, scale: 2)?.id, customHandle.id)
+    }
+
+    // Real engine CoreText per-face frame with primary + CJK/Devanagari
+    // fallback faces: both primary and fallback glyphs emit vertices through
+    // their own resolved face handles/entries; fallback PostScript names
+    // differ from the Menlo primary.
+    func testPerFaceCoreTextFrameEncodesPrimaryAndFallbackFaceGlyphs() throws {
+        let primaryFont = monoFont(14)
+        XCTAssertEqual(
+            CTFontCopyPostScriptName(primaryFont) as String, "Menlo-Regular")
+        let editor = Editor.fromText("a中bक्c")
+        editor.setFontSize(14)
+        editor.config.showGutter = false
+        let viewport = Viewport(0, 1, 400)
+
+        let result = editor.frameWithCoreTextResult(
+            viewport, font: primaryFont, perFaceGlyphs: true)
+        XCTAssertFalse(result.hasUnsupportedFallback)
+        XCTAssertTrue(result.unsupportedFallbackSpans.isEmpty)
+        let records = glyphRecords(in: result.frame)
+        let primaryGlyphs = records.filter { $0.glyph.faceIdentity == nil }
+        let fallbackGlyphs = records.filter { $0.glyph.faceIdentity != nil }
+        XCTAssertFalse(primaryGlyphs.isEmpty)
+        XCTAssertGreaterThanOrEqual(fallbackGlyphs.count, 3)
+        let fallbackIdentities = Set(
+            fallbackGlyphs.compactMap { $0.glyph.faceIdentity })
+        XCTAssertGreaterThanOrEqual(
+            fallbackIdentities.count, 2,
+            "CJK and Devanagari fallback faces must be distinct")
+        for identity in fallbackIdentities {
+            XCTAssertNotEqual(identity.postScriptName, "Menlo-Regular")
+            XCTAssertEqual(identity.pointSize, 14)
+        }
+
+        let scale: Float = 2
+        let atlas = MetalEditorGlyphAtlas(device: nil)
+        let primaryHandle = atlas.fontHandle(
+            for: primaryFont, scale: CGFloat(scale))
+        XCTAssertEqual(
+            CTFontCopyPostScriptName(primaryHandle.font) as String,
+            "Menlo-Regular")
+        var fallbackHandles: [GlyphFaceIdentity: MetalEditorGlyphAtlas.FontHandle] = [:]
+        for identity in fallbackIdentities {
+            let handle = try XCTUnwrap(
+                atlas.fontHandle(for: identity, scale: CGFloat(scale)))
+            XCTAssertNotEqual(handle.id, primaryHandle.id)
+            let name = CTFontCopyPostScriptName(handle.font) as String
+            XCTAssertNotEqual(name, "Menlo-Regular")
+            XCTAssertEqual(
+                atlas.fontHandle(for: identity, scale: CGFloat(scale))?.id,
+                handle.id)
+            fallbackHandles[identity] = handle
+        }
+
+        let vertices = encodeVertices(
+            frame: result.frame, atlas: atlas, primaryHandle: primaryHandle,
+            scale: scale)
+        let expected = expectedVertexCount(
+            frame: result.frame, atlas: atlas, primaryHandle: primaryHandle,
+            scale: scale)
+        XCTAssertEqual(vertices.count, expected)
+        XCTAssertGreaterThan(vertices.count, 0)
+
+        var primaryEmitted = false
+        var fallbackEmitted = false
+        for record in records {
+            guard record.glyph.glyphID <= UInt32(UInt16.max) else { continue }
+            let handle: MetalEditorGlyphAtlas.FontHandle?
+            if let identity = record.glyph.faceIdentity {
+                handle = fallbackHandles[identity]
+            } else {
+                handle = primaryHandle
+            }
+            guard let handle,
+                let entry = atlas.entry(
+                    glyph: CGGlyph(record.glyph.glyphID), font: handle),
+                !entry.isEmpty
+            else { continue }
+            let found = containsVertex(
+                entry: entry, atlasSize: atlas.textureSize, in: vertices)
+            XCTAssertTrue(
+                found,
+                "emitted vertices must reference the glyph's own face atlas entry")
+            if record.glyph.faceIdentity == nil {
+                primaryEmitted = primaryEmitted || found
+            } else {
+                fallbackEmitted = fallbackEmitted || found
+            }
+        }
+        XCTAssertTrue(primaryEmitted)
+        XCTAssertTrue(fallbackEmitted)
+    }
+
+    // Legacy/per-face withholding at vertex level: the legacy CoreText frame
+    // omits fallback glyphs; per-face emits them and cites only fallback-face
+    // atlas entries, never primary-font entries for those glyph ids.
+    func testLegacyFrameWithholdsFallbackVerticesThatPerFaceFrameDraws() throws {
+        let primaryFont = monoFont(14)
+        let editor = Editor.fromText("a中bक्c")
+        editor.setFontSize(14)
+        editor.config.showGutter = false
+        let viewport = Viewport(0, 1, 400)
+
+        let legacy = editor.frameWithCoreTextResult(viewport, font: primaryFont)
+        XCTAssertTrue(legacy.hasUnsupportedFallback)
+        XCTAssertFalse(legacy.unsupportedFallbackSpans.isEmpty)
+        let legacyRecords = glyphRecords(in: legacy.frame)
+        XCTAssertFalse(legacyRecords.isEmpty)
+        XCTAssertTrue(
+            legacyRecords.allSatisfy { $0.glyph.faceIdentity == nil })
+
+        let perFace = editor.frameWithCoreText(
+            viewport, font: primaryFont, perFaceGlyphs: true)
+        let perFaceRecords = glyphRecords(in: perFace)
+        XCTAssertTrue(perFaceRecords.contains { $0.glyph.faceIdentity != nil })
+
+        let scale: Float = 2
+        let atlas = MetalEditorGlyphAtlas(device: nil)
+        let primaryHandle = atlas.fontHandle(
+            for: primaryFont, scale: CGFloat(scale))
+        let legacyVertices = encodeVertices(
+            frame: legacy.frame, atlas: atlas, primaryHandle: primaryHandle,
+            scale: scale)
+        let legacyExpected = expectedVertexCount(
+            frame: legacy.frame, atlas: atlas, primaryHandle: primaryHandle,
+            scale: scale)
+        XCTAssertEqual(legacyVertices.count, legacyExpected)
+
+        let perFaceVertices = encodeVertices(
+            frame: perFace, atlas: atlas, primaryHandle: primaryHandle,
+            scale: scale)
+        let perFaceExpected = expectedVertexCount(
+            frame: perFace, atlas: atlas, primaryHandle: primaryHandle,
+            scale: scale)
+        XCTAssertEqual(perFaceVertices.count, perFaceExpected)
+        XCTAssertGreaterThan(perFaceVertices.count, legacyVertices.count)
+
+        var fallbackVertexFound = false
+        for record in perFaceRecords {
+            guard let identity = record.glyph.faceIdentity,
+                record.glyph.glyphID <= UInt32(UInt16.max),
+                let handle = atlas.fontHandle(
+                    for: identity, scale: CGFloat(scale)),
+                let entry = atlas.entry(
+                    glyph: CGGlyph(record.glyph.glyphID), font: handle),
+                !entry.isEmpty
+            else { continue }
+            let inPerFace = containsVertex(
+                entry: entry, atlasSize: atlas.textureSize, in: perFaceVertices)
+            if inPerFace {
+                fallbackVertexFound = true
+                XCTAssertFalse(
+                    containsVertex(
+                        entry: entry, atlasSize: atlas.textureSize,
+                        in: legacyVertices),
+                    "legacy frame must not cite fallback-face entries")
+            }
+        }
+        XCTAssertTrue(fallbackVertexFound)
+    }
+
+    // Unresolvable face identities return nil, cache the failure, and skip
+    // glyphs without crashing or falling back to the primary font.
+    func testUnresolvableFaceIdentityIsCachedSkippedAndNeverUsesPrimaryFont() throws {
+        let primaryFont = monoFont(14)
+        let glyphA = try glyphID("A", font: primaryFont)
+        let missing = GlyphFaceIdentity(
+            postScriptName: "Kestrel Definitely Missing Font", pointSize: 14)
+        let atlas = MetalEditorGlyphAtlas(device: nil)
+        let primaryHandle = atlas.fontHandle(for: primaryFont, scale: 2)
+        let attemptsAfterPrimary = atlas.fontResolutionAttempts
+
+        XCTAssertNil(atlas.fontHandle(for: missing, scale: 2))
+        XCTAssertEqual(atlas.fontResolutionAttempts, attemptsAfterPrimary + 1)
+        XCTAssertNil(atlas.fontHandle(for: missing, scale: 2))
+        XCTAssertEqual(
+            atlas.fontResolutionAttempts, attemptsAfterPrimary + 1,
+            "cached missing identity must not re-resolve")
+
+        let frame = EncodedFrame(primitives: [
+            .glyphRun(
+                x: 8, y: 24, rgba: 0xF8F8_F2FF,
+                glyphs: [
+                    KestrelRender.EncodedGlyph(glyphID: glyphA, dx: 0, dy: 0),
+                    KestrelRender.EncodedGlyph(
+                        glyphID: glyphA, dx: 12, dy: 0, faceIdentity: missing),
+                    KestrelRender.EncodedGlyph(
+                        glyphID: glyphA, dx: 24, dy: 0, faceIdentity: missing),
+                ])
+        ])
+        let vertices = encodeVertices(
+            frame: frame, atlas: atlas, primaryHandle: primaryHandle, scale: 2)
+        XCTAssertEqual(
+            vertices.count, 6,
+            "only the primary glyph emits; unresolved fallback faces are skipped")
+        XCTAssertEqual(
+            atlas.fontResolutionAttempts, attemptsAfterPrimary + 1,
+            "encoding repeated unresolved glyphs must reuse the cached failure")
+
+        let onlyMissing = EncodedFrame(primitives: [
+            .glyphRun(
+                x: 0, y: 0, rgba: 0xFFFF_FFFF,
+                glyphs: [
+                    KestrelRender.EncodedGlyph(
+                        glyphID: glyphA, dx: 0, dy: 0, faceIdentity: missing)
+                ])
+        ])
+        XCTAssertTrue(
+            encodeVertices(
+                frame: onlyMissing, atlas: atlas, primaryHandle: primaryHandle,
+                scale: 2
+            ).isEmpty)
+
+        atlas.reset()
+        XCTAssertNil(atlas.fontHandle(for: missing, scale: 2))
+        XCTAssertEqual(
+            atlas.fontResolutionAttempts, attemptsAfterPrimary + 1,
+            "atlas reset keeps cached resolution failures")
     }
 
     // MARK: - Scissor / damage math
@@ -685,6 +1181,95 @@ final class MetalEditorDirectRendererTests: XCTestCase {
         XCTAssertLessThanOrEqual(abs(background.0 - 0x28), 8)
         XCTAssertLessThanOrEqual(abs(background.1 - 0x2A), 8)
         XCTAssertLessThanOrEqual(abs(background.2 - 0x36), 8)
+    }
+
+    // Per-face CoreText frame through both offscreen encode and live render:
+    // legacy withholds fallback glyphs; per-face draws real fallback pixels
+    // in fallback glyph cells, distinct from drawing those glyph ids through
+    // the primary Menlo font.
+    func testPerFaceFrameDrawsFallbackPixelsAndLiveRenderMatchesFace() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let renderer = try XCTUnwrap(MetalEditorRenderer(device: device))
+        let primaryFont = monoFont(14)
+        let editor = Editor.fromText("a中bक्c")
+        editor.setFontSize(14)
+        editor.config.showGutter = false
+        let viewport = Viewport(0, 1, 120)
+        let perFaceFrame = editor.frameWithCoreText(
+            viewport, font: primaryFont, perFaceGlyphs: true)
+        let legacyFrame = editor.frameWithCoreText(
+            viewport, font: primaryFont, perFaceGlyphs: false)
+        let damage = try XCTUnwrap(perFaceFrame.damage.first)
+        let scale: CGFloat = 2
+        let width = max(1, Int((damage.w * Float(scale)).rounded(.up)))
+        let height = max(1, Int((damage.h * Float(scale)).rounded(.up)))
+        let clear = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+
+        // Offscreen encode path: legacy vs per-face, plus a synthetic frame
+        // whose fallback glyph ids are forced through the primary font.
+        let legacyTarget = try makeTarget(
+            device: renderer.device, width: width, height: height)
+        let primaryPaintedTarget = try makeTarget(
+            device: renderer.device, width: width, height: height)
+        guard
+            renderDirectAndWait(
+                renderer, frame: EncodedFrame(), into: legacyTarget,
+                font: primaryFont, scale: scale, clearColor: clear),
+            renderDirectAndWait(
+                renderer, frame: legacyFrame, into: legacyTarget,
+                font: primaryFont, scale: scale, clearColor: clear),
+            renderDirectAndWait(
+                renderer, frame: EncodedFrame(), into: primaryPaintedTarget,
+                font: primaryFont, scale: scale, clearColor: clear)
+        else { return }
+        let primaryPaintedFrame = strippingFaceIdentities(from: perFaceFrame)
+        guard
+            renderDirectAndWait(
+                renderer, frame: primaryPaintedFrame, into: primaryPaintedTarget,
+                font: primaryFont, scale: scale, clearColor: clear)
+        else { return }
+
+        // Live render path (retained backing + blit) for the per-face frame.
+        let drawable = try makeFakeDrawable(
+            device: renderer.device, width: width, height: height)
+        XCTAssertTrue(
+            renderer.render(
+                frame: perFaceFrame, to: drawable, font: primaryFont,
+                scale: scale, clearColor: clear))
+        XCTAssertTrue(renderer.lastRenderPresented)
+        guard drainCommandQueue(renderer) else { return }
+
+        let perFacePixels = readbackFull(drawable.texture)
+        let legacyPixels = readbackFull(legacyTarget)
+        let primaryPaintedPixels = readbackFull(primaryPaintedTarget)
+        XCTAssertNotEqual(
+            perFacePixels, legacyPixels,
+            "per-face frame must paint fallback ink withheld by legacy")
+        XCTAssertNotEqual(
+            perFacePixels, primaryPaintedPixels,
+            "fallback glyphs must not be painted through the primary font")
+
+        let cells = fallbackGlyphCells(
+            in: perFaceFrame, atlas: renderer.atlas, scale: Float(scale))
+        XCTAssertFalse(cells.isEmpty)
+        var inkDiffFromLegacy = 0
+        var inkDiffFromPrimary = 0
+        for cell in cells {
+            inkDiffFromLegacy += differingPixelCount(
+                perFacePixels, legacyPixels, in: cell.rect,
+                textureWidth: width, textureHeight: height)
+            inkDiffFromPrimary += differingPixelCount(
+                perFacePixels, primaryPaintedPixels, in: cell.rect,
+                textureWidth: width, textureHeight: height)
+        }
+        XCTAssertGreaterThan(
+            inkDiffFromLegacy, 0,
+            "fallback glyph cells must contain ink in the per-face render")
+        XCTAssertGreaterThan(
+            inkDiffFromPrimary, 0,
+            "fallback glyph cells must render the fallback face, not primary glyph ids")
     }
 
     func testDirectRendererMatchesLegacyKDL1RendererPixels() throws {
