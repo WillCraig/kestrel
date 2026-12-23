@@ -179,10 +179,13 @@ public enum GlyphFace: Equatable, Sendable {
 /// `resolvedFont()` result instead of drawing through a wrong/substituted
 /// face.
 ///
-/// Limitation: exotic font descriptors that cannot be reconstructed from
-/// PostScript name + size + matrix + variation axis values (for example a
-/// custom descriptor feature dictionary) fail `resolvedFont()` validation
-/// rather than silently returning a different font.
+/// Limitation: exotic font descriptors are identified by the captured fields
+/// only (PostScript name, sanitized point size, symbolic traits, matrix, and
+/// variation axis identifiers/values). Descriptor attributes not represented
+/// in those fields (for example feature-settings dictionaries) are not
+/// captured, and `resolvedFont()` validation compares only the captured
+/// identity fields; callers that rely on such attributes must track them
+/// separately.
 public struct GlyphFaceIdentity: Equatable, Hashable, Sendable {
     /// 2D affine font matrix components (`a b c d tx ty`). Fields are
     /// immutable and normalized in `init` so equality/hashing invariants
@@ -232,6 +235,11 @@ public struct GlyphFaceIdentity: Equatable, Hashable, Sendable {
 
         /// Convenience initializer accepting a four-character CoreText axis
         /// tag (for example `"wght"`) or a decimal numeric identifier.
+        ///
+        /// Four-byte input is always interpreted as a tag first, so an
+        /// ambiguous four-digit string like `"1234"` is packed as ASCII tag
+        /// `0x31323334` rather than parsed as the number 1234. Use the
+        /// canonical `init(axisIdentifier:value:)` to avoid that ambiguity.
         public init(axis: String, value: Double) {
             let bytes = Array(axis.utf8)
             let identifier: UInt32
@@ -340,17 +348,17 @@ public struct GlyphFaceIdentity: Equatable, Hashable, Sendable {
             variations: variations)
     }
 
-    /// Recreates the exact `CTFont` for this identity (PostScript name,
-    /// sanitized point size, numeric variation axes, classic bold/italic
-    /// traits, and matrix), or returns nil when CoreText cannot reproduce
-    /// the identity faithfully.
+    /// Recreates a font validated against the captured identity fields
+    /// (PostScript name, sanitized point size, numeric variation axes,
+    /// classic bold/italic traits, and matrix), or returns nil when CoreText
+    /// cannot reproduce those captured fields.
     ///
     /// Recreation is validated by re-reading the candidate font into a
     /// `GlyphFaceIdentity` and requiring exact equality with `self`
     /// (PostScript name, point size, traits, matrix, and variations). This
     /// prevents silently returning a substituted face (for example
     /// Helvetica for an unresolvable custom PS name) or a wrong variation
-    /// instance.
+    /// instance; attributes outside those captured fields are not checked.
     public func resolvedFont() -> CTFont? {
         let size = CGFloat(pointSize)
         var matrix = CGAffineTransform(

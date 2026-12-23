@@ -213,7 +213,7 @@ final class GlyphFaceIdentityTests: XCTestCase {
         XCTAssertTrue(set.contains(identityB))
         set.insert(identityB)
         XCTAssertEqual(set.count, 1)
-        var dictionary: [GlyphFaceIdentity: Int] = [identityA: 7]
+        let dictionary: [GlyphFaceIdentity: Int] = [identityA: 7]
         XCTAssertEqual(dictionary[identityB], 7)
 
         // Legacy Glyph initializer / GlyphFace API remain source-compatible.
