@@ -903,13 +903,15 @@ final class MarkedCompositionTests: XCTestCase {
     }
 
     // A net-zero cancel restores the pre-composition fold snapshot, even
-    // though preview edits temporarily reveal/remap folds.
+    // though preview edits temporarily reveal/remap folds. The observable
+    // fold version stays monotonic for version-keyed display caches.
     func testCompositionInsideFoldCancelRestoresFolds() throws {
         let editor = Editor.fromText("l0\nl1\nl2\nl3\nl4\n")
         installClosedFold(editor, startRow: 1, endRow: 3)
         XCTAssertEqual(editor.foldState.hiddenLines, [2..<4])
         try cursor(editor, 4)
         let foldsBefore = editor.foldState
+        let versionBefore = foldsBefore.version
         let selectionsBefore = editor.selections
 
         _ = try editor.updateMarkedComposition(
@@ -919,7 +921,8 @@ final class MarkedCompositionTests: XCTestCase {
             editor.isComposingMarkedText, "preview fold reveal must not auto-commit")
         XCTAssertEqual(editor.buffer.text, "l0\nl1\nZ\nl3\nl4\n")
         XCTAssertTrue(editor.foldState.hiddenLines.isEmpty, "preview reveals fold for edit")
-        XCTAssertNotEqual(editor.foldState, foldsBefore)
+        XCTAssertGreaterThan(editor.foldState.version, versionBefore)
+        let previewVersion = editor.foldState.version
         XCTAssertEqual(editor.undoTree.transactionCount, 0)
 
         // Repeated preview keeps the original fold snapshot for cancel.
@@ -929,13 +932,20 @@ final class MarkedCompositionTests: XCTestCase {
         XCTAssertTrue(editor.isComposingMarkedText)
         XCTAssertEqual(editor.buffer.text, "l0\nl1\nZZ\nl3\nl4\n")
         XCTAssertTrue(editor.foldState.hiddenLines.isEmpty)
+        let previewVersionBeforeCancel = editor.foldState.version
+        XCTAssertGreaterThanOrEqual(previewVersionBeforeCancel, previewVersion)
 
         let cancel = editor.cancelMarkedComposition()
         XCTAssertNil(cancel.transaction)
         XCTAssertEqual(editor.buffer.text, "l0\nl1\nl2\nl3\nl4\n")
         XCTAssertFalse(editor.isComposingMarkedText)
-        XCTAssertEqual(editor.foldState, foldsBefore, "net-zero cancel restores fold snapshot")
+        assertFoldStateSemanticallyEqual(
+            editor.foldState, foldsBefore, "net-zero cancel restores fold snapshot")
         XCTAssertEqual(editor.foldState.hiddenLines, [2..<4])
+        XCTAssertGreaterThanOrEqual(
+            editor.foldState.version, previewVersionBeforeCancel,
+            "cancel must not rewind fold version")
+        XCTAssertGreaterThanOrEqual(editor.foldState.version, versionBefore)
         XCTAssertEqual(editor.selections, selectionsBefore)
         XCTAssertEqual(editor.undoTree.transactionCount, 0)
         XCTAssertFalse(editor.canUndo)
@@ -949,6 +959,7 @@ final class MarkedCompositionTests: XCTestCase {
         installClosedFold(editor, startRow: 1, endRow: 3)
         try cursor(editor, 1)
         let foldsBefore = editor.foldState
+        let versionBefore = foldsBefore.version
 
         _ = try editor.updateMarkedComposition(
             replacing: 2..<9, with: "!",
@@ -956,14 +967,19 @@ final class MarkedCompositionTests: XCTestCase {
         XCTAssertTrue(editor.isComposingMarkedText)
         XCTAssertEqual(editor.buffer.text, "l0!l3\nl4\n")
         XCTAssertTrue(editor.foldState.hiddenLines.isEmpty)
-        XCTAssertNotEqual(editor.foldState, foldsBefore)
+        let previewVersion = editor.foldState.version
+        XCTAssertGreaterThan(previewVersion, versionBefore)
 
         let cancel = editor.cancelMarkedComposition()
         XCTAssertNil(cancel.transaction)
         XCTAssertEqual(editor.buffer.text, "l0\nl1\nl2\nl3\nl4\n")
         XCTAssertFalse(editor.isComposingMarkedText)
-        XCTAssertEqual(editor.foldState, foldsBefore)
+        assertFoldStateSemanticallyEqual(editor.foldState, foldsBefore)
         XCTAssertEqual(editor.foldState.hiddenLines, [2..<4])
+        XCTAssertGreaterThanOrEqual(
+            editor.foldState.version, previewVersion,
+            "cancel must not rewind fold version")
+        XCTAssertGreaterThanOrEqual(editor.foldState.version, versionBefore)
         XCTAssertEqual(editor.selections, SelectionSet([.cursor(1)]))
         XCTAssertFalse(editor.isDirty)
         XCTAssertEqual(editor.undoTree.transactionCount, 0)
@@ -984,6 +1000,7 @@ final class MarkedCompositionTests: XCTestCase {
         XCTAssertEqual(editor.buffer.text, "l0\nl1\nZZZ\nl3\nl4\n")
         XCTAssertTrue(editor.foldState.hiddenLines.isEmpty)
         XCTAssertEqual(editor.undoTree.transactionCount, 0)
+        XCTAssertNotEqual(editor.foldState.ranges, foldsBefore.ranges)
 
         let commit = editor.commitMarkedComposition()
         XCTAssertNotNil(commit.transaction)
@@ -991,7 +1008,7 @@ final class MarkedCompositionTests: XCTestCase {
         XCTAssertFalse(editor.isComposingMarkedText)
         XCTAssertEqual(editor.undoTree.transactionCount, 1)
         XCTAssertEqual(editor.buffer.text, "l0\nl1\nZZZ\nl3\nl4\n")
-        XCTAssertNotEqual(editor.foldState, foldsBefore)
+        XCTAssertNotEqual(editor.foldState.ranges, foldsBefore.ranges)
         XCTAssertTrue(editor.foldState.hiddenLines.isEmpty, "commit keeps revealed fold coherent")
         let committedFold = try XCTUnwrap(editor.foldState.ranges.first)
         XCTAssertEqual(committedFold.startRow, 1)

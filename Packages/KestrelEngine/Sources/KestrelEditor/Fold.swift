@@ -44,12 +44,29 @@ public struct FoldState: Equatable {
     public internal(set) var manual: [FoldKey: Bool] = [:]
     public internal(set) var foldlevel: Int32 = FOLD_LEVEL_ALL_OPEN
     public internal(set) var enabled: Bool = true
+    /// Monotonic cache key bumped whenever installed folds, manual
+    /// overrides, fold level, enabled state, or hidden rows change.
+    /// It never moves backwards, including across composition cancel.
     public internal(set) var version: UInt64 = 0
     private var hidden: [Range<Int>] = []
 
     public init() {}
 
     public mutating func install(_ input: [FoldRange]) {
+        let installed = Self.installedFolds(from: input)
+        let keys = Set(installed.map { $0.key })
+        let newManual = manual.filter { keys.contains($0.key) }
+        if installed != ranges || newManual != manual {
+            ranges = installed
+            manual = newManual
+            bump()
+        }
+    }
+
+    /// Computes the effective installed fold list for `input` (drops
+    /// invalid ranges, sorts, dedups, laminarizes, labels levels) without
+    /// mutating fold state.
+    static func installedFolds(from input: [FoldRange]) -> [InstalledFold] {
         var candidates = input.filter { $0.endByte > $0.startByte && $0.endRow > $0.startRow }
         candidates.sort { a, b in
             a.startByte != b.startByte ? a.startByte < b.startByte : a.endByte > b.endByte
@@ -69,12 +86,30 @@ public struct FoldState: Equatable {
             installed.append(InstalledFold(key: FoldKey(startByte: r.startByte, endByte: r.endByte),
                                             startRow: r.startRow, endRow: r.endRow, level: level))
         }
-        let keys = Set(installed.map { $0.key })
-        let newManual = manual.filter { keys.contains($0.key) }
-        if installed != ranges || newManual != manual {
-            ranges = installed
-            manual = newManual
-            bump()
+        return installed
+    }
+
+    /// Restores the semantic fold snapshot (ranges, manual overrides,
+    /// fold level, enabled flag, hidden rows) while keeping `version`
+    /// monotonic. If the restored state differs from the current state,
+    /// `version` advances past both current and snapshot versions so
+    /// fold-version-keyed caches invalidate rather than observing a
+    /// rollback to a stale preview version.
+    mutating func restoreSnapshot(_ snapshot: FoldState) {
+        let semanticChanged = ranges != snapshot.ranges
+            || manual != snapshot.manual
+            || foldlevel != snapshot.foldlevel
+            || enabled != snapshot.enabled
+            || hidden != snapshot.hidden
+        ranges = snapshot.ranges
+        manual = snapshot.manual
+        foldlevel = snapshot.foldlevel
+        enabled = snapshot.enabled
+        hidden = snapshot.hidden
+        if semanticChanged {
+            version = max(version, snapshot.version) &+ 1
+        } else if version < snapshot.version {
+            version = snapshot.version
         }
     }
 

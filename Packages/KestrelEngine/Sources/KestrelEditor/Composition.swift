@@ -12,8 +12,10 @@ struct ActiveComposition {
     /// Selection immediately before the composition began.
     var selectionsBefore: SelectionSet
     /// Fold state immediately before the composition began. Preview edits
-    /// may open or remap folds; cancel restores this snapshot so a
-    /// net-zero cancel leaves presentation state unchanged.
+    /// may open or remap folds; cancel restores this snapshot's semantic
+    /// state while keeping `FoldState.version` monotonic so a net-zero
+    /// cancel leaves presentation state unchanged without rewinding
+    /// fold-version-keyed caches.
     var foldStateBefore: FoldState
     /// Current span of the marked text in the live buffer.
     var currentRange: Range<Int>
