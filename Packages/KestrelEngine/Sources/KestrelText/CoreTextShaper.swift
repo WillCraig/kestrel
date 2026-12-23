@@ -12,6 +12,13 @@ import Foundation
 /// CoreText font. Non-ASCII clusters emit every CTRun glyph (some clusters expand to multiple
 /// glyphs); clusters containing fallback-face glyphs are marked `.fallback` so the direct
 /// primary-font frame path reports them instead of painting them through the wrong CTFont.
+///
+/// Every shaped glyph also carries its resolved `GlyphFaceIdentity` (the actual primary or
+/// fallback run `CTFont`). The identity is materialized once per shaped line for the primary
+/// face (ASCII fast path and shared non-ASCII primary runs) and once per fallback CTRun; it is
+/// not cached across non-ASCII fallback clusters yet, so per-line shaping now performs a small
+/// amount of CoreText font-metadata work. Benchmark before claiming hot-path budgets; cache
+/// fallback identity per line if profiling shows it matters.
 public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
     public let tabWidth: Int
 
