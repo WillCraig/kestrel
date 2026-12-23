@@ -11,23 +11,19 @@ public final class MetalEditorViewRef {
 
 /// SwiftUI host for `MetalEditorView`.
 ///
-/// The binding flows one way per change: edits made in the view call
-/// `onEdit(text, caretCharIndex)` (the host writes the binding and
-/// updates the window model's cursor), while binding writes that
-/// originate outside the view (document switch, restoration) are
-/// pushed into the view with `setTextFromBinding` semantics — the
-/// view's own `text` setter, which preserves caret/scroll where
-/// possible. The equality guard in `updateUIView` breaks the update
-/// loop when the host echoes the view's own edit back.
-///
-/// Additive integration note (issue #3 PR): `EditorWindowView` swaps
-/// its `TextEditor` for this representable when Metal is available
-/// and keeps the `TextEditor` as the no-Metal fallback.
+/// The editor view is attached directly to the selected
+/// `NativeEditorDocument` (the window model's single text/selection/
+/// undo authority). There is no `Binding<String>` edit round-trip:
+/// document changes flow back through `onDocumentChange`, and document
+/// switches re-attach inside `updateUIView` while preserving the
+/// non-selected document's own caret/selection state.
 public struct MetalEditorRepresentable: UIViewRepresentable {
-    @Binding public var text: String
-    /// `(newText, caretCharacterIndex, line, column)` — line/column
-    /// are 0-based character coordinates for the status bar.
-    public var onEdit: ((String, Int, Int, Int) -> Void)?
+    /// The live document authority to present (nil shows an inert
+    /// empty editor; production selects the model's native document).
+    public var document: NativeEditorDocument?
+    /// Coalescible document-change projection (identity, versions,
+    /// dirty, caret/selection line-column; never document text).
+    public var onDocumentChange: ((NativeEditorDocument.Change) -> Void)?
     /// Vim UI mirror (issue #16, additive): when present, the view
     /// routes keys through the core engine and this object drives
     /// the status bar / Which-Key popup / ex line.
@@ -91,8 +87,8 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
     public var smoothScrollingEnabled: Bool = true
 
     public init(
-        text: Binding<String>,
-        onEdit: ((String, Int, Int, Int) -> Void)? = nil,
+        document: NativeEditorDocument?,
+        onDocumentChange: ((NativeEditorDocument.Change) -> Void)? = nil,
         vimUI: VimUIState,
         vimFilename: String? = nil,
         highlightFilename: String? = nil,
@@ -114,8 +110,8 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         themeIsExplicit: Bool = false,
         smoothScrollingEnabled: Bool = true
     ) {
-        _text = text
-        self.onEdit = onEdit
+        self.document = document
+        self.onDocumentChange = onDocumentChange
         _vimUI = ObservedObject(wrappedValue: vimUI)
         self.vimFilename = vimFilename
         self.highlightFilename = highlightFilename
@@ -139,12 +135,14 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
     }
 
     public func makeUIView(context: Context) -> MetalEditorView {
-        let view = MetalEditorView(text: text)
-        viewRef?.view = view
-        view.onTextChange = { [weak view] newText, caret in
-            context.coordinator.parent = self
-            context.coordinator.handleEdit(newText: newText, caret: caret, view: view)
+        let view: MetalEditorView
+        if let document {
+            view = MetalEditorView(document: document)
+        } else {
+            view = MetalEditorView(text: "")
         }
+        viewRef?.view = view
+        wireDocumentCallbacks(to: view, context: context)
         view.onFindKeyCommand = { action in
             context.coordinator.parent?.onFindKeyCommand?(action)
         }
@@ -171,12 +169,30 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         view.smoothScrollingEnabled = smoothScrollingEnabled
         view.problemUnderlines = problemUnderlines
         view.diagnostics = problemDiagnostics
+        view.syncFoldsForCurrentText()
         return view
     }
 
     public func updateUIView(_ uiView: MetalEditorView, context: Context) {
         context.coordinator.parent = self
+        wireDocumentCallbacks(to: uiView, context: context)
         wireVimCallbacks(to: uiView, context: context)
+        let switchedDocument: Bool
+        if let document {
+            if uiView.document !== document {
+                uiView.attach(document: document)
+                context.coordinator.resetForDocumentSwitch()
+                switchedDocument = true
+            } else {
+                switchedDocument = false
+            }
+        } else if uiView.document != nil {
+            uiView.detach()
+            context.coordinator.resetForDocumentSwitch()
+            switchedDocument = true
+        } else {
+            switchedDocument = false
+        }
         uiView.vimFilename = vimFilename
         uiView.highlightFilename = highlightFilename
         uiView.vimWorkspaceRoot = vimWorkspaceRoot
@@ -184,8 +200,8 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
             uiView.vimEnabled = uiViewVimEnabled
         }
         context.coordinator.applyPendingVimrcIfNeeded(to: uiView)
-        if uiView.text != text {
-            uiView.text = text
+        if switchedDocument {
+            _ = uiView.syncFoldsForCurrentText()
         }
         if uiView.findHighlightRanges != findHighlights {
             uiView.findHighlightRanges = findHighlights
@@ -228,9 +244,19 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
 
     private var uiViewVimEnabled: Bool { vimUI.isEnabled }
 
+    /// Installs the document-change forwarder (no text binding/echo)
+    /// and Vim snapshot/effect/clipboard plumbing. Re-run on every
+    /// update so closures capture the current representable.
+    private func wireDocumentCallbacks(to view: MetalEditorView, context: Context) {
+        view.onDocumentChange = { change in
+            context.coordinator.parent = self
+            context.coordinator.parent?.onDocumentChange?(change)
+        }
+    }
+
     /// Installs the snapshot/effect/feed plumbing. Re-run on every
     /// update so closures capture the current representable (the
-    /// same pattern `onTextChange` above uses).
+    /// same pattern `onDocumentChange` above uses).
     private func wireVimCallbacks(to view: MetalEditorView, context: Context) {
         view.onVimSnapshot = { [weak vimUI] snapshot in
             context.coordinator.parent = self
@@ -249,7 +275,10 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         }
     }
 
-    public static func dismantleUIView(_ uiView: MetalEditorView, coordinator: Coordinator) {}
+    public static func dismantleUIView(_ uiView: MetalEditorView, coordinator: Coordinator) {
+        uiView.onDocumentChange = nil
+        uiView.detach()
+    }
 
     public func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -266,6 +295,15 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         var lastAppliedTheme: EditorFrameBuilder.Theme?
         var lastThemeExplicit = false
 
+        /// A document switch behaves like the former per-document view
+        /// recreation: per-document one-shot tokens and vimrc install
+        /// state reset, while view-level theme/font/Vim settings stay.
+        func resetForDocumentSwitch() {
+            lastAppliedVimrcID = nil
+            lastRevealToken = nil
+            lastFindReplaceToken = nil
+        }
+
         /// Applies a pending vimrc load/reset request from the
         /// SwiftUI chrome once per request (issue #16). Diagnostics
         /// are reported back asynchronously — publishing state
@@ -279,18 +317,6 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
             let vimUI = parent.vimUI
             DispatchQueue.main.async {
                 vimUI.reportVimrcDiagnostics(warnings)
-            }
-        }
-
-        func handleEdit(newText: String, caret: Int, view: MetalEditorView?) {
-            guard let parent else { return }
-            if parent.text != newText {
-                parent.text = newText
-            }
-            if let onEdit = parent.onEdit {
-                let location = EditorFrameBuilder().lineAndCharacterColumn(
-                    forCharIndex: caret, in: newText)
-                onEdit(newText, caret, location.line, location.column)
             }
         }
     }

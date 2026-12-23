@@ -1,8 +1,54 @@
 import CoreText
+import KestrelEditor
+import KestrelSyntax
 import Metal
 import QuartzCore
 import UIKit
 import os
+
+/// Cache key for the document-derived fold display map.
+struct FoldMapCacheKey: Equatable {
+    var buffer: DocumentBufferKey
+    var foldVersion: UInt64
+    var logicalLineCount: Int
+}
+
+/// Identity of one immutable buffer snapshot of the attached document.
+/// View-only caches are keyed by `(epoch, version)` so reloads that
+/// restart `buffer.version` at 0 still invalidate.
+struct DocumentBufferKey: Equatable {
+    var documentID: ObjectIdentifier
+    var epoch: UInt64
+    var version: UInt64
+}
+
+/// Routes `UIView`/edit-menu undo/redo to the attached document's single
+/// Editor undo tree instead of a view-local snapshot stack.
+final class DocumentUndoManager: UndoManager {
+    weak var view: MetalEditorView?
+
+    override var canUndo: Bool {
+        MainActor.assumeIsolated { view?.document?.canUndo ?? false }
+    }
+
+    override var canRedo: Bool {
+        MainActor.assumeIsolated { view?.document?.canRedo ?? false }
+    }
+
+    override func undo() {
+        MainActor.assumeIsolated {
+            guard let document = view?.document else { return }
+            _ = try? document.undo()
+        }
+    }
+
+    override func redo() {
+        MainActor.assumeIsolated {
+            guard let document = view?.document else { return }
+            _ = try? document.redo()
+        }
+    }
+}
 
 /// Editable Metal editor surface: a `UIView` backed by `CAMetalLayer`
 /// that walks the encoded display list (`DisplayListCodec`) each
@@ -14,79 +60,69 @@ import os
 /// and edits/caret moves carry damage rects so unchanged regions of
 /// the retained backing texture are never redrawn.
 ///
-/// Editing surface: `UITextInput` + `UIKeyInput` (software keyboard,
-/// dictation, predictive text), hardware-keyboard commands (arrows,
-/// shift-extend, Cmd+↑/↓, Home/End, Cmd+A), tap-to-place caret,
-/// double-tap word / triple-tap line, tap-hold loupe drags,
-/// draggable selection handles, Pencil hover caret preview
-/// (`Editor/Touch/`, issue #6), two-finger pan scrolling,
-/// two-/three-finger undo/redo/cut/copy/paste gestures, and
-/// Copy/Cut/Paste/Undo/Redo via the edit menu. Engine semantics (rope, selections, undo tree) stay
-/// in kestrel-core; this view owns the current text until the C ABI
-/// grows a read-back/edit surface, and reports every change through
-/// `onTextChange` for the SwiftUI model to persist.
-///
-/// Accessibility (issue #5, `Accessibility/`): the view is a
-/// single accessibility element implementing
-/// `UIAccessibilityReadingContent` (line-by-line reading, page
-/// content) with Diagnostics and Symbols rotors, custom actions
-/// and keyboard jumps to the next/previous problem or
-/// declaration; diagnostics/task results are announced through
-/// `accessibilityAnnouncer`. The font tracks Dynamic Type
-/// (`preferredContentSizeCategory`), Increase Contrast swaps in
-/// the high-contrast theme, and Reduce Motion disables momentum
-/// scrolling.
+/// Editing authority: the view is attached to one
+/// `NativeEditorDocument` (`KestrelEditor.Editor`), which owns text,
+/// selections, undo/redo, folds and IME composition. The view owns
+/// only presentation state (scroll, overlays, hover, transient
+/// selection decoration, font/theme caches) and forwards edits through
+/// the document; a standalone `init(text:)` view creates its own
+/// document for tests/fallbacks.
 public final class MetalEditorView: UIView {
-    /// Called after every text/caret change performed in the view:
-    /// `(newText, caretCharacterIndex)`.
+    /// Called after every text/caret change performed through the
+    /// attached document: `(newText, caretCharacterIndex)`. Kept for
+    /// existing view tests/chrome; production uses `onDocumentChange`.
     public var onTextChange: ((String, Int) -> Void)?
 
-    /// The document text. Setting it programmatically (SwiftUI binding)
-    /// preserves the caret/scroll position as far as possible and
-    /// requests a full redraw.
-    public var text: String = "" {
-        didSet {
-            // Any text change invalidates column-selection indices.
-            columnSelectionRanges = nil
-            // A document switch (or edit) ends any smooth-scroll
-            // animation aimed at the old content (issue #32).
-            smoothScrollAnimation = nil
-            caretCharIndex = min(caretCharIndex, text.count)
-            if let anchor = selectionAnchor {
-                selectionAnchor = min(anchor, text.count)
-            }
-            // Issue #741 shell slice S: mirror the text into the
-            // core-owned fold authority before layout/clamp math reads
-            // the fold-aware display map.
-            syncFoldsForCurrentText()
-            clampScrollOffset()
-            refreshTouchOverlays()
-            // Edit transactions set `text` too, but request their own
-            // line-band damage below; only external sets force full.
-            if !suppressTextRedraw {
-                requestRedraw(.full)
-            }
-            // Issue #16 (additive): external sets (binding writes,
-            // undo restore) bypass the edit paths below, so sync
-            // them into the Vim engine here.
-            if !suppressTextRedraw {
-                syncTextToVimIfNeeded()
-            }
-        }
+    /// Coalescible host callback for document changes (identity,
+    /// versions, dirty, selection/caret projection — never a full-text
+    /// binding round-trip).
+    public var onDocumentChange: ((NativeEditorDocument.Change) -> Void)?
+
+    /// The document authority this view presents. Standalone
+    /// `init(text:)` views own a private document; production windows
+    /// attach the selected `NativeEditorDocument` from the model.
+    public private(set) var document: NativeEditorDocument?
+    private var documentObserverToken: UUID?
+    private var handlingDocumentChange = false
+    private var viewMutationDepth = 0
+    private var lastObservedBufferKey: DocumentBufferKey?
+    private var lastObservedFoldVersion: UInt64 = 0
+    private var lastObservedSelectionAnchor: Int?
+    private var lastObservedSelectionHead: Int?
+
+    private lazy var documentUndoManager: DocumentUndoManager = {
+        let manager = DocumentUndoManager()
+        manager.view = self
+        return manager
+    }()
+
+    public override var undoManager: UndoManager? { documentUndoManager }
+
+    /// The current document text snapshot. Computed from the attached
+    /// `NativeEditorDocument` and cached only per `(epoch, version)`
+    /// snapshot; never a second stored authority. Setting it replaces
+    /// the document text through the single Editor transaction path
+    /// (host/test compatibility).
+    public var text: String {
+        get { currentTextSnapshot() }
+        set { setDocumentTextFromHost(newValue) }
     }
 
-    public private(set) var caretCharIndex: Int = 0
-    /// Anchor of a selection drag / shift-extend, in character
-    /// indices; nil means a collapsed caret.
-    public private(set) var selectionAnchor: Int?
-    public private(set) var scrollOffset: CGPoint = .zero
+    public var caretCharIndex: Int {
+        guard let selection = document?.primarySelection else { return 0 }
+        return charIndex(forScalarIndex: selection.head)
+    }
 
-    /// Column (rectangular) selection segments from an option-drag
-    /// pointer drag (`Editor/Pointer/`, issue #7), in ascending line
-    /// order; nil when no column selection is active. Any text
-    /// change or linear caret move clears it — its character
-    /// indices would be meaningless afterwards.
-    public private(set) var columnSelectionRanges: [Range<Int>]?
+    /// Anchor of a selection drag / shift-extend, in view character
+    /// indices; nil means a collapsed caret. Derived from the document
+    /// selection.
+    public var selectionAnchor: Int? {
+        guard let selection = document?.primarySelection,
+              selection.anchor != selection.head else { return nil }
+        return charIndex(forScalarIndex: selection.anchor)
+    }
+
+    public private(set) var scrollOffset: CGPoint = .zero
 
     /// Diagnostics for the current document (issue #5), fed by the
     /// shell/LSP bridge when it sets them. Setting a new set
@@ -211,10 +247,15 @@ public final class MetalEditorView: UIView {
 
     /// The engine bridge owner; nil until Vim is first enabled.
     var vimController: VimController?
-    /// Core-owned fold authority for this document (issue #741 shell
-    /// slice S); folds are installed by core syntax refresh and changed
-    /// through core fold actions, never modelled Swift-side.
-    let foldController = EditorFoldController()
+    /// View-owned syntax-fold parsing/installation into the document's
+    /// single Editor authority, plus the cached display-row projection.
+    private var foldParser: Parser?
+    private var foldFolder: Folder?
+    private var installedFoldFilename: String?
+    private var installedFoldBufferKey: DocumentBufferKey?
+    private var cachedFoldMap: FoldDisplayMap?
+    private var cachedFoldMapKey: FoldMapCacheKey?
+    private var isSyncingFoldRanges = false
     /// True when the key sequence just fed is a class-B Vim landing
     /// (search/mark/undo style) that should reveal a fold rather than
     /// snap to its header.
@@ -301,7 +342,7 @@ public final class MetalEditorView: UIView {
             // A gutter-showing theme changes the text inset, so
             // the cached content size (scroll range) must be
             // recomputed under the new theme (issue #45).
-            cachedContentText = nil
+            cachedContentKey = nil
             requestRedraw(.full)
         }
     }
@@ -379,7 +420,7 @@ public final class MetalEditorView: UIView {
         }
         fontMetrics = EditorFontMetrics.metrics(for: ctFont)
         renderer?.atlas.reset()
-        cachedContentText = nil
+        cachedContentKey = nil
         clampScrollOffset()
         refreshTouchOverlays()
         // Issue #41: char advance/line height just changed, so
@@ -404,7 +445,7 @@ public final class MetalEditorView: UIView {
     private var fullRedrawPending = true
     private var caretBlinkVisible = true
     private var cachedContentSize: CGSize = .zero
-    private var cachedContentText: String?
+    private var cachedContentKey: DocumentBufferKey?
     /// Fold map snapshot the cached content size was computed with
     /// (issue #741): fold toggles can change scroll extent with the
     /// same text.
@@ -414,31 +455,34 @@ public final class MetalEditorView: UIView {
     /// for highlighting (issue #39) does not re-split the document
     /// on every vsync.
     private var cachedLineCount = 0
-    private var cachedLineCountText: String?
-    private var suppressTextRedraw = false
-    var markedTextRange16: Range<Int>?
-    /// Active IME composition (issue #4), mirrored into
-    /// `markedTextRange16` in UTF-16 units for `UITextInput`.
-    var markedComposition: MarkedTextState?
+    private var cachedLineCountKey: DocumentBufferKey?
+    /// Text snapshot cache keyed by buffer identity (never authority;
+    /// dropped on every buffer mutation).
+    private var cachedTextSnapshot: String?
+    private var cachedTextKey: DocumentBufferKey?
+    /// Current IME marked span in UTF-16 offsets, derived from the
+    /// document's active composition.
+    var markedTextRange16: Range<Int>? { document?.markedCompositionUTF16Range }
+    var isMarkedTextComposing: Bool { document?.isComposingMarkedText ?? false }
     /// The `UITextInputDelegate` the system installs (issue #4).
     /// #3 discarded it in the `inputDelegate` stub, which breaks IME
     /// coordination; the view now stores it and forwards change
     /// notifications.
     var storedInputDelegate: UITextInputDelegate?
-    /// Cached UTF-16 offset map for `cachedUTF16Text` (issue #4), so
-    /// `UITextInput` position queries stay off the O(n) rescan path.
+    /// Cached UTF-16 offset map for the attached document's current
+    /// buffer identity (issue #4), so `UITextInput` position queries
+    /// stay off the O(n) rescan path.
     var cachedUTF16Map: UTF16OffsetMap?
-    var cachedUTF16Text: String?
-    /// Derived-symbol cache (issue #5), keyed by the text it was
-    /// extracted from, mirroring the UTF-16 map cache above.
+    var cachedUTF16Key: DocumentBufferKey?
+    /// Derived-symbol cache (issue #5), keyed by buffer identity.
     var cachedAccessibilitySymbols: [EditorSymbol]?
-    var cachedAccessibilitySymbolText: String?
+    var cachedAccessibilitySymbolKey: DocumentBufferKey?
     /// Line-split cache for the ReadingContent methods (issue #5):
     /// VoiceOver explore-by-touch asks for line number/content/
     /// frame on every finger move, and re-splitting the document
     /// per call made each ask O(n).
     var cachedAccessibilityLines: [EditorFrameBuilder.TextLine]?
-    var cachedAccessibilityLinesText: String?
+    var cachedAccessibilityLinesKey: DocumentBufferKey?
     /// Whether `theme` was set explicitly by the host (issue #5);
     /// while true, Increase Contrast does not override it.
     var themeSetExplicitly = false
@@ -484,13 +528,12 @@ public final class MetalEditorView: UIView {
 
     // MARK: - Init / layer
 
-    public init(text: String = "") {
+    public init(document: NativeEditorDocument) {
         let device = MTLCreateSystemDefaultDevice()
         renderer = device.flatMap { MetalDisplayListRenderer(device: $0) }
         uiFont = MetalEditorView.makeEditorFont()
         fontMetrics = EditorFontMetrics.metrics(for: MetalEditorView.ctFont(from: uiFont))
         super.init(frame: .zero)
-        self.text = text
         isAccessibilityElement = true
         accessibilityTraits = [.staticText]
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handleScrollPan(_:)))
@@ -507,7 +550,327 @@ public final class MetalEditorView: UIView {
         NotificationCenter.default.addObserver(
             self, selector: #selector(contentSizeCategoryChanged),
             name: UIContentSizeCategory.didChangeNotification, object: nil)
+        attach(document: document)
         updateAccessibility()
+    }
+
+    /// Standalone/test initializer: the view owns a private
+    /// `NativeEditorDocument` for the supplied text (there is still no
+    /// view-local text/undo authority). Production views attach the
+    /// window model's document through `attach(document:)`.
+    public convenience init(text: String = "") {
+        self.init(document: NativeEditorDocument(
+            path: "", text: text, baseline: .currentText))
+    }
+
+    // MARK: - Document attachment
+
+    /// Attaches the single document authority this view presents.
+    /// Detaches any previous document first (committing its active IME
+    /// composition), resets view-only presentation state (scroll,
+    /// overlays, transient selections, Vim mirror, fold/syntax caches)
+    /// and reads the new document's selection. Safe to call from
+    /// `updateUIView` on every tab/document switch; calling with the
+    /// already-attached document is a no-op.
+    public func attach(document newDocument: NativeEditorDocument) {
+        if self.document === newDocument {
+            return
+        }
+        tearDownAttachedDocument(commitComposition: true, resetPresentation: true)
+        document = newDocument
+        documentObserverToken = newDocument.addChangeObserver { [weak self] change in
+            self?.documentDidChange(change)
+        }
+        resetViewOnlyStateForDocument()
+        seedObservedDocumentState()
+        resetFoldCoordinator()
+        invalidateBufferCaches()
+        syntaxHighlighter.invalidate()
+        scrollOffset = .zero
+        _ = syncFoldsForCurrentText()
+        installVimForAttachedDocument()
+        updateAccessibility()
+        refreshTouchOverlays()
+        requestRedraw(.full)
+    }
+
+    /// Detaches the current document authority, restoring this view to
+    /// an inert empty presentation. Active IME composition on the old
+    /// document is committed so no marked text is left dangling.
+    public func detach() {
+        tearDownAttachedDocument(commitComposition: true, resetPresentation: true)
+        updateAccessibility()
+        refreshTouchOverlays()
+        requestRedraw(.full)
+    }
+
+    private func tearDownAttachedDocument(
+        commitComposition: Bool, resetPresentation: Bool
+    ) {
+        if let token = documentObserverToken {
+            document?.removeChangeObserver(token)
+            documentObserverToken = nil
+        }
+        if commitComposition, let old = document, old.isComposingMarkedText {
+            _ = old.commitMarkedComposition()
+        }
+        if let controller = vimController {
+            stopVimPollTimer()
+            _ = controller
+        }
+        vimController = nil
+        document = nil
+        lastObservedBufferKey = nil
+        lastObservedFoldVersion = 0
+        lastObservedSelectionAnchor = nil
+        lastObservedSelectionHead = nil
+        resetFoldCoordinator()
+        invalidateBufferCaches()
+        syntaxHighlighter.invalidate()
+        if resetPresentation {
+            resetViewOnlyStateForDocument()
+        }
+    }
+
+    private func resetViewOnlyStateForDocument() {
+        cancelLoupeTimer()
+        touchPressState.cancel()
+        touchLoupeView.hide()
+        pencilHoverPreviewView.hide()
+        foldTogglePressActive = false
+        tapSequenceTracker.reset()
+        columnSelectionRanges = nil
+        clearVimTransientState()
+        pendingMarkLanding = false
+        revealNextLanding = false
+        fedKeysSinceApply = []
+        vimLastSyncedClipboardText = nil
+        vimLastSyncedViewport = nil
+        smoothScrollAnimation = nil
+        cancelMomentum()
+        scrollOffset = .zero
+    }
+
+    private func clearVimTransientState() {
+        vimYankFlashWorkItem?.cancel()
+        vimYankFlashWorkItem = nil
+        vimYankFlashRanges = nil
+        vimEasymotionLabels = nil
+        vimAdditionalSelectionRanges = nil
+        vimCaretShape = .bar
+        vimCurrentMode = .normal
+    }
+
+    private func installVimForAttachedDocument() {
+        guard vimEnabled else { return }
+        installVimControllerIfNeeded()
+        guard let controller = vimController else { return }
+        if let snapshot = controller.refresh() {
+            applyVimSnapshot(snapshot)
+        }
+        syncVimViewportIfNeeded(force: true)
+    }
+
+    private func resetFoldCoordinator() {
+        foldParser = nil
+        foldFolder = nil
+        installedFoldFilename = nil
+        installedFoldBufferKey = nil
+        cachedFoldMap = nil
+        cachedFoldMapKey = nil
+        isSyncingFoldRanges = false
+    }
+
+    private func seedObservedDocumentState() {
+        guard let document else {
+            lastObservedBufferKey = nil
+            lastObservedFoldVersion = 0
+            lastObservedSelectionAnchor = nil
+            lastObservedSelectionHead = nil
+            return
+        }
+        lastObservedBufferKey = documentBufferKey()
+        lastObservedFoldVersion = document.foldVersion
+        let selection = document.primarySelection
+        lastObservedSelectionAnchor = selection?.anchor
+        lastObservedSelectionHead = selection?.head
+    }
+
+    // MARK: - Document access / caches
+
+    func documentBufferKey() -> DocumentBufferKey? {
+        guard let document else { return nil }
+        return DocumentBufferKey(
+            documentID: ObjectIdentifier(document),
+            epoch: document.editor.bufferEpoch,
+            version: document.editor.buffer.version)
+    }
+
+    private func currentTextSnapshot() -> String {
+        guard let document else { return "" }
+        guard let key = documentBufferKey() else { return document.text }
+        if cachedTextKey == key, let snapshot = cachedTextSnapshot {
+            return snapshot
+        }
+        let snapshot = document.text
+        cachedTextSnapshot = snapshot
+        cachedTextKey = key
+        return snapshot
+    }
+
+    private func invalidateBufferCaches() {
+        cachedTextSnapshot = nil
+        cachedTextKey = nil
+        cachedContentKey = nil
+        cachedContentFoldMap = nil
+        cachedLineCountKey = nil
+        cachedUTF16Map = nil
+        cachedUTF16Key = nil
+        cachedAccessibilitySymbols = nil
+        cachedAccessibilitySymbolKey = nil
+        cachedAccessibilityLines = nil
+        cachedAccessibilityLinesKey = nil
+        cachedFoldMap = nil
+        cachedFoldMapKey = nil
+    }
+
+    /// Replaces the whole document text through the attached
+    /// document's transaction path (host/tests compatibility setter).
+    private func setDocumentTextFromHost(_ newValue: String) {
+        guard let document else { return }
+        guard newValue != text else { return }
+        let oldCaret = caretCharIndex
+        let oldAnchor = selectionAnchor
+        let charCount = newValue.count
+        let clampedCaret = max(0, min(oldCaret, charCount))
+        let clampedAnchor = oldAnchor.map { max(0, min($0, charCount)) }
+        let newMap = UTF16OffsetMap(newValue)
+        let scalarCaret = Self.scalarIndex(
+            forUTF16Offset: newMap.utf16Offset(forCharIndex: clampedCaret), in: newValue)
+        let scalarAnchor = clampedAnchor.map {
+            Self.scalarIndex(
+                forUTF16Offset: newMap.utf16Offset(forCharIndex: $0), in: newValue)
+        }
+        let selection = SelectionSet([Selection(
+            anchor: scalarAnchor ?? scalarCaret, head: scalarCaret)])
+        _ = try? document.setText(newValue, selectionsAfter: selection)
+        requestRedraw(.full)
+        updateAccessibility()
+        refreshTouchOverlays()
+        syncFoldsForCurrentText()
+        syncTextToVimIfNeeded()
+    }
+
+    static func scalarIndex(forUTF16Offset offset: Int, in text: String) -> Int {
+        var utf16 = 0
+        var scalarIndex = 0
+        for scalar in text.unicodeScalars {
+            if utf16 >= offset { break }
+            utf16 += String(scalar).utf16.count
+            scalarIndex += 1
+        }
+        return scalarIndex
+    }
+
+    func scalarIndex(forCharIndex charIndex: Int) -> Int {
+        guard let document else { return charIndex }
+        let offset16 = utf16Offset(forCharIndex: charIndex)
+        return document.charIndex(forUTF16Offset: offset16)
+    }
+
+    func scalarRange(forCharRange range: Range<Int>) -> Range<Int> {
+        let lower = scalarIndex(forCharIndex: range.lowerBound)
+        let upper = scalarIndex(forCharIndex: range.upperBound)
+        return min(lower, upper)..<max(lower, upper)
+    }
+
+    func charIndex(forScalarIndex scalarIndex: Int) -> Int {
+        guard let document else { return scalarIndex }
+        return charIndex(forUTF16Offset: document.utf16Offset(forCharIndex: scalarIndex))
+    }
+
+    /// Runs a view-initiated document mutation. The document observer
+    /// only invalidates caches while nested; the initiating view method
+    /// keeps ownership of redraw/damage, accessibility, overlays,
+    /// delegate notifications and Vim sync (preserving pre-cutover
+    /// behavior).
+    @discardableResult
+    func performViewDocumentMutation<T>(_ body: () throws -> T) rethrows -> T {
+        viewMutationDepth += 1
+        defer { viewMutationDepth -= 1 }
+        return try body()
+    }
+
+    /// Handles document change events (both local view mutations and
+    /// external reload/restore/direct-document updates). Local
+    /// mutations only refresh caches; external mutations refresh the
+    /// full presentation from the document without re-pushing text or
+    /// resetting the caret.
+    private func documentDidChange(_ change: NativeEditorDocument.Change) {
+        guard !handlingDocumentChange, let document else { return }
+        handlingDocumentChange = true
+        defer { handlingDocumentChange = false }
+
+        let previousBuffer = lastObservedBufferKey
+        let newBuffer = documentBufferKey()
+        var bufferChanged = previousBuffer != newBuffer
+        let previousFold = lastObservedFoldVersion
+        var foldChanged = change.foldVersion != previousFold
+        let selection = document.primarySelection
+        let selectionChanged = selection?.anchor != lastObservedSelectionAnchor
+            || selection?.head != lastObservedSelectionHead
+
+        if bufferChanged {
+            invalidateBufferCaches()
+            columnSelectionRanges = nil
+            smoothScrollAnimation = nil
+            if !document.isComposingMarkedText && !isSyncingFoldRanges {
+                _ = syncFoldsForCurrentText()
+            }
+            if document.foldVersion != change.foldVersion || document.foldVersion != previousFold {
+                foldChanged = true
+            }
+        }
+        if foldChanged {
+            cachedFoldMapKey = nil
+            cachedFoldMap = nil
+            cachedContentKey = nil
+            cachedContentFoldMap = nil
+        }
+        lastObservedBufferKey = newBuffer
+        lastObservedFoldVersion = document.foldVersion
+        lastObservedSelectionAnchor = selection?.anchor
+        lastObservedSelectionHead = selection?.head
+
+        guard viewMutationDepth == 0 else { return }
+
+        if bufferChanged || foldChanged {
+            clampScrollOffset()
+            refreshTouchOverlays()
+            requestRedraw(.full)
+            updateAccessibility()
+        } else if selectionChanged {
+            refreshTouchOverlays()
+            requestRedraw(.full)
+            updateAccessibility()
+        }
+        if !document.isComposingMarkedText {
+            if bufferChanged {
+                syncTextToVimIfNeeded()
+            } else if selectionChanged {
+                syncCursorToVimIfNeeded()
+            }
+        }
+        if bufferChanged {
+            notifyTextInputDelegateTextDidChange()
+        }
+        if selectionChanged {
+            notifyTextInputDelegateSelectionDidChange()
+        }
+        if bufferChanged || selectionChanged || foldChanged {
+            onTextChange?(text, caretCharIndex)
+            onDocumentChange?(change)
+        }
     }
 
     @available(*, unavailable)
@@ -606,8 +969,8 @@ public final class MetalEditorView: UIView {
         // (the next render would otherwise be the ~0.53s caret blink,
         // after the settle deadline). A changed mapping schedules a
         // full redraw and fresh scroll clamp.
-        if foldController.tick(text: text, filename: highlightFilename ?? vimFilename) {
-            cachedContentText = nil
+        if syncFoldsForCurrentText() {
+            cachedContentKey = nil
             cachedContentFoldMap = nil
             clampScrollOffset()
             fullRedrawPending = true
@@ -723,36 +1086,134 @@ public final class MetalEditorView: UIView {
 
     // MARK: - Scrolling & content size
 
-    /// Fold-aware display map for the current text (identity when no
-    /// fold is closed or the core authority has not synced this line
-    /// count yet). Core-derived, cached by `EditorFoldController`.
+    /// Fold-aware display map for the current document, derived from
+    /// the document's single Editor fold state and cached by
+    /// (buffer identity, fold version, logical line count).
     var foldMap: FoldDisplayMap {
-        let currentMap = foldController.map
+        guard let document, let bufferKey = documentBufferKey() else {
+            return FoldDisplayMap(logicalLineCount: 1)
+        }
         let lineCount = currentLineCount()
-        return currentMap.logicalLineCount == lineCount
-            ? currentMap
-            : FoldDisplayMap(logicalLineCount: lineCount)
+        let key = FoldMapCacheKey(
+            buffer: bufferKey,
+            foldVersion: document.foldVersion,
+            logicalLineCount: lineCount)
+        if let cachedFoldMapKey, cachedFoldMapKey == key, let cachedFoldMap {
+            return cachedFoldMap
+        }
+        let map = Self.buildFoldMap(
+            document: document, logicalLineCount: lineCount)
+        cachedFoldMap = map
+        cachedFoldMapKey = key
+        return map
     }
 
-    /// Mirrors the current text + language designator into the core
-    /// fold authority and invalidates caches if the mapping changed.
-    /// Returns true when the display mapping changed.
+    private static func buildFoldMap(
+        document: NativeEditorDocument, logicalLineCount: Int
+    ) -> FoldDisplayMap {
+        guard !document.foldRanges.isEmpty else {
+            return FoldDisplayMap(logicalLineCount: logicalLineCount)
+        }
+        let width: Float = 100_000
+        let displayCount = document.displayRowCount(widthPoints: width)
+        guard displayCount > 0, displayCount != logicalLineCount else {
+            return FoldDisplayMap(logicalLineCount: logicalLineCount)
+        }
+        var logicalLines: [Int] = []
+        logicalLines.reserveCapacity(displayCount)
+        for row in 0..<displayCount {
+            guard let line = document.logicalLineForDisplayRow(
+                row, widthPoints: width),
+                line >= 0, line < logicalLineCount
+            else {
+                return FoldDisplayMap(logicalLineCount: logicalLineCount)
+            }
+            if let last = logicalLines.last, line <= last {
+                return FoldDisplayMap(logicalLineCount: logicalLineCount)
+            }
+            logicalLines.append(line)
+        }
+        return FoldDisplayMap(
+            logicalLines: logicalLines, logicalLineCount: logicalLineCount)
+    }
+
+    /// Installs the current text's syntax folds into the document's
+    /// single Editor fold authority. Parsing runs only when the buffer
+    /// identity or language designator changed; fold actions and
+    /// selection updates never reparse. Returns true when the resulting
+    /// display mapping changed.
     @discardableResult
     func syncFoldsForCurrentText() -> Bool {
-        let changed = foldController.synchronize(
-            text: text, filename: highlightFilename ?? vimFilename)
-        if changed {
-            cachedContentText = nil
-            cachedContentFoldMap = nil
-            requestRedraw(.full)
+        guard let document, !isSyncingFoldRanges,
+              let bufferKey = documentBufferKey()
+        else { return false }
+        let filename = highlightFilename ?? vimFilename
+        guard installedFoldBufferKey != bufferKey || installedFoldFilename != filename else {
+            return false
         }
-        return changed
+        let oldMap = foldMap
+        isSyncingFoldRanges = true
+        defer { isSyncingFoldRanges = false }
+        if installedFoldFilename != filename {
+            installFoldLanguage(filename: filename)
+            installedFoldFilename = filename
+        }
+        let snapshot = text
+        if snapshot.utf8.count > SyntaxHighlighter.maximumBytes {
+            _ = document.setFoldRanges([])
+        } else if let foldParser, let foldFolder {
+            let bytes = Array(snapshot.utf8)
+            let ranges: [FoldRange] = (try? foldParser.parse(bytes))
+                .map { foldFolder.foldRanges($0, bytes) } ?? []
+            _ = document.setFoldRanges(ranges)
+        } else {
+            _ = document.setFoldRanges([])
+        }
+        installedFoldBufferKey = bufferKey
+        cachedFoldMap = nil
+        cachedFoldMapKey = nil
+        // foldMap query clears the content cache when the map changes.
+        let newMap = foldMap
+        guard newMap != oldMap else { return false }
+        cachedContentKey = nil
+        cachedContentFoldMap = nil
+        requestRedraw(.full)
+        return true
+    }
+
+    private func installFoldLanguage(filename: String?) {
+        foldParser = nil
+        foldFolder = nil
+        guard let language = Self.foldLanguage(for: filename),
+              let definition = Self.foldRegistry.get(language)
+        else { return }
+        foldParser = try? definition.parser()
+        foldFolder = try? definition.folder()
+    }
+
+    private static let foldRegistry = LanguageRegistry.builtin()
+
+    private static func foldLanguage(for filename: String?) -> Language? {
+        guard let raw = filename, !raw.isEmpty else { return nil }
+        if let language = Language.fromPath(raw) { return language }
+        let ext = (raw as NSString).pathExtension
+        if !ext.isEmpty, let language = Language.fromExtension(ext) { return language }
+        if raw.hasPrefix("."), let language = Language.fromExtension(String(raw.dropFirst())) {
+            return language
+        }
+        if let language = Language.fromExtension(raw) { return language }
+        let lowered = raw.lowercased()
+        for language in Language.all where language.name.lowercased() == lowered {
+            return language
+        }
+        return nil
     }
 
     private func currentContentSize() -> CGSize {
         let currentMap = foldMap
-        if cachedContentText != text || cachedContentFoldMap != currentMap {
-            cachedContentText = text
+        let key = documentBufferKey()
+        if cachedContentKey != key || cachedContentFoldMap != currentMap {
+            cachedContentKey = key
             cachedContentFoldMap = currentMap
             cachedContentSize = builder.contentSize(
                 text: text, metrics: fontMetrics, theme: theme, foldMap: currentMap)
@@ -760,16 +1221,19 @@ public final class MetalEditorView: UIView {
         return cachedContentSize
     }
 
-    /// Logical line count of the current text (highlight window
-    /// computation, issue #39), cached like the content size.
+    /// Logical line count of the current document text (highlight
+    /// window computation, issue #39), cached by buffer identity.
     /// Internal (not private) since the Pointer extension's
     /// gutter-aware hit-testing shares the cache (issue #45).
     func currentLineCount() -> Int {
-        if cachedLineCountText != text {
-            cachedLineCountText = text
-            cachedLineCount = builder.splitLines(text).count
+        let key = documentBufferKey()
+        if let cachedLineCountKey, cachedLineCountKey == key {
+            return cachedLineCount
         }
-        return cachedLineCount
+        let lineCount = builder.splitLines(text).count
+        cachedLineCountKey = key
+        cachedLineCount = lineCount
+        return lineCount
     }
 
     private func clampScrollOffset() {
@@ -930,7 +1394,9 @@ public final class MetalEditorView: UIView {
         let oldTopLogical = oldTopRow.flatMap {
             oldMap.logicalLine(forDisplayRow: $0)
         }
-        let changed = foldController.applyFoldAction(action, line: line, count: count)
+        let changed = performViewDocumentMutation {
+            document?.applyFoldAction(action, line: line, count: count) ?? false
+        }
         guard changed else { return false }
         let newMap = foldMap
         if let oldTopLogical, let oldTopRow {
@@ -938,7 +1404,7 @@ public final class MetalEditorView: UIView {
                 ?? min(oldTopRow, max(0, newMap.displayRowCount - 1))
             scrollOffset.y += CGFloat(newTopRow - oldTopRow) * metrics.lineHeight
         }
-        cachedContentText = nil
+        cachedContentKey = nil
         cachedContentFoldMap = nil
         clampScrollOffset()
         snapCaretIfHidden()
@@ -963,9 +1429,9 @@ public final class MetalEditorView: UIView {
     func revealFoldForLine(_ line: Int) -> Bool {
         let oldMap = foldMap
         guard oldMap.hasFolds, oldMap.closedHeader(covering: line) != nil,
-              foldController.revealLine(line)
+              performViewDocumentMutation({ document?.revealLine(line) ?? false })
         else { return false }
-        cachedContentText = nil
+        cachedContentKey = nil
         cachedContentFoldMap = nil
         clampScrollOffset()
         requestRedraw(.full)
@@ -1012,10 +1478,11 @@ public final class MetalEditorView: UIView {
             changed = true
         }
         guard changed else { return false }
-        caretCharIndex = max(0, min(target, text.count))
-        selectionAnchor = snappedAnchor.map { max(0, min($0, text.count)) }
+        let targetIndex = max(0, min(target, text.count))
+        let clampedAnchor = snappedAnchor.map { max(0, min($0, text.count)) }
+        setCaret(targetIndex, anchor: clampedAnchor)
         columnSelectionRanges = nil
-        cachedContentText = nil
+        cachedContentKey = nil
         clampScrollOffset()
         requestRedraw(.full)
         refreshTouchOverlays()
@@ -1061,32 +1528,19 @@ public final class MetalEditorView: UIView {
     }
 
     private func setCaret(_ index: Int, anchor: Int?, alreadyReported: Bool = false) {
+        guard let document else { return }
         let oldCaretDamage = caretDamageRect()
         let oldSelectionDamage = selectionDamageRects()
         notifyTextInputDelegateSelectionWillChange()
-        var targetIndex = max(0, min(index, text.count))
-        var targetAnchor = anchor.map { max(0, min($0, text.count)) }
-        // Core cursor invariant (§3.4): no selection endpoint may rest
-        // on a hidden line; snap a hidden landing to its fold header's
-        // line start.
-        let map = foldMap
-        if map.hasFolds {
-            let lines = builder.splitLines(text)
-            func snap(_ value: Int) -> Int {
-                let (line, _) = builder.lineAndCharacterColumn(
-                    forCharIndex: value, in: text)
-                guard map.isHidden(line),
-                      let row = map.displayRow(forLogicalLine: line),
-                      let header = map.logicalLine(forDisplayRow: row),
-                      header >= 0, header < lines.count
-                else { return value }
-                return lines[header].startCharIndex
-            }
-            targetIndex = snap(targetIndex)
-            if let anchorValue = targetAnchor { targetAnchor = snap(anchorValue) }
+        let count = text.count
+        let targetIndex = max(0, min(index, count))
+        let targetAnchor = anchor.map { max(0, min($0, count)) }
+        let scalarHead = scalarIndex(forCharIndex: targetIndex)
+        let scalarAnchor = targetAnchor.map { scalarIndex(forCharIndex: $0) } ?? scalarHead
+        performViewDocumentMutation {
+            _ = try? document.setSelections(SelectionSet([
+                Selection(anchor: scalarAnchor, head: scalarHead)]))
         }
-        caretCharIndex = targetIndex
-        selectionAnchor = targetAnchor
         // A linear caret move ends any column selection (issue #7);
         // the column-drag path re-publishes its ranges after this.
         columnSelectionRanges = nil
@@ -1117,26 +1571,32 @@ public final class MetalEditorView: UIView {
         notifyTextInputDelegateSelectionDidChange()
     }
 
-    /// Applies one edit transaction (replace `range` with `insertion`),
-    /// damages only the changed lines, registers undo, and notifies.
-    private func applyEdit(range: Range<Int>, insertion: String, registerUndo: Bool = true) {
+    /// Applies one edit transaction through the attached document
+    /// (`applyReplaceRange`), damages only the changed lines, and
+    /// notifies. Undo is the document Editor's single undo tree; the
+    /// view never keeps a local snapshot stack.
+    private func applyEdit(
+        range: Range<Int>, insertion: String, groupableTyping: Bool = false
+    ) {
+        guard let document else { return }
         let oldText = text
         let lower = max(0, min(range.lowerBound, oldText.count))
         let upper = max(lower, min(range.upperBound, oldText.count))
-        var newText = ""
-        newText.reserveCapacity(oldText.count - (upper - lower) + insertion.count)
-        newText += oldText.prefix(lower)
-        newText += insertion
-        newText += oldText.suffix(oldText.count - upper)
-        let newCaret = lower + insertion.count
-
+        let scalarRange = scalarRange(forCharRange: lower..<upper)
+        let scalarCaret = scalarRange.lowerBound + insertion.unicodeScalars.count
+        let selectionAfter = SelectionSet([
+            Selection(anchor: scalarCaret, head: scalarCaret)])
         notifyTextInputDelegateTextWillChange()
-        suppressTextRedraw = true
-        text = newText
-        suppressTextRedraw = false
-        caretCharIndex = newCaret
-        selectionAnchor = nil
-        cachedContentText = nil
+        performViewDocumentMutation {
+            _ = try? document.replaceRange(
+                scalarRange, with: insertion,
+                selectionsAfter: selectionAfter,
+                groupableTyping: groupableTyping)
+        }
+        let newText = text
+        let newCaret = caretCharIndex
+        columnSelectionRanges = nil
+        cachedContentKey = nil
         clampScrollOffset()
 
         let damage = builder.damageRects(oldText: oldText, newText: newText,
@@ -1152,43 +1612,8 @@ public final class MetalEditorView: UIView {
         refreshTouchOverlays()
         onTextChange?(newText, newCaret)
         notifyTextInputDelegateTextDidChange()
-
-        if registerUndo {
-            let before = Snapshot(text: oldText, caret: lower, anchor: nil)
-            let after = Snapshot(text: newText, caret: newCaret, anchor: nil)
-            registerUndoable(from: before, to: after)
-        }
-        // Issue #16 (additive): edits that bypassed the engine
-        // (touch/Pencil, IME, routed Swift edits) sync back here.
-        syncTextToVimIfNeeded()
-    }
-
-    private struct Snapshot {
-        var text: String
-        var caret: Int
-        var anchor: Int?
-    }
-
-    private func registerUndoable(from before: Snapshot, to after: Snapshot) {
-        let undoManager = self.undoManager
-        undoManager?.registerUndo(withTarget: self) { view in
-            view.restore(before, registerInverse: after)
-        }
-        undoManager?.setActionName(after.text == before.text ? "Edit" : "Text")
-    }
-
-    private func restore(_ snapshot: Snapshot, registerInverse inverse: Snapshot) {
-        text = snapshot.text
-        caretCharIndex = snapshot.caret
-        selectionAnchor = snapshot.anchor
-        cachedContentText = nil
-        clampScrollOffset()
-        requestRedraw(.full)
-        updateAccessibility()
-        refreshTouchOverlays()
-        onTextChange?(text, caretCharIndex)
-        registerUndoable(from: inverse, to: snapshot)
-        // Issue #16 (additive): undo/redo restores sync to the engine.
+        // Issue #16 (additive): edits that bypassed the Vim mirror
+        // sync back here (documented interim single-writer adapter).
         syncTextToVimIfNeeded()
     }
 
@@ -1254,7 +1679,9 @@ public final class MetalEditorView: UIView {
         commitMarkedTextIfNeeded()
         let insertion = textToInsert.replacingOccurrences(of: "\r\n", with: "\n")
         if insertTextIntoColumnSelection(insertion) { return }
-        applyEdit(range: selectedRange, insertion: insertion)
+        applyEdit(
+            range: selectedRange, insertion: insertion,
+            groupableTyping: insertion.unicodeScalars.count == 1)
     }
 
     public func deleteBackward() {
@@ -1264,9 +1691,11 @@ public final class MetalEditorView: UIView {
         if deleteColumnSelection() { return }
         let range = selectedRange
         if !range.isEmpty {
-            applyEdit(range: range, insertion: "")
+            applyEdit(range: range, insertion: "", groupableTyping: range.count == 1)
         } else if caretCharIndex > 0 {
-            applyEdit(range: (caretCharIndex - 1)..<caretCharIndex, insertion: "")
+            applyEdit(
+                range: (caretCharIndex - 1)..<caretCharIndex,
+                insertion: "", groupableTyping: true)
         }
     }
 
@@ -1375,9 +1804,11 @@ public final class MetalEditorView: UIView {
         if deleteColumnSelection() { return }
         let range = selectedRange
         if !range.isEmpty {
-            applyEdit(range: range, insertion: "")
+            applyEdit(range: range, insertion: "", groupableTyping: range.count == 1)
         } else if caretCharIndex < text.count {
-            applyEdit(range: caretCharIndex..<(caretCharIndex + 1), insertion: "")
+            applyEdit(
+                range: caretCharIndex..<(caretCharIndex + 1),
+                insertion: "", groupableTyping: true)
         }
     }
 
@@ -1433,14 +1864,15 @@ extension MetalEditorView {
     /// for many position conversions per keystroke, and #3's
     /// per-call rescans made each one O(n) (issue #4).
     var utf16Map: UTF16OffsetMap {
-        if let cachedUTF16Map, cachedUTF16Text == text {
+        let key = documentBufferKey()
+        if let cachedUTF16Map, let key, cachedUTF16Key == key {
             return cachedUTF16Map
         }
         let interval = signposter.beginInterval("UTF16MapBuild")
         let map = UTF16OffsetMap(text)
         signposter.endInterval("UTF16MapBuild", interval)
         cachedUTF16Map = map
-        cachedUTF16Text = text
+        cachedUTF16Key = key
         return map
     }
 
@@ -1479,22 +1911,17 @@ extension MetalEditorView {
         applyEdit(range: range, insertion: insertion)
     }
 
-    /// An edit that registers no undo — IME composition steps use
-    /// this; the single undo step for the whole composition is
-    /// registered when it commits (issue #4).
+    /// An edit that registers no undo — IME composition steps now route
+    /// through `NativeEditorDocument.updateMarkedComposition`.
     func performEditWithoutUndo(range: Range<Int>, insertion: String) {
-        applyEdit(range: range, insertion: insertion, registerUndo: false)
-    }
-
-    /// Registers the one undo step covering a committed composition:
-    /// from the reconstructed pre-composition document to the
-    /// current (committed) text and caret.
-    func registerCompositionUndo(_ composition: MarkedTextState) {
-        let before = composition.preCompositionDocument(in: text)
-        let beforeSnapshot = Snapshot(text: before.text, caret: before.caretCharIndex,
-                                      anchor: before.anchorCharIndex)
-        let afterSnapshot = Snapshot(text: text, caret: caretCharIndex, anchor: selectionAnchor)
-        registerUndoable(from: beforeSnapshot, to: afterSnapshot)
+        guard let document else { return }
+        let scalarRange = scalarRange(forCharRange: range)
+        _ = performViewDocumentMutation {
+            _ = try? document.updateMarkedComposition(
+                replacing: scalarRange, with: insertion,
+                selectedRange16: NSRange(
+                    location: insertion.utf16.count, length: 0))
+        }
     }
 
     // MARK: - Pointer bridges (issue #7)
@@ -1533,27 +1960,40 @@ extension MetalEditorView {
                 }
             }
         }
+        guard let document else { return }
         let oldText = text
-        var newText = ""
-        var position = 0
-        var newCaret = 0
+        let oldCount = oldText.count
+        var scalarRanges: [Range<Int>] = []
+        scalarRanges.reserveCapacity(ranges.count)
+        var hunks: [Edit] = []
+        hunks.reserveCapacity(ranges.count)
         for (range, insertion) in zip(ranges, insertions) {
-            let lower = max(position, min(range.lowerBound, oldText.count))
-            let upper = max(lower, min(range.upperBound, oldText.count))
-            newText += substring(charRange: position..<lower)
-            newText += insertion
-            newCaret = newText.count
-            position = upper
+            let lower = max(0, min(range.lowerBound, oldCount))
+            let upper = max(lower, min(range.upperBound, oldCount))
+            let scalar = scalarRange(forCharRange: lower..<upper)
+            scalarRanges.append(scalar)
+            hunks.append(Edit(range: scalar, text: insertion))
         }
-        newText += substring(charRange: position..<oldText.count)
-
+        var delta = 0
+        var newCaretScalar = 0
+        for (range, insertion) in zip(scalarRanges, insertions) {
+            let lower = range.lowerBound + delta
+            let upper = range.upperBound + delta
+            let inserted = insertion.unicodeScalars.count
+            newCaretScalar = lower + inserted
+            delta += inserted - (upper - lower)
+        }
+        let selectionAfter = SelectionSet([
+            Selection(anchor: newCaretScalar, head: newCaretScalar)])
         notifyTextInputDelegateTextWillChange()
-        suppressTextRedraw = true
-        text = newText
-        suppressTextRedraw = false
-        caretCharIndex = newCaret
-        selectionAnchor = nil
-        cachedContentText = nil
+        performViewDocumentMutation {
+            _ = try? document.replaceHunks(
+                hunks, selectionsAfter: selectionAfter, groupableTyping: false)
+        }
+        let newText = text
+        let newCaret = caretCharIndex
+        columnSelectionRanges = nil
+        cachedContentKey = nil
         clampScrollOffset()
 
         let damage = builder.damageRects(oldText: oldText, newText: newText,
@@ -1566,12 +2006,9 @@ extension MetalEditorView {
             requestRedraw(.damage(damage))
         }
         updateAccessibility()
+        refreshTouchOverlays()
         onTextChange?(newText, newCaret)
         notifyTextInputDelegateTextDidChange()
-
-        let before = Snapshot(text: oldText, caret: ranges[0].lowerBound, anchor: nil)
-        let after = Snapshot(text: newText, caret: newCaret, anchor: nil)
-        registerUndoable(from: before, to: after)
         // Issue #16 (additive): column edits sync to the engine.
         syncTextToVimIfNeeded()
     }

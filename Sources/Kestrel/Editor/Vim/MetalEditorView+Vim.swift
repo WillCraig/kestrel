@@ -58,7 +58,12 @@ extension MetalEditorView {
             vimController = nil
             return
         }
-        applyVimSnapshot(snapshot)
+        // Seed the engine cursor from the document's authoritative
+        // selection before applying the snapshot so attaching/re-enabling
+        // Vim never resets a preserved caret to offset 0.
+        _ = controller.syncExternalCursor(caretCharIndex, in: text)
+        let seeded = controller.refresh() ?? snapshot
+        applyVimSnapshot(seeded)
         // Issue #56: seed the workspace root for `gf`
         // resolution (core #617); later changes arrive via the
         // `vimWorkspaceRoot` didSet.
@@ -167,7 +172,7 @@ extension MetalEditorView {
         VimRouteContext(
             vimEnabled: vimEnabled,
             snapshot: vimController?.lastSnapshot,
-            hasMarkedText: markedComposition != nil)
+            hasMarkedText: isMarkedTextComposing)
     }
 
     /// `insertText` interception. True when Vim consumed the event.
@@ -584,6 +589,9 @@ extension MetalEditorView {
     /// texts already agree.
     func syncTextToVimIfNeeded() {
         guard vimEnabled, let controller = vimController, !applyingVimSync else { return }
+        // IME marked-text preview stays out of the Vim mirror; commit
+        // syncs the committed buffer once.
+        guard !isMarkedTextComposing else { return }
         guard controller.lastSnapshot?.text != text else { return }
         if let snapshot = controller.syncExternalText(
             text, caretCharacterIndex: caretCharIndex) {
@@ -649,6 +657,7 @@ extension MetalEditorView {
     /// engine and re-applies so visual selections track the head.
     func syncCursorToVimIfNeeded() {
         guard vimEnabled, let controller = vimController, !applyingVimSync else { return }
+        guard !isMarkedTextComposing else { return }
         guard let last = controller.lastSnapshot else { return }
         let coreCaret = VimOffsetConverter.characterOffset(
             forScalarOffset: last.cursor, in: last.text)

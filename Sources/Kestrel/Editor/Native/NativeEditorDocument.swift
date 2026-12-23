@@ -171,6 +171,26 @@ public final class NativeEditorDocument {
     /// `Change` field changed.
     public var onChange: ((Change) -> Void)?
 
+    /// Additional view/observer hooks that coexist with the host's
+    /// `onChange` callback (the window model owns `onChange`; the live
+    /// editor view registers through addChangeObserver rather than
+    /// overwriting it). Observers are invoked synchronously on the
+    /// main actor after `onChange`, in registration order, with the
+    /// same compact Change projection and never document text.
+    public typealias ChangeObserver = (Change) -> Void
+    private var changeObservers: [(id: UUID, observer: ChangeObserver)] = []
+
+    @discardableResult
+    public func addChangeObserver(_ observer: @escaping ChangeObserver) -> UUID {
+        let id = UUID()
+        changeObservers.append((id, observer))
+        return id
+    }
+
+    public func removeChangeObserver(_ id: UUID) {
+        changeObservers.removeAll { $0.id == id }
+    }
+
     private let engine: KestrelEditor.Editor
 
     /// The single engine authority owned by this document. Exposed
@@ -365,8 +385,21 @@ public final class NativeEditorDocument {
     }
 
     private func notifyChange() {
-        guard let onChange else { return }
-        onChange(makeChange())
+        guard let onChange else {
+            if !changeObservers.isEmpty {
+                let change = makeChange()
+                for entry in changeObservers {
+                    entry.observer(change)
+                }
+            }
+            return
+        }
+        let change = makeChange()
+        onChange(change)
+        guard !changeObservers.isEmpty else { return }
+        for entry in changeObservers {
+            entry.observer(change)
+        }
     }
 
     // MARK: - Text projection
@@ -513,6 +546,22 @@ public final class NativeEditorDocument {
             range, text, selectionsAfter: selectionsAfter, groupableTyping: groupableTyping)
         notifyChange()
         return outcome
+    }
+
+    /// Replaces a scalar range with `text` and places a collapsed caret
+    /// after the insertion (additive convenience for host call sites).
+    @discardableResult
+    public func replaceRange(
+        _ range: Range<Int>, with text: String, groupableTyping: Bool = false
+    ) throws -> HandleOutcome {
+        let len = engine.buffer.lenChars
+        let rawLower = max(0, min(min(range.lowerBound, range.upperBound), len))
+        let rawUpper = max(rawLower, min(max(range.lowerBound, range.upperBound), len))
+        let caret = rawLower + text.unicodeScalars.count
+        let selection = SelectionSet([Selection(anchor: caret, head: caret)])
+        return try replaceRange(
+            rawLower..<rawUpper, with: text,
+            selectionsAfter: selection, groupableTyping: groupableTyping)
     }
 
     @discardableResult
