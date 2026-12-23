@@ -194,9 +194,9 @@ func parseDayComponent(_ component: String) -> UInt32? {
     var digits = component
     let bytes = Array(component.utf8)
     if bytes.count >= 3
-        && (bytes[0] == 0x64 || bytes[0] == 0x44) // d / D
-        && (bytes[1] == 0x61 || bytes[1] == 0x41) // a / A
-        && (bytes[2] == 0x79 || bytes[2] == 0x59) // y / Y
+        && (bytes[0] == 0x64 || bytes[0] == 0x44)  // d / D
+        && (bytes[1] == 0x61 || bytes[1] == 0x41)  // a / A
+        && (bytes[2] == 0x79 || bytes[2] == 0x59)  // y / Y
     {
         digits = String(decoding: bytes[3...], as: UTF8.self)
     }
@@ -267,7 +267,8 @@ public func javaDayTemplate(day: UInt32) -> String {
     out += "import java.nio.file.Path;\n\n"
     out += "public final class Day\(nn) {\n"
     out += "    public static void main(String[] args) throws IOException {\n"
-    out += "        Path input = args.length > 0 ? Path.of(args[0]) : Path.of(\"inputs/day\(nn).txt\");\n"
+    out +=
+        "        Path input = args.length > 0 ? Path.of(args[0]) : Path.of(\"inputs/day\(nn).txt\");\n"
     out += "        String data = Files.readString(input);\n"
     out += "        System.out.println(\"part 1: \" + part1(data));\n"
     out += "        System.out.println(\"part 2: \" + part2(data));\n"

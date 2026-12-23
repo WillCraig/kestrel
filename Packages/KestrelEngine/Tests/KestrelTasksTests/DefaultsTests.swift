@@ -1,6 +1,7 @@
-import XCTest
 import Foundation
 import KestrelTestSupport
+import XCTest
+
 @testable import KestrelTasks
 
 final class DefaultsTests: XCTestCase {
@@ -158,7 +159,7 @@ final class DefaultsTests: XCTestCase {
 
     // core/crates/tasks/src/defaults.rs::prop::detection_is_order_independent
     func testDetectionIsOrderIndependent() {
-        var rng = SplitMix64(seed: 0xD0D0D001)
+        var rng = SplitMix64(seed: 0xD0D0_D001)
         for _ in 0..<256 {
             let count = Int(rng.nextInt(upperBound: 16))
             var paths: [String] = []
@@ -173,7 +174,7 @@ final class DefaultsTests: XCTestCase {
 
     // core/crates/tasks/src/defaults.rs::prop::detection_has_no_duplicates_and_is_sound
     func testDetectionHasNoDuplicatesAndIsSound() {
-        var rng = SplitMix64(seed: 0xD0D0D002)
+        var rng = SplitMix64(seed: 0xD0D0_D002)
         for _ in 0..<256 {
             let count = Int(rng.nextInt(upperBound: 16))
             var paths: [String] = []

@@ -1,4 +1,5 @@
 import XCTest
+
 @testable import KestrelTasks
 
 final class RunOnSaveTests: XCTestCase {

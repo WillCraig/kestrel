@@ -1,5 +1,6 @@
-import XCTest
 import KestrelTestSupport
+import XCTest
+
 @testable import KestrelTasks
 
 final class SpecTests: XCTestCase {
@@ -99,7 +100,8 @@ final class SpecTests: XCTestCase {
     // core/crates/tasks/src/spec.rs::parse_bare_array_and_defaults
     func testParseSingleTaskSpecJSON() throws {
         let spec = try parseTaskSpecJSON(
-            #"{"label":"Rust: Build","command":"cargo","args":["build"],"cwd":"sub","env":{"A":"1"},"group":"build"}"#)
+            #"{"label":"Rust: Build","command":"cargo","args":["build"],"cwd":"sub","env":{"A":"1"},"group":"build"}"#
+        )
         XCTAssertEqual(spec.label, "Rust: Build")
         XCTAssertEqual(spec.command, "cargo")
         XCTAssertEqual(spec.args, ["build"])
@@ -240,12 +242,13 @@ final class SpecTests: XCTestCase {
         }
         let groups: [TaskGroup?] = [nil, .build, .run, .test]
         let group = groups[Int(rng.nextInt(upperBound: groups.count))]
-        return TaskSpec(label: label, command: command, args: args, cwd: cwd, env: env, group: group)
+        return TaskSpec(
+            label: label, command: command, args: args, cwd: cwd, env: env, group: group)
     }
 
     // core/crates/tasks/src/spec.rs::prop::substitute_never_panics
     func testSubstituteNeverPanics() {
-        var rng = SplitMix64(seed: 0xABCDEF01)
+        var rng = SplitMix64(seed: 0xABCD_EF01)
         for _ in 0..<256 {
             let template = randomString(&rng)
             var map: [String: String] = [:]
@@ -259,7 +262,7 @@ final class SpecTests: XCTestCase {
 
     // core/crates/tasks/src/spec.rs::prop::substitute_is_identity_without_dollar
     func testSubstituteIsIdentityWithoutDollar() {
-        var rng = SplitMix64(seed: 0xABCDEF02)
+        var rng = SplitMix64(seed: 0xABCD_EF02)
         for _ in 0..<256 {
             var template = ""
             let count = Int(rng.nextInt(upperBound: 48))
@@ -281,7 +284,7 @@ final class SpecTests: XCTestCase {
             "$FILE", "$ROOT", "$LINE", "${FILE}", "${ROOT}", "${LINE}", "$NOPE", "$", "x",
             "/", " ", "abc", "}",
         ]
-        var rng = SplitMix64(seed: 0xABCDEF03)
+        var rng = SplitMix64(seed: 0xABCD_EF03)
         let tokens = ["$FILE", "$ROOT", "$LINE", "${FILE}", "${ROOT}", "${LINE}"]
         for _ in 0..<256 {
             let pieceCount = Int(rng.nextInt(upperBound: 8))
@@ -297,14 +300,15 @@ final class SpecTests: XCTestCase {
             spec.args = [template]
             let out = spec.expand(ctx).args[0]
             for token in tokens {
-                XCTAssertFalse(out.contains(token), "expanded \(out.debugDescription) still contains \(token)")
+                XCTAssertFalse(
+                    out.contains(token), "expanded \(out.debugDescription) still contains \(token)")
             }
         }
     }
 
     // core/crates/tasks/src/spec.rs::prop::tasks_file_json_roundtrip
     func testTasksFileJsonRoundtrip() {
-        var rng = SplitMix64(seed: 0xABCDEF04)
+        var rng = SplitMix64(seed: 0xABCD_EF04)
         for _ in 0..<256 {
             let count = Int(rng.nextInt(upperBound: 6))
             let tasks = (0..<count).map { _ in randomTaskSpec(&rng) }
@@ -321,7 +325,7 @@ final class SpecTests: XCTestCase {
 
     // core/crates/tasks/src/spec.rs::prop::parse_arbitrary_bytes_never_panics
     func testParseArbitraryBytesNeverPanics() {
-        var rng = SplitMix64(seed: 0xABCDEF05)
+        var rng = SplitMix64(seed: 0xABCD_EF05)
         let alphabet: [UInt8] = Array("{}[]\",:0123456789abcdefghijklmnopqrstuvwxyz \n$".utf8)
         for _ in 0..<256 {
             let count = Int(rng.nextInt(upperBound: 256))

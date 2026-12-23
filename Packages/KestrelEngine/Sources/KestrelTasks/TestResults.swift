@@ -311,13 +311,13 @@ struct JUnitScanner {
                 if b == q { quote = nil }
             } else {
                 switch b {
-                case 0x22, 0x27: // " '
+                case 0x22, 0x27:  // " '
                     quote = b
-                case 0x5B: // [
+                case 0x5B:  // [
                     depth += 1
-                case 0x5D: // ]
+                case 0x5D:  // ]
                     depth -= 1
-                case 0x3E: // >
+                case 0x3E:  // >
                     if depth <= 0 { return }
                 default:
                     break
@@ -330,7 +330,7 @@ struct JUnitScanner {
     mutating func nextToken() throws -> JUnitToken? {
         while true {
             if pos >= bytes.count { return nil }
-            if bytes[pos] != 0x3C { // '<'
+            if bytes[pos] != 0x3C {  // '<'
                 let end = findBytes([0x3C], from: pos) ?? bytes.count
                 let text = decodeEntities(slice(pos, end))
                 pos = end

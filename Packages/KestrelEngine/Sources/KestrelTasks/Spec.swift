@@ -404,7 +404,7 @@ func substituteWith(_ template: String, lookup: (String) -> String?) -> String {
     out.reserveCapacity(bytes.count)
     var i = 0
     while i < bytes.count {
-        if bytes[i] != 0x24 { // '$'
+        if bytes[i] != 0x24 {  // '$'
             let start = i
             while i < bytes.count && bytes[i] != 0x24 {
                 i += 1
@@ -413,7 +413,7 @@ func substituteWith(_ template: String, lookup: (String) -> String?) -> String {
             continue
         }
         // bytes[i] == '$'
-        if i + 1 < bytes.count && bytes[i + 1] == 0x7B { // '{'
+        if i + 1 < bytes.count && bytes[i + 1] == 0x7B {  // '{'
             // Find matching '}' in the remaining bytes.
             var close: Int? = nil
             var j = i + 2
