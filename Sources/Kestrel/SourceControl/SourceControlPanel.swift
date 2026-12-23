@@ -20,6 +20,12 @@ struct SourceControlPanel: View {
                         ProgressView()
                         Text(model.progressText ?? "Working…")
                             .lineLimit(1)
+                        Spacer()
+                        if model.isSyncing {
+                            Button("Cancel") { model.cancelRemoteSync() }
+                                .accessibilityLabel("Cancel remote operation")
+                                .accessibilityIdentifier("sourceControl.cancel")
+                        }
                     }
                     .accessibilityLabel(model.progressText ?? "Working")
                 }
@@ -208,7 +214,7 @@ struct SourceControlPanel: View {
                 } label: {
                     Label("Pull", systemImage: "arrow.down.circle")
                 }
-                .disabled(model.isWorking || !model.remoteTransport.isAvailable)
+                .disabled(model.isWorking || !model.canSyncRemote)
                 .accessibilityLabel("Pull")
                 .accessibilityIdentifier("sourceControl.pull")
 
@@ -217,7 +223,7 @@ struct SourceControlPanel: View {
                 } label: {
                     Label("Push", systemImage: "arrow.up.circle")
                 }
-                .disabled(model.isWorking || !model.remoteTransport.isAvailable)
+                .disabled(model.isWorking || !model.canSyncRemote)
                 .accessibilityLabel("Push")
                 .accessibilityIdentifier("sourceControl.push")
 
@@ -226,14 +232,14 @@ struct SourceControlPanel: View {
                 } label: {
                     Label("Fetch", systemImage: "arrow.triangle.2.circlepath.circle")
                 }
-                .disabled(model.isWorking || !model.remoteTransport.isAvailable)
+                .disabled(model.isWorking || !model.canSyncRemote)
                 .accessibilityLabel("Fetch")
                 .accessibilityIdentifier("sourceControl.fetch")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            if !model.remoteTransport.isAvailable {
-                Text("Push, pull, and fetch arrive with the core git transport (kestrel-core #192). Sync this folder from your Mac or Working Copy meanwhile.")
+            if let reason = model.remoteUnavailableMessage, !model.isWorking {
+                Text(reason)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("sourceControl.remoteUnavailable")
