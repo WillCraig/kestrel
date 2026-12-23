@@ -29,7 +29,7 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelGit | git | 183 | 247 | green | loose+packed delta object store, index v2/v3/v4, diff/gutter, ignore, status/stage/commit/amend/branch/log, local fixtures; #146 bounded smart-HTTP fetch, pack/delta ingest with thin-base/alternates limits, strict OID/commit/tag validation, transactional ref locks/CAS/rollback and redirect/body hardening. Pull/push/SSH/local/HTTP auth, reflog/FETCH_HEAD parity, streaming HTTP body limits, openat/crash-journal hardening and shell wiring remain open; default transport stays unavailable |
 | KestrelTerminal | terminal | 30 | 48 | green | VT parser/SGR/cursor/scroll/alt screen, styled grid/scrollback/reflow/links, lossy UTF-8 + output batching (incl. 15 daemon decoder/batcher tests) |
 | KestrelRemoteDaemon | remote binary | (included above) | 4 | green | macOS-only package builds; CLI --version/--help/--stdio/--root/--require-token, frame loop, token/roots/capability/protocol gates, stateful Exec/PTY/LSP/Fs+watch/Search managers, v2 mutations, Cancel and EOF bounded shutdown; 4 binary stdio integration tests (CLI/token/root/session journeys) |
-| App shell (`Tests/KestrelTests`) | capi + shell | 247 + 836 Swift | 836 existing | green (main) | full C ABI migration/cutover lands with S4 (Metal/UIKit shell) and S11 removal; app target links local KestrelBuffer/Project/Editor/Syntax/Theme/Tasks/Vim/RemoteProto/Remote/SSH products. Swift-engine paths: CoreRecoveryStore, CoreFindEngine, CoreExternalClassifier, CoreTaskProblems, SyntaxHighlighter, EditorFoldController, VimBridge, CoreTaskRunner, CoreRemoteWorkspace, live SSH daemon carrier, KestrelCore. #147 ported the four oracle suites to Swift APIs (82/82 focused simulator tests green); KestrelEditorHandle has no callers, but its file still houses the native CoreExternalClassifier used by EditorWindowModel and must be split before deletion. #145 adds the unwired direct Metal renderer foundation (17 renderer tests; 853 integration app tests green, 1 skip). Shell still uses SwiftUI + MetalEditorRepresentable |
+| App shell (`Tests/KestrelTests`) | capi + shell | 247 + 836 Swift | 836 existing | green (main) | full C ABI migration/cutover lands with S4 (Metal/UIKit shell) and S11 removal; app target links local KestrelBuffer/Project/Editor/Syntax/Theme/Tasks/Vim/RemoteProto/Remote/SSH products. Swift-engine paths: CoreRecoveryStore, CoreFindEngine, CoreExternalClassifier, CoreTaskProblems, SyntaxHighlighter, EditorFoldController, VimBridge, CoreTaskRunner, CoreRemoteWorkspace, live SSH daemon carrier, KestrelCore. #147 ported the four oracle suites to Swift APIs (82/82 focused simulator tests green); KestrelEditorHandle has no callers, but its file still houses the native CoreExternalClassifier used by EditorWindowModel and must be split before deletion. #145 adds the unwired direct Metal renderer foundation (17 renderer tests; 853 integration app tests green, 1 skip); #154 adds per-face glyph identity/atlas adoption in the direct renderer (23 renderer tests total; 859 app tests green, 1 skip, UI 3/3 after one flake rerun, device build green). Shell still uses SwiftUI + MetalEditorRepresentable |
 
 ## Package verification
 
@@ -55,6 +55,10 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 - #153 exact-head full engine gate on `ad91b65`: **2,006 XCTest methods passed, 0 failures**
   across 19 targets (KestrelText 103, KestrelEditor 197, FaceIdentityFrameTests 7, KestrelRender 13,
   FaceIdentityEncodeTests 3); merged package files identical at `7a8b91d`.
+- #154 exact-head app gate on `5a08e29`: **859 KestrelTests passed, 1 existing skip, 0 failures**
+  (MetalEditorDirectRendererTests 23, focused renderer/codec 35/35); serial UI **3/3 passed** after
+  an initial `FoldsUITests` simulator flake reran green; generic iOS device build succeeded; merged
+  app files identical at `e208a9f`.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 daemon binary stdio integration tests pass.
 - App simulator unit tests (`KestrelTests`): **836 tests passed, 1 existing skip, 0 failures**;
   serial `KestrelUITests`: **3/3 passed** (Folds, Smoke, Scratchpad journey). Device build
@@ -175,8 +179,16 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   non-primary face-tagged frames. Fixed review blockers for stringified variation axes/wrong-font
   substitution and mutable NaN identity fields. Legacy CoreText frame bytes pinned by frozen hash;
   auxiliary gutter/fold/easymotion per-face coverage added. Exact-head full gate: 2,006 XCTests
-  (Text 103, Editor 197, Render 13); merged tree matches tested head. Remaining U0: app
-  renderer/atlas adoption keyed by full face identity, plus app layout/overlay adoption.
+  (Text 103, Editor 197, Render 13); merged tree matches tested head.
+- **U2 per-face renderer/atlas adoption (#154)**: atlas font handles now key full
+  `GlyphFaceIdentity` + scale, cache resolved/failed faces, and vertex encoding switches to each
+  glyph's own face handle while skipping unresolvable faces. Added 6 app tests including real
+  CJK/Devanagari fallback vertices, full-identity/scale/reset keys, optional KefaIII variation
+  identities, unresolved-face caching, and offscreen/live pixel readback proving fallback ink is
+  not painted through the primary font. Exact-head app gate: 859 unit tests (1 skip), 35 focused
+  renderer/codec tests, UI 3/3 after one flaky initial rerun, device build succeeded; merged files
+  match tested head. Remaining U2: live `MetalEditorView`/frame-source wiring (`perFaceGlyphs` off
+  on the legacy path), app layout/overlay/damage adoption, and bitmap/color emoji rasterization.
 - **Pending next slices**: S4 native Metal editor surface + UIKit shell host cutover and
   CoreExternalClassifier cleanup, S9 git pull/push/SSH/local transport and shell Source Control
   parity, S8 SSH algorithm/e2e polish, S10 benchmark report + Swift 6 strict mode flip, S11
