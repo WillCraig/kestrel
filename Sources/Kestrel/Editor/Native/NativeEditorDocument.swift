@@ -4,20 +4,30 @@ import KestrelEditor
 import KestrelSyntax
 import KestrelTheme
 
-/// U1a single-document authority foundation (architecture §6.7, cutover
-/// plan Stage U1).
+/// U1a/U1b single-document authority facade (architecture §6.7, cutover
+/// plan Stage U1 §2.3).
 ///
 /// One `KestrelEditor.Editor` is the sole owner of a document's text,
 /// selections, undo tree, saved baseline, pending async-save capture,
 /// folds, syntax highlights and IME composition. This class owns exactly
 /// one such editor per document and exposes projections/wrappers over it;
 /// it never stores a second document string or a separate fold/undo
-/// authority. The SwiftUI view/model cutover to this type is U1b/U1c.
+/// authority. The SwiftUI view/model cutover to this type is U1b2/U1c.
+///
+/// Concurrency: the document facade is `@MainActor`-confined. All shell
+/// metadata, change callbacks and calls into the single engine authority
+/// happen on the main actor; `KestrelEditor.Editor` itself remains
+/// unannotated and is not changed here. `snapshot()` and `bufferBytes()`
+/// are main-actor calls too: `Buffer` is a non-Sendable value type whose
+/// copy-on-write snapshots share `RopeStorage`, so keep `Buffer` snapshots
+/// on the main actor or copy out a Sendable value (for example `text` or
+/// `[UInt8]`) before handing work to a background actor.
 ///
 /// `text` is computed from the live engine buffer and every mutation
 /// must go through this wrapper (or the exposed engine for transitional
 /// adapters such as the frame builder) so dirty tracking, folds and undo
 /// stay coherent.
+@MainActor
 public final class NativeEditorDocument {
     /// Initial saved-baseline semantics matching the shell
     /// `EditorDocument` contract:
@@ -32,11 +42,133 @@ public final class NativeEditorDocument {
         case savedText(String)
     }
 
-    /// Shell metadata identity. Mirrors `EditorDocument.id` (path-keyed)
-    /// and can be re-pointed on rename by the future model.
-    public var path: String
+    /// Shell-only metadata mirroring `EditorDocument`'s non-text fields.
+    /// It never stores document text; `baseline` is the reload policy
+    /// consumed by `reloadFromBuffer(_:metadata:)` after the engine reseed
+    /// and is not retained as a second text copy.
+    public struct DocumentMetadata: Equatable {
+        public var origin: DocumentOrigin
+        public var fileBytes: UInt64
+        public var degradation: LargeFileDegradation
+        public var largeFileAssessment: LargeFileAssessment?
+        public var holdsFullText: Bool
+        public var diskFingerprint: DiskFingerprint?
+        /// Baseline policy for `reloadFromBuffer(_:metadata:)`:
+        /// - `.currentText`: loaded/disk text becomes the clean baseline
+        ///   (clean open/reload/restore and recovery with readable disk when
+        ///   the buffer itself is the disk text).
+        /// - `.absent`: clear baseline after reseed (carried-text dirty
+        ///   documents and recovery with missing/unreadable disk).
+        /// - `.savedText(diskText)`: adopt the readable disk text as
+        ///   baseline (recovery restoring a dirty payload against disk).
+        public var baseline: SavedBaseline
 
-    public var id: String { path }
+        public init(
+            origin: DocumentOrigin = .local,
+            fileBytes: UInt64 = 0,
+            degradation: LargeFileDegradation = .none,
+            largeFileAssessment: LargeFileAssessment? = nil,
+            holdsFullText: Bool = true,
+            diskFingerprint: DiskFingerprint? = nil,
+            baseline: SavedBaseline = .currentText
+        ) {
+            self.origin = origin
+            self.fileBytes = fileBytes
+            self.degradation = degradation
+            self.largeFileAssessment = largeFileAssessment
+            self.holdsFullText = holdsFullText
+            self.diskFingerprint = diskFingerprint
+            self.baseline = baseline
+        }
+    }
+
+    /// Compact coalescible change projection for host/chrome. It carries
+    /// identity/path, buffer epoch + version, fold version, dirty state,
+    /// primary scalar selection and 1-based caret line/column only — never
+    /// document text.
+    ///
+    /// `bufferEpoch` is the reload-safe half of the buffer identity:
+    /// `bufferVersion` comes from `engine.buffer.version`, which restarts at
+    /// 0 for a fresh reseeded `Buffer`, while `engine.bufferEpoch` advances
+    /// on every `reloadFromBuffer`. Caches keyed on `Change` must treat
+    /// `(bufferEpoch, bufferVersion)` as the buffer identity (or simply
+    /// compare `Change` values); keying on `bufferVersion` alone misses an
+    /// untouched-document reload whose fresh buffer starts at version 0.
+    public struct Change: Equatable {
+        public var id: String
+        public var path: String
+        public var bufferEpoch: UInt64
+        public var bufferVersion: UInt64
+        public var foldVersion: UInt64
+        public var isDirty: Bool
+        public var selectedRange: Range<Int>
+        public var caretLine: Int
+        public var caretColumn: Int
+
+        public init(
+            id: String,
+            path: String,
+            bufferEpoch: UInt64,
+            bufferVersion: UInt64,
+            foldVersion: UInt64,
+            isDirty: Bool,
+            selectedRange: Range<Int>,
+            caretLine: Int,
+            caretColumn: Int
+        ) {
+            self.id = id
+            self.path = path
+            self.bufferEpoch = bufferEpoch
+            self.bufferVersion = bufferVersion
+            self.foldVersion = foldVersion
+            self.isDirty = isDirty
+            self.selectedRange = selectedRange
+            self.caretLine = caretLine
+            self.caretColumn = caretColumn
+        }
+    }
+
+    /// Stable tab/document identity. Initialized from `path`, or a generated
+    /// untitled id when `path` is empty; `rename(to:)` never changes it.
+    public let id: String
+
+    /// Current path. Mutated only through the explicit `rename(to:)` API;
+    /// rename preserves id, dirty state and saved baseline.
+    public private(set) var path: String
+
+    // MARK: - Shell-only metadata (mirrors EditorDocument)
+
+    /// Backing store for this document: local by default, or remote host.
+    public var origin: DocumentOrigin
+    /// Size of the backing file in bytes, or 0 when there is no backing file.
+    public var fileBytes: UInt64
+    /// Degradation tier from the last large-file assessment.
+    public var degradation: LargeFileDegradation
+    /// Assessment made when the file was loaded or last re-evaluated.
+    public var largeFileAssessment: LargeFileAssessment?
+    /// Whether the live buffer holds the file's complete contents.
+    public var holdsFullText: Bool
+    /// On-disk identity captured at load/last successful save.
+    public var diskFingerprint: DiskFingerprint?
+
+    /// Read-only preview: preview tier without the full text. A document
+    /// demoted while holding unsaved edits keeps full text and stays editable.
+    public var isPreviewOnly: Bool {
+        degradation == .previewOnly && !holdsFullText
+    }
+
+    /// Whether this document lives on a remote host.
+    public var isRemote: Bool { origin.isRemote }
+
+    /// Compact change emitter. Invoked synchronously after mutating,
+    /// selection, fold, save, baseline and reload operations that can alter
+    /// the projected `Change`; hosts coalesce callbacks to display-link
+    /// cadence. No full text payload is ever passed on the per-keystroke
+    /// path. Emission is strictly Change-field-only: operations that mutate
+    /// only unprojected state (pending save capture, undo grouping, syntax
+    /// highlights, or a refused stale `markSaved`) do not emit because no
+    /// `Change` field changed.
+    public var onChange: ((Change) -> Void)?
 
     private let engine: KestrelEditor.Editor
 
@@ -50,9 +182,22 @@ public final class NativeEditorDocument {
         path: String,
         text: String,
         baseline: SavedBaseline,
-        config: EditorConfig = .default
+        config: EditorConfig = .default,
+        origin: DocumentOrigin = .local,
+        fileBytes: UInt64 = 0,
+        degradation: LargeFileDegradation = .none,
+        largeFileAssessment: LargeFileAssessment? = nil,
+        holdsFullText: Bool = true,
+        diskFingerprint: DiskFingerprint? = nil
     ) {
+        self.id = path.isEmpty ? "untitled-\(UUID().uuidString.lowercased())" : path
         self.path = path
+        self.origin = origin
+        self.fileBytes = fileBytes
+        self.degradation = degradation
+        self.largeFileAssessment = largeFileAssessment
+        self.holdsFullText = holdsFullText
+        self.diskFingerprint = diskFingerprint
         let editor = KestrelEditor.Editor(buffer: Buffer.fromText(text), config: config)
         switch baseline {
         case .currentText:
@@ -75,15 +220,144 @@ public final class NativeEditorDocument {
         text: String,
         isDirty: Bool = false,
         savedText: String? = nil,
-        config: EditorConfig = .default
+        config: EditorConfig = .default,
+        origin: DocumentOrigin = .local,
+        fileBytes: UInt64 = 0,
+        degradation: LargeFileDegradation = .none,
+        largeFileAssessment: LargeFileAssessment? = nil,
+        holdsFullText: Bool = true,
+        diskFingerprint: DiskFingerprint? = nil
     ) {
         if let savedText {
-            self.init(path: path, text: text, baseline: .savedText(savedText), config: config)
+            self.init(
+                path: path, text: text, baseline: .savedText(savedText), config: config,
+                origin: origin, fileBytes: fileBytes, degradation: degradation,
+                largeFileAssessment: largeFileAssessment, holdsFullText: holdsFullText,
+                diskFingerprint: diskFingerprint)
         } else if isDirty {
-            self.init(path: path, text: text, baseline: .absent, config: config)
+            self.init(
+                path: path, text: text, baseline: .absent, config: config,
+                origin: origin, fileBytes: fileBytes, degradation: degradation,
+                largeFileAssessment: largeFileAssessment, holdsFullText: holdsFullText,
+                diskFingerprint: diskFingerprint)
         } else {
-            self.init(path: path, text: text, baseline: .currentText, config: config)
+            self.init(
+                path: path, text: text, baseline: .currentText, config: config,
+                origin: origin, fileBytes: fileBytes, degradation: degradation,
+                largeFileAssessment: largeFileAssessment, holdsFullText: holdsFullText,
+                diskFingerprint: diskFingerprint)
         }
+    }
+
+    // MARK: - Identity and metadata updates
+
+    /// Re-points this document at a renamed path. `id` stays stable, and
+    /// dirty/baseline state and shell metadata are preserved. Emits a
+    /// `Change` carrying the new `path`.
+    public func rename(to newPath: String) {
+        guard newPath != path else { return }
+        path = newPath
+        notifyChange()
+    }
+
+    /// Replaces the editor buffer via the engine's single reseed path
+    /// (clearing undo, folds, highlights, wrap state and active composition),
+    /// updates shell metadata, then applies the reload baseline policy:
+    /// - `.currentText`: the loaded buffer is the clean saved baseline;
+    /// - `.absent`: baseline is cleared after reseed (carried-text dirty /
+    ///   recovery with missing disk stays dirty against disk);
+    /// - `.savedText(diskText)`: readable disk text is adopted as baseline
+    ///   (recovered dirty payload against disk).
+    ///
+    /// Returns false only when `.savedText` baseline adoption fails; in that
+    /// case the baseline is explicitly cleared (so the document stays dirty)
+    /// and metadata is still applied. `.currentText` and `.absent` return
+    /// true once their policy is applied. `engine.reseed`'s Bool is a
+    /// text-changed signal, not success/failure; reseed itself is total.
+    ///
+    /// Pending async-save captures survive reseed per the engine #723
+    /// contract; callers use `discardPendingSave()` on synchronous save
+    /// paths. Identity, path and pending capture are not otherwise altered.
+    @discardableResult
+    public func reloadFromBuffer(_ buffer: Buffer, metadata: DocumentMetadata) -> Bool {
+        _ = engine.reseed(buffer)
+        applyShellMetadata(metadata)
+        let baselineApplied: Bool
+        switch metadata.baseline {
+        case .currentText:
+            baselineApplied = engine.savedBaselinePresent
+        case .absent:
+            engine.clearSavedBaseline()
+            baselineApplied = !engine.savedBaselinePresent
+        case .savedText(let saved):
+            if engine.adoptSavedBaseline(text: saved) {
+                baselineApplied = true
+            } else {
+                engine.clearSavedBaseline()
+                baselineApplied = false
+            }
+        }
+        notifyChange()
+        return baselineApplied
+    }
+
+    private func applyShellMetadata(_ metadata: DocumentMetadata) {
+        origin = metadata.origin
+        fileBytes = metadata.fileBytes
+        degradation = metadata.degradation
+        largeFileAssessment = metadata.largeFileAssessment
+        holdsFullText = metadata.holdsFullText
+        diskFingerprint = metadata.diskFingerprint
+    }
+
+    // MARK: - Change projection
+
+    private func makeChange() -> Change {
+        let head = primarySelection?.head ?? 0
+        let position = caretLineAndColumn(forCharIndex: head)
+        return Change(
+            id: id,
+            path: path,
+            bufferEpoch: engine.bufferEpoch,
+            bufferVersion: engine.buffer.version,
+            foldVersion: engine.foldState.version,
+            isDirty: isDirty,
+            selectedRange: primarySelectionRange ?? 0..<0,
+            caretLine: position.line,
+            caretColumn: position.column)
+    }
+
+    /// 1-based logical line and unexpanded scalar column for the status
+    /// projection. Scalar offsets on a CRLF terminator clamp to the line's
+    /// content end rather than counting the terminator as columns. Computes
+    /// the content bound from the line's scalar range and at most the last
+    /// two terminator scalars; never materializes the full line String.
+    private func caretLineAndColumn(forCharIndex charIndex: Int) -> (line: Int, column: Int) {
+        let buffer = engine.buffer
+        let clamped = max(0, min(charIndex, buffer.lenChars))
+        let lineIndex = buffer.lineOfChar(clamped)
+        let lineRange = buffer.lineRangeChar(lineIndex)
+        var contentEnd = lineRange.upperBound
+        if contentEnd > lineRange.lowerBound {
+            let last = buffer.slice((contentEnd - 1)..<contentEnd)
+            if last == "\n" {
+                contentEnd -= 1
+                if contentEnd > lineRange.lowerBound,
+                   buffer.slice((contentEnd - 1)..<contentEnd) == "\r" {
+                    contentEnd -= 1
+                }
+            } else if last == "\r" {
+                contentEnd -= 1
+            }
+        }
+        let contentScalars = max(0, contentEnd - lineRange.lowerBound)
+        let column = max(0, min(clamped - lineRange.lowerBound, contentScalars))
+        return (lineIndex + 1, column + 1)
+    }
+
+    private func notifyChange() {
+        guard let onChange else { return }
+        onChange(makeChange())
     }
 
     // MARK: - Text projection
@@ -97,10 +371,13 @@ public final class NativeEditorDocument {
     public var utf16Count: Int { engine.buffer.lenUTF16 }
     public var lineCount: Int { engine.buffer.lineCount }
 
-    /// Independent value snapshot of the engine buffer.
+    /// Independent value snapshot of the engine buffer. Main-actor-isolated
+    /// and non-Sendable (copy-on-write `RopeStorage`): keep consumption on
+    /// the main actor or copy out a Sendable value before crossing actors.
     public func snapshot() -> Buffer { engine.snapshot() }
 
-    /// Serialized buffer bytes in the buffer's loaded encoding/BOM.
+    /// Serialized buffer bytes in the buffer's loaded encoding/BOM, copied
+    /// out on the main actor.
     public func bufferBytes() -> [UInt8] { engine.buffer.toBytes() }
 
     // MARK: - Selection and UTF-16 mapping
@@ -140,7 +417,9 @@ public final class NativeEditorDocument {
 
     @discardableResult
     public func setSelections(_ selections: SelectionSet) throws -> HandleOutcome {
-        try engine.handle(.setSelections(selections))
+        let outcome = try engine.handle(.setSelections(selections))
+        notifyChange()
+        return outcome
     }
 
     @discardableResult
@@ -165,39 +444,53 @@ public final class NativeEditorDocument {
 
     @discardableResult
     public func move(_ motion: Motion) throws -> HandleOutcome {
-        try engine.handle(.move(motion))
+        let outcome = try engine.handle(.move(motion))
+        notifyChange()
+        return outcome
     }
 
     // MARK: - Editing and undo
 
     @discardableResult
     public func handle(_ command: KestrelEditor.EditorCommand) throws -> HandleOutcome {
-        try engine.handle(command)
+        let outcome = try engine.handle(command)
+        notifyChange()
+        return outcome
     }
 
     @discardableResult
     public func insertText(_ text: String) throws -> HandleOutcome {
-        try engine.handle(.insertText(text))
+        let outcome = try engine.handle(.insertText(text))
+        notifyChange()
+        return outcome
     }
 
     @discardableResult
     public func paste(_ text: String) throws -> HandleOutcome {
-        try engine.handle(.paste(text))
+        let outcome = try engine.handle(.paste(text))
+        notifyChange()
+        return outcome
     }
 
     @discardableResult
     public func backspace() throws -> HandleOutcome {
-        try engine.handle(.backspace)
+        let outcome = try engine.handle(.backspace)
+        notifyChange()
+        return outcome
     }
 
     @discardableResult
     public func deleteForward() throws -> HandleOutcome {
-        try engine.handle(.deleteForward)
+        let outcome = try engine.handle(.deleteForward)
+        notifyChange()
+        return outcome
     }
 
     @discardableResult
     public func insertNewline() throws -> HandleOutcome {
-        try engine.handle(.insertNewline)
+        let outcome = try engine.handle(.insertNewline)
+        notifyChange()
+        return outcome
     }
 
     @discardableResult
@@ -207,8 +500,10 @@ public final class NativeEditorDocument {
         selectionsAfter: SelectionSet,
         groupableTyping: Bool = false
     ) throws -> HandleOutcome {
-        try engine.applyReplaceRange(
+        let outcome = try engine.applyReplaceRange(
             range, text, selectionsAfter: selectionsAfter, groupableTyping: groupableTyping)
+        notifyChange()
+        return outcome
     }
 
     @discardableResult
@@ -217,18 +512,24 @@ public final class NativeEditorDocument {
         selectionsAfter: SelectionSet,
         groupableTyping: Bool = false
     ) throws -> HandleOutcome {
-        try engine.applyReplaceHunks(
+        let outcome = try engine.applyReplaceHunks(
             hunks, selectionsAfter: selectionsAfter, groupableTyping: groupableTyping)
+        notifyChange()
+        return outcome
     }
 
     @discardableResult
     public func undo() throws -> HandleOutcome {
-        try engine.handle(.undo)
+        let outcome = try engine.handle(.undo)
+        notifyChange()
+        return outcome
     }
 
     @discardableResult
     public func redo() throws -> HandleOutcome {
-        try engine.handle(.redo)
+        let outcome = try engine.handle(.redo)
+        notifyChange()
+        return outcome
     }
 
     public var canUndo: Bool { engine.canUndo }
@@ -256,8 +557,31 @@ public final class NativeEditorDocument {
         engine.captureSaveBytes()
     }
 
-    public func markSaved() {
+    /// Marks the live content saved and updates `diskFingerprint` (and
+    /// `fileBytes` from its size) only when the engine actually adopted the
+    /// live buffer. A stale async-save capture (#642/#723) leaves the engine
+    /// dirty and the pending capture intact; in that case this returns false
+    /// without touching metadata. The engine may still have committed an
+    /// active composition or flushed a typing group, but none of the
+    /// projected `Change` fields change, so `onChange` does not fire on a
+    /// refused stale mark (emission is strictly Change-field-only).
+    @discardableResult
+    public func markSaved(diskFingerprint: DiskFingerprint?) -> Bool {
+        let pendingBefore = engine.hasPendingSaveCapture
         engine.markSaved()
+        let adopted = !(pendingBefore && engine.hasPendingSaveCapture)
+        guard adopted else { return false }
+        self.diskFingerprint = diskFingerprint
+        if let diskFingerprint {
+            fileBytes = diskFingerprint.sizeBytes
+        }
+        notifyChange()
+        return true
+    }
+
+    /// Preserves the existing `diskFingerprint` metadata while re-baselining.
+    public func markSaved() {
+        _ = markSaved(diskFingerprint: diskFingerprint)
     }
 
     public func discardPendingSave() {
@@ -266,23 +590,46 @@ public final class NativeEditorDocument {
 
     public func clearSavedBaseline() {
         engine.clearSavedBaseline()
+        notifyChange()
     }
 
     @discardableResult
     public func adoptSavedBaseline(text: String) -> Bool {
-        engine.adoptSavedBaseline(text: text)
+        let adopted = engine.adoptSavedBaseline(text: text)
+        if adopted { notifyChange() }
+        return adopted
     }
 
     @discardableResult
     public func adoptSavedBaseline(bytes: [UInt8]) -> Bool {
-        engine.adoptSavedBaseline(bytes: bytes)
+        let adopted = engine.adoptSavedBaseline(bytes: bytes)
+        if adopted { notifyChange() }
+        return adopted
     }
 
-    /// Classifies the document's backing bytes against its saved
-    /// baseline and live buffer using the engine's content fingerprint
-    /// (replacing the shell `CoreExternalClassifier`/`ExternalChangePlanner`
-    /// split for U1b).
+    /// Classifies the document's backing bytes against its saved baseline
+    /// and live buffer (replacing the shell `CoreExternalClassifier`/
+    /// `ExternalChangePlanner` split for U1b).
+    ///
+    /// Parity decision: the shell's no-baseline full-text path decodes disk
+    /// bytes as strict UTF-8 and maps decode failure to `.conflict`
+    /// (`EditorWindowModel.externalChangeVerdict`), whereas the engine's
+    /// `Editor.checkExternalChange` decodes with BOM-aware, lossy
+    /// `Buffer.load`. With a saved baseline this facade delegates to the
+    /// engine exactly as `CoreExternalClassifier` does (identical truth
+    /// table, including BOM/encoding sniffing). With no baseline it mirrors
+    /// the shell strict UTF-8 truth table: disk missing -> `.deleted`,
+    /// strict decode failure -> `.conflict`, decoded text equal to live ->
+    /// `.unchanged`, otherwise `.conflict`. The residual difference is
+    /// direct engine calls without a baseline, which remain lossy/BOM-aware.
     public func checkExternalChange(diskBytes: [UInt8]?) -> ExternalChangeVerdict {
+        guard let diskBytes else { return .deleted }
+        if !engine.savedBaselinePresent {
+            guard let diskText = String(data: Data(diskBytes), encoding: .utf8) else {
+                return .conflict
+            }
+            return diskText == text ? .unchanged : .conflict
+        }
         switch engine.checkExternalChange(diskBytes: diskBytes) {
         case .unchanged: return .unchanged
         case .externalOnly: return .externalOnly
@@ -306,7 +653,9 @@ public final class NativeEditorDocument {
     ) -> Bool {
         let before = foldVersion
         engine.applyFoldAction(action, line: line, count: count)
-        return foldVersion != before
+        let changed = foldVersion != before
+        if changed { notifyChange() }
+        return changed
     }
 
     /// String-spelling convenience for shell/Vim fold actions.
@@ -322,35 +671,45 @@ public final class NativeEditorDocument {
     public func setFoldRanges(_ ranges: [FoldRange]) -> Bool {
         let before = foldVersion
         engine.setFoldRanges(ranges)
-        return foldVersion != before
+        let changed = foldVersion != before
+        if changed { notifyChange() }
+        return changed
     }
 
     @discardableResult
     public func clearFoldRanges() -> Bool {
         let before = foldVersion
         engine.clearFoldRanges()
-        return foldVersion != before
+        let changed = foldVersion != before
+        if changed { notifyChange() }
+        return changed
     }
 
     @discardableResult
     public func setFoldEnabled(_ enabled: Bool) -> Bool {
         let before = foldVersion
         engine.setFoldEnabled(enabled)
-        return foldVersion != before
+        let changed = foldVersion != before
+        if changed { notifyChange() }
+        return changed
     }
 
     @discardableResult
     public func setFoldlevel(_ level: Int32) -> Bool {
         let before = foldVersion
         engine.setFoldlevel(level)
-        return foldVersion != before
+        let changed = foldVersion != before
+        if changed { notifyChange() }
+        return changed
     }
 
     @discardableResult
     public func revealLine(_ line: Int) -> Bool {
         let before = foldVersion
         engine.revealLine(line)
-        return foldVersion != before
+        let changed = foldVersion != before
+        if changed { notifyChange() }
+        return changed
     }
 
     @discardableResult
@@ -359,7 +718,9 @@ public final class NativeEditorDocument {
     ) -> Bool {
         let before = foldVersion
         engine.adoptFoldClosedState(manual: manual, foldlevel: foldlevel, enabled: enabled)
-        return foldVersion != before
+        let changed = foldVersion != before
+        if changed { notifyChange() }
+        return changed
     }
 
     /// Display-row projections backed by the engine's fold/wrap display
@@ -397,14 +758,18 @@ public final class NativeEditorDocument {
     public func findNextMatch(
         _ pattern: String, _ options: KestrelEditor.FindOptions = .default, wrap: Bool
     ) throws -> KestrelEditor.FindMatch? {
-        try engine.findNextMatch(pattern, options, wrap: wrap)
+        let found = try engine.findNextMatch(pattern, options, wrap: wrap)
+        if found != nil { notifyChange() }
+        return found
     }
 
     @discardableResult
     public func findPrevMatch(
         _ pattern: String, _ options: KestrelEditor.FindOptions = .default, wrap: Bool
     ) throws -> KestrelEditor.FindMatch? {
-        try engine.findPrevMatch(pattern, options, wrap: wrap)
+        let found = try engine.findPrevMatch(pattern, options, wrap: wrap)
+        if found != nil { notifyChange() }
+        return found
     }
 
     @discardableResult
@@ -414,7 +779,9 @@ public final class NativeEditorDocument {
         _ replacement: String,
         wrap: Bool
     ) throws -> Int {
-        try engine.replaceNextMatch(pattern, options, replacement, wrap: wrap)
+        let count = try engine.replaceNextMatch(pattern, options, replacement, wrap: wrap)
+        if count > 0 { notifyChange() }
+        return count
     }
 
     @discardableResult
@@ -423,7 +790,9 @@ public final class NativeEditorDocument {
         _ options: KestrelEditor.FindOptions = .default,
         _ replacement: String
     ) throws -> Int {
-        try engine.replaceAllMatches(pattern, options, replacement)
+        let count = try engine.replaceAllMatches(pattern, options, replacement)
+        if count > 0 { notifyChange() }
+        return count
     }
 
     // MARK: - IME marked-text composition
@@ -443,8 +812,10 @@ public final class NativeEditorDocument {
         with text: String,
         selectionsAfter: SelectionSet
     ) throws -> HandleOutcome {
-        try engine.updateMarkedComposition(
+        let outcome = try engine.updateMarkedComposition(
             replacing: range, with: text, selectionsAfter: selectionsAfter)
+        notifyChange()
+        return outcome
     }
 
     @discardableResult
@@ -453,8 +824,10 @@ public final class NativeEditorDocument {
         with text: String,
         selectedRange16: NSRange
     ) throws -> HandleOutcome {
-        try engine.updateMarkedComposition(
+        let outcome = try engine.updateMarkedComposition(
             replacing: range, with: text, selectedRange16: selectedRange16)
+        notifyChange()
+        return outcome
     }
 
     /// UIKit-style composition update: replaces the active marked span,
@@ -465,21 +838,29 @@ public final class NativeEditorDocument {
         selectedRange16: NSRange
     ) throws -> HandleOutcome {
         let range = engine.markedCompositionRange ?? primarySelectionRange ?? 0..<0
-        return try engine.updateMarkedComposition(
+        let outcome = try engine.updateMarkedComposition(
             replacing: range, with: text, selectedRange16: selectedRange16)
+        notifyChange()
+        return outcome
     }
 
     @discardableResult
     public func commitMarkedComposition() -> HandleOutcome {
-        engine.commitMarkedComposition()
+        let outcome = engine.commitMarkedComposition()
+        notifyChange()
+        return outcome
     }
 
     public func commitMarkedCompositionIfNeeded() {
+        guard engine.isComposingMarkedText else { return }
         engine.commitMarkedCompositionIfNeeded()
+        notifyChange()
     }
 
     @discardableResult
     public func cancelMarkedComposition() -> HandleOutcome {
-        engine.cancelMarkedComposition()
+        let outcome = engine.cancelMarkedComposition()
+        notifyChange()
+        return outcome
     }
 }

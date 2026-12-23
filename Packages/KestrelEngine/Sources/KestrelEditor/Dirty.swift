@@ -13,6 +13,10 @@ public struct SavedFingerprint: Equatable, Hashable, Sendable {
     public init(hash: UInt64, byteLen: Int, bufferVersion: UInt64) {
         self.hash = hash; self.byteLen = byteLen; self.bufferVersion = bufferVersion
     }
+    /// Fingerprints disk bytes in `Buffer.load`'s decoded text space.
+    /// `Buffer.load` is total/infallible today, so the `try!` cannot trap;
+    /// keep this in sync with `Editor.adoptSavedBaseline(bytes:)` if the
+    /// loader ever gains a real rejection path.
     public static func fromDiskBytes(_ bytes: [UInt8]) -> SavedFingerprint {
         let buffer = try! Buffer.load(bytes: bytes)
         let (h, len) = fingerprintBuffer(buffer)
