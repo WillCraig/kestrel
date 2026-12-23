@@ -171,7 +171,7 @@ public final class NativeEditorDocument {
     // MARK: - Editing and undo
 
     @discardableResult
-    public func handle(_ command: EditorCommand) throws -> HandleOutcome {
+    public func handle(_ command: KestrelEditor.EditorCommand) throws -> HandleOutcome {
         try engine.handle(command)
     }
 

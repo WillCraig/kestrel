@@ -367,7 +367,7 @@ final class NativeEditorDocumentTests: XCTestCase {
         _ = try document.undo()
         XCTAssertEqual(document.text, "abc")
         XCTAssertTrue(document.isDirty)
-        XCTAssertEqual(document.checkExternalChange(diskBytes: Array("abc!".utf8)), .unchanged)
+        XCTAssertEqual(document.checkExternalChange(diskBytes: Array("abc!".utf8)), .localOnly)
 
         // Synchronous save paths discard stale capture before markSaved.
         let sync = NativeEditorDocument(path: "/tmp/sync2", text: "abc")
@@ -624,7 +624,8 @@ final class NativeEditorDocumentTests: XCTestCase {
         XCTAssertGreaterThan(document.foldVersion, previewVersion,
                              "restoring a changed fold snapshot advances the cache key")
         XCTAssertGreaterThanOrEqual(document.foldVersion, versionBefore)
-        XCTAssertEqual(document.primarySelectionRange, 6..<6)
+        XCTAssertEqual(document.primarySelectionRange, 3..<3,
+                       "pre-composition selection snapped to the closed fold header")
 
         // Commit keeps the revealed fold and records one undo branch.
         _ = try document.updateMarkedComposition(
@@ -658,10 +659,10 @@ final class NativeEditorDocumentTests: XCTestCase {
         let prev = try document.findPrevMatch("alpha", wrap: true)
         XCTAssertEqual(prev?.range, 0..<5)
 
-        XCTAssertEqual(try document.replaceNextMatch("alpha", "A", wrap: true), 1)
+        XCTAssertEqual(try document.replaceNextMatch("alpha", .default, "A", wrap: true), 1)
         XCTAssertEqual(document.text, "A beta alpha")
         XCTAssertTrue(document.isDirty)
-        XCTAssertEqual(try document.replaceAllMatches("alpha", "B"), 1)
+        XCTAssertEqual(try document.replaceAllMatches("alpha", .default, "B"), 1)
         XCTAssertEqual(document.text, "A beta B")
         _ = try document.undo()
         XCTAssertEqual(document.text, "A beta alpha")
