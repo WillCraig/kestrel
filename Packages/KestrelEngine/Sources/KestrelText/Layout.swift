@@ -151,10 +151,166 @@ public struct FontMetrics: Equatable {
 
 /// Which face produced a shaped glyph. The direct-frame renderer/atlas is
 /// keyed by one primary `CTFont`; fallback-face glyphs must never be painted
-/// through that primary font (production cutover follow-up: per-face runs).
+/// through that primary font.
 public enum GlyphFace: Equatable, Sendable {
     case primary
     case fallback
+}
+
+/// Stable, Equatable/Hashable identity of a resolved CoreText font face
+/// sufficient to select or recreate the `CTFont` for a glyph during
+/// rendering (for example a per-face glyph atlas key).
+///
+/// Captures the CoreText PostScript name, sanitized point size (via
+/// `sanitizeFontSize`), symbolic traits, 2D font matrix, and any variation
+/// axis values. It intentionally excludes CF/CTFont object identity so
+/// independently resolved fonts for the same face and size compare equal
+/// across shaping calls; primary and fallback faces differ by
+/// `postScriptName` in practice. Non-finite matrix/variation component
+/// values are normalized so equality and hashing are total. The variation
+/// dictionary is captured for identity; recreation applies variation axes
+/// on top of the named font.
+///
+/// Limitation: exotic font descriptors that cannot be reconstructed from
+/// PostScript name + size + matrix + variation axis values (for example a
+/// custom descriptor feature dictionary) are identified by those captured
+/// fields only; the shaper itself does not create such descriptors.
+public struct GlyphFaceIdentity: Equatable, Hashable, Sendable {
+    /// 2D affine font matrix components (`a b c d tx ty`).
+    public struct Matrix: Equatable, Hashable, Sendable {
+        public var a: Float
+        public var b: Float
+        public var c: Float
+        public var d: Float
+        public var tx: Float
+        public var ty: Float
+
+        public static let identity = Matrix()
+
+        public init(
+            a: Float = 1, b: Float = 0, c: Float = 0, d: Float = 1,
+            tx: Float = 0, ty: Float = 0
+        ) {
+            self.a = a.isFinite ? a : 1
+            self.b = b.isFinite ? b : 0
+            self.c = c.isFinite ? c : 0
+            self.d = d.isFinite ? d : 1
+            self.tx = tx.isFinite ? tx : 0
+            self.ty = ty.isFinite ? ty : 0
+        }
+
+        public var isIdentity: Bool {
+            self == .identity
+        }
+    }
+
+    /// One CoreText variation axis assignment.
+    public struct Variation: Equatable, Hashable, Sendable {
+        public var axis: String
+        public var value: Double
+
+        public init(axis: String, value: Double) {
+            self.axis = axis
+            self.value = value.isFinite ? value : 0
+        }
+    }
+
+    /// Resolved CoreText PostScript face name (for example `Menlo-Regular`
+    /// or `PingFangSC-Regular`).
+    public var postScriptName: String
+    /// Sanitized point size in points.
+    public var pointSize: Float
+    /// Raw `CTFontSymbolicTraits` value.
+    public var symbolicTraits: UInt32
+    /// Font matrix.
+    public var matrix: Matrix
+    /// Variation axis assignments sorted deterministically by axis name.
+    public var variations: [Variation]
+
+    public init(
+        postScriptName: String,
+        pointSize: Float,
+        symbolicTraits: UInt32 = 0,
+        matrix: Matrix = .identity,
+        variations: [Variation] = []
+    ) {
+        self.postScriptName = postScriptName
+        self.pointSize = sanitizeFontSize(pointSize)
+        self.symbolicTraits = symbolicTraits
+        self.matrix = matrix
+        self.variations = variations.sorted {
+            if $0.axis != $1.axis { return $0.axis < $1.axis }
+            return $0.value < $1.value
+        }
+    }
+
+    /// Captures the resolved face identity of a concrete `CTFont`.
+    public init(font: CTFont) {
+        let name = CTFontCopyPostScriptName(font) as String
+        let size = sanitizeFontSize(Float(CTFontGetSize(font)))
+        let traits = CTFontGetSymbolicTraits(font).rawValue
+        let m = CTFontGetMatrix(font)
+        let matrix = Matrix(
+            a: Float(m.a), b: Float(m.b), c: Float(m.c),
+            d: Float(m.d), tx: Float(m.tx), ty: Float(m.ty))
+        var variations: [Variation] = []
+        if let raw = CTFontCopyVariation(font) {
+            let dict = raw as NSDictionary
+            for (rawKey, rawValue) in dict {
+                guard let number = rawValue as? NSNumber else { continue }
+                let axis = (rawKey as? String) ?? "\(rawKey)"
+                variations.append(
+                    Variation(axis: axis, value: number.doubleValue))
+            }
+        }
+        self.init(
+            postScriptName: name,
+            pointSize: size,
+            symbolicTraits: traits,
+            matrix: matrix,
+            variations: variations)
+    }
+
+    /// Recreates a `CTFont` for this face identity (PostScript name,
+    /// sanitized point size, matrix, classic bold/italic traits, and
+    /// variation axes). Used by renderers to resolve per-glyph faces
+    /// without threading CTFont references through frame primitives.
+    public func resolvedFont() -> CTFont {
+        let size = CGFloat(pointSize)
+        var matrix = CGAffineTransform(
+            a: CGFloat(self.matrix.a), b: CGFloat(self.matrix.b),
+            c: CGFloat(self.matrix.c), d: CGFloat(self.matrix.d),
+            tx: CGFloat(self.matrix.tx), ty: CGFloat(self.matrix.ty))
+        var font = CTFontCreateWithName(
+            postScriptName as CFString, size, &matrix)
+        let classicMask =
+            CTFontSymbolicTraits.boldTrait.rawValue
+            | CTFontSymbolicTraits.italicTrait.rawValue
+        let classicTraits = symbolicTraits & classicMask
+        if classicTraits != 0,
+            let variant = CTFontCreateCopyWithSymbolicTraits(
+                font, size, &matrix,
+                CTFontSymbolicTraits(rawValue: classicTraits),
+                CTFontSymbolicTraits(rawValue: classicMask))
+        {
+            font = variant
+        }
+        if !variations.isEmpty {
+            let baseDescriptor = CTFontCopyFontDescriptor(font)
+            var variationDict: [String: NSNumber] = [:]
+            for variation in variations {
+                variationDict[variation.axis] = NSNumber(value: variation.value)
+            }
+            let attributes: [String: Any] = [
+                kCTFontVariationAttribute as String: variationDict
+            ]
+            let descriptor = CTFontDescriptorCreateCopyWithAttributes(
+                baseDescriptor, attributes as CFDictionary)
+            font = CTFontCreateCopyWithAttributes(
+                font, size, &matrix, descriptor)
+        }
+        return font
+    }
 }
 
 /// One shaped glyph. Glyphs are stored in CoreText visual order (a cluster
@@ -170,21 +326,28 @@ public struct Glyph: Equatable {
     /// Horizontal advance of this glyph, in points.
     public var advance: Float
     /// Face that shaped this glyph (`fallback` glyphs are excluded from the
-    /// primary-font frame path and reported as unsupported spans).
+    /// legacy primary-font frame path and reported as unsupported spans
+    /// unless the opt-in per-face frame mode carries their identity).
     public var face: GlyphFace
+    /// Resolved CoreText face identity that actually shaped this glyph
+    /// (primary or fallback run font). Nil for the deterministic scalar-id
+    /// `MonospaceShaper`, which has no CoreText face.
+    public var faceIdentity: GlyphFaceIdentity?
 
     public init(
         clusterIndex: UInt32,
         glyphId: UInt32,
         x: Float,
         advance: Float,
-        face: GlyphFace = .primary
+        face: GlyphFace = .primary,
+        faceIdentity: GlyphFaceIdentity? = nil
     ) {
         self.clusterIndex = clusterIndex
         self.glyphId = glyphId
         self.x = x
         self.advance = advance
         self.face = face
+        self.faceIdentity = faceIdentity
     }
 }
 

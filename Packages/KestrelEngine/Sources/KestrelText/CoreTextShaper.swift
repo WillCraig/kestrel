@@ -20,6 +20,7 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
         var x: Float
         var advance: Float
         var face: GlyphFace
+        var faceIdentity: GlyphFaceIdentity
     }
 
     /// Stable non-zero identity for a resolved CoreText font, used to keep
@@ -143,6 +144,7 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
             let runAttributes = CTRunGetAttributes(run) as NSDictionary
             let runFont = runAttributes[kCTFontAttributeName as String] as! CTFont
             let face: GlyphFace = CFEqual(runFont, font) ? .primary : .fallback
+            let faceIdentity = GlyphFaceIdentity(font: runFont)
             // Zero-advance (and negative-advance) glyphs are retained in
             // visual order; only .notdef/control placeholder ids are skipped.
             for index in 0..<count {
@@ -155,7 +157,8 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
                         glyphId: glyphId,
                         x: rawX.isFinite ? rawX : 0,
                         advance: rawAdvance.isFinite ? rawAdvance : 0,
-                        face: face))
+                        face: face,
+                        faceIdentity: faceIdentity))
             }
         }
         return out
@@ -168,7 +171,8 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
         byteRange: Range<Int>,
         x: Float,
         advance: Float,
-        glyphId: UInt32
+        glyphId: UInt32,
+        faceIdentity: GlyphFaceIdentity
     ) {
         let clusterIndex = UInt32(clusters.count)
         clusters.append(
@@ -177,7 +181,7 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
             glyphs.append(
                 Glyph(
                     clusterIndex: clusterIndex, glyphId: glyphId, x: x, advance: advance,
-                    face: .primary))
+                    face: .primary, faceIdentity: faceIdentity))
         }
     }
 
@@ -198,7 +202,8 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
             glyphs.append(
                 Glyph(
                     clusterIndex: clusterIndex, glyphId: shaped.glyphId,
-                    x: x + shaped.x, advance: shaped.advance, face: shaped.face))
+                    x: x + shaped.x, advance: shaped.advance, face: shaped.face,
+                    faceIdentity: shaped.faceIdentity))
         }
     }
 
@@ -277,6 +282,7 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
         var glyphs: [Glyph] = []
         clusters.reserveCapacity(bytes.count)
         glyphs.reserveCapacity(bytes.count)
+        let primaryIdentity = GlyphFaceIdentity(font: font)
         var x: Float = 0.0
         var columns = 0
         var i = 0
@@ -297,7 +303,8 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
                 appendPrimaryCluster(
                     &clusters, &glyphs,
                     charRange: i..<(i + 1), byteRange: i..<(i + 1),
-                    x: x, advance: advance, glyphId: glyphId
+                    x: x, advance: advance, glyphId: glyphId,
+                    faceIdentity: primaryIdentity
                 )
                 x += advance
                 columns += tabCols
@@ -308,7 +315,8 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
                 appendPrimaryCluster(
                     &clusters, &glyphs,
                     charRange: i..<(i + 1), byteRange: i..<(i + 1),
-                    x: x, advance: advancePerColumn, glyphId: glyphId
+                    x: x, advance: advancePerColumn, glyphId: glyphId,
+                    faceIdentity: primaryIdentity
                 )
                 x += advancePerColumn
                 columns += 1

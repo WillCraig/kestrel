@@ -1,5 +1,6 @@
 // Ported from core/crates/render/src/encode.rs — KDL1 wire format v1.
 import Foundation
+import KestrelText
 
 public let FORMAT_MAGIC: [UInt8] = Array("KDL1".utf8)
 public let FORMAT_VERSION: UInt16 = 1
@@ -19,9 +20,20 @@ public struct EncodedGlyph: Equatable , Sendable {
     public var glyphID: UInt32
     public var dx: Float
     public var dy: Float
-    public init(glyphID: UInt32 = 0, dx: Float = 0, dy: Float = 0) {
+    /// Resolved per-glyph CoreText face identity. Nil means the primary
+    /// frame font (the legacy/primary-only representation); non-nil marks
+    /// a fallback glyph whose `glyphID` belongs to that face rather than
+    /// the primary CTFont. KDL1 v1 cannot encode non-primary faces and
+    /// rejects them explicitly rather than silently dropping identity.
+    public var faceIdentity: GlyphFaceIdentity?
+    public init(
+        glyphID: UInt32 = 0, dx: Float = 0, dy: Float = 0,
+        faceIdentity: GlyphFaceIdentity? = nil
+    ) {
         self.glyphID = glyphID; self.dx = dx; self.dy = dy
+        self.faceIdentity = faceIdentity
     }
+    public var isPrimaryFace: Bool { faceIdentity == nil }
 }
 
 public enum EncodedPrimitive: Equatable {
@@ -48,6 +60,9 @@ public enum EncodeError: Error, Equatable {
     case negativeSize
     case countOverflow
     case lengthOverflow
+    /// A glyph carries a non-primary (fallback) face identity that KDL1
+    /// v1 cannot represent. Refused instead of silently losing face data.
+    case unsupportedNonPrimaryFace
 }
 
 public enum DecodeError: Error, Equatable {
@@ -126,6 +141,9 @@ private func checkedLength(_ frame: EncodedFrame) throws -> Int {
             for g in glyphs {
                 try checkFinite(g.dx, "glyph.dx")
                 try checkFinite(g.dy, "glyph.dy")
+                if g.faceIdentity != nil {
+                    throw EncodeError.unsupportedNonPrimaryFace
+                }
             }
             let (gl, og) = glyphTotal.addingReportingOverflow(glyphs.count)
             if og { throw EncodeError.lengthOverflow }
