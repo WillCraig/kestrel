@@ -443,6 +443,10 @@ private final class StatusWalker {
             guard let st = lstatBytes(abs) else { continue }
             let kindBits = st.mode & 0o170000
             let isDir = kindBits == 0o040000
+            // A tracked gitlink (mode 160000) is never recursed into
+            // and its submodule worktree is reported through the entry
+            // itself, not as untracked files.
+            if isDir && trackedPaths.contains(relPathBytes) { continue }
             let relDisplay = String(decoding: relPathBytes, as: UTF8.self)
             let ignored = dirStack.isIgnored(path: relDisplay, isDirectory: isDir)
 
@@ -510,6 +514,7 @@ private final class StatusWalker {
             guard let st = lstatBytes(abs) else { continue }
             let kindBits = st.mode & 0o170000
             let isDir = kindBits == 0o040000
+            if isDir && trackedPaths.contains(relPathBytes) { continue }
             let relDisplay = String(decoding: relPathBytes, as: UTF8.self)
             let ignored = dirStack.isIgnored(path: relDisplay, isDirectory: isDir)
             if isDir {
