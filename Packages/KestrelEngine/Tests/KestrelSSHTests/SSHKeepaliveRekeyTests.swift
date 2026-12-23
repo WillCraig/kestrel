@@ -286,4 +286,28 @@ final class SSHKeepaliveRekeyTests: XCTestCase {
         }
     }
 
+    func testRekeyDuplicateKexInitSameCookieToleratedConflictingRejected() throws {
+        let sameServer = try FakeSSHServer()
+        defer { sameServer.stop() }
+        let sameConnection = try SshConnection.connectSync(makeConfig(for: sameServer))
+        sameServer.state.update { $0.rekeyDuplicateKexInit = "same" }
+        try sameConnection.rekeySync(timeout: .seconds(5))
+        XCTAssertEqual(sameConnection.rekeyCount, 1)
+        XCTAssertTrue(sameServer.state.waitUntil(timeout: 2) { $0.kexCount == 2 })
+        XCTAssertEqual(try sameConnection.execSync("echo-probe").stdoutStr, "echo-ok\n")
+        sameConnection.disconnectSync()
+
+        let conflictServer = try FakeSSHServer()
+        defer { conflictServer.stop() }
+        let conflictConnection = try SshConnection.connectSync(makeConfig(for: conflictServer))
+        conflictServer.state.update { $0.rekeyDuplicateKexInit = "conflict" }
+        XCTAssertThrowsError(try conflictConnection.rekeySync(timeout: .seconds(5))) { error in
+            guard case SSHError.protocolError = error else {
+                return XCTFail("expected protocolError, got \(error)")
+            }
+        }
+        XCTAssertTrue(conflictConnection.isClosed)
+        conflictConnection.disconnectSync(timeout: .seconds(1))
+    }
+
 }

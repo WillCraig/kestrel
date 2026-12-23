@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Security
 import XCTest
 
 @testable import KestrelSSH
@@ -77,6 +78,29 @@ import XCTest
         return "-----BEGIN OPENSSH PRIVATE KEY-----\n\(base64)\n-----END OPENSSH PRIVATE KEY-----\n"
     }
 
+    private func testDERLength(_ length: Int) -> [UInt8] {
+        if length < 0x80 { return [UInt8(length)] }
+        var value = length
+        var bytes: [UInt8] = []
+        while value > 0 {
+            bytes.insert(UInt8(value & 0xff), at: 0)
+            value >>= 8
+        }
+        return [0x80 | UInt8(bytes.count)] + bytes
+    }
+
+    private func testDERInteger(_ unsignedBigEndian: [UInt8]) -> [UInt8] {
+        var start = 0
+        while start < unsignedBigEndian.count && unsignedBigEndian[start] == 0 { start += 1 }
+        var magnitude = start == unsignedBigEndian.count ? [0] : Array(unsignedBigEndian[start...])
+        if magnitude[0] & 0x80 != 0 { magnitude.insert(0, at: 0) }
+        return [0x02] + testDERLength(magnitude.count) + magnitude
+    }
+
+    private func testDERSequence(_ content: [UInt8]) -> [UInt8] {
+        [0x30] + testDERLength(content.count) + content
+    }
+
     final class SSHIdentityEncryptionTests: XCTestCase {
         func testOpenSSHKeygenEncryptedCiphersPassphrasesAndRounds() throws {
             let dir = SSHKeyTempDir()
@@ -87,6 +111,8 @@ import XCTest
                         ("ed25519", [], "aes128-ctr", 3, "pässwörd with space"),
                         ("ecdsa", ["-b", "256"], "aes256-cbc", 2, "cbc-pass phrase"),
                         ("rsa", ["-b", "2048"], "aes256-ctr", 1, "rsa pass phrase"),
+                        ("ed25519", [], "aes128-cbc", 16, "cbc-128 default rounds"),
+                        ("ed25519", [], "aes192-cbc", 16, "cbc-192 default rounds"),
                     ]
             for (index, item) in cases.enumerated() {
                 let path = dir.url("key\(index)")
@@ -287,6 +313,87 @@ import XCTest
                     process.terminationStatus, 0, "identity \(index) failed ssh-keygen verify")
             }
         }
+        func testEncryptedKeyRoundsAboveCapRejectedQuickly() throws {
+            var kdfOptions = SSHWriter()
+            kdfOptions.writeString([UInt8](repeating: 0x11, count: 16))
+            kdfOptions.writeUInt32(100_001)
+            var blob = SSHWriter()
+            blob.writeRaw(Array("openssh-key-v1".utf8) + [0])
+            blob.writeString("aes256-ctr")
+            blob.writeString("bcrypt")
+            blob.writeString(kdfOptions.bytes)
+            blob.writeUInt32(1)
+            blob.writeString([0, 0, 0, 0])
+            blob.writeString([UInt8](repeating: 0, count: 64))
+            let pem =
+                "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+                + Data(blob.bytes).base64EncodedString() + "\n-----END OPENSSH PRIVATE KEY-----\n"
+            let started = Date()
+            XCTAssertThrowsError(try Identity(opensshPEM: pem, passphrase: "pw")) { error in
+                guard case SSHIdentityError.malformed = error else {
+                    return XCTFail("expected malformed for excessive bcrypt rounds, got \(error)")
+                }
+            }
+            XCTAssertLessThan(Date().timeIntervalSince(started), 1.0)
+        }
+
+        func testRSA3072KeygenUserauthAndSecKeyVerify() throws {
+            let dir = SSHKeyTempDir()
+            let keyPath = dir.url("rsa3072")
+            XCTAssertEqual(
+                try runSSHKeygen(["-q", "-t", "rsa", "-b", "3072", "-N", "", "-f", keyPath]), 0)
+            _ = chmod(keyPath, 0o600)
+            let pem = try String(contentsOfFile: keyPath, encoding: .utf8)
+            let identity = try Identity(opensshPEM: pem)
+            XCTAssertEqual(identity.kind, .rsa)
+
+            let message = Array("rsa-3072-auth".utf8)
+            let signatureBlob = try identity.signatureBlob(
+                signedData: message, algorithm: "rsa-sha2-512")
+            let hostKey = try SSHHostKey(blob: identity.publicKeyBlob)
+            XCTAssertTrue(
+                try hostKey.verifySignature(
+                    signatureBlob: signatureBlob, negotiatedAlgorithm: "rsa-sha2-512",
+                    data: message))
+
+            var keyReader = SSHReader(identity.publicKeyBlob)
+            _ = try keyReader.readStringUTF8()
+            let exponent = try keyReader.readMPInt()
+            let modulus = try keyReader.readMPInt()
+            let der = testDERSequence(testDERInteger(modulus) + testDERInteger(exponent))
+            let attributes: [CFString: Any] = [
+                kSecAttrKeyType: kSecAttrKeyTypeRSA,
+                kSecAttrKeyClass: kSecAttrKeyClassPublic,
+                kSecAttrKeySizeInBits: 3072,
+            ]
+            var cfError: Unmanaged<CFError>?
+            guard
+                let publicKey = SecKeyCreateWithData(
+                    Data(der) as CFData, attributes as CFDictionary, &cfError)
+            else {
+                return XCTFail("failed to build 3072-bit SecKey public key")
+            }
+            var sigReader = SSHReader(signatureBlob)
+            let sigAlgorithm = try sigReader.readStringUTF8()
+            XCTAssertEqual(sigAlgorithm, "rsa-sha2-512")
+            let signature = try sigReader.readString()
+            XCTAssertTrue(
+                SecKeyVerifySignature(
+                    publicKey, .rsaSignatureMessagePKCS1v15SHA512, Data(message) as CFData,
+                    Data(signature) as CFData, &cfError))
+
+            let server = try FakeSSHServer()
+            defer { server.stop() }
+            let config = ConnectionConfig(
+                host: "127.0.0.1", username: "testuser", identity: identity,
+                verifier: FixedHostKeyVerifier(server.hostKey.hostKeyFingerprint)
+            ).withPort(server.port).withTimeout(.seconds(10))
+            let connection = try SshConnection.connectSync(config)
+            XCTAssertEqual(try connection.execSync("echo-probe").stdoutStr, "echo-ok\n")
+            connection.disconnectSync()
+            XCTAssertEqual(server.state.snapshot { $0.lastAuthAlgorithm }, "rsa-sha2-512")
+        }
+
     }
 
 #endif

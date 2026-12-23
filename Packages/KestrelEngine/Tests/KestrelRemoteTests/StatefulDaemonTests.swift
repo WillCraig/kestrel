@@ -1220,4 +1220,102 @@
             server.shutdown()
         }
     }
+
+    final class DaemonWatchStressTests: XCTestCase {
+        func testFSEventsWatchStressUnsubscribeDuringChurn() throws {
+            let root = DaemonTempRoot(label: "fsevents-stress")
+            let buffer = FrameBuffer()
+            let server = try makeServer(roots: [root.path], buffer: buffer)
+            _ = handshake(server, buffer)
+
+            let writerQueue = DispatchQueue(label: "kestrel.test.fsevents.writer")
+            let stopLock = NSLock()
+            var stopWriter = false
+            let writerDone = DispatchSemaphore(value: 0)
+            writerQueue.async {
+                var counter = 0
+                while true {
+                    stopLock.lock()
+                    let shouldStop = stopWriter
+                    stopLock.unlock()
+                    if shouldStop { break }
+                    counter += 1
+                    let path = root.full("churn-\(counter % 16).txt")
+                    try? "payload \(counter) \(String(repeating: "x", count: counter % 64))\n"
+                        .write(toFile: path, atomically: true, encoding: .utf8)
+                    if counter % 3 == 0 {
+                        try? FileManager.default.removeItem(atPath: path)
+                    }
+                    if counter % 7 == 0 {
+                        try? FileManager.default.createDirectory(
+                            atPath: root.full("d\(counter % 4)"), withIntermediateDirectories: true)
+                    }
+                }
+                writerDone.signal()
+            }
+
+            var closedIds: Set<UInt64> = []
+            // Sequential subscribe/immediate-unsubscribe cycles under active churn.
+            for cycle in 0..<50 {
+                let watchID = UInt64(10_000 + cycle * 2)
+                let cancelID = watchID + 1
+                closedIds.insert(watchID)
+                server.handle(.fsWatch(id: watchID, path: root.path, recursive: true))
+                server.handle(.cancel(id: cancelID, target: watchID))
+                let terminal = buffer.collect(id: watchID, timeout: 5)
+                XCTAssertEqual(
+                    terminal.last,
+                    .error(id: watchID, code: .cancelled, message: "watch cancelled"),
+                    "cycle \(cycle) terminal")
+                let ack = buffer.collect(id: cancelID, timeout: 5)
+                XCTAssertEqual(ack.last, .ack(id: cancelID), "cycle \(cycle) ack")
+            }
+
+            // Concurrent subscribe/close overlap from multiple threads.
+            let group = DispatchGroup()
+            let failureLock = NSLock()
+            var failures = 0
+            for index in 0..<12 {
+                let watchID = UInt64(30_000 + index * 2)
+                let cancelID = watchID + 1
+                closedIds.insert(watchID)
+                group.enter()
+                Thread.detachNewThread {
+                    server.handle(.fsWatch(id: watchID, path: root.path, recursive: true))
+                    server.handle(.cancel(id: cancelID, target: watchID))
+                    let terminal = buffer.collect(id: watchID, timeout: 5)
+                    let ack = buffer.collect(id: cancelID, timeout: 5)
+                    let ok: Bool =
+                        {
+                            if case .error(let id, let code, let message) = terminal.last {
+                                return id == watchID && code == .cancelled
+                                    && message == "watch cancelled"
+                            }
+                            return false
+                        }() && ack.last == .ack(id: cancelID)
+                    if !ok {
+                        failureLock.lock()
+                        failures += 1
+                        failureLock.unlock()
+                    }
+                    group.leave()
+                }
+            }
+            XCTAssertEqual(group.wait(timeout: .now() + .seconds(15)), .success)
+            XCTAssertEqual(failures, 0)
+
+            stopLock.lock()
+            stopWriter = true
+            stopLock.unlock()
+            writerDone.wait()
+
+            // No events for any closed watch id may be delivered after close.
+            let leaked = buffer.waitFor(timeout: 0.3) { response in
+                closedIds.contains(response.id)
+            }
+            XCTAssertTrue(leaked.isEmpty, "post-close watch events leaked: \(leaked)")
+            server.shutdown()
+        }
+    }
+
 #endif

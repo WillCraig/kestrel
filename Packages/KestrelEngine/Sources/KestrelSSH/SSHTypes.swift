@@ -20,8 +20,10 @@ public enum SSHDefaults {
     public static let channelWindow: UInt32 = 2 * 1024 * 1024
     /// Default maximum channel packet payload.
     public static let channelMaxPacket: UInt32 = 32 * 1024
-    /// Largest accepted SSH binary packet payload (defensive bound).
-    public static let maxPacketLength = 16 * 1024 * 1024
+    /// Largest accepted SSH binary packet payload (defensive bound). SSH
+    /// channel packets are bounded by `channelMaxPacket` (32 KiB); 1 MiB
+    /// leaves generous headroom while capping hostile length advertisements.
+    public static let maxPacketLength = 1 * 1024 * 1024
     /// Client identification string (without CRLF).
     public static let clientVersion = "SSH-2.0-KestrelSSH_1.0"
 }

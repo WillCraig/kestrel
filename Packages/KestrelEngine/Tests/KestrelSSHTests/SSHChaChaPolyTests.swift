@@ -162,4 +162,38 @@ final class SSHChaChaPolyTests: XCTestCase {
         }
     }
 
+    func testOversizedPacketLengthRejectedBeforeBodyAllocation() throws {
+        XCTAssertEqual(SSHDefaults.maxPacketLength, 1 * 1024 * 1024)
+        let oversized = UInt32(SSHDefaults.maxPacketLength + 1)
+        let lengthBytes: [UInt8] = [
+            UInt8(truncatingIfNeeded: oversized >> 24),
+            UInt8(truncatingIfNeeded: oversized >> 16),
+            UInt8(truncatingIfNeeded: oversized >> 8),
+            UInt8(truncatingIfNeeded: oversized),
+        ]
+        // Plaintext framing: only the 4-byte header is present; must fail
+        // with protocolError (before attempting to read/allocate the body).
+        let plain = SSHPacketCodec()
+        XCTAssertThrowsError(
+            try plain.readPacket(from: MemoryByteStream(readBytes: lengthBytes))
+        ) { error in
+            guard case SSHError.protocolError = error else {
+                return XCTFail("expected protocolError, got \(error)")
+            }
+        }
+        // chacha20-poly1305 encrypted length header is checked the same way.
+        let key = Array(UInt8(0)...UInt8(63))
+        let encryptedHeader = SSHChaCha20.xor(
+            key: Array(key[32..<64]), counter: 0, sequence: 0, data: lengthBytes)
+        let chacha = SSHPacketCodec()
+        try chacha.installReceiveCipher(suite: .chacha20Poly1305, key: key, iv: [])
+        XCTAssertThrowsError(
+            try chacha.readPacket(from: MemoryByteStream(readBytes: encryptedHeader))
+        ) { error in
+            guard case SSHError.protocolError = error else {
+                return XCTFail("expected protocolError, got \(error)")
+            }
+        }
+    }
+
 }

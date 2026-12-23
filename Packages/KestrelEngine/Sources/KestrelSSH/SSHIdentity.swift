@@ -556,7 +556,7 @@ public struct Identity: @unchecked Sendable, Equatable, CustomStringConvertible,
             guard optionsReader.isAtEnd else {
                 throw SSHIdentityError.malformed("trailing bytes in bcrypt KDF options")
             }
-            guard !salt.isEmpty, rounds >= 1, rounds <= 1_000_000 else {
+            guard !salt.isEmpty, rounds >= 1, rounds <= 100_000 else {
                 throw SSHIdentityError.malformed("invalid bcrypt KDF parameters")
             }
             let passphraseText = passphrase ?? ""

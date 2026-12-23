@@ -850,10 +850,15 @@ final class SSHConnectionCore: @unchecked Sendable {
             }
             switch type {
             case SSHMessage.kexInit:
-                guard serverKexInitPayload == nil else {
-                    throw SSHError.protocolError("duplicate SSH_MSG_KEXINIT during rekey")
-                }
                 let parsed = try SSHKexInit.parse(payload: packet)
+                if let existingParsed = serverKexInitParsed {
+                    // OpenSSH tolerates an exact duplicate KEXINIT (same
+                    // cookie and parameters) during re-exchange; conflicting
+                    // KEXINIT parameters must fail closed.
+                    if parsed == existingParsed { continue }
+                    throw SSHError.protocolError(
+                        "conflicting SSH_MSG_KEXINIT during key re-exchange")
+                }
                 serverKexInitPayload = packet
                 serverKexInitParsed = parsed
                 let negotiatedNow = try SSHNegotiatedAlgorithms.negotiate(

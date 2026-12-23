@@ -206,6 +206,7 @@ final class FakeSSHState: @unchecked Sendable {
     var rekeyHeld = false
     var releaseRekey = false
     var kexCount = 0
+    var rekeyDuplicateKexInit: String?
     var derivedClientKeys: [String] = []
     var errors: [String] = []
     var stop = false
@@ -557,6 +558,16 @@ private final class FakeServerConnection {
             state.rekeyHeld = false
             state.condition.broadcast()
             state.condition.unlock()
+        }
+        if !sessionID.isEmpty, let dupMode = state.snapshot({ $0.rekeyDuplicateKexInit }) {
+            state.update { $0.rekeyDuplicateKexInit = nil }
+            if dupMode == "same" {
+                try writePacket(serverKexInitPayload)
+            } else if dupMode == "conflict" {
+                var conflicting = serverKexInit
+                conflicting.cookie = [UInt8](repeating: 0x77, count: 16)
+                try writePacket(conflicting.payload())
+            }
         }
         let serverEphemeralKey = Curve25519.KeyAgreement.PrivateKey()
         let serverEphemeral = Array(serverEphemeralKey.publicKey.rawRepresentation)

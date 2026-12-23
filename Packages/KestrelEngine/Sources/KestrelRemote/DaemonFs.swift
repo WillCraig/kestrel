@@ -132,6 +132,18 @@ import Foundation
             self.roots = resolver.roots
         }
 
+        deinit {
+            lock.lock()
+            let active = Array(watches.values)
+            watches.removeAll()
+            lock.unlock()
+            let discardSink = ResponseSink { _ in false }
+            for watch in active {
+                watch.stop(
+                    sendTerminal: false, code: .cancelled, message: "", sink: discardSink)
+            }
+        }
+
         /// Resolves a client path against the configured roots.
         public func resolve(_ rawPath: String) throws -> String {
             try resolveInRoots(roots: roots, rawPath: rawPath)
@@ -1008,6 +1020,20 @@ import Foundation
         var device: Int32
     }
 
+    private let daemonWatchContextRetain: @convention(c) (UnsafeRawPointer?) -> UnsafeRawPointer? =
+        {
+            info in
+            guard let info else { return nil }
+            _ = Unmanaged<DaemonWatchSession>.fromOpaque(info).retain()
+            return info
+        }
+
+    private let daemonWatchContextRelease: @convention(c) (UnsafeRawPointer?) -> Void = {
+        info in
+        guard let info else { return }
+        Unmanaged<DaemonWatchSession>.fromOpaque(info).release()
+    }
+
     private let daemonWatchFSEventCallback: FSEventStreamCallback = {
         _, clientInfo, numEvents, _, eventFlags, _ in
         guard let clientInfo else { return }
@@ -1038,6 +1064,8 @@ import Foundation
         private var stream: FSEventStreamRef?
         private var timer: DispatchSourceTimer?
         private let eventQueue: DispatchQueue
+        private static let queueKey = DispatchSpecificKey<UInt8>()
+        private static let queueToken: UInt8 = 0x5A
         private var snapshot: [String: WatchSnapshotEntry] = [:]
 
         init(
@@ -1052,6 +1080,7 @@ import Foundation
             self.sink = sink
             self.eventQueue = DispatchQueue(
                 label: "kestrel.daemon.watch.\(id)", qos: .utility)
+            self.eventQueue.setSpecific(key: Self.queueKey, value: Self.queueToken)
             if case .failure(let code) = statPath(paths.lexical) {
                 throw DaemonOpError.posix(
                     code, message: "cannot watch \(rawPath): \(posixErrorMessage(code))")
@@ -1068,12 +1097,29 @@ import Foundation
             timer = nil
             lock.unlock()
             if let activeStream {
-                Self.dispose(stream: activeStream)
+                disposeStreamSerialized(activeStream)
             }
             activeTimer?.cancel()
         }
 
-        private static func dispose(stream: FSEventStreamRef) {
+        /// Stops/invalidates/releases an FSEventStream only on `eventQueue`
+        /// (inline if already on it), after any already-queued callbacks have
+        /// finished. The stream context retains `self` until Release.
+        private func disposeStreamSerialized(_ activeStream: FSEventStreamRef) {
+            if DispatchQueue.getSpecific(key: Self.queueKey) == Self.queueToken {
+                Self.releaseStream(activeStream)
+                return
+            }
+            eventQueue.sync {
+                Self.releaseStream(activeStream)
+            }
+            // Drain any callback block that was already enqueued behind the
+            // disposal block before Invalidate took effect; self is still
+            // alive for the duration of this call.
+            eventQueue.sync {}
+        }
+
+        private static func releaseStream(_ stream: FSEventStreamRef) {
             FSEventStreamStop(stream)
             FSEventStreamInvalidate(stream)
             FSEventStreamRelease(stream)
@@ -1088,8 +1134,8 @@ import Foundation
             var context = FSEventStreamContext(
                 version: 0,
                 info: Unmanaged.passUnretained(self).toOpaque(),
-                retain: nil,
-                release: nil,
+                retain: daemonWatchContextRetain,
+                release: daemonWatchContextRelease,
                 copyDescription: nil)
             let flags = FSEventStreamCreateFlags(
                 kFSEventStreamCreateFlagFileEvents
@@ -1117,8 +1163,8 @@ import Foundation
                     }
                     return
                 }
-                FSEventStreamInvalidate(stream)
-                FSEventStreamRelease(stream)
+                // Start failed: no callbacks are active yet, release directly.
+                Self.releaseStream(stream)
             }
             // Clean fallback if stream creation/start failed: bounded polling.
             let source = DispatchSource.makeTimerSource(queue: eventQueue)
@@ -1146,7 +1192,7 @@ import Foundation
             timer = nil
             lock.unlock()
             if let activeStream {
-                Self.dispose(stream: activeStream)
+                disposeStreamSerialized(activeStream)
             }
             activeTimer?.cancel()
             if sendTerminal {
@@ -1192,7 +1238,7 @@ import Foundation
             }
             lock.unlock()
             if let failedStream {
-                Self.dispose(stream: failedStream)
+                disposeStreamSerialized(failedStream)
             }
         }
 
