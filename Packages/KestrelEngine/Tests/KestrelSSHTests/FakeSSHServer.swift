@@ -1,11 +1,12 @@
+import CryptoKit
 // In-process fake SSH-2 server for tests. Implements just enough of a host to
 // exercise the client end-to-end over local TCP: version exchange, KEXINIT,
 // X25519 KEX, host-key signatures (Ed25519/ECDSA/RSA), AES-GCM packets,
 // EXT_INFO, public-key auth verification, channel open/exec/data/EOF/close,
 // and a set of probe commands mirroring core/crates/remote/src/client/tests.rs.
 import Foundation
-import CryptoKit
 import Security
+
 @testable import KestrelSSH
 
 // MARK: - Host keys
@@ -55,7 +56,8 @@ enum FakeHostKey {
         case .ecdsaP256: return SSHECDSACurve.nistp256.algorithmName
         case .ecdsaP384: return SSHECDSACurve.nistp384.algorithmName
         case .ecdsaP521: return SSHECDSACurve.nistp521.algorithmName
-        case .rsa(_, let key): return key.canonicalAlgorithm == "ssh-rsa" ? "rsa-sha2-256" : key.algorithm
+        case .rsa(_, let key):
+            return key.canonicalAlgorithm == "ssh-rsa" ? "rsa-sha2-256" : key.algorithm
         }
     }
 
@@ -114,8 +116,9 @@ enum FakeHostKey {
             writer.writeString(ecdsaSignatureBody(Array(sig), width: 66))
         case .rsa(let key, _):
             var error: Unmanaged<CFError>?
-            let signature = SecKeyCreateSignature(
-                key, .rsaSignatureMessagePKCS1v15SHA256, Data(data) as CFData, &error) as Data?
+            let signature =
+                SecKeyCreateSignature(
+                    key, .rsaSignatureMessagePKCS1v15SHA256, Data(data) as CFData, &error) as Data?
             writer.writeString("rsa-sha2-256")
             writer.writeString(Array(signature ?? Data()))
         }
@@ -189,6 +192,8 @@ final class FakeSSHState: @unchecked Sendable {
     var daemonStartupFailure: (stderr: String, status: UInt32)?
     var ignoreChannelClose = false
     var serverVersion = "SSH-2.0-FakeSSH_1.0"
+    var serverSignatureAlgorithms: String? =
+        "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256"
     var uploaded: [UInt8] = []
     var commands: [String] = []
     var lastAuthUsername: String?
@@ -240,7 +245,9 @@ final class FakeSSHServer: @unchecked Sendable {
         guard descriptor >= 0 else {
             throw NSError(
                 domain: "FakeSSHServer", code: Int(errno),
-                userInfo: [NSLocalizedDescriptionKey: "socket failed: \(String(cString: strerror(errno)))"])
+                userInfo: [
+                    NSLocalizedDescriptionKey: "socket failed: \(String(cString: strerror(errno)))"
+                ])
         }
         var reuse: Int32 = 1
         _ = setsockopt(
@@ -261,14 +268,18 @@ final class FakeSSHServer: @unchecked Sendable {
             Darwin.close(descriptor)
             throw NSError(
                 domain: "FakeSSHServer", code: Int(code),
-                userInfo: [NSLocalizedDescriptionKey: "bind failed: \(String(cString: strerror(code)))"])
+                userInfo: [
+                    NSLocalizedDescriptionKey: "bind failed: \(String(cString: strerror(code)))"
+                ])
         }
         guard Darwin.listen(descriptor, 16) == 0 else {
             let code = errno
             Darwin.close(descriptor)
             throw NSError(
                 domain: "FakeSSHServer", code: Int(code),
-                userInfo: [NSLocalizedDescriptionKey: "listen failed: \(String(cString: strerror(code)))"])
+                userInfo: [
+                    NSLocalizedDescriptionKey: "listen failed: \(String(cString: strerror(code)))"
+                ])
         }
         var bound = sockaddr_in()
         var boundLength = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -540,14 +551,14 @@ private final class FakeServerConnection {
         try codec.installReceiveCipher(suite: cipher, key: keyC2S, iv: ivC2S)
 
         // EXT_INFO: advertise server-sig-algs like OpenSSH does.
-        var extInfo = SSHWriter()
-        extInfo.writeByte(SSHMessage.extInfo)
-        extInfo.writeUInt32(1)
-        extInfo.writeString("server-sig-algs")
-        extInfo.writeString(
-            "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,rsa-sha2-512,rsa-sha2-256"
-        )
-        try writePacket(extInfo.bytes)
+        if let sigAlgs = state.snapshot({ $0.serverSignatureAlgorithms }) {
+            var extInfo = SSHWriter()
+            extInfo.writeByte(SSHMessage.extInfo)
+            extInfo.writeUInt32(1)
+            extInfo.writeString("server-sig-algs")
+            extInfo.writeString(sigAlgs)
+            try writePacket(extInfo.bytes)
+        }
 
         // Service request.
         let serviceRequest = try readPacket()
@@ -679,6 +690,13 @@ private final class FakeServerConnection {
                 else { return false }
                 return key.isValidSignature(sig, for: message)
             }
+        case "ssh-rsa":
+            guard algorithm == "rsa-sha2-256" || algorithm == "rsa-sha2-512" else { return false }
+            guard let hostKey = try? SSHHostKey(blob: publicKeyBlob) else { return false }
+            return
+                (try? hostKey.verifySignature(
+                    signatureBlob: signatureBlob, negotiatedAlgorithm: algorithm,
+                    data: signedData)) ?? false
         default:
             return false
         }

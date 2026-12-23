@@ -79,7 +79,8 @@ public enum SSHError: Error, Equatable, Sendable, CustomStringConvertible {
         case .hostKeyRejected(let fingerprint):
             return "unknown host key rejected (SHA256:\(fingerprint))"
         case .hostKeyChanged(let fingerprint, let line):
-            return "host key changed (known_hosts line \(line), SHA256:\(fingerprint)); refusing to connect"
+            return
+                "host key changed (known_hosts line \(line), SHA256:\(fingerprint)); refusing to connect"
         case .knownHosts(let message):
             return "known_hosts error: \(message)"
         case .timeout:
@@ -87,7 +88,8 @@ public enum SSHError: Error, Equatable, Sendable, CustomStringConvertible {
         case .deadlineExceeded(let operation, let timeout):
             return "\(operation) timed out after \(timeout)"
         case .outputTooLarge(let command, let stream, let limit):
-            return "remote command `\(command)` produced more than \(limit) bytes of \(stream) output"
+            return
+                "remote command `\(command)` produced more than \(limit) bytes of \(stream) output"
         case .invalidArgument(let message):
             return "invalid argument: \(message)"
         case .closed:
@@ -126,6 +128,9 @@ public enum SSHIdentityError: Error, Equatable, Sendable, CustomStringConvertibl
     case passphraseRequired(cipher: String)
     /// The key is encrypted with a cipher/KDF not supported by this build.
     case encryptedKeyUnsupported(cipher: String, kdf: String)
+    /// The supplied passphrase failed to decrypt the private key (the
+    /// decrypted check integers do not match).
+    case incorrectPassphrase
     /// The public and private halves (or the embedded public key) disagree.
     case publicKeyMismatch
 
@@ -140,7 +145,9 @@ public enum SSHIdentityError: Error, Equatable, Sendable, CustomStringConvertibl
         case .passphraseRequired(let cipher):
             return "private key is encrypted (\(cipher)); a passphrase is required"
         case .encryptedKeyUnsupported(let cipher, let kdf):
-            return "encrypted private keys (\(cipher)/\(kdf)) are not supported; import an unencrypted key"
+            return "encrypted private keys (\(cipher)/\(kdf)) are not supported by this build"
+        case .incorrectPassphrase:
+            return "incorrect passphrase for encrypted private key"
         case .publicKeyMismatch:
             return "public and private halves of the key do not match"
         }

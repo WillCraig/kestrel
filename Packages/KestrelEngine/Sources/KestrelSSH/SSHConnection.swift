@@ -1,9 +1,9 @@
+import CryptoKit
 // SSH-2 client connection: version exchange, KEXINIT negotiation,
 // curve25519-sha256 key exchange, host-key verification, public-key
 // authentication, reader/dispatch thread, channel multiplexing, and the
 // public `SshConnection` API used by KestrelRemote.
 import Foundation
-import CryptoKit
 
 /// Result of the authenticated SSH handshake.
 struct SSHHandshakeResult {
@@ -262,7 +262,7 @@ func sshPerformHandshake(
     }
 
     // 6. Public-key authentication.
-    let algorithm = config.identity.authAlgorithm(
+    let algorithm = try config.identity.resolveAuthAlgorithm(
         serverSignatureAlgorithms: serverSignatureAlgorithms)
     var signedData = SSHWriter()
     signedData.writeString(sessionID)

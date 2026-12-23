@@ -1,37 +1,76 @@
-// SSH binary packet protocol (RFC 4253 §6) with AES-GCM AEAD
-// (RFC 5647 / OpenSSH aes128-gcm@openssh.com, aes256-gcm@openssh.com).
-//
-// The packet length field is plaintext AAD; padding_length || payload ||
-// padding is encrypted and authenticated with a 16-byte tag. The 12-byte
-// nonce starts as the KEX-derived IV and increments its trailing 64-bit
-// invocation counter after each packet. No unencrypted ("none") cipher is
-// ever offered or accepted after NEWKEYS.
-import Foundation
 import CryptoKit
+// SSH binary packet protocol (RFC 4253 §6) with AES-GCM AEAD
+// (RFC 5647 / OpenSSH aes128-gcm@openssh.com, aes256-gcm@openssh.com) and
+// OpenSSH's chacha20-poly1305@openssh.com construction.
+//
+// For AES-GCM the packet length field is plaintext AAD; padding_length ||
+// payload || padding is encrypted and authenticated with a 16-byte tag. The
+// 12-byte nonce starts as the KEX-derived IV and increments its trailing
+// 64-bit invocation counter after each packet.
+//
+// For chacha20-poly1305@openssh.com the 4-byte packet length is encrypted
+// with the header key K2, the body with the main key K1 (counter 1), and
+// Poly1305 authenticates the encrypted length and encrypted body. Both
+// ciphers use the running SSH packet sequence number (which never resets
+// across NEWKEYS/rekey) where the construction calls for it.
+//
+// No unencrypted ("none") cipher is ever offered or accepted after NEWKEYS.
+import Foundation
 
 /// Supported transport cipher suites.
 public enum SSHCipherSuite: String, Equatable, Hashable, Sendable {
     case aes128GCM = "aes128-gcm@openssh.com"
     case aes256GCM = "aes256-gcm@openssh.com"
+    case chacha20Poly1305 = "chacha20-poly1305@openssh.com"
 
     public var keyLength: Int {
         switch self {
         case .aes128GCM: return 16
         case .aes256GCM: return 32
+        case .chacha20Poly1305: return 64
         }
     }
-    public var ivLength: Int { 12 }
-    public var blockSize: Int { 16 }
+    public var ivLength: Int {
+        switch self {
+        case .aes128GCM, .aes256GCM: return 12
+        case .chacha20Poly1305: return 0
+        }
+    }
+    public var blockSize: Int {
+        switch self {
+        case .aes128GCM, .aes256GCM: return 16
+        case .chacha20Poly1305: return 8
+        }
+    }
     public var tagLength: Int { 16 }
 }
 
+/// Per-direction cipher state used by the packet codec.
+protocol SSHPacketCipherState: AnyObject {
+    var suite: SSHCipherSuite { get }
+
+    /// Seals a framed packet body (padding_length || payload || padding).
+    /// Returns the complete wire packet (header || ciphertext || tag).
+    func seal(body: [UInt8], sequence: UInt32) throws -> [UInt8]
+
+    /// Reads one complete packet from `stream` and returns the plaintext
+    /// payload. The header length field may itself be encrypted.
+    func open(
+        from stream: SSHByteStream, deadline: SSHDeadline?, sequence: UInt32,
+        maxPacketLength: Int
+    ) throws -> [UInt8]
+}
+
 /// AES-GCM per-direction state (key + running invocation counter).
-final class SSHAEADState {
+final class SSHAEADState: SSHPacketCipherState {
     let suite: SSHCipherSuite
     let key: SymmetricKey
     private var iv: [UInt8]
 
     init(suite: SSHCipherSuite, key: [UInt8], iv: [UInt8]) throws {
+        guard suite != .chacha20Poly1305 else {
+            throw SSHError.invalidArgument("chacha20-poly1305 uses SSHChaChaPolyState")
+        }
         guard key.count == suite.keyLength else {
             throw SSHError.invalidArgument("cipher key has wrong length")
         }
@@ -58,6 +97,110 @@ final class SSHAEADState {
             throw SSHError.cryptoError("invalid AES-GCM nonce")
         }
     }
+
+    func seal(body: [UInt8], sequence: UInt32) throws -> [UInt8] {
+        let lengthBytes = SSHPacketCodec.lengthBytes(body.count)
+        let nonce = try nextNonce()
+        let sealed: AES.GCM.SealedBox
+        do {
+            sealed = try AES.GCM.seal(
+                Data(body), using: key, nonce: nonce, authenticating: Data(lengthBytes))
+        } catch {
+            throw SSHError.cryptoError("AES-GCM seal failed")
+        }
+        return lengthBytes + Array(sealed.ciphertext) + Array(sealed.tag)
+    }
+
+    func open(
+        from stream: SSHByteStream, deadline: SSHDeadline?, sequence: UInt32,
+        maxPacketLength: Int
+    ) throws -> [UInt8] {
+        let header = try stream.readExactly(4, deadline: deadline)
+        let packetLength = SSHPacketCodec.decodeUInt32(header)
+        guard packetLength >= 1, packetLength <= UInt32(maxPacketLength) else {
+            throw SSHError.protocolError("invalid SSH packet length \(packetLength)")
+        }
+        let body = try stream.readExactly(Int(packetLength) + 16, deadline: deadline)
+        let ciphertext = Data(body[0..<Int(packetLength)])
+        let tag = Data(body[Int(packetLength)...])
+        let nonce = try nextNonce()
+        let box: AES.GCM.SealedBox
+        do {
+            box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag)
+        } catch {
+            throw SSHError.protocolError("malformed AEAD packet")
+        }
+        let plaintext: Data
+        do {
+            plaintext = try AES.GCM.open(
+                box, using: key, authenticating: Data(header))
+        } catch {
+            throw SSHError.cryptoError("SSH packet AEAD authentication failed")
+        }
+        guard plaintext.count == Int(packetLength) else {
+            throw SSHError.protocolError("decrypted packet length mismatch")
+        }
+        return try SSHPacketCodec.parseBody(Array(plaintext), blockSize: suite.blockSize)
+    }
+}
+
+/// OpenSSH chacha20-poly1305 per-direction state. The 64-byte key is
+/// K1 (main key, key[0..<32]) || K2 (header/length key, key[32..<64]);
+/// nonces are derived from the running packet sequence number.
+final class SSHChaChaPolyState: SSHPacketCipherState {
+    let suite: SSHCipherSuite = .chacha20Poly1305
+    private let mainKey: [UInt8]
+    private let headerKey: [UInt8]
+
+    init(key: [UInt8]) throws {
+        guard key.count == 64 else {
+            throw SSHError.invalidArgument("chacha20-poly1305 key must be 64 bytes")
+        }
+        self.mainKey = Array(key[0..<32])
+        self.headerKey = Array(key[32..<64])
+    }
+
+    /// Poly1305 one-time key: first 32 bytes of ChaCha20(K1, counter 0, seq).
+    private func polyKey(sequence: UInt64) -> [UInt8] {
+        Array(SSHChaCha20.block(key: mainKey, counter: 0, sequence: sequence).prefix(32))
+    }
+
+    func seal(body: [UInt8], sequence: UInt32) throws -> [UInt8] {
+        let seq = UInt64(sequence)
+        let lengthBytes = SSHPacketCodec.lengthBytes(body.count)
+        let encryptedLength = SSHChaCha20.xor(
+            key: headerKey, counter: 0, sequence: seq, data: lengthBytes)
+        let encryptedBody = SSHChaCha20.xor(
+            key: mainKey, counter: 1, sequence: seq, data: body)
+        let tag = SSHPoly1305.authenticate(
+            key: polyKey(sequence: seq), message: encryptedLength + encryptedBody)
+        return encryptedLength + encryptedBody + tag
+    }
+
+    func open(
+        from stream: SSHByteStream, deadline: SSHDeadline?, sequence: UInt32,
+        maxPacketLength: Int
+    ) throws -> [UInt8] {
+        let seq = UInt64(sequence)
+        let encryptedLength = try stream.readExactly(4, deadline: deadline)
+        let lengthBytes = SSHChaCha20.xor(
+            key: headerKey, counter: 0, sequence: seq, data: encryptedLength)
+        let packetLength = SSHPacketCodec.decodeUInt32(lengthBytes)
+        guard packetLength >= 1, packetLength <= UInt32(maxPacketLength) else {
+            throw SSHError.protocolError("invalid SSH packet length \(packetLength)")
+        }
+        let rest = try stream.readExactly(Int(packetLength) + 16, deadline: deadline)
+        let encryptedBody = Array(rest[0..<Int(packetLength)])
+        let tag = Array(rest[Int(packetLength)...])
+        let expected = SSHPoly1305.authenticate(
+            key: polyKey(sequence: seq), message: encryptedLength + encryptedBody)
+        guard SSHPoly1305.tagsEqual(expected, tag) else {
+            throw SSHError.cryptoError("SSH packet Poly1305 authentication failed")
+        }
+        let body = SSHChaCha20.xor(
+            key: mainKey, counter: 1, sequence: seq, data: encryptedBody)
+        return try SSHPacketCodec.parseBody(body, blockSize: suite.blockSize)
+    }
 }
 
 /// SSH binary packet framing codec.
@@ -67,8 +210,8 @@ final class SSHAEADState {
 /// thread.
 final class SSHPacketCodec {
     private let sendLock = NSLock()
-    private var sendCipher: SSHAEADState?
-    private var receiveCipher: SSHAEADState?
+    private var sendCipher: SSHPacketCipherState?
+    private var receiveCipher: SSHPacketCipherState?
     private(set) var sendSequence: UInt32 = 0
     private(set) var receiveSequence: UInt32 = 0
     private let paddingSource: ((Int) -> [UInt8])?
@@ -89,15 +232,34 @@ final class SSHPacketCodec {
         receiveCipher != nil
     }
 
+    var sendCipherSuite: SSHCipherSuite? {
+        sendLock.lock()
+        defer { sendLock.unlock() }
+        return sendCipher?.suite
+    }
+
+    var receiveCipherSuite: SSHCipherSuite? {
+        receiveCipher?.suite
+    }
+
+    func makeCipher(suite: SSHCipherSuite, key: [UInt8], iv: [UInt8]) throws
+        -> SSHPacketCipherState
+    {
+        if suite == .chacha20Poly1305 {
+            return try SSHChaChaPolyState(key: key)
+        }
+        return try SSHAEADState(suite: suite, key: key, iv: iv)
+    }
+
     func installSendCipher(suite: SSHCipherSuite, key: [UInt8], iv: [UInt8]) throws {
-        let state = try SSHAEADState(suite: suite, key: key, iv: iv)
+        let state = try makeCipher(suite: suite, key: key, iv: iv)
         sendLock.lock()
         sendCipher = state
         sendLock.unlock()
     }
 
     func installReceiveCipher(suite: SSHCipherSuite, key: [UInt8], iv: [UInt8]) throws {
-        receiveCipher = try SSHAEADState(suite: suite, key: key, iv: iv)
+        receiveCipher = try makeCipher(suite: suite, key: key, iv: iv)
     }
 
     /// Writes one SSH binary packet.
@@ -106,46 +268,24 @@ final class SSHPacketCodec {
     ) throws {
         sendLock.lock()
         defer { sendLock.unlock() }
-        let packet = try encode(payload: payload, cipher: sendCipher)
+        let packet = try encode(payload: payload, cipher: sendCipher, sequence: sendSequence)
         sendSequence &+= 1
         try stream.writeAll(packet, deadline: deadline)
     }
 
-    /// Reads one SSH binary packet, validating framing and AEAD tag.
+    /// Reads one SSH binary packet, validating framing and authentication.
     func readPacket(from stream: SSHByteStream, deadline: SSHDeadline? = nil) throws -> [UInt8] {
-        let header = try stream.readExactly(4, deadline: deadline)
-        let packetLength = UInt32(header[0]) << 24
-            | UInt32(header[1]) << 16
-            | UInt32(header[2]) << 8
-            | UInt32(header[3])
-        guard packetLength >= 1, packetLength <= UInt32(SSHDefaults.maxPacketLength) else {
-            throw SSHError.protocolError("invalid SSH packet length \(packetLength)")
-        }
         let payload: [UInt8]
         if let cipher = receiveCipher {
-            let body = try stream.readExactly(Int(packetLength) + 16, deadline: deadline)
-            let ciphertext = Data(body[0..<Int(packetLength)])
-            let tag = Data(body[Int(packetLength)...])
-            let nonce = try cipher.nextNonce()
-            let box: AES.GCM.SealedBox
-            do {
-                box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag)
-            } catch {
-                throw SSHError.protocolError("malformed AEAD packet")
-            }
-            let plaintext: Data
-            do {
-                plaintext = try AES.GCM.open(
-                    box, using: cipher.key, authenticating: Data(header))
-            } catch {
-                throw SSHError.cryptoError("SSH packet AEAD authentication failed")
-            }
-            guard plaintext.count == Int(packetLength) else {
-                throw SSHError.protocolError("decrypted packet length mismatch")
-            }
-            payload = try Self.parseBody(
-                Array(plaintext), blockSize: cipher.suite.blockSize)
+            payload = try cipher.open(
+                from: stream, deadline: deadline, sequence: receiveSequence,
+                maxPacketLength: SSHDefaults.maxPacketLength)
         } else {
+            let header = try stream.readExactly(4, deadline: deadline)
+            let packetLength = Self.decodeUInt32(header)
+            guard packetLength >= 1, packetLength <= UInt32(SSHDefaults.maxPacketLength) else {
+                throw SSHError.protocolError("invalid SSH packet length \(packetLength)")
+            }
             let body = try stream.readExactly(Int(packetLength), deadline: deadline)
             payload = try Self.parseBody(body, blockSize: 8)
         }
@@ -155,7 +295,9 @@ final class SSHPacketCodec {
 
     /// Encodes a packet with the current send cipher; internal for pinned
     /// protocol vector tests. Does not touch sequence numbers.
-    func encode(payload: [UInt8], cipher: SSHAEADState?) throws -> [UInt8] {
+    func encode(
+        payload: [UInt8], cipher: SSHPacketCipherState?, sequence: UInt32? = nil
+    ) throws -> [UInt8] {
         let blockSize = cipher?.suite.blockSize ?? 8
         var paddingLength = (blockSize - ((5 + payload.count) % blockSize)) % blockSize
         if paddingLength < 4 {
@@ -179,27 +321,29 @@ final class SSHPacketCodec {
         body.append(UInt8(paddingLength))
         body.append(contentsOf: payload)
         body.append(contentsOf: padding)
-        let lengthBytes: [UInt8] = [
-            UInt8((body.count >> 24) & 0xFF),
-            UInt8((body.count >> 16) & 0xFF),
-            UInt8((body.count >> 8) & 0xFF),
-            UInt8(body.count & 0xFF),
-        ]
         guard let cipher else {
-            return lengthBytes + body
+            return Self.lengthBytes(body.count) + body
         }
-        let nonce = try cipher.nextNonce()
-        let sealed: AES.GCM.SealedBox
-        do {
-            sealed = try AES.GCM.seal(
-                Data(body), using: cipher.key, nonce: nonce, authenticating: Data(lengthBytes))
-        } catch {
-            throw SSHError.cryptoError("AES-GCM seal failed")
-        }
-        return lengthBytes + Array(sealed.ciphertext) + Array(sealed.tag)
+        return try cipher.seal(body: body, sequence: sequence ?? sendSequence)
     }
 
-    private static func parseBody(_ body: [UInt8], blockSize: Int) throws -> [UInt8] {
+    static func lengthBytes(_ count: Int) -> [UInt8] {
+        [
+            UInt8((count >> 24) & 0xFF),
+            UInt8((count >> 16) & 0xFF),
+            UInt8((count >> 8) & 0xFF),
+            UInt8(count & 0xFF),
+        ]
+    }
+
+    static func decodeUInt32(_ bytes: [UInt8]) -> UInt32 {
+        UInt32(bytes[0]) << 24
+            | UInt32(bytes[1]) << 16
+            | UInt32(bytes[2]) << 8
+            | UInt32(bytes[3])
+    }
+
+    static func parseBody(_ body: [UInt8], blockSize: Int) throws -> [UInt8] {
         guard body.count >= 1 else {
             throw SSHError.protocolError("empty SSH packet body")
         }

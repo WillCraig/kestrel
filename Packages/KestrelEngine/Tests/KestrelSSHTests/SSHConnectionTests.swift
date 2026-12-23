@@ -1,6 +1,7 @@
-import XCTest
 import CryptoKit
 import Darwin
+import XCTest
+
 @testable import KestrelSSH
 
 private final class TestTempDir {
@@ -8,7 +9,8 @@ private final class TestTempDir {
     let knownHosts: String
 
     init() {
-        path = FileManager.default.temporaryDirectory
+        path =
+            FileManager.default.temporaryDirectory
             .appendingPathComponent("kestrel-ssh-conn-\(UUID().uuidString)").path
         knownHosts = path + "/known_hosts"
         try? FileManager.default.createDirectory(
@@ -382,8 +384,9 @@ final class SSHConnectionTests: XCTestCase {
         let deadline = SSHDeadline(timeout: .seconds(10))
         var echoed: [UInt8] = []
         while echoed.count < payload.count {
-            guard let event = try channel.nextEvent(
-                deadline: deadline, operation: "test.echo")
+            guard
+                let event = try channel.nextEvent(
+                    deadline: deadline, operation: "test.echo")
             else {
                 XCTFail("channel closed before echoing all data")
                 break
@@ -578,6 +581,88 @@ final class SSHConnectionTests: XCTestCase {
             XCTAssertFalse(stderr.isEmpty)
             XCTAssertLessThanOrEqual(stderr.count, 64 * 1024)
         }
+    }
+
+    // MARK: - Cipher / RSA / encrypted-key wire coverage
+
+    func testChaCha20Poly1305SessionAndAESGCMFallback() throws {
+        let server = try FakeSSHServer(cipher: .chacha20Poly1305)
+        defer { server.stop() }
+        let connection = try SshConnection.connectSync(makeConfig(for: server))
+        let output = try connection.execSync("echo-probe")
+        XCTAssertEqual(output.status, 0)
+        XCTAssertEqual(output.stdoutStr, "echo-ok\n")
+        connection.disconnectSync()
+
+        // Peer that only proposes AES-GCM still negotiates cleanly.
+        let aesServer = try FakeSSHServer(cipher: .aes256GCM)
+        defer { aesServer.stop() }
+        let aesConnection = try SshConnection.connectSync(makeConfig(for: aesServer))
+        XCTAssertEqual(try aesConnection.execSync("echo-probe").stdoutStr, "echo-ok\n")
+        aesConnection.disconnectSync()
+    }
+
+    func testEncryptedIdentityAndRSAUserauthOverChaChaWire() throws {
+        let server = try FakeSSHServer(cipher: .chacha20Poly1305)
+        defer { server.stop() }
+        let fixtureDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures")
+        let encryptedKeyPEM = """
+            -----BEGIN OPENSSH PRIVATE KEY-----
+            b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABAg8BZ9j+
+            pjtjqw3hlNFE++AAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIPJB4YsgtEi0l780
+            3OBUqrREkNqfA+Xvr9KwbKIQwb8XAAAAkFlS9+uha716ic2gpT/7rpRB4zeAS5NZMRSlG9
+            uYZkGBKRPFIiqs+Wgxs94Nj/KgrYpp00CdlPzripaa6ew/tZnR1w3XIKsS9W21TvnXEHep
+            YEtoyhk/nnrJLve02PbR1TC1K1KVjho4kbREsSdee8XH4vhnxUScb7TE51IdtubvsVTxx6
+            bn7QW8vJ0IY9kLCA==
+            -----END OPENSSH PRIVATE KEY-----
+            """
+        let encryptedIdentity = try Identity(
+            opensshPEM: encryptedKeyPEM, passphrase: "test-pass")
+        let encryptedConnection = try SshConnection.connectSync(
+            makeConfig(for: server, identity: encryptedIdentity))
+        XCTAssertEqual(try encryptedConnection.execSync("echo-probe").stdoutStr, "echo-ok\n")
+        encryptedConnection.disconnectSync()
+        XCTAssertEqual(server.state.snapshot { $0.lastAuthAlgorithm }, "ssh-ed25519")
+
+        let rsaPEM = try String(
+            contentsOf: fixtureDir.appendingPathComponent("id_rsa"), encoding: .utf8)
+        let rsaIdentity = try Identity(opensshPEM: rsaPEM)
+        let rsaConnection = try SshConnection.connectSync(
+            makeConfig(for: server, identity: rsaIdentity))
+        XCTAssertEqual(try rsaConnection.execSync("echo-probe").stdoutStr, "echo-ok\n")
+        rsaConnection.disconnectSync()
+        XCTAssertEqual(server.state.snapshot { $0.lastAuthAlgorithm }, "rsa-sha2-512")
+    }
+
+    func testRSAUserauthHonorsServerSigAlgsAndRejectsSHA1Only() throws {
+        let sha256Server = try FakeSSHServer(configure: {
+            $0.serverSignatureAlgorithms = "ssh-ed25519,rsa-sha2-256"
+        })
+        defer { sha256Server.stop() }
+        let fixtureDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures")
+        let rsaIdentity = try Identity(
+            opensshPEM: try String(
+                contentsOf: fixtureDir.appendingPathComponent("id_rsa"), encoding: .utf8))
+        let connection = try SshConnection.connectSync(
+            makeConfig(for: sha256Server, identity: rsaIdentity))
+        XCTAssertEqual(try connection.execSync("echo-probe").status, 0)
+        connection.disconnectSync()
+        XCTAssertEqual(sha256Server.state.snapshot { $0.lastAuthAlgorithm }, "rsa-sha2-256")
+
+        let sha1Server = try FakeSSHServer(configure: {
+            $0.serverSignatureAlgorithms = "ssh-rsa"
+        })
+        defer { sha1Server.stop() }
+        XCTAssertThrowsError(
+            try SshConnection.connectSync(makeConfig(for: sha1Server, identity: rsaIdentity))
+        ) { error in
+            guard case SSHError.unsupportedAlgorithm = error else {
+                return XCTFail("expected unsupportedAlgorithm, got \(error)")
+            }
+        }
+        XCTAssertEqual(sha1Server.state.snapshot { $0.authAttempts }, 0)
     }
 
     // MARK: - Async API
