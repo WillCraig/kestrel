@@ -385,19 +385,11 @@ public final class NativeEditorDocument {
     }
 
     private func notifyChange() {
-        guard let onChange else {
-            if !changeObservers.isEmpty {
-                let change = makeChange()
-                for entry in changeObservers {
-                    entry.observer(change)
-                }
-            }
-            return
-        }
         let change = makeChange()
-        onChange(change)
+        onChange?(change)
         guard !changeObservers.isEmpty else { return }
-        for entry in changeObservers {
+        let observers = changeObservers
+        for entry in observers {
             entry.observer(change)
         }
     }

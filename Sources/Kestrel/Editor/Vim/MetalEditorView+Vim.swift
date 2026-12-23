@@ -576,7 +576,7 @@ extension MetalEditorView {
         vimPollTimer = timer
     }
 
-    private func stopVimPollTimer() {
+    func stopVimPollTimer() {
         vimPollTimer?.invalidate()
         vimPollTimer = nil
     }

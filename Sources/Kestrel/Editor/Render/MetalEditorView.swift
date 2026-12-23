@@ -124,6 +124,13 @@ public final class MetalEditorView: UIView {
 
     public private(set) var scrollOffset: CGPoint = .zero
 
+    /// Column (rectangular) selection segments from an option-drag
+    /// pointer drag (`Editor/Pointer/`, issue #7), in ascending line
+    /// order; nil when no column selection is active. Any text
+    /// change or linear caret move clears it — its character
+    /// indices would be meaningless afterwards.
+    public private(set) var columnSelectionRanges: [Range<Int>]?
+
     /// Diagnostics for the current document (issue #5), fed by the
     /// shell/LSP bridge when it sets them. Setting a new set
     /// refreshes the accessibility value/hint and announces problem
@@ -207,6 +214,9 @@ public final class MetalEditorView: UIView {
             if oldValue != vimFilename {
                 syntaxHighlighter.invalidate()
                 syncFoldsForCurrentText()
+                if let controller = vimController {
+                    _ = controller.bridge.setFilename(vimFilename ?? "")
+                }
             }
         }
     }
@@ -546,11 +556,11 @@ public final class MetalEditorView: UIView {
         }
         installTouchSupport()
         installPointerSupport()
-        installAccessibilitySupport()
         NotificationCenter.default.addObserver(
             self, selector: #selector(contentSizeCategoryChanged),
             name: UIContentSizeCategory.didChangeNotification, object: nil)
         attach(document: document)
+        installAccessibilitySupport()
         updateAccessibility()
     }
 
@@ -590,6 +600,7 @@ public final class MetalEditorView: UIView {
         _ = syncFoldsForCurrentText()
         installVimForAttachedDocument()
         updateAccessibility()
+        accessibilityCustomActions = makeEditorAccessibilityActions()
         refreshTouchOverlays()
         requestRedraw(.full)
     }
@@ -753,7 +764,18 @@ public final class MetalEditorView: UIView {
         }
         let selection = SelectionSet([Selection(
             anchor: scalarAnchor ?? scalarCaret, head: scalarCaret)])
-        _ = try? document.setText(newValue, selectionsAfter: selection)
+        let oldText = text
+        if let diff = VimTextDiff.edit(old: oldText, new: newValue) {
+            let scalarRange = scalarRange(forCharRange: diff.range)
+            performViewDocumentMutation {
+                _ = try? document.replaceRange(
+                    scalarRange, with: diff.insertion,
+                    selectionsAfter: selection,
+                    groupableTyping: false)
+            }
+        } else {
+            _ = try? document.setText(newValue, selectionsAfter: selection)
+        }
         requestRedraw(.full)
         updateAccessibility()
         refreshTouchOverlays()
@@ -813,7 +835,7 @@ public final class MetalEditorView: UIView {
 
         let previousBuffer = lastObservedBufferKey
         let newBuffer = documentBufferKey()
-        var bufferChanged = previousBuffer != newBuffer
+        let bufferChanged = previousBuffer != newBuffer
         let previousFold = lastObservedFoldVersion
         var foldChanged = change.foldVersion != previousFold
         let selection = document.primarySelection
@@ -1159,7 +1181,7 @@ public final class MetalEditorView: UIView {
             installedFoldFilename = filename
         }
         let snapshot = text
-        if snapshot.utf8.count > SyntaxHighlighter.maximumBytes {
+        if snapshot.utf8.count > SyntaxHighlighter.maximumHighlightBytes {
             _ = document.setFoldRanges([])
         } else if let foldParser, let foldFolder {
             let bytes = Array(snapshot.utf8)
@@ -1909,19 +1931,6 @@ extension MetalEditorView {
 
     func performEdit(range: Range<Int>, insertion: String) {
         applyEdit(range: range, insertion: insertion)
-    }
-
-    /// An edit that registers no undo — IME composition steps now route
-    /// through `NativeEditorDocument.updateMarkedComposition`.
-    func performEditWithoutUndo(range: Range<Int>, insertion: String) {
-        guard let document else { return }
-        let scalarRange = scalarRange(forCharRange: range)
-        _ = performViewDocumentMutation {
-            _ = try? document.updateMarkedComposition(
-                replacing: scalarRange, with: insertion,
-                selectedRange16: NSRange(
-                    location: insertion.utf16.count, length: 0))
-        }
     }
 
     // MARK: - Pointer bridges (issue #7)
