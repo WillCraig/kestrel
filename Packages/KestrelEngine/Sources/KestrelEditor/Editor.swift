@@ -1,4 +1,5 @@
 // Ported from core/crates/editor/src/view.rs (core surface; frame/display in Frame.swift)
+import CoreGraphics
 import CoreText
 import Foundation
 import KestrelBuffer
@@ -66,6 +67,9 @@ public final class Editor {
     private var wrapCharAdvanceBits: UInt32?
     private var wrapTabWidth: Int?
     public private(set) var wrapGeneration: UInt64 = 0
+    /// Invalidates display/wrap cache generations after a layout-source change
+    /// (for example synchronizing the default shaper's tab width).
+    func invalidateWrapGeneration() { wrapGeneration &+= 1 }
     var storedHighlights: [HighlightSpan] = []
     /// Backing storage for the active saved baseline. Facade code must
     /// read `savedBaselineFingerprint` instead: this raw value is retained
@@ -98,6 +102,16 @@ public final class Editor {
     private var movedSinceEdit = false
     public var foldState: FoldState
     var display = DisplayState()
+    /// Last rendered frame's layout context (nil before any frame renders).
+    /// `activeLayoutContext` falls back to default MonospaceShaper metrics
+    /// when this is nil. See `EditorLayout.swift`.
+    var lastFrameLayoutContextStorage: EditorLayoutContext?
+    /// Concrete CoreText face for the last CoreText frame; nil after a
+    /// default Monospace frame or before any frame renders.
+    var activeLayoutFontStorage: CTFont?
+    /// Single-slot content-size cache keyed by text/fold/wrap/layout state.
+    var layoutContentSizeCache:
+        (key: EditorLayoutContentSizeCacheKey, size: CGSize)?
     private var indentLanguageValue: (Language, IndentOptions)?
     private var textCache: (UInt64, String)?
     private let startTime = Date()
@@ -204,6 +218,9 @@ public final class Editor {
         // A reseed replaces the document wholesale; any active IME
         // composition belongs to the old text and is dropped without
         // recording undo (the undo tree is reset below).
+        // The active layout context (font/advance/viewport metrics) is view
+        // state and intentionally survives reseed until another frame renders;
+        // bufferEpoch invalidates display/wrap/content-size caches.
         activeComposition = nil
         let changed = buffer.text != newBuffer.text
         buffer = newBuffer
@@ -773,24 +790,27 @@ public final class Editor {
     }
 
     public func ensureWrapMap(textWidth: Float) {
+        let context = activeLayoutContext
         ensureWrapMap(
             textWidth: textWidth,
-            charAdvance: shaper.charAdvance(size: config.fontSize))
+            charAdvance: context.charAdvance,
+            tabWidth: context.tabWidth)
     }
 
     /// Shared wrap-map builder for the default and direct CoreText frame
     /// paths. The map records the column advance and tab width it was built
     /// with so a CoreText font's advance, a shaper change, or a tab-width
-    /// change cannot reuse a stale wrap segmentation.
-    /// Production cutover follow-up: display/hit-test helpers still call
-    /// the default-advance overload and need CoreText-aware variants.
-    func ensureWrapMap(textWidth: Float, charAdvance: Float) {
+    /// change cannot reuse a stale wrap segmentation. Display/hit-test
+    /// helpers pass the active layout context's advance and tab width so
+    /// they reuse the last rendered frame's wrap map instead of rebuilding
+    /// it with the default Monospace advance.
+    func ensureWrapMap(textWidth: Float, charAdvance: Float, tabWidth: Int? = nil) {
         if !config.wrapEnabled {
             if wrapMap != nil { wrapMap = nil; wrapGeneration &+= 1 }
             return
         }
         let advance: Float = charAdvance.isFinite && charAdvance > 0 ? charAdvance : 0
-        let tabWidth = max(1, config.tabWidth)
+        let tabWidth = max(1, tabWidth ?? config.tabWidth)
         if let map = wrapMap, wrapTextWidth.bitPattern == textWidth.bitPattern,
            wrapCharAdvanceBits == advance.bitPattern,
            wrapTabWidth == tabWidth,
