@@ -155,6 +155,19 @@ Integration increments:
   guarded wrap, emoji/bitmap rasterization, atlas/rasterizer hardening, legacy builder edit
   damage/syntax line mapping/fallback, Vim mirror/find/syntax snapshot migration, and
   `CoreExternalClassifier` relocation.
+- [#164](https://github.com/WillCraig/kestrel/pull/164) added the opt-in pure-Swift SSH Git
+  transport: `SSHRemoteTransport`/`GitSSHRemoteTransport` uses `KestrelSSH` channels with no
+  process spawning; resolves `ssh://`/scp-like/named remotes; maps `RemoteOptions.ssh` to
+  OpenSSH PEM identity and fail-closed SHA-256 host-key verification; streams upload-pack/
+  receive-pack fetch, push (shared fail-closed validation/pack/report-status) and pull
+  (shared `finishLocalPull` rollback) with chunked sends, deadlines, cancellation bounds, stderr
+  tails and channel/session cleanup. Shared `AdvertisementStreamDecoder`/`UploadPackStreamDecoder`
+  support SSH streaming and smart HTTP; first-line-only capability framing fixed for receive-pack.
+  19 scripted fake-channel tests with real local git fixtures (KestrelGit 321 total); full engine
+  gate 2,099. Follow-ups: avoid double copy in HTTP upload-pack decoder, clamp huge-timeout
+  Durations, check host/port fields in verifier adapter, decoder flush-boundary edge, buffered
+  receive-pack response, real-sshd integration; reflog/FETCH_HEAD/remote-HEAD parity, streaming
+  HTTP body limits, quarantine cleanup and shell Source Control wiring remain.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
@@ -287,6 +300,8 @@ Latest recorded results:
 - #163 exact-head gates at `f2568e5`: app **959 KestrelTests passed, 1 existing skip, 0 failures**
   (19 EditorGeometryAdapterTests, 28 NativeEditorDocumentTests); serial UI **3/3 passed**; generic
   iOS device build succeeded; merged files verified identical at `23de6a5`.
+- #164 exact-head gate at `0181510`: engine **2,099/2,099** across 19 targets (KestrelGit 321,
+  19 SSHRemoteTransportTests); merged files verified identical at `735e8c2`.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 binary stdio integration tests pass
   (CLI/startup errors, token gate, session journey, capability/protocol gates, EOF shutdown).
 - App simulator `KestrelTests`: **836 passed, 1 existing skip, 0 failures**.
@@ -361,16 +376,20 @@ out of the C-ABI bridge file, and U4+ UIKit chrome/scene cutover.
 
 - `KestrelGit` has bounded smart-HTTP fetch (#146), opt-in pure-Swift local-path/`file://` fetch,
   push and fast-forward pull (#159, bare/non-bare, conflict-aware worktree rollback,
-  packed-refs-deletion safety), and smart-HTTP push/pull + Basic authentication (#161, strict
+  packed-refs-deletion safety), smart-HTTP push/pull + Basic authentication (#161, strict
   fail-closed report-status, shared push validation/packing, same-origin auth and redirect
-  hardening). Both transports are opt-in; `Repository.open` defaults to
-  `UnavailableRemoteTransport`, and the shell does not yet wire the transport.
-- Complete remaining remote Git I/O: SSH transport, transport reflog/FETCH_HEAD/remote-HEAD
-  parity, streaming HTTP body limits, quarantine/dangling-object cleanup on failed push and
-  cancellation inside pack collection/checkout, and shell Source Control wiring. Port the remaining
-  Rust `core/crates/git/src/transport.rs` behavior without spawning processes on iOS. Local
-  transport documents non-bare refs-only push (no worktree/index update or
-  `receive.denyCurrentBranch`).
+  hardening), and opt-in pure-Swift SSH fetch/push/pull over `KestrelSSH` channels (#164,
+  ssh/scp URLs, PEM key + host-key verification, streaming decoders, shared push/pull helpers).
+  Transports are opt-in; `Repository.open` defaults to `UnavailableRemoteTransport`, and the shell
+  does not yet wire the transport.
+- Complete remaining remote Git I/O polish: verifier host/port assertion and huge-timeout clamp,
+  HTTP upload-pack decoder copy avoidance, decoder flush-boundary edge and streaming HTTP body
+  limits, transport reflog/FETCH_HEAD/remote-HEAD parity, quarantine/dangling-object cleanup on
+  failed push and cancellation inside pack collection/checkout, optional real-sshd integration, and
+  shell Source Control wiring. Port the remaining Rust `core/crates/git/src/transport.rs` behavior
+  without spawning processes on iOS. Local transport documents non-bare refs-only push (no
+  worktree/index update or `receive.denyCurrentBranch`); SSH keys are limited to KestrelSSH-supported
+  OpenSSH PEM Ed25519/ECDSA (encrypted/RSA user keys remain S8 gaps).
 - Wire `KestrelGit` into `Sources/Kestrel/SourceControl/`, replacing the shell mirror repository
   types and `UnavailableRemoteTransport`; port the remaining shell source-control tests/fixtures.
 - Terminal shell integration, remaining scratchpad/scenes/accessibility parity, and migrating
