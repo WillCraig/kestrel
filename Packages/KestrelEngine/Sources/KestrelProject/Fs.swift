@@ -1,6 +1,6 @@
+import Darwin
 // Ported from core/crates/project/src/fs.rs (Swift synchronous Fs abstraction).
 import Foundation
-import Darwin
 
 public enum FsErrorKind: String, Equatable, Sendable {
     case notFound, permissionDenied, alreadyExists, invalidPath, outsideRoot
@@ -12,7 +12,9 @@ public struct FsError: Error, Equatable, CustomStringConvertible {
     public let path: String?
     public let message: String
     public init(kind: FsErrorKind, path: String? = nil, message: String) {
-        self.kind = kind; self.path = path; self.message = message
+        self.kind = kind
+        self.path = path
+        self.message = message
     }
     public var description: String {
         if let p = path { return "\(p): \(message) (\(kind))" }
@@ -39,22 +41,30 @@ public enum WatchEventKind: Equatable, Sendable { case created, modified, remove
 public struct WatchEvent: Equatable, Sendable {
     public var kind: WatchEventKind
     public var path: String
-    public init(kind: WatchEventKind, path: String) { self.kind = kind; self.path = path }
+    public init(kind: WatchEventKind, path: String) {
+        self.kind = kind
+        self.path = path
+    }
 }
 
 public enum FsLineEnding: Equatable, Sendable { case lf, crlf, cr, mixed, none }
 
 public func detectLineEnding(_ data: [UInt8]) -> FsLineEnding {
-    var lf = 0, crlf = 0, cr = 0
+    var lf = 0
+    var crlf = 0
+    var cr = 0
     var i = 0
     while i < data.count {
         let b = data[i]
         if b == 0x0D && i + 1 < data.count && data[i + 1] == 0x0A {
-            crlf += 1; i += 2
+            crlf += 1
+            i += 2
         } else if b == 0x0D {
-            cr += 1; i += 1
+            cr += 1
+            i += 1
         } else if b == 0x0A {
-            lf += 1; i += 1
+            lf += 1
+            i += 1
         } else {
             i += 1
         }
@@ -81,11 +91,14 @@ public func convertLineEndings(_ data: [UInt8], target: FsLineEnding) -> [UInt8]
     while i < data.count {
         let b = data[i]
         if b == 0x0D && i + 1 < data.count && data[i + 1] == 0x0A {
-            out.append(contentsOf: replacement); i += 2
+            out.append(contentsOf: replacement)
+            i += 2
         } else if b == 0x0D || b == 0x0A {
-            out.append(contentsOf: replacement); i += 1
+            out.append(contentsOf: replacement)
+            i += 1
         } else {
-            out.append(b); i += 1
+            out.append(b)
+            i += 1
         }
     }
     return out
@@ -103,11 +116,11 @@ public protocol Fs: AnyObject {
     func watch(_ path: String) throws -> WatchStream
 }
 
-public extension Fs {
-    func exists(_ path: String) -> Bool {
+extension Fs {
+    public func exists(_ path: String) -> Bool {
         (try? metadata(path)) != nil
     }
-    func readString(_ path: String) throws -> String {
+    public func readString(_ path: String) throws -> String {
         let bytes = try read(path)
         guard let s = String(bytes: bytes, encoding: .utf8) else {
             throw FsError(kind: .invalidData, path: path, message: "invalid UTF-8")
@@ -127,19 +140,38 @@ public final class WatchStream {
     public init(onClose: (() -> Void)? = nil) { self.onClose = onClose }
     deinit { close() }
 
+    public var isClosed: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return closed
+    }
+    public func setOnClose(_ handler: @escaping () -> Void) {
+        lock.lock()
+        if closed {
+            lock.unlock()
+            handler()
+            return
+        }
+        onClose = handler
+        lock.unlock()
+    }
     public func push(_ event: WatchEvent) {
         lock.lock()
         if !closed { events.append(event) }
         lock.unlock()
     }
     public func tryNext() -> WatchEvent? {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         if events.isEmpty { return nil }
         return events.removeFirst()
     }
     public func close() {
         lock.lock()
-        if closed { lock.unlock(); return }
+        if closed {
+            lock.unlock()
+            return
+        }
         closed = true
         let handler = onClose
         onClose = nil
@@ -159,7 +191,13 @@ private final class FakeNode {
     var mode: UInt32
     var mtime: UInt64
     init(kind: Kind, mode: UInt32, mtime: UInt64) {
-        self.kind = kind; self.mode = mode; self.mtime = mtime
+        self.kind = kind
+        self.mode = mode
+        self.mtime = mtime
+    }
+    var isDir: Bool {
+        if case .dir = kind { return true }
+        return false
     }
 }
 
@@ -186,7 +224,8 @@ public final class FakeFs: Fs {
             if c == "." { continue }
             if c == ".." {
                 if comps.popLast() == nil {
-                    throw FsError(kind: .outsideRoot, path: path, message: "path escapes the filesystem root")
+                    throw FsError(
+                        kind: .outsideRoot, path: path, message: "path escapes the filesystem root")
                 }
             } else {
                 comps.append(c)
@@ -202,7 +241,7 @@ public final class FakeFs: Fs {
     private func node(at comps: [String]) -> FakeNode? {
         var node = root
         for c in comps {
-            guard case let .dir(children) = node.kind, let next = children[c] else { return nil }
+            guard case .dir(let children) = node.kind, let next = children[c] else { return nil }
             node = next
         }
         return node
@@ -212,7 +251,7 @@ public final class FakeFs: Fs {
         var node = root
         for c in comps {
             switch node.kind {
-            case let .dir(children):
+            case .dir(let children):
                 guard let next = children[c] else { return false }
                 node = next
             case .file:
@@ -230,50 +269,29 @@ public final class FakeFs: Fs {
     private func emit(_ kind: WatchEventKind, _ comps: [String]) {
         let event = WatchEvent(kind: kind, path: virtualPath(comps))
         for (_, w) in watchers {
-            let a = w.comps, b = comps
+            let a = w.comps
+            let b = comps
             let related = zip(a, b).allSatisfy { $0 == $1 }
             if related { w.stream.push(event) }
         }
     }
 
-    private func createDirs(_ comps: [String], from start: Int = 0, prefix: [String] = []) throws -> FakeNode {
-        var node = root
-        var current: [String] = []
-        for (i, c) in comps.enumerated() {
-            current.append(c)
-            guard case var .dir(children) = node.kind else {
-                throw FsError(kind: .notADirectory, path: virtualPath(current), message: "not a directory")
-            }
-            if let existing = children[c] {
-                if case .file = existing.kind {
-                    throw FsError(kind: .notADirectory, path: virtualPath(current), message: "not a directory")
-                }
-                node = existing
-                continue
-            }
-            let child = FakeNode(kind: .dir([:]), mode: 0o755, mtime: tick)
-            children[c] = child
-            node.kind = .dir(children)
-            bump(node)
-            if i >= start { emit(.created, current) }
-            node = child
-        }
-        return node
-    }
-
     private func metadata(node: FakeNode) -> FsMetadata {
         switch node.kind {
-        case let .file(data):
-            return FsMetadata(len: UInt64(data.count), isDir: false, isFile: true,
-                              modified: Date(timeIntervalSince1970: Double(node.mtime)), permissions: node.mode)
+        case .file(let data):
+            return FsMetadata(
+                len: UInt64(data.count), isDir: false, isFile: true,
+                modified: Date(timeIntervalSince1970: Double(node.mtime)), permissions: node.mode)
         case .dir:
-            return FsMetadata(len: 0, isDir: true, isFile: false,
-                              modified: Date(timeIntervalSince1970: Double(node.mtime)), permissions: node.mode)
+            return FsMetadata(
+                len: 0, isDir: true, isFile: false,
+                modified: Date(timeIntervalSince1970: Double(node.mtime)), permissions: node.mode)
         }
     }
 
     public func read(_ path: String) throws -> [UInt8] {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         let comps = try components(path)
         if traversesFile(comps) {
             throw FsError(kind: .notADirectory, path: path, message: "not a directory")
@@ -282,13 +300,14 @@ public final class FakeFs: Fs {
             throw FsError(kind: .notFound, path: path, message: "not found")
         }
         switch n.kind {
-        case let .file(data): return data
+        case .file(let data): return data
         case .dir: throw FsError(kind: .isDirectory, path: path, message: "is a directory")
         }
     }
 
     public func writeAtomic(_ path: String, _ data: [UInt8]) throws {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         let comps = try components(path)
         if traversesFile(comps) {
             throw FsError(kind: .notADirectory, path: path, message: "not a directory")
@@ -299,7 +318,7 @@ public final class FakeFs: Fs {
         guard let parent = node(at: Array(comps.dropLast())) else {
             throw FsError(kind: .notFound, path: path, message: "parent not found")
         }
-        guard case var .dir(children) = parent.kind else {
+        guard case .dir(var children) = parent.kind else {
             throw FsError(kind: .notADirectory, path: path, message: "parent is not a directory")
         }
         let name = comps.last!
@@ -310,7 +329,8 @@ public final class FakeFs: Fs {
                 throw FsError(kind: .isDirectory, path: path, message: "path is a directory")
             case .file:
                 if existing.mode & 0o222 == 0 {
-                    throw FsError(kind: .permissionDenied, path: path, message: "path is a read-only file")
+                    throw FsError(
+                        kind: .permissionDenied, path: path, message: "path is a read-only file")
                 }
                 mode = existing.mode
             }
@@ -326,7 +346,8 @@ public final class FakeFs: Fs {
     }
 
     public func metadata(_ path: String) throws -> FsMetadata {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         let comps = try components(path)
         if traversesFile(comps) {
             throw FsError(kind: .notADirectory, path: path, message: "not a directory")
@@ -338,7 +359,8 @@ public final class FakeFs: Fs {
     }
 
     public func readDir(_ path: String) throws -> [FsDirEntry] {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         let comps = try components(path)
         if traversesFile(comps) {
             throw FsError(kind: .notADirectory, path: path, message: "not a directory")
@@ -346,7 +368,7 @@ public final class FakeFs: Fs {
         guard let n = node(at: comps) else {
             throw FsError(kind: .notFound, path: path, message: "not found")
         }
-        guard case let .dir(children) = n.kind else {
+        guard case .dir(let children) = n.kind else {
             throw FsError(kind: .notADirectory, path: path, message: "not a directory")
         }
         var out: [FsDirEntry] = []
@@ -360,60 +382,138 @@ public final class FakeFs: Fs {
     }
 
     public func createDirAll(_ path: String) throws {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         let comps = try components(path)
-        _ = try createDirs(comps)
+        var node = root
+        var current: [String] = []
+        var created: [[String]] = []
+        for (i, c) in comps.enumerated() {
+            current.append(c)
+            let isLast = i == comps.count - 1
+            guard case .dir(var children) = node.kind else {
+                throw FsError(
+                    kind: .notADirectory, path: path, message: "a path component is a file")
+            }
+            if let existing = children[c] {
+                if !existing.isDir {
+                    if isLast {
+                        throw FsError(
+                            kind: .alreadyExists, path: path,
+                            message: "path exists and is not a directory")
+                    }
+                    throw FsError(
+                        kind: .notADirectory, path: path, message: "a path component is a file")
+                }
+                node = existing
+                continue
+            }
+            let child = FakeNode(kind: .dir([:]), mode: 0o755, mtime: tick)
+            children[c] = child
+            node.kind = .dir(children)
+            bump(node)
+            created.append(current)
+            node = child
+        }
+        for comps in created { emit(.created, comps) }
     }
 
     public func rename(_ from: String, _ to: String) throws {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         let fromComps = try components(from)
         let toComps = try components(to)
         guard !fromComps.isEmpty, !toComps.isEmpty else {
-            throw FsError(kind: .invalidPath, path: from, message: "cannot rename the root directory")
-        }
-        if traversesFile(fromComps) || traversesFile(toComps) {
-            throw FsError(kind: .notADirectory, path: from, message: "not a directory")
+            throw FsError(
+                kind: .invalidPath, path: from, message: "cannot rename the root directory")
         }
         if fromComps == toComps {
-            if node(at: fromComps) == nil { throw FsError(kind: .notFound, path: from, message: "not found") }
+            if traversesFile(fromComps) {
+                throw FsError(
+                    kind: .notADirectory, path: from, message: "a path component is a file")
+            }
+            if node(at: fromComps) == nil {
+                throw FsError(kind: .notFound, path: from, message: "path not found")
+            }
             return
         }
-        // Moving directory into own subtree.
-        if toComps.count > fromComps.count && Array(toComps.prefix(fromComps.count)) == fromComps {
-            throw FsError(kind: .invalidPath, path: from, message: "cannot move a directory into its own subtree")
+        // Validate destination parent before detaching the source.
+        let toParentComps = Array(toComps.dropLast())
+        let toName = toComps.last!
+        if traversesFile(toParentComps) {
+            throw FsError(
+                kind: .notADirectory, path: to, message: "destination parent is not a directory")
+        }
+        guard let destParentNode = node(at: toParentComps) else {
+            throw FsError(kind: .notFound, path: to, message: "destination parent does not exist")
+        }
+        guard case .dir = destParentNode.kind else {
+            throw FsError(
+                kind: .notADirectory, path: to, message: "destination parent is not a directory")
+        }
+        // Validate source existence and kind.
+        let movingIsDir: Bool
+        if traversesFile(fromComps) {
+            throw FsError(kind: .notADirectory, path: from, message: "a path component is a file")
+        }
+        guard let sourceNode = node(at: fromComps) else {
+            throw FsError(kind: .notFound, path: from, message: "path not found")
+        }
+        movingIsDir = sourceNode.isDir
+        // A directory moved into itself is EINVAL on the OS.
+        if movingIsDir && toComps.count > fromComps.count
+            && Array(toComps.prefix(fromComps.count)) == fromComps
+        {
+            throw FsError(
+                kind: .invalidPath, path: to, message: "cannot move a directory into itself")
+        }
+        if let existing = node(at: toComps) {
+            let existingIsDir = existing.isDir
+            var existingEmpty = false
+            if case .dir(let children) = existing.kind { existingEmpty = children.isEmpty }
+            if !movingIsDir && existingIsDir {
+                throw FsError(kind: .isDirectory, path: to, message: "destination is a directory")
+            }
+            if movingIsDir && !existingIsDir {
+                throw FsError(kind: .notADirectory, path: to, message: "destination is a file")
+            }
+            if movingIsDir && existingIsDir && !existingEmpty {
+                throw FsError(
+                    kind: .directoryNotEmpty, path: to,
+                    message: "destination directory is not empty")
+            }
         }
         guard let fromParent = node(at: Array(fromComps.dropLast())) else {
             throw FsError(kind: .notFound, path: from, message: "source parent not found")
         }
-        guard case var .dir(fromChildren) = fromParent.kind, let moved = fromChildren[fromComps.last!] else {
-            throw FsError(kind: .notFound, path: from, message: "not found")
+        guard case .dir(var fromChildren) = fromParent.kind,
+            let moved = fromChildren.removeValue(forKey: fromComps.last!)
+        else {
+            throw FsError(kind: .notFound, path: from, message: "path not found")
         }
-        guard let toParent = node(at: Array(toComps.dropLast())) else {
-            throw FsError(kind: .notFound, path: to, message: "destination parent not found")
-        }
-        guard case var .dir(toChildren) = toParent.kind else {
-            throw FsError(kind: .notADirectory, path: to, message: "destination parent not a directory")
-        }
-        fromChildren.removeValue(forKey: fromComps.last!)
         fromParent.kind = .dir(fromChildren)
         bump(fromParent)
-        emit(.removed, fromComps)
-        if toParent === fromParent {
-            // Same parent: re-read dictionary after removal.
-            if case let .dir(updated) = toParent.kind { toChildren = updated }
+        // Re-read destination parent (may be the same node as fromParent).
+        guard let toParent = node(at: toParentComps), case .dir(var toChildren) = toParent.kind
+        else {
+            throw FsError(
+                kind: .notADirectory, path: to, message: "destination parent is not a directory")
         }
-        toChildren[toComps.last!] = moved
+        bump(moved)
+        toChildren[toName] = moved
         toParent.kind = .dir(toChildren)
         bump(toParent)
+        emit(.removed, fromComps)
         emit(.created, toComps)
     }
 
     public func remove(_ path: String) throws {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         let comps = try components(path)
         guard !comps.isEmpty else {
-            throw FsError(kind: .invalidPath, path: path, message: "cannot remove the root directory")
+            throw FsError(
+                kind: .invalidPath, path: path, message: "cannot remove the root directory")
         }
         if traversesFile(comps) {
             throw FsError(kind: .notADirectory, path: path, message: "not a directory")
@@ -421,10 +521,10 @@ public final class FakeFs: Fs {
         guard let parent = node(at: Array(comps.dropLast())) else {
             throw FsError(kind: .notFound, path: path, message: "not found")
         }
-        guard case var .dir(children) = parent.kind, let victim = children[comps.last!] else {
+        guard case .dir(var children) = parent.kind, let victim = children[comps.last!] else {
             throw FsError(kind: .notFound, path: path, message: "not found")
         }
-        if case let .dir(sub) = victim.kind, !sub.isEmpty {
+        if case .dir(let sub) = victim.kind, !sub.isEmpty {
             throw FsError(kind: .directoryNotEmpty, path: path, message: "directory not empty")
         }
         children.removeValue(forKey: comps.last!)
@@ -434,7 +534,8 @@ public final class FakeFs: Fs {
     }
 
     public func watch(_ path: String) throws -> WatchStream {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         let comps = try components(path)
         let id = nextWatcher
         nextWatcher += 1
@@ -450,17 +551,21 @@ public final class FakeFs: Fs {
 
     /// Test helpers mirroring Rust FakeFs mutation conveniences.
     public func setMode(_ path: String, _ mode: UInt32) throws {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         let comps = try components(path)
-        guard let n = node(at: comps) else { throw FsError(kind: .notFound, path: path, message: "not found") }
+        guard let n = node(at: comps) else {
+            throw FsError(kind: .notFound, path: path, message: "not found")
+        }
         n.mode = mode
     }
     public func nodeCount() -> Int {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         var count = 0
         func walk(_ n: FakeNode) {
             count += 1
-            if case let .dir(children) = n.kind { children.values.forEach(walk) }
+            if case .dir(let children) = n.kind { children.values.forEach(walk) }
         }
         walk(root)
         return count
@@ -487,20 +592,41 @@ public final class LocalFs: Fs {
         if !isDir.boolValue {
             throw FsError(kind: .notADirectory, path: root, message: "root is not a directory")
         }
-        self.root = resolved.path.hasSuffix("/") && resolved.path.count > 1 ? String(resolved.path.dropLast()) : resolved.path
+        self.root =
+            resolved.path.hasSuffix("/") && resolved.path.count > 1
+            ? String(resolved.path.dropLast()) : resolved.path
     }
 
     private func mapError(_ error: Error, path: String) -> FsError {
         let ns = error as NSError
-        let kind: FsErrorKind
-        switch ns.code {
-        case NSFileReadNoSuchFileError, NSFileNoSuchFileError: kind = .notFound
-        case NSFileWriteNoPermissionError, NSFileReadNoPermissionError: kind = .permissionDenied
-        case NSFileWriteFileExistsError: kind = .alreadyExists
-        case NSFileReadUnknownError where ns.code == 1: kind = .permissionDenied
-        default: kind = .other
+        var kind = kindForPOSIX(Int32(truncatingIfNeeded: ns.code))
+        if kind == .other {
+            switch ns.code {
+            case NSFileReadNoSuchFileError, NSFileNoSuchFileError: kind = .notFound
+            case NSFileWriteNoPermissionError, NSFileReadNoPermissionError: kind = .permissionDenied
+            case NSFileWriteFileExistsError: kind = .alreadyExists
+            case NSFileWriteInvalidFileNameError: kind = .invalidPath
+            case NSFileWriteUnknownError: kind = .other
+            default:
+                let underlying = (ns.userInfo[NSUnderlyingErrorKey] as? NSError)?.code ?? 0
+                kind = kindForPOSIX(Int32(truncatingIfNeeded: underlying))
+            }
         }
         return FsError(kind: kind, path: path, message: ns.localizedDescription)
+    }
+
+    private func kindForPOSIX(_ code: Int32) -> FsErrorKind {
+        switch code {
+        case ENOENT: return .notFound
+        case EACCES, EPERM: return .permissionDenied
+        case EEXIST: return .alreadyExists
+        case EISDIR: return .isDirectory
+        case ENOTDIR: return .notADirectory
+        case ENOTEMPTY: return .directoryNotEmpty
+        case EINVAL: return .invalidPath
+        case 0: return .other
+        default: return .other
+        }
     }
 
     /// Resolves a path under the canonical root, canonicalizing existing prefixes
@@ -513,7 +639,8 @@ public final class LocalFs: Fs {
         for raw in joined.split(separator: "/", omittingEmptySubsequences: true) {
             let comp = String(raw)
             if throughDangling {
-                throw FsError(kind: .notFound, path: path, message: "path traverses a dangling symlink")
+                throw FsError(
+                    kind: .notFound, path: path, message: "path traverses a dangling symlink")
             }
             if comp == "." { continue }
             if comp == ".." {
@@ -538,33 +665,46 @@ public final class LocalFs: Fs {
         if cur.isEmpty { cur = "/" }
         let rootNorm = root == "/" ? "/" : root
         if rootNorm != "/" && cur != rootNorm && !cur.hasPrefix(rootNorm + "/") {
-            throw FsError(kind: .outsideRoot, path: path, message: "path escapes the filesystem root")
+            throw FsError(
+                kind: .outsideRoot, path: path, message: "path escapes the filesystem root")
         }
         return cur
     }
 
     private func resolveNoFollowFinal(_ path: String) throws -> String {
-        let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
-        guard let slash = trimmed.lastIndex(of: "/"), slash != trimmed.startIndex else {
+        var trimmed = path
+        while trimmed.count > 1 && trimmed.hasSuffix("/") { trimmed.removeLast() }
+        guard !trimmed.isEmpty, trimmed != "/", trimmed != ".", trimmed != ".." else {
             return try resolve(path)
         }
-        let parent = String(trimmed[..<slash])
-        let name = String(trimmed[trimmed.index(after: slash)...])
-        let resolvedParent = try resolve(parent.isEmpty ? "/" : parent)
+        let name: String
+        let parent: String
+        if let slash = trimmed.lastIndex(of: "/") {
+            name = String(trimmed[trimmed.index(after: slash)...])
+            parent = slash == trimmed.startIndex ? "/" : String(trimmed[..<slash])
+        } else {
+            name = trimmed
+            parent = ""
+        }
+        guard !name.isEmpty, name != ".", name != ".." else { return try resolve(path) }
+        let resolvedParent = try resolve(parent)
         return resolvedParent == "/" ? "/" + name : resolvedParent + "/" + name
     }
 
     public func read(_ path: String) throws -> [UInt8] {
         let resolved = try resolve(path)
         var st = stat()
-        if stat(resolved, &st) == 0 {
-            let type = st.st_mode & S_IFMT
-            if type != S_IFREG && type != S_IFDIR {
-                throw FsError(kind: .invalidPath, path: path, message: "path is not a regular file")
-            }
-            if type == S_IFDIR {
-                throw FsError(kind: .isDirectory, path: path, message: "is a directory")
-            }
+        if stat(resolved, &st) != 0 {
+            let code = errno
+            throw FsError(
+                kind: kindForPOSIX(code), path: path, message: String(cString: strerror(code)))
+        }
+        let type = st.st_mode & S_IFMT
+        if type != S_IFREG && type != S_IFDIR {
+            throw FsError(kind: .invalidPath, path: path, message: "path is not a regular file")
+        }
+        if type == S_IFDIR {
+            throw FsError(kind: .isDirectory, path: path, message: "is a directory")
         }
         do {
             let data = try Data(contentsOf: URL(fileURLWithPath: resolved))
@@ -606,24 +746,30 @@ public final class LocalFs: Fs {
             }
             let mode = st.st_mode & 0o7777
             if mode & 0o222 == 0 {
-                throw FsError(kind: .permissionDenied, path: path, message: "path is a read-only file")
+                throw FsError(
+                    kind: .permissionDenied, path: path, message: "path is a read-only file")
             }
             existingMode = mode
-        } else if (errno != ENOENT) {
+        } else if errno != ENOENT {
             throw mapError(NSError(domain: NSPOSIXErrorDomain, code: Int(errno)), path: path)
         }
         let baseName = (resolved as NSString).lastPathComponent
+        sweepStaleAtomicTemps(parent: parent)
         var tempPath = ""
         var fd: Int32 = -1
-        for attempt in 0..<64 {
-            let candidate = parent + "/.kestrel-tmp-\(getpid())-\(attempt)-\(baseName)"
+        for _ in 0..<4096 {
+            let candidate = parent + "/" + LocalFs.atomicTempName(baseName)
             fd = open(candidate, O_WRONLY | O_CREAT | O_EXCL, 0o600)
-            if fd >= 0 { tempPath = candidate; break }
+            if fd >= 0 {
+                tempPath = candidate
+                break
+            }
             if errno == EEXIST { continue }
             throw mapError(NSError(domain: NSPOSIXErrorDomain, code: Int(errno)), path: path)
         }
         if fd < 0 {
-            throw FsError(kind: .alreadyExists, path: path, message: "no free atomic-save temp name")
+            throw FsError(
+                kind: .alreadyExists, path: path, message: "no free atomic-save temp name")
         }
         var ok = true
         if let mode = existingMode {
@@ -634,7 +780,10 @@ public final class LocalFs: Fs {
             var written = 0
             while written < raw.count {
                 let n = write(fd, raw.baseAddress!.advanced(by: written), raw.count - written)
-                if n <= 0 { ok = false; break }
+                if n <= 0 {
+                    ok = false
+                    break
+                }
                 written += n
             }
         }
@@ -649,28 +798,37 @@ public final class LocalFs: Fs {
         }
         // Best-effort directory fsync.
         let dirfd = open(parent, O_RDONLY)
-        if dirfd >= 0 { _ = fsync(dirfd); close(dirfd) }
+        if dirfd >= 0 {
+            _ = fsync(dirfd)
+            close(dirfd)
+        }
     }
 
     public func metadata(_ path: String) throws -> FsMetadata {
         let resolved = try resolve(path)
         var st = stat()
         guard stat(resolved, &st) == 0 else {
-            let err = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-            let kind: FsErrorKind = errno == ENOENT ? .notFound : (errno == EACCES ? .permissionDenied : .other)
-            throw FsError(kind: kind, path: path, message: err.localizedDescription)
+            let code = errno
+            throw FsError(
+                kind: kindForPOSIX(code), path: path, message: String(cString: strerror(code)))
         }
         let type = st.st_mode & S_IFMT
         let modified = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
-        return FsMetadata(len: type == S_IFREG ? UInt64(st.st_size) : 0,
-                          isDir: type == S_IFDIR, isFile: type == S_IFREG,
-                          modified: modified, permissions: UInt32(st.st_mode & 0o7777))
+        return FsMetadata(
+            len: type == S_IFREG ? UInt64(st.st_size) : 0,
+            isDir: type == S_IFDIR, isFile: type == S_IFREG,
+            modified: modified, permissions: UInt32(st.st_mode & 0o7777))
     }
 
     public func readDir(_ path: String) throws -> [FsDirEntry] {
         let resolved = try resolve(path)
         var st = stat()
-        if stat(resolved, &st) == 0 && (st.st_mode & S_IFMT) != S_IFDIR {
+        if stat(resolved, &st) != 0 {
+            let code = errno
+            throw FsError(
+                kind: kindForPOSIX(code), path: path, message: String(cString: strerror(code)))
+        }
+        if (st.st_mode & S_IFMT) != S_IFDIR {
             throw FsError(kind: .notADirectory, path: path, message: "not a directory")
         }
         do {
@@ -702,10 +860,38 @@ public final class LocalFs: Fs {
 
     public func createDirAll(_ path: String) throws {
         let resolved = try resolve(path)
+        var existing = stat()
+        if stat(resolved, &existing) == 0 {
+            if (existing.st_mode & S_IFMT) == S_IFDIR { return }
+            throw FsError(
+                kind: .alreadyExists, path: path, message: "path exists and is not a directory")
+        }
+        // Reject a path traversing a regular file as NotADirectory.
+        var prefix = resolved.hasPrefix("/") ? "/" : ""
+        let comps = resolved.split(separator: "/").map(String.init)
+        for (i, comp) in comps.enumerated() {
+            prefix = prefix == "/" ? "/" + comp : (prefix.isEmpty ? comp : prefix + "/" + comp)
+            var st = stat()
+            if stat(prefix, &st) == 0 {
+                if (st.st_mode & S_IFMT) != S_IFDIR && i < comps.count - 1 {
+                    throw FsError(
+                        kind: .notADirectory, path: path, message: "a path component is a file")
+                }
+            } else {
+                break
+            }
+        }
         do {
             try fm.createDirectory(atPath: resolved, withIntermediateDirectories: true)
         } catch {
-            throw mapError(error, path: path)
+            let mapped = mapError(error, path: path)
+            if mapped.kind == .other {
+                let code = errno
+                if code != 0 {
+                    throw FsError(kind: kindForPOSIX(code), path: path, message: mapped.message)
+                }
+            }
+            throw mapped
         }
     }
 
@@ -713,7 +899,8 @@ public final class LocalFs: Fs {
         let fromResolved = try resolveNoFollowFinal(from)
         let toResolved = try resolveNoFollowFinal(to)
         if fromResolved == root || toResolved == root {
-            throw FsError(kind: .invalidPath, path: from, message: "cannot rename the root directory")
+            throw FsError(
+                kind: .invalidPath, path: from, message: "cannot rename the root directory")
         }
         if fromResolved == toResolved {
             var st = stat()
@@ -724,82 +911,184 @@ public final class LocalFs: Fs {
         }
         if Darwin.rename(fromResolved, toResolved) != 0 {
             let code = errno
-            let kind: FsErrorKind = code == ENOENT ? .notFound : (code == EACCES ? .permissionDenied : .other)
-            throw FsError(kind: kind, path: from, message: String(cString: strerror(code)))
+            throw FsError(
+                kind: kindForPOSIX(code), path: from, message: String(cString: strerror(code)))
         }
     }
 
     public func remove(_ path: String) throws {
         let resolved = try resolveNoFollowFinal(path)
         if resolved == root {
-            throw FsError(kind: .invalidPath, path: path, message: "cannot remove the root directory")
+            throw FsError(
+                kind: .invalidPath, path: path, message: "cannot remove the root directory")
         }
         var st = stat()
         guard lstat(resolved, &st) == 0 else {
-            throw FsError(kind: .notFound, path: path, message: "not found")
+            let code = errno
+            throw FsError(
+                kind: kindForPOSIX(code), path: path, message: String(cString: strerror(code)))
         }
         let type = st.st_mode & S_IFMT
         let result: Int32 = type == S_IFDIR ? Darwin.rmdir(resolved) : Darwin.unlink(resolved)
         if result != 0 {
             let code = errno
-            let kind: FsErrorKind
-            switch code {
-            case ENOENT: kind = .notFound
-            case EACCES: kind = .permissionDenied
-            case ENOTEMPTY: kind = .directoryNotEmpty
-            default: kind = .other
-            }
-            throw FsError(kind: kind, path: path, message: String(cString: strerror(code)))
+            throw FsError(
+                kind: kindForPOSIX(code), path: path, message: String(cString: strerror(code)))
         }
+    }
+
+    private static let tempCounterLock = NSLock()
+    private static var tempCounter: UInt64 = 0
+
+    static func tempCounterValue() -> UInt64 {
+        tempCounterLock.lock()
+        defer { tempCounterLock.unlock() }
+        return tempCounter
+    }
+
+    static func atomicTempName(_ fileName: String) -> String {
+        tempCounterLock.lock()
+        let counter = tempCounter
+        tempCounter &+= 1
+        tempCounterLock.unlock()
+        var name = ".kestrel-tmp-\(getpid())-\(counter)-\(fileName)"
+        if name.utf8.count > 200 {
+            var bytes = Array(name.utf8.prefix(200))
+            while !bytes.isEmpty && String(bytes: bytes, encoding: .utf8) == nil {
+                bytes.removeLast()
+            }
+            name = String(decoding: bytes, as: UTF8.self)
+        }
+        return name
+    }
+
+    static func atomicTempPid(_ name: String) -> Int32? {
+        guard name.hasPrefix(".kestrel-tmp-") else { return nil }
+        let rest = String(name.dropFirst(".kestrel-tmp-".count))
+        guard let dash1 = rest.firstIndex(of: "-") else { return nil }
+        let pidPart = String(rest[..<dash1])
+        guard !pidPart.isEmpty, pidPart.allSatisfy(\.isNumber), let pid = Int32(pidPart) else {
+            return nil
+        }
+        let afterPid = rest[rest.index(after: dash1)...]
+        guard let dash2 = afterPid.firstIndex(of: "-") else { return nil }
+        let counterPart = String(afterPid[..<dash2])
+        let namePart = String(afterPid[afterPid.index(after: dash2)...])
+        guard !counterPart.isEmpty, counterPart.allSatisfy(\.isNumber), !namePart.isEmpty else {
+            return nil
+        }
+        return pid
+    }
+
+    private func sweepStaleAtomicTemps(parent: String) {
+        let currentPid = getpid()
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: parent) else {
+            return
+        }
+        let now = Date()
+        for name in names {
+            guard let pid = LocalFs.atomicTempPid(name), pid != currentPid else { continue }
+            let path = parent == "/" ? "/" + name : parent + "/" + name
+            var st = stat()
+            guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
+            let modified = Date(
+                timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec)
+                    + TimeInterval(st.st_mtimespec.tv_nsec) / 1e9)
+            if now.timeIntervalSince(modified) > 600 { _ = unlink(path) }
+        }
+    }
+
+    private struct WatchSnapshot: Equatable {
+        var isDir: Bool
+        var len: UInt64
+        var modified: TimeInterval
+        var permissions: UInt32
+    }
+
+    private func snapshotTree(_ rootPath: String, isRoot: Bool = true) -> [String: WatchSnapshot] {
+        var map: [String: WatchSnapshot] = [:]
+        let ownPrefix = ".kestrel-tmp-\(getpid())-"
+        func visit(_ path: String, _ relative: String, _ rootFlag: Bool) {
+            if !rootFlag {
+                let name = (path as NSString).lastPathComponent
+                if name.hasPrefix(ownPrefix) { return }
+            }
+            var st = stat()
+            guard lstat(path, &st) == 0 else { return }
+            let type = st.st_mode & S_IFMT
+            let isDir = type == S_IFDIR
+            if !rootFlag || !isDir {
+                let modified =
+                    TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec)
+                    / 1e9
+                map[relative] = WatchSnapshot(
+                    isDir: isDir,
+                    len: isDir ? 0 : UInt64(st.st_size),
+                    modified: isDir ? 0 : modified,
+                    permissions: UInt32(st.st_mode & 0o7777))
+            }
+            if isDir {
+                if let names = try? FileManager.default.contentsOfDirectory(atPath: path) {
+                    for name in names {
+                        let child = path == "/" ? "/" + name : path + "/" + name
+                        let key = relative.isEmpty ? name : relative + "/" + name
+                        visit(child, key, false)
+                    }
+                }
+            }
+        }
+        visit(rootPath, "", true)
+        return map
     }
 
     public func watch(_ path: String) throws -> WatchStream {
         // Polling watcher (25 ms) matching the Rust LocalFs contract.
-        let stream = WatchStream()
         let resolved = try resolve(path)
-        var snapshot: [String: (isDir: Bool, len: UInt64, mtime: TimeInterval)] = [:]
-        func snap(_ p: String, _ rootKey: String) -> [String: (Bool, UInt64, TimeInterval)] {
-            var out: [String: (Bool, UInt64, TimeInterval)] = [:]
-            var st = stat()
-            if stat(p, &st) == 0 {
-                let modified = TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1e9
-                out[rootKey] = ((st.st_mode & S_IFMT) == S_IFDIR, UInt64(st.st_size), modified)
-                if (st.st_mode & S_IFMT) == S_IFDIR {
-                    if let names = try? FileManager.default.contentsOfDirectory(atPath: p) {
-                        for name in names {
-                            if name.hasPrefix(".kestrel-tmp-") { continue }
-                            let child = p == "/" ? "/" + name : p + "/" + name
-                            let key = rootKey == "" ? name : rootKey + "/" + name
-                            out.merge(snap(child, key)) { a, _ in a }
-                        }
-                    }
-                }
+        let stateLock = NSLock()
+        var snapshot = snapshotTree(resolved)
+        let queue = DispatchQueue(label: "kestrel.localfs.watch")
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let stream = WatchStream()
+        let timerBox = TimerBox()
+        timer.schedule(
+            deadline: DispatchTime.now() + .milliseconds(25), repeating: .milliseconds(25),
+            leeway: .milliseconds(5))
+        timer.setEventHandler { [weak self, weak stream] in
+            guard let self, let stream, !stream.isClosed else { return }
+            let current = self.snapshotTree(resolved)
+            stateLock.lock()
+            let before = snapshot
+            stateLock.unlock()
+            let eventPath: (String) -> String = { rel in
+                if rel.isEmpty { return resolved }
+                return resolved == "/" ? "/" + rel : resolved + "/" + rel
             }
-            return out
-        }
-        snapshot = snap(resolved, "")
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global())
-        timer.schedule(deadline: DispatchTime.now() + .milliseconds(25), repeating: .milliseconds(25), leeway: .milliseconds(5))
-        timer.setEventHandler(handler: DispatchWorkItem { [weak self] in
-            guard self != nil else { return }
-            let now = snap(resolved, "")
-            for (k, v) in now {
-                if let old = snapshot[k] {
-                    if old.0 != v.0 || old.1 != v.1 || old.2 != v.2 {
-                        stream.push(WatchEvent(kind: .modified, path: k))
+            for (rel, snap) in current {
+                if let old = before[rel] {
+                    if old != snap {
+                        stream.push(WatchEvent(kind: .modified, path: eventPath(rel)))
                     }
                 } else {
-                    stream.push(WatchEvent(kind: .created, path: k))
+                    stream.push(WatchEvent(kind: .created, path: eventPath(rel)))
                 }
             }
-            for (k, _) in snapshot where now[k] == nil {
-                stream.push(WatchEvent(kind: .removed, path: k))
+            for rel in before.keys where current[rel] == nil {
+                stream.push(WatchEvent(kind: .removed, path: eventPath(rel)))
             }
-            snapshot = now
-        })
+            stateLock.lock()
+            snapshot = current
+            stateLock.unlock()
+        }
+        timerBox.timer = timer
+        stream.setOnClose {
+            _ = timerBox
+            timer.cancel()
+        }
         timer.resume()
-        timerStore.append(timer)
         return stream
     }
-    private var timerStore: [DispatchSourceTimer] = []
+}
+
+private final class TimerBox {
+    var timer: DispatchSourceTimer?
 }

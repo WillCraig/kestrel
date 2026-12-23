@@ -1,4 +1,5 @@
 import XCTest
+
 @testable import KestrelProject
 
 final class ScanTests: XCTestCase {
@@ -9,7 +10,8 @@ final class ScanTests: XCTestCase {
     }
     private func write(_ root: String, _ rel: String, _ content: String = "") throws {
         let full = root + "/" + rel
-        try FileManager.default.createDirectory(atPath: (full as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            atPath: (full as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         try content.write(toFile: full, atomically: true, encoding: .utf8)
     }
 
@@ -20,7 +22,8 @@ final class ScanTests: XCTestCase {
         try write(root, "src/main.rs", "fn main() {}\n")
         try write(root, "README.md", "readme")
         try write(root, "src/lib.rs", "")
-        try FileManager.default.createDirectory(atPath: root + "/empty", withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            atPath: root + "/empty", withIntermediateDirectories: true)
         let tree = try FileTree.scan(root: root)
         XCTAssertEqual(tree.rootEntry?.kind, .directory)
         XCTAssertTrue(tree.containsPath(""))
@@ -60,18 +63,33 @@ final class ScanTests: XCTestCase {
         XCTAssertTrue(tree.containsPath(".gitignore"))
     }
 
-    // scan.rs::honours_nested_gitignores
+    // core/crates/project/src/scan.rs::honours_nested_gitignores
     func testNestedGitignore() throws {
         let root = try makeTree("nested")
         defer { try? FileManager.default.removeItem(atPath: root) }
-        try write(root, "a/.gitignore", "*.tmp\n")
-        try write(root, "a/x.tmp")
-        try write(root, "a/y.txt")
-        try write(root, "z.tmp")
+        try write(root, ".gitignore", "*.tmp\n")
+        try write(root, "top.tmp", "nope")
+        try write(root, "sub/.gitignore", "gen.rs\n!y.tmp\n")
+        try write(root, "sub/gen.rs", "nope")
+        try write(root, "sub/keep.rs", "ok")
+        try write(root, "sub/y.tmp", "negated by sub")
+        try write(root, "sub/z.tmp", "nope")
+        try write(root, "other/gen.rs", "ok elsewhere")
         let tree = try FileTree.scan(root: root)
-        XCTAssertFalse(tree.containsPath("a/x.tmp"))
-        XCTAssertTrue(tree.containsPath("a/y.txt"))
-        XCTAssertTrue(tree.containsPath("z.tmp"))
+        XCTAssertFalse(tree.containsPath("top.tmp"))
+        XCTAssertFalse(tree.containsPath("sub/gen.rs"))
+        XCTAssertFalse(tree.containsPath("sub/z.tmp"))
+        XCTAssertTrue(tree.containsPath("sub/keep.rs"))
+        XCTAssertTrue(
+            tree.containsPath("sub/y.tmp"), "nested negation overrides the root *.tmp rule")
+        XCTAssertTrue(tree.containsPath("other/gen.rs"))
+        // Scoping: the sub/.gitignore gen.rs rule must not leak to root-level
+        // or sibling directories.
+        try write(root, "gen.rs", "root gen")
+        let scoped = try FileTree.scan(root: root)
+        XCTAssertTrue(scoped.containsPath("gen.rs"))
+        XCTAssertFalse(scoped.containsPath("sub/gen.rs"))
+        XCTAssertTrue(scoped.containsPath("other/gen.rs"))
     }
 
     // scan.rs::default_ignored_dirs_are_pruned_and_configurable
@@ -189,8 +207,10 @@ final class ScanTests: XCTestCase {
         let root = try makeTree("symlink")
         defer { try? FileManager.default.removeItem(atPath: root) }
         try write(root, "real/f.txt")
-        try FileManager.default.createDirectory(atPath: root + "/links", withIntermediateDirectories: true)
-        try FileManager.default.createSymbolicLink(atPath: root + "/links/dirlink", withDestinationPath: root + "/real")
+        try FileManager.default.createDirectory(
+            atPath: root + "/links", withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: root + "/links/dirlink", withDestinationPath: root + "/real")
         let tree = try FileTree.scan(root: root)
         let entry = tree.entryByPath("links/dirlink")
         XCTAssertEqual(entry?.kind, .symlink)
@@ -198,18 +218,30 @@ final class ScanTests: XCTestCase {
         XCTAssertFalse(tree.containsPath("links/dirlink/f.txt"))
     }
 
-    // scan.rs::scan_rejects_missing_file_and_orphan rescan errors
+    // core/crates/project/src/scan.rs::rescan_rejects_escapes_files_and_orphans
     func testRescanErrors() throws {
         let root = try makeTree("errors")
         defer { try? FileManager.default.removeItem(atPath: root) }
-        try write(root, "a/b/c.txt")
-        var tree = try FileTree.empty(root)
-        _ = tree
-        XCTAssertThrowsError(try tree.rescanDir("../escape")) { e in
+        try write(root, "src/main.rs", "fn main() {}")
+        var tree = try FileTree.scan(root: root)
+        XCTAssertThrowsError(try tree.rescanDir("../outside")) { e in
             guard case .some(.invalidPath) = e as? ScanError else { return XCTFail("\(e)") }
         }
-        XCTAssertThrowsError(try tree.rescanDir("/abs")) { e in
+        XCTAssertThrowsError(try tree.rescanDir("/absolute/path")) { e in
             guard case .some(.invalidPath) = e as? ScanError else { return XCTFail("\(e)") }
+        }
+        XCTAssertThrowsError(try tree.rescanDir("src/main.rs")) { e in
+            guard case .some(.notADirectory) = e as? ScanError else { return XCTFail("\(e)") }
+        }
+        // Parent chain missing from the tree (max-depth scan): the new
+        // subtree cannot be attached.
+        try write(root, "src/deeper/inner/x.rs", "x")
+        var shallow = ScanOptions()
+        shallow.maxDepth = 1
+        var shallowTree = try FileTree.scan(root: root, options: shallow)
+        XCTAssertFalse(shallowTree.containsPath("src/deeper"))
+        XCTAssertThrowsError(try shallowTree.rescanDir("src/deeper/inner")) { e in
+            guard case .some(.parentNotInTree) = e as? ScanError else { return XCTFail("\(e)") }
         }
     }
 }

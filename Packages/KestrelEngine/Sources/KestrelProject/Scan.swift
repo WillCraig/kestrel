@@ -1,10 +1,15 @@
+import Darwin
 // Ported from core/crates/project/src/scan.rs (synchronous scan + ignore rules).
 import Foundation
-import Darwin
 
 public let DEFAULT_IGNORED_DIRS: [String] = [
     ".git", "target", "node_modules", ".build", ".gradle", "build", "DerivedData", "__pycache__",
 ]
+
+/// Whether any component of `path` is a default-ignored directory.
+public func isDefaultIgnored(_ path: String) -> Bool {
+    path.split(separator: "/").contains { DEFAULT_IGNORED_DIRS.contains(String($0)) }
+}
 
 public struct EntryId: Hashable, Comparable, Sendable, CustomStringConvertible {
     public let rawValue: UInt64
@@ -16,7 +21,10 @@ public struct EntryId: Hashable, Comparable, Sendable, CustomStringConvertible {
 }
 
 public enum EntryKind: Int, Comparable, Sendable {
-    case directory = 0, symlink = 1, file = 2, other = 3
+    case directory = 0
+    case symlink = 1
+    case file = 2
+    case other = 3
     public static func < (a: EntryKind, b: EntryKind) -> Bool { a.rawValue < b.rawValue }
     public var isDir: Bool { self == .directory }
     public var isFile: Bool { self == .file }
@@ -41,7 +49,10 @@ public struct FileEntry: Equatable, Sendable {
 public struct ScanIssue: Equatable, Sendable {
     public var path: String
     public var message: String
-    public init(path: String, message: String) { self.path = path; self.message = message }
+    public init(path: String, message: String) {
+        self.path = path
+        self.message = message
+    }
 }
 
 public enum ScanError: Error, Equatable {
@@ -67,17 +78,25 @@ public struct ScanOptions: Equatable, Sendable {
     public var useDefaultIgnores: Bool
     public var ignoredDirNames: [String]
 
-    public init(threads: Int = 0, maxDepth: Int? = nil, followLinks: Bool = false,
-                includeHidden: Bool = true, respectIgnore: Bool = true,
-                respectGitignore: Bool = true, respectGlobalGitignore: Bool = true,
-                respectGitExclude: Bool = true, respectParentIgnores: Bool = true,
-                requireGit: Bool = false, useDefaultIgnores: Bool = true,
-                ignoredDirNames: [String] = []) {
-        self.threads = threads; self.maxDepth = maxDepth; self.followLinks = followLinks
-        self.includeHidden = includeHidden; self.respectIgnore = respectIgnore
-        self.respectGitignore = respectGitignore; self.respectGlobalGitignore = respectGlobalGitignore
-        self.respectGitExclude = respectGitExclude; self.respectParentIgnores = respectParentIgnores
-        self.requireGit = requireGit; self.useDefaultIgnores = useDefaultIgnores
+    public init(
+        threads: Int = 0, maxDepth: Int? = nil, followLinks: Bool = false,
+        includeHidden: Bool = true, respectIgnore: Bool = true,
+        respectGitignore: Bool = true, respectGlobalGitignore: Bool = true,
+        respectGitExclude: Bool = true, respectParentIgnores: Bool = true,
+        requireGit: Bool = false, useDefaultIgnores: Bool = true,
+        ignoredDirNames: [String] = []
+    ) {
+        self.threads = threads
+        self.maxDepth = maxDepth
+        self.followLinks = followLinks
+        self.includeHidden = includeHidden
+        self.respectIgnore = respectIgnore
+        self.respectGitignore = respectGitignore
+        self.respectGlobalGitignore = respectGlobalGitignore
+        self.respectGitExclude = respectGitExclude
+        self.respectParentIgnores = respectParentIgnores
+        self.requireGit = requireGit
+        self.useDefaultIgnores = useDefaultIgnores
         self.ignoredDirNames = ignoredDirNames
     }
     public static let `default` = ScanOptions()
@@ -125,19 +144,29 @@ private func globToRegex(_ glob: String) -> String {
             }
             out += "[^/]*"
         case "?": out += "[^/]"
-        case "[": 
+        case "[":
             var j = i + 1
             var cls = "["
-            if j < chars.count && (chars[j] == "!" || chars[j] == "^") { cls += "^"; j += 1 }
+            if j < chars.count && (chars[j] == "!" || chars[j] == "^") {
+                cls += "^"
+                j += 1
+            }
             while j < chars.count && chars[j] != "]" {
-                if chars[j] == "\\" && j + 1 < chars.count { cls += "\\"; j += 1 }
-                cls.append(chars[j]); j += 1
+                if chars[j] == "\\" && j + 1 < chars.count {
+                    cls += "\\"
+                    j += 1
+                }
+                cls.append(chars[j])
+                j += 1
             }
             cls += "]"
             out += cls
             i = j
         case "\\":
-            if i + 1 < chars.count { out += NSRegularExpression.escapedPattern(for: String(chars[i + 1])); i += 1 }
+            if i + 1 < chars.count {
+                out += NSRegularExpression.escapedPattern(for: String(chars[i + 1]))
+                i += 1
+            }
         default:
             out += NSRegularExpression.escapedPattern(for: String(c))
         }
@@ -147,10 +176,14 @@ private func globToRegex(_ glob: String) -> String {
     return out
 }
 
-private func parseIgnoreFile(_ url: URL, base: String) -> [IgnoreRule] {
+private func parseIgnoreFile(_ url: URL, base: String, issues: inout [ScanIssue]) -> [IgnoreRule] {
     guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+    let fileName = url.lastPathComponent
+    let displayPath = base.isEmpty ? fileName : base + "/" + fileName
     var rules: [IgnoreRule] = []
-    for rawLine in text.split(whereSeparator: \.isNewline) {
+    var lineNumber = 0
+    for rawLine in text.split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline }) {
+        lineNumber += 1
         var line = String(rawLine)
         if line.hasSuffix("\r") { line.removeLast() }
         if line.isEmpty || line.hasPrefix("#") { continue }
@@ -158,43 +191,66 @@ private func parseIgnoreFile(_ url: URL, base: String) -> [IgnoreRule] {
         while line.hasSuffix(" ") && !line.hasSuffix("\\ ") { line.removeLast() }
         if line.isEmpty { continue }
         var negated = false
-        if line.hasPrefix("!") { negated = true; line.removeFirst() }
+        if line.hasPrefix("!") {
+            negated = true
+            line.removeFirst()
+        }
         if line.hasPrefix("\\#") || line.hasPrefix("\\!") { line.removeFirst() }
         var dirOnly = false
-        if line.hasSuffix("/") { dirOnly = true; line.removeLast() }
+        if line.hasSuffix("/") {
+            dirOnly = true
+            line.removeLast()
+        }
         var anchored = false
-        if line.hasPrefix("/") { anchored = true; line.removeFirst() }
+        if line.hasPrefix("/") {
+            anchored = true
+            line.removeFirst()
+        }
         let hasSlash = line.contains("/")
-        let regex = hasSlash || anchored
-            ? try? NSRegularExpression(pattern: globToRegex(line))
-            : nil
-        rules.append(IgnoreRule(base: base, pattern: line, negated: negated, dirOnly: dirOnly,
-                                anchored: anchored, hasSlash: hasSlash, regex: regex))
+        var regex: NSRegularExpression? = nil
+        if hasSlash || anchored {
+            do {
+                regex = try NSRegularExpression(pattern: globToRegex(line))
+            } catch {
+                issues.append(
+                    ScanIssue(
+                        path: displayPath,
+                        message: "line \(lineNumber): malformed ignore pattern: \(line)"))
+                continue
+            }
+        }
+        // Reject unbalanced character classes on basename patterns too.
+        if !(hasSlash || anchored), line.contains("["), !line.contains("]") {
+            issues.append(
+                ScanIssue(
+                    path: displayPath,
+                    message: "line \(lineNumber): malformed ignore pattern: \(line)"))
+            continue
+        }
+        rules.append(
+            IgnoreRule(
+                base: base, pattern: line, negated: negated, dirOnly: dirOnly,
+                anchored: anchored, hasSlash: hasSlash, regex: regex))
     }
     return rules
 }
 
 private func ruleMatches(_ rule: IgnoreRule, relPath: String, isDir: Bool) -> Bool {
     if rule.dirOnly && !isDir { return false }
-    if rule.base.isEmpty {
-        // Applies relative to root.
-    }
     let path = relPath
-    if rule.base.isEmpty {
-        if rule.hasSlash || rule.anchored {
-            let regex = rule.regex ?? NSRegularExpression()
-            let range = NSRange(location: 0, length: path.utf16.count)
-            return regex.firstMatch(in: path, options: [], range: range) != nil
-        }
-    } else {
-        if rule.hasSlash || rule.anchored {
+    if rule.hasSlash || rule.anchored {
+        guard let regex = rule.regex else { return false }
+        let candidate: String
+        if rule.base.isEmpty {
+            candidate = path
+        } else {
             guard path.hasPrefix(rule.base + "/") else { return false }
-            let sub = String(path.dropFirst(rule.base.count + 1))
-            let regex = rule.regex ?? NSRegularExpression()
-            let range = NSRange(location: 0, length: sub.utf16.count)
-            return regex.firstMatch(in: sub, options: [], range: range) != nil
+            candidate = String(path.dropFirst(rule.base.count + 1))
         }
+        let range = NSRange(location: 0, length: candidate.utf16.count)
+        return regex.firstMatch(in: candidate, options: [], range: range) != nil
     }
+    if !rule.base.isEmpty && !path.hasPrefix(rule.base + "/") { return false }
     // Basename match (unanchored pattern without slash).
     let name = (path as NSString).lastPathComponent
     return fnmatch(rule.pattern, name, 0) == 0
@@ -221,9 +277,10 @@ public struct FileTree: Equatable {
     public init(empty root: String) {
         rootPath = root
         let rootName = (root as NSString).lastPathComponent
-        let entry = FileEntry(id: EntryId(rawValue: 1), path: "", fileName: rootName,
-                              kind: .directory, isSymlink: false, size: 0, modified: nil,
-                              parent: nil, children: [])
+        let entry = FileEntry(
+            id: EntryId(rawValue: 1), path: "", fileName: rootName,
+            kind: .directory, isSymlink: false, size: 0, modified: nil,
+            parent: nil, children: [])
         entries = [entry]
         rootId = EntryId(rawValue: 1)
         byPath[""] = rootId
@@ -247,16 +304,19 @@ public struct FileTree: Equatable {
         let modified = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
         var errs: [ScanIssue] = []
         let rawEntries = try collectWalk(root: root, rel: "", options: options, errors: &errs)
-        _ = tree.replaceSubtree(relDir: "", rootRaw: RawEntry(path: "", kind: .directory, isSymlink: isSymlink,
-                                                               size: 0, modified: modified), raw: rawEntries,
-                                walkErrors: errs)
+        _ = tree.replaceSubtree(
+            relDir: "",
+            rootRaw: RawEntry(
+                path: "", kind: .directory, isSymlink: isSymlink,
+                size: 0, modified: modified), raw: rawEntries,
+            walkErrors: errs)
         return tree
     }
 
     public static func empty(_ root: String) -> FileTree { FileTree(empty: root) }
 
     public var rootPathValue: String { rootPath }
-    public var rootEntry: FileEntry? { get { self.get(rootId) } }
+    public var rootEntry: FileEntry? { self.get(rootId) }
     public func get(_ id: EntryId) -> FileEntry? {
         guard id.rawValue >= 1, id.rawValue <= UInt64(entries.count) else { return nil }
         return entries[Int(id.rawValue - 1)]
@@ -294,9 +354,13 @@ public struct FileTree: Equatable {
     }
 
     @discardableResult
-    public mutating func rescanDir(_ relativeDir: String, options: ScanOptions = .default) throws -> RescanReport {
+    public mutating func rescanDir(_ relativeDir: String, options: ScanOptions = .default) throws
+        -> RescanReport
+    {
         let relDir: String
-        do { relDir = try normalizeRelative(relativeDir) } catch let e as ScanError { throw e } catch { throw ScanError.invalidPath(relativeDir, "invalid") }
+        do { relDir = try normalizeRelative(relativeDir) } catch let e as ScanError {
+            throw e
+        } catch { throw ScanError.invalidPath(relativeDir, "invalid") }
         let absolute = relDir.isEmpty ? rootPath : rootPath + "/" + relDir
         let existingId = byPath[relDir]
         if let id = existingId, let e = get(id), !e.isDir && !e.isSymlink {
@@ -321,15 +385,19 @@ public struct FileTree: Equatable {
         var errs: [ScanIssue] = []
         let raw = try collectWalk(root: absolute, rel: relDir, options: options, errors: &errs)
         let meta = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
-        return replaceSubtree(relDir: relDir,
-                              rootRaw: RawEntry(path: relDir, kind: .directory, isSymlink: isSymlink,
-                                                size: 0, modified: meta),
-                              raw: raw, walkErrors: errs)
+        return replaceSubtree(
+            relDir: relDir,
+            rootRaw: RawEntry(
+                path: relDir, kind: .directory, isSymlink: isSymlink,
+                size: 0, modified: meta),
+            raw: raw, walkErrors: errs)
     }
 
     private mutating func ensureSlot(_ id: EntryId) {
         let idx = Int(id.rawValue - 1)
-        if idx >= entries.count { entries.append(contentsOf: Array(repeating: nil, count: idx - entries.count + 1)) }
+        if idx >= entries.count {
+            entries.append(contentsOf: Array(repeating: nil, count: idx - entries.count + 1))
+        }
     }
     private mutating func allocateId() -> EntryId {
         let id = EntryId(rawValue: nextId)
@@ -337,17 +405,23 @@ public struct FileTree: Equatable {
         return id
     }
     private mutating func sortChildren(_ id: EntryId) {
-        guard let idx = Int(exactly: id.rawValue - 1), idx < entries.count, var e = entries[idx] else { return }
+        guard let idx = Int(exactly: id.rawValue - 1), idx < entries.count, var e = entries[idx]
+        else { return }
         e.children.sort { a, b in
-            let ea = get(a), eb = get(b)
-            let ra = ea?.kind.rawValue ?? 99, rb = eb?.kind.rawValue ?? 99
+            let ea = get(a)
+            let eb = get(b)
+            let ra = ea?.kind.rawValue ?? 99
+            let rb = eb?.kind.rawValue ?? 99
             if ra != rb { return ra < rb }
             return (ea?.fileName ?? "") < (eb?.fileName ?? "")
         }
         entries[idx] = e
     }
 
-    private mutating func snapshotAndRemove(relDir: String) -> (ids: [EntryId], oldMap: [String: EntryId], oldEntries: [String: FileEntry], parentId: EntryId?) {
+    private mutating func snapshotAndRemove(relDir: String) -> (
+        ids: [EntryId], oldMap: [String: EntryId], oldEntries: [String: FileEntry],
+        parentId: EntryId?
+    ) {
         guard let rootId = byPath[relDir] else { return ([], [:], [:], nil) }
         let parentId = get(rootId)?.parent
         var subtree = [rootId]
@@ -358,7 +432,12 @@ public struct FileTree: Equatable {
         }
         var oldMap: [String: EntryId] = [:]
         var oldEntries: [String: FileEntry] = [:]
-        for id in subtree { if let e = get(id) { oldMap[e.path] = id; oldEntries[e.path] = e } }
+        for id in subtree {
+            if let e = get(id) {
+                oldMap[e.path] = id
+                oldEntries[e.path] = e
+            }
+        }
         for id in subtree { entries[Int(id.rawValue - 1)] = nil }
         for p in oldMap.keys { byPath.removeValue(forKey: p) }
         if let pid = parentId, let idx = Int(exactly: pid.rawValue - 1), var p = entries[idx] {
@@ -372,19 +451,24 @@ public struct FileTree: Equatable {
         let removed = snapshotAndRemove(relDir: relDir)
         if let pid = removed.parentId { sortChildren(pid) }
         errors.removeAll { isUnder($0.path, relDir) }
-        return RescanReport(dirPath: relDir, dirId: nil, added: 0, removed: removed.ids.count,
-                            updated: 0, unchanged: 0, errors: [])
+        return RescanReport(
+            dirPath: relDir, dirId: nil, added: 0, removed: removed.ids.count,
+            updated: 0, unchanged: 0, errors: [])
     }
 
-    private mutating func replaceSubtree(relDir: String, rootRaw: RawEntry, raw: [RawEntry],
-                                         walkErrors: [ScanIssue]) -> RescanReport {
+    private mutating func replaceSubtree(
+        relDir: String, rootRaw: RawEntry, raw: [RawEntry],
+        walkErrors: [ScanIssue]
+    ) -> RescanReport {
         var allRaw = raw
         allRaw.append(rootRaw)
         allRaw.sort { $0.path < $1.path }
         let removed = snapshotAndRemove(relDir: relDir)
         let oldMap = removed.oldMap
         let oldEntries = removed.oldEntries
-        var added = 0, updated = 0, unchanged = 0
+        var added = 0
+        var updated = 0
+        var unchanged = 0
         var newPaths = Set<String>()
         var newIds: [EntryId] = []
         var orphanIssues: [ScanIssue] = []
@@ -396,23 +480,29 @@ public struct FileTree: Equatable {
             } else if let p = byPath[parentPath] {
                 pid = p
             } else {
-                orphanIssues.append(ScanIssue(path: entry.path, message: "parent directory is not in the tree; entry skipped"))
+                orphanIssues.append(
+                    ScanIssue(
+                        path: entry.path,
+                        message: "parent directory is not in the tree; entry skipped"))
                 continue
             }
             let id = oldMap[entry.path] ?? allocateId()
             if let old = oldEntries[entry.path] {
-                let same = old.kind == entry.kind && old.isSymlink == entry.isSymlink
+                let same =
+                    old.kind == entry.kind && old.isSymlink == entry.isSymlink
                     && old.size == entry.size && old.modified == entry.modified
                 if same { unchanged += 1 } else { updated += 1 }
             } else {
                 added += 1
             }
-            let fileName = entry.path.isEmpty
+            let fileName =
+                entry.path.isEmpty
                 ? (rootPath as NSString).lastPathComponent
                 : (entry.path as NSString).lastPathComponent
-            let node = FileEntry(id: id, path: entry.path, fileName: fileName, kind: entry.kind,
-                                 isSymlink: entry.isSymlink, size: entry.size, modified: entry.modified,
-                                 parent: pid, children: [])
+            let node = FileEntry(
+                id: id, path: entry.path, fileName: fileName, kind: entry.kind,
+                isSymlink: entry.isSymlink, size: entry.size, modified: entry.modified,
+                parent: pid, children: [])
             ensureSlot(id)
             entries[Int(id.rawValue - 1)] = node
             byPath[entry.path] = id
@@ -430,9 +520,10 @@ public struct FileTree: Equatable {
         errors.removeAll { isUnder($0.path, relDir) }
         errors.append(contentsOf: allIssues)
         let survived = Set(oldMap.keys).intersection(newPaths).count
-        return RescanReport(dirPath: relDir, dirId: byPath[relDir], added: added,
-                            removed: removed.ids.count - survived, updated: updated,
-                            unchanged: unchanged, errors: allIssues)
+        return RescanReport(
+            dirPath: relDir, dirId: byPath[relDir], added: added,
+            removed: removed.ids.count - survived, updated: updated,
+            unchanged: unchanged, errors: allIssues)
     }
 }
 
@@ -444,8 +535,10 @@ private struct RawEntry {
     var modified: Date?
 }
 
-private func collectWalk(root: String, rel: String, options: ScanOptions,
-                         errors: inout [ScanIssue]) throws -> [RawEntry] {
+private func collectWalk(
+    root: String, rel: String, options: ScanOptions,
+    errors: inout [ScanIssue]
+) throws -> [RawEntry] {
     var out: [RawEntry] = []
     let ignoredNames = options.ignoredNameSet()
     var rules: [IgnoreRule] = []
@@ -461,21 +554,29 @@ private func collectWalk(root: String, rel: String, options: ScanOptions,
         }
         for a in ancestors.reversed() {
             let gitignore = URL(fileURLWithPath: a + "/.gitignore")
-            if options.respectGitignore { rules.append(contentsOf: parseIgnoreFile(gitignore, base: "")) }
+            if options.respectGitignore {
+                rules.append(contentsOf: parseIgnoreFile(gitignore, base: "", issues: &errors))
+            }
         }
     }
     func addIgnores(at absoluteDir: String, relDir: String) {
         if options.respectGitignore {
-            rules.append(contentsOf: parseIgnoreFile(URL(fileURLWithPath: absoluteDir + "/.gitignore"),
-                                                    base: relDir))
+            rules.append(
+                contentsOf: parseIgnoreFile(
+                    URL(fileURLWithPath: absoluteDir + "/.gitignore"),
+                    base: relDir, issues: &errors))
         }
         if options.respectIgnore {
-            rules.append(contentsOf: parseIgnoreFile(URL(fileURLWithPath: absoluteDir + "/.ignore"),
-                                                    base: relDir))
+            rules.append(
+                contentsOf: parseIgnoreFile(
+                    URL(fileURLWithPath: absoluteDir + "/.ignore"),
+                    base: relDir, issues: &errors))
         }
         if options.respectGitExclude {
-            rules.append(contentsOf: parseIgnoreFile(URL(fileURLWithPath: absoluteDir + "/.git/info/exclude"),
-                                                    base: relDir))
+            rules.append(
+                contentsOf: parseIgnoreFile(
+                    URL(fileURLWithPath: absoluteDir + "/.git/info/exclude"),
+                    base: relDir, issues: &errors))
         }
     }
     addIgnores(at: root, relDir: rel)
@@ -528,9 +629,11 @@ private func collectWalk(root: String, rel: String, options: ScanOptions,
             let isDir = kind == .directory
             let use = isSymlink && options.followLinks ? followed : lst
             let modified = Date(timeIntervalSince1970: TimeInterval(use.st_mtimespec.tv_sec))
-            out.append(RawEntry(path: relPath, kind: kind, isSymlink: isSymlink,
-                                size: use.st_mode & S_IFMT == S_IFREG ? UInt64(use.st_size) : 0,
-                                modified: modified))
+            out.append(
+                RawEntry(
+                    path: relPath, kind: kind, isSymlink: isSymlink,
+                    size: use.st_mode & S_IFMT == S_IFREG ? UInt64(use.st_size) : 0,
+                    modified: modified))
             if isDir {
                 walk(full, relPath, depth: depth + 1)
             }
@@ -548,7 +651,9 @@ private func parentOf(_ path: String) -> String {
 private func parentPath(_ path: String) -> String { parentOf(path) }
 
 private func normalizeRelative(_ path: String) throws -> String {
-    if path.hasPrefix("/") { throw ScanError.invalidPath(path, "absolute paths are not tree-relative") }
+    if path.hasPrefix("/") {
+        throw ScanError.invalidPath(path, "absolute paths are not tree-relative")
+    }
     var parts: [String] = []
     for comp in path.split(separator: "/", omittingEmptySubsequences: false) {
         let c = String(comp)
