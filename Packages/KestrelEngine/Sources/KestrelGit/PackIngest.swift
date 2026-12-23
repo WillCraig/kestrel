@@ -484,12 +484,21 @@ public func ingestPack(
         throw GitError.object("packfile has unresolved delta entries (missing base or delta cycle)")
     }
 
+    var objectsToStore: [GitObject] = []
+    objectsToStore.reserveCapacity(entries.count)
+    var expectedOids: [String] = []
+    expectedOids.reserveCapacity(entries.count)
     for index in 0..<entries.count {
         try cancel?.check()
         guard let object = resolved[index], let oid = oidByIndex[index] else {
             throw GitError.object("packfile entry \(index) was not resolved")
         }
-        let storedOid = try store.writeObject(type: object.type, data: object.data)
+        objectsToStore.append(object)
+        expectedOids.append(oid)
+    }
+    let storedOids = try store.writeObjectsBatch(objectsToStore, cancel: cancel)
+    for (index, storedOid) in storedOids.enumerated() {
+        let oid = expectedOids[index]
         guard storedOid == oid else {
             throw GitError.object("stored object \(storedOid) does not match resolved \(oid)")
         }

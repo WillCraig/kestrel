@@ -1,5 +1,6 @@
 import XCTest
 import Foundation
+import Darwin
 @testable import KestrelGit
 
 /// Test-only packfile builder for delta-resolution and receive-pack tests.
@@ -294,6 +295,94 @@ final class PackIngestTests: XCTestCase {
         let (truncStore, truncDir) = makeStore("truncated-entry")
         defer { try? FileManager.default.removeItem(atPath: truncDir) }
         XCTAssertThrowsError(try ingestPack(truncPack, into: truncStore))
+    }
+
+    func testIngestPackQuarantineRollsBackPublishedObjectsOnPublishFailure() throws {
+        let firstBytes = Array("first new quarantine blob\n".utf8)
+        let existingBytes = Array("existing quarantine blob\n".utf8)
+        let firstOid = GitHash.objectID(type: "blob", bytes: firstBytes)
+        var blockedBytes: [UInt8] = []
+        var attempt = 0
+        repeat {
+            blockedBytes = Array("blocked quarantine blob \(attempt)\n".utf8)
+            attempt += 1
+        } while GitHash.objectID(type: "blob", bytes: blockedBytes).prefix(2) == firstOid.prefix(2)
+        let blockedOid = GitHash.objectID(type: "blob", bytes: blockedBytes)
+
+        let builder = TestPackBuilder()
+        builder.addBase(typeCode: 3, data: firstBytes)
+        let existing = builder.addBase(typeCode: 3, data: existingBytes)
+        builder.addBase(typeCode: 3, data: blockedBytes)
+        let pack = builder.finish()
+
+        let (store, dir) = makeStore("quarantine-rollback")
+        let blockedParent = store.objectsDir
+            .appendingPathComponent(String(blockedOid.prefix(2)), isDirectory: true)
+        defer {
+            _ = chmod(blockedParent.path, mode_t(0o755))
+            try? FileManager.default.removeItem(atPath: dir)
+        }
+        _ = try store.writeObject(type: "blob", data: Data(existingBytes))
+        let staleQuarantine = store.objectsDir.appendingPathComponent(
+            ".kestrel-quarantine-999999-stale", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: staleQuarantine, withIntermediateDirectories: true)
+        try Data("stale\n".utf8).write(
+            to: staleQuarantine.appendingPathComponent("leftover"))
+        try FileManager.default.createDirectory(
+            at: blockedParent, withIntermediateDirectories: true)
+        XCTAssertEqual(chmod(blockedParent.path, mode_t(0o555)), 0)
+
+        XCTAssertThrowsError(try ingestPack(pack, into: store))
+
+        // The first new object was published before the blocked one failed;
+        // rollback must remove it, preserve pre-existing objects, leave the
+        // blocked path non-regular, and remove the quarantine directory.
+        let firstDest = store.objectsDir
+            .appendingPathComponent(String(firstOid.prefix(2)), isDirectory: true)
+            .appendingPathComponent(String(firstOid.dropFirst(2)))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: firstDest.path))
+        XCTAssertFalse(store.hasObject(firstOid))
+        XCTAssertEqual(Array(try store.readObject(existing.oid).data), existingBytes)
+        let blockedDest = blockedParent.appendingPathComponent(
+            String(blockedOid.dropFirst(2)))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: blockedDest.path))
+        let entries = try FileManager.default.contentsOfDirectory(
+            atPath: store.objectsDir.path)
+        XCTAssertFalse(entries.contains { $0.hasPrefix(".kestrel-quarantine-") })
+    }
+
+    func testIngestPackCancellationAfterResolutionLeavesNoObjects() throws {
+        let baseBytes = Array("base for quarantine cancel\n".utf8)
+        let builder = TestPackBuilder()
+        let base = builder.addBase(typeCode: 3, data: baseBytes)
+        builder.addRefDelta(
+            baseOid: base.oid,
+            delta: insertDelta(
+                baseSize: baseBytes.count,
+                target: Array("derived quarantine cancel\n".utf8)))
+        let pack = builder.finish()
+        let (store, dir) = makeStore("quarantine-cancel")
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+
+        let cancel = CancelToken()
+        XCTAssertThrowsError(
+            try ingestPack(pack, into: store, cancel: cancel) { event in
+                if event.phase == "resolving deltas",
+                   let current = event.current,
+                   let maximum = event.maximum,
+                   current == maximum
+                {
+                    cancel.cancel()
+                }
+            }
+        ) { error in
+            XCTAssertEqual(error as? GitError, .cancelled)
+        }
+        XCTAssertFalse(store.hasObject(base.oid))
+        let entries = try FileManager.default.contentsOfDirectory(
+            atPath: store.objectsDir.path)
+        XCTAssertFalse(entries.contains { $0.hasPrefix(".kestrel-quarantine-") })
     }
 
     // core/crates/git/src/transport.rs (cancel/progress hooks during pack receipt)
