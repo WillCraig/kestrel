@@ -11,9 +11,11 @@ migration, PR #145 direct-frame renderer (head `60c7935`), PR #149 CoreText fram
 damage seam (head `5cf2426`), PR #153 per-face glyph identity seam (head `ad91b65`), PR #154
 direct renderer/atlas per-face adoption (head `5a08e29`), PR #155 document-state hardening (head
 `cb474af`), PR #156 U1a NativeEditorDocument foundation (head `4617242`), PR #157 U1b1
-NativeEditorDocument hardening (head `dd27a015`), and PR #158 U1b2 EditorWindowModel authority
-adoption (head `e0a52ec`) are merged. Remaining U0/U1/U2 work is U1c view/controller wiring, live
-`MetalEditorView`/frame-source wiring, and app adoption of the layout/overlay/damage APIs.
+NativeEditorDocument hardening (head `dd27a015`), PR #158 U1b2 EditorWindowModel authority
+adoption (head `e0a52ec`), and PR #159 S9 local Git remote transport (head `92d84f6`) are merged.
+Remaining U0/U1/U2 work is U1c view/controller wiring, live `MetalEditorView`/frame-source wiring,
+and app adoption of the layout/overlay/damage APIs; remaining S9 is SSH/smart-HTTP push-pull/auth,
+reflog/FETCH_HEAD parity and shell Source Control wiring.
 
 Contract: [`swift-rewrite-architecture.md`](swift-rewrite-architecture.md) §4.2, §4.4, §6.1–§6.7,
 §7.3, §9, §12; [`swift-rewrite-handoff.md`](swift-rewrite-handoff.md);
@@ -334,7 +336,9 @@ gates on `4617242` passed engine **2,020 XCTests** (Editor 211), app **875 unit 
 app **884 unit tests** (1 skip, 25 NativeEditorDocument tests), UI 3/3, and the device build;
 merged files match tested head at `f5e9135`. #158’s exact-head gates on `e0a52ec` passed app
 **903 unit tests** (1 skip, 17 model-authority + 27 NativeEditorDocument tests), UI 3/3, and the
-device build; merged files match tested head at `774ada2`.
+device build; merged files match tested head at `774ada2`. #159’s exact-head engine gate on
+`92d84f6` passed **2,047 XCTests** (KestrelGit 273, 26 local-transport tests); merged files match
+tested head at `b146aa7`.
 
 **C-ABI oracle migration is already complete (PR #147, merged into `rewrite/swift-core-next` at
 `6522db2`).** `FindReplaceTests`, `KestrelCoreTests`, `SyntaxHighlightTests`, and
@@ -1467,7 +1471,7 @@ have a single primary owner until their stage lands.
 | **Document authority owner** (U1) | `Sources/Kestrel/Editor/Native/**` (new), `Sources/Kestrel/Scenes/EditorWindowModel.swift`, `Sources/Kestrel/Editor/Render/MetalEditorRepresentable.swift`, `Sources/Kestrel/Search/FindReplaceViewModel.swift`, `Sources/Kestrel/Bridge/CoreFindEngine.swift` callers, `Sources/Kestrel/Scenes/EditorWindowView.swift` model wiring only, tests `SceneLogicTests`/`UnsavedChangesTests`/`LargeFileTests`/`FileBrowserTests`/`WorkspaceTests`/`EditorPolishTests` model sections | `MetalEditorView` renderer internals, feature chrome views (until U4), engine package (U0 owners); coordinator moves `CoreExternalClassifier` out of `KestrelEditorHandle.swift` before retirement |
 | **Editor surface/input owner** (U1/U3) | `Sources/Kestrel/Editor/Render/MetalEditorView.swift`, `MetalEditorTextInput.swift`, `Editor/Input/**`, `Editor/Folds/**`, `Editor/Vim/**`, `Editor/Touch/**`, `Editor/Pointer/**`, `Editor/LargeFile/**`, `Editor/SmoothScroll.swift`, `Accessibility/**`, tests `EditorTextInputTests`/`FoldsTests`/`TouchSelectionTests`/`PointerSupportTests`/`AccessibilityTests`/`VimUITests`/`FindReplaceTests` view portions | Renderer files (U2/#145 owner), `EditorWindowModel.swift` (authority owner), chrome panels |
 | **Renderer owner** (U2, merged PR #145 + #154 per-face adoption) | PR #145 + #154 files: `Sources/Kestrel/Editor/Render/MetalEditorRenderer.swift`, `MetalEditorGlyphAtlas.swift`, `MetalEditorShaders.metal`, `Tests/KestrelTests/MetalEditorDirectRendererTests.swift`; legacy `MetalDisplayListRenderer.swift`, `GlyphAtlas.swift`, renderer portions of `MetalEditorView` frame loop (coordinate with surface owner), tests `MetalEditorRenderTests`, `RenderLogicTests`, `DisplayListCodecTests` | Engine package / CoreText seam (U0-CoreText owner), `NativeEditorDocument`, input/touch/accessibility files, chrome, generated project |
-| **Git transport owner** (PR #146 merged, S9) | `Packages/KestrelEngine/Sources/KestrelGit/{Protocol,PackIngest,HTTPRemoteTransport,ObjectStore,Repository,Branch,Transport,RefTransaction}.swift` and `Packages/KestrelEngine/Tests/KestrelGitTests/{HTTPFetchTransportTests,PackIngestTests,RemoteProtocolFoundationTests,RefPathTraversalTests,FetchHardeningTests,TestHTTPServer}.swift` | App shell chrome (`SourceControl/*` view/controllers owned by chrome/feature owners; S9 shell wiring coordinates through models); no `project.yml`/generated files |
+| **Git transport owner** (PR #146 smart-HTTP fetch + PR #159 local transport merged, S9) | `Packages/KestrelEngine/Sources/KestrelGit/{Protocol,PackIngest,HTTPRemoteTransport,LocalRemoteTransport,ObjectStore,Repository,Branch,Transport,RefTransaction}.swift` and `Packages/KestrelEngine/Tests/KestrelGitTests/{HTTPFetchTransportTests,LocalRemoteTransportTests,PackIngestTests,RemoteProtocolFoundationTests,RefPathTraversalTests,FetchHardeningTests,TestHTTPServer}.swift` | App shell chrome (`SourceControl/*` view/controllers owned by chrome/feature owners; S9 shell wiring coordinates through models); no `project.yml`/generated files |
 | **UIKit window/chrome owner(s)** (U4/U5) | New controllers under `Sources/Kestrel/Scenes/` (except `EditorWindowModel`), `Sources/Kestrel/Search/*ViewController*`, `Workspace/*ViewController*`, `Tasks/*ViewController*`, `SourceControl/*ViewController*`, `Remote/*ViewController*`, `Settings/*ViewController*`, `Commands/*ViewController*`, `Editor/Vim/Vim*View*Controller*`, `Scenes/ExternalDisplay*`; plus the corresponding SwiftUI views only when deleting them. U4pane pre-extraction of `EditorWindowView.swift` has one owner before U4a–d split | `NativeEditorDocument`, engine package, renderer files, `MetalEditorView` input/touch internals; coordinator flips root only after U4 sub-PRs; U4a–d must not concurrently edit monolithic `EditorWindowView.swift` |
 | **Feature logic agents** (search/tasks/source-control/remote/workspace/scratchpad) | Their feature folders (`Search/FindReplaceEngine`, `ProjectSearch`, `Tasks`, `SourceControl`, `Remote`, `Workspace`, `Scratchpad`, `Commands`, `Settings` logic not views) | View files owned by chrome owner while UI migration is in flight; coordinate via existing model APIs/tests |
 | **Coordinator / integration** | `project.yml`, generated `Kestrel.xcodeproj`/`Info.plist` (never commit generated files), `docs/swift-rewrite-test-ledger.md`, `docs/swift-rewrite-handoff.md`, merge conflict resolution, full gate | Individual feature implementations; S11 deletions require Will’s approval |

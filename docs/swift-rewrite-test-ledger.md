@@ -26,7 +26,7 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelSSH | (russh usage) | — | 59 | green | pure CryptoKit/Security SSH-2: X25519 KEX, Ed25519/ECDSA host keys + RSA verify, AES-GCM, Ed25519/ECDSA auth, OpenSSH identity import, known_hosts plain/hashed/learn(0600), channels/exec/stream/stderr tail/timeouts; ChaCha20-Poly1305/classic DH/encrypted keys/RSA user auth/rekey flagged |
 | KestrelRemote | remote | 228 | 148 | green | pure port plus stateful daemon managers (Exec/PTY/LSP/Fs+watch/Search/v2 mutations, 11 tests) and SSH integration (SshClientConnection, DaemonChannel framed I/O, bootstrap/upload/version pairing, verifier bridge, backoff retries, 23 tests); scripted session/channel fakes stand in for the in-process russh fake server; SSH algorithm gaps (ChaCha20-Poly1305/classic DH/encrypted keys/RSA user auth/rekey/keepalives) flagged |
 | KestrelTasks | tasks | 144 | 143 | green | spec/defaults/run plans/AoC helpers, TaskRunner pure state machine, problem matcher chunk-split invariance + toolchain matchers, JUnit XML/Gradle results, run-on-save; 2 cross-module AoC e2e slices deferred |
-| KestrelGit | git | 183 | 247 | green | loose+packed delta object store, index v2/v3/v4, diff/gutter, ignore, status/stage/commit/amend/branch/log, local fixtures; #146 bounded smart-HTTP fetch, pack/delta ingest with thin-base/alternates limits, strict OID/commit/tag validation, transactional ref locks/CAS/rollback and redirect/body hardening. Pull/push/SSH/local/HTTP auth, reflog/FETCH_HEAD parity, streaming HTTP body limits, openat/crash-journal hardening and shell wiring remain open; default transport stays unavailable |
+| KestrelGit | git | 183 | 273 | green | loose+packed delta object store, index v2/v3/v4, diff/gutter, ignore, status/stage/commit/amend/branch/log, local fixtures; #146 bounded smart-HTTP fetch, pack/delta ingest with thin-base/alternates limits, strict OID/commit/tag validation, transactional ref locks/CAS/rollback and redirect/body hardening; #159 opt-in LocalRemoteTransport (path/file:// bare+non-bare fetch, push accepted-only pack/refspec/report parsing, fast-forward pull with conflict-aware worktree+index+branch rollback, packed-refs-deletion locking/rollback, strict commit/unforced push validation, tag-depth/source-ref validation; 26 LocalRemoteTransportTests). SSH/smart-HTTP push-pull/HTTP auth, reflog/FETCH_HEAD parity, streaming HTTP body limits, quarantine/dangling cleanup, openat/crash-journal hardening and shell wiring remain open; default transport stays unavailable |
 | KestrelTerminal | terminal | 30 | 48 | green | VT parser/SGR/cursor/scroll/alt screen, styled grid/scrollback/reflow/links, lossy UTF-8 + output batching (incl. 15 daemon decoder/batcher tests) |
 | KestrelRemoteDaemon | remote binary | (included above) | 4 | green | macOS-only package builds; CLI --version/--help/--stdio/--root/--require-token, frame loop, token/roots/capability/protocol gates, stateful Exec/PTY/LSP/Fs+watch/Search managers, v2 mutations, Cancel and EOF bounded shutdown; 4 binary stdio integration tests (CLI/token/root/session journeys) |
 | App shell (`Tests/KestrelTests`) | capi + shell | 247 + 836 Swift | 903 existing | green (main) | full C ABI migration/cutover lands with S4 (Metal/UIKit shell) and S11 removal; app target links local KestrelBuffer/Project/Editor/Syntax/Theme/Tasks/Vim/RemoteProto/Remote/SSH products. Swift-engine paths: CoreRecoveryStore, CoreFindEngine, CoreExternalClassifier, CoreTaskProblems, SyntaxHighlighter, EditorFoldController, VimBridge, CoreTaskRunner, CoreRemoteWorkspace, live SSH daemon carrier, KestrelCore. #147 ported the four oracle suites to Swift APIs (82/82 focused simulator tests green); KestrelEditorHandle has no callers, but its file still houses the native CoreExternalClassifier definition (no production caller after #158) and must be split before deletion. #145 adds the unwired direct Metal renderer foundation (17 renderer tests; 853 integration app tests green, 1 skip); #154 adds per-face glyph identity/atlas adoption in the direct renderer (23 renderer tests total; 859 app tests green, 1 skip, UI 3/3 after one flake rerun, device build green); #156 adds the `NativeEditorDocument` foundation (16 focused app tests; 875 app tests green, 1 skip, UI 3/3, device build green); #157 hardens it (`@MainActor`, stable id/metadata, `Change`+`onChange`, reload rules, strict no-baseline parity; 25 NativeEditorDocument tests; 884 app tests green, 1 skip, UI 3/3, device build green); #158 adopts it as EditorWindowModel's single authority (registry/projection/lifecycle/save/recovery/external parity; 17 EditorWindowModelDocumentTests + 27 NativeEditorDocument tests; 903 app tests green, 1 skip, UI 3/3, device build green). SwiftUI + MetalEditorRepresentable view/input path still uses transitional whole-text updateText; U1c wire-up remains |
@@ -73,6 +73,8 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 - #158 exact-head gates on `e0a52ec`: app **903 KestrelTests passed, 1 existing skip**
   (17 EditorWindowModelDocumentTests, 27 NativeEditorDocument tests); serial UI **3/3 passed**;
   generic iOS device build succeeded; merged files identical at `774ada2`.
+- #159 exact-head gate on `92d84f6`: engine **2,047 XCTest methods passed, 0 failures** across
+  19 targets (KestrelGit 273, 26 LocalRemoteTransportTests); merged files identical at `b146aa7`.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 daemon binary stdio integration tests pass.
 - App simulator unit tests (`KestrelTests`): **836 tests passed, 1 existing skip, 0 failures**;
   serial `KestrelUITests`: **3/3 passed** (Folds, Smoke, Scratchpad journey). Device build
@@ -222,6 +224,15 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   a distinguishable Change. Exact-head gates: engine 2,021 (Editor 212), app 884 unit tests (1 skip,
   25 NativeEditorDocument tests), UI 3/3, device build; merged files match tested head at
   `f5e9135`.
+- **S9 local Git remote transport (#159)**: added `LocalRemoteTransport` for local path and
+  `file://` remotes (bare/non-bare) with pure-Swift fetch, push and fast-forward-only pull,
+  conflict-aware worktree/index/branch-ref update + rollback for file↔dir transitions, safe
+  packed-refs deletion transactions/locking, strict unforced push commit/ancestry validation, and
+  accepted-only pack upload. Review rounds fixed pull rollback, nested/packed ref deletion rollback
+  and fail-open non-commit push; 26 focused tests (KestrelGit 273). Exact-head engine gate 2,047
+  tests (0 failures); merged files match tested head at `b146aa7`. Remaining S9: SSH/smart-HTTP
+  push/pull/auth, reflog/FETCH_HEAD/remote-HEAD parity, quarantine cleanup, shell Source Control
+  wiring; default transport remains unavailable.
 - **U1b2 EditorWindowModel authority adoption (#158)**: replaced stored document text/baseline
   with an ordered `NativeEditorDocument` registry + reconciled projection, routed lifecycle/save/
   recovery/reload/rename/memory-pressure through native docs, switched external verdicts to
@@ -233,6 +244,7 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   tested head at `774ada2`. Remaining U1c: view/representable command routing and Vim/find/syntax
   controllers + CoreExternalClassifier relocation.
 - **Pending next slices**: S4 native Metal editor surface + UIKit shell host cutover (U1c live
-  view/controller wiring), S9 git pull/push/SSH/local transport and shell Source Control parity,
-  S8 SSH algorithm/e2e polish, S10 benchmark report + Swift 6 strict mode flip, S11
-  Rust/XCFramework/C ABI removal with Will's approval.
+  view/controller wiring and live CoreText per-face renderer path), S9 remaining SSH/smart-HTTP
+  push-pull/auth + reflog/FETCH_HEAD parity and shell Source Control wiring, S8 SSH algorithm/e2e
+  polish, S10 benchmark report + Swift 6 strict mode flip, S11 Rust/XCFramework/C ABI removal with
+  Will's approval.

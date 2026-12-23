@@ -97,6 +97,15 @@ Integration increments:
   it with command routing); 17 focused model-authority tests. Remaining U1c: `MetalEditorRepresentable`/
   `MetalEditorView` and Vim/find/syntax controller wiring, live per-face frame path, and relocating
   `CoreExternalClassifier` out of the C-ABI bridge file.
+- [#159](https://github.com/WillCraig/kestrel/pull/159) added the opt-in pure-Swift local Git
+  remote transport: `LocalRemoteTransport` resolves path/`file://` remotes (bare and non-bare)
+  without spawning processes and supports fetch, push (accepted-only pack upload, default/custom
+  refspecs, forced/delete/tag paths, report parsing) and fast-forward-only pull with conflict-aware
+  worktree/index/branch-ref update and rollback. Ref deletion transactions lock and preserve
+  `packed-refs`/peeled state; unforced branch pushes fail closed on non-commit objects; push source
+  refspec/tag-depth validation and strict `file://` parsing included. 26 `KestrelGit` tests (273
+  total); full engine gate 2,047. Default `Repository.open` remains `UnavailableRemoteTransport`;
+  SSH/smart-HTTP push-pull/auth/reflog/FETCH_HEAD parity and shell Source Control wiring remain.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
@@ -215,6 +224,8 @@ Latest recorded results:
 - #158 exact-head gates at `e0a52ec`: app **903 KestrelTests passed, 1 existing skip, 0 failures**
   (17 EditorWindowModelDocumentTests, 27 NativeEditorDocumentTests); serial UI **3/3 passed**;
   generic iOS device build succeeded; merged files verified identical at `774ada2`.
+- #159 exact-head gate at `92d84f6`: engine **2,047/2,047** across 19 targets (KestrelGit 273,
+  26 `LocalRemoteTransportTests`); merged files verified identical at `b146aa7`.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 binary stdio integration tests pass
   (CLI/startup errors, token gate, session journey, capability/protocol gates, EOF shutdown).
 - App simulator `KestrelTests`: **836 passed, 1 existing skip, 0 failures**.
@@ -285,13 +296,17 @@ controller integration).
 
 ### 2. S9 — git remote transport + Shell Source Control parity (D5 gate before S11)
 
-- `KestrelGit` now has bounded smart-HTTP fetch, pack/delta ingestion and transactional ref updates
-  (#146). `SmartHTTPRemoteTransport` is opt-in; `Repository.open` defaults to
-  `UnavailableRemoteTransport`, and the shell does not yet wire the transport.
-- Complete remote Git I/O: SSH and local transports, HTTP authentication, push/pull/worktree update,
-  pack build/upload, push report parsing, pull fast-forward/worktree rules, progress/cancel,
-  reflog/FETCH_HEAD/remote-HEAD parity and streaming HTTP body limits. Port the remaining Rust
-  `core/crates/git/src/transport.rs` behavior without spawning processes on iOS.
+- `KestrelGit` has bounded smart-HTTP fetch, pack/delta ingestion and transactional ref updates
+  (#146) plus opt-in pure-Swift local-path/`file://` fetch, push and fast-forward pull
+  (#159, bare/non-bare, conflict-aware worktree rollback, packed-refs-deletion safety). Both
+  transports are opt-in; `Repository.open` defaults to `UnavailableRemoteTransport`, and the shell
+  does not yet wire the transport.
+- Complete remaining remote Git I/O: SSH transport, smart-HTTP push/pull/pack upload and HTTP
+  authentication, transport reflog/FETCH_HEAD/remote-HEAD parity, streaming HTTP body limits,
+  quarantine/dangling-object cleanup on failed push and cancellation inside pack collection/checkout.
+  Port the remaining Rust `core/crates/git/src/transport.rs` behavior without spawning processes on
+  iOS. Local transport documents non-bare refs-only push (no worktree/index update or
+  `receive.denyCurrentBranch`).
 - Wire `KestrelGit` into `Sources/Kestrel/SourceControl/`, replacing the shell mirror repository
   types and `UnavailableRemoteTransport`; port the remaining shell source-control tests/fixtures.
 - Terminal shell integration, remaining scratchpad/scenes/accessibility parity, and migrating
