@@ -43,6 +43,12 @@ Integration increments:
   composition flushing on folds/save/find/hunks. Remaining cutover follow-ups: facade adoption;
   guarded access to mutable fold/buffer state; monotonic fold-version handling on cancel;
   avoid committing composition on unchanged syntax-fold refresh; save flush of pending typing groups.
+- [#151](https://github.com/WillCraig/kestrel/pull/151) added the CoreText-aware engine layout and
+  hit-test facade: active frame layout context, caret/selection/firstRect geometry, fold/wrap display
+  rows, visible ranges, content size, point/line/column/scalar conversions, line/text access, and
+  shell/frame gutter options. Fold-hidden selection coverage, CRLF/cluster snapping, and default
+  tab-width synchronization are pinned by 22 layout tests. Remaining U0 gaps: fallback-face identity/
+  rendering, frame overlay/damage/full-theme contract, and U1 facade/coordinate cutover.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
@@ -135,6 +141,8 @@ Latest recorded results:
   19 targets (KestrelEditor 145).
 - Combined integration gate on `7678f90` (all merged slices through #150):
   **1,945 XCTest methods passed, 0 failures** across 19 targets, plus the Vim corpus.
+- #151 exact-head full engine gate at `1530bf4`: **1,967 XCTest methods passed, 0 failures**
+  across 19 targets (KestrelEditor 167); merged package tree verified identical at `07e06a4`.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 binary stdio integration tests pass
   (CLI/startup errors, token gate, session journey, capability/protocol gates, EOF shutdown).
 - App simulator `KestrelTests`: **836 passed, 1 existing skip, 0 failures**.
@@ -174,8 +182,8 @@ Rebuilding from `core/` takes ~1.5–2 minutes after clean; always delete `core/
 
 The bridge layer is done; the production surface still follows the old shell. Use the staged
 U0–U6 ownership and gate plan in `docs/swift-rewrite-uikit-cutover-plan.md` (#148). The baseline/IME
-seams are in place (#150); next engine work is the layout/hit-test/document-line facade, fallback
-face identity, overlay/frame-theme contract, and guarded facade adoption (`NativeEditorDocument`).
+(#150) and layout/hit-test (#151) seams are in place; next engine work is fallback face identity,
+the overlay/frame-theme/damage contract, and guarded facade adoption (`NativeEditorDocument`).
 
 - New `MetalEditorView` (`UIView` + `CAMetalLayer`) backed directly by `KestrelEditor.Editor`.
   Implement `UITextInput`/`UIKeyInput`/`UITextInputTraits` over the cached UTF-16↔char bridge,
