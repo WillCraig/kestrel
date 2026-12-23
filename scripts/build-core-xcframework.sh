@@ -12,7 +12,24 @@
 set -euo pipefail
 
 CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
-# Pinned kestrel-core revision: wave-2B SSH carrier (core PR #830,
+# Pinned kestrel-core revision: main 5edf9ab (2026-12-17, issue #99).
+# Bumps the pin from c258500 (23 commits); the header diff is purely
+# additive: `kestrel_remote_fs_write_bytes`, the length-prefixed
+# `FsWrite` builder (#738) whose interior NULs survive instead of
+# silently truncating at the first `\0`, plus a comment-only
+# `start_plan` stdin doc update (#720). No C-ABI signature changes.
+# Engine-side Vim gains incsearch-accept (#732), visual `r{char}`
+# (#725), sneak target bypass (#734), `:undo`/`:redo`/`:echo` (#806),
+# `:s` `~` (#736) and CRLF `$` anchoring (#744), `r<CR>` (#726),
+# `c2gn` dot-repeat count (#731), first-sync cursor preserve (#789),
+# buffer/window/tab ex navigation (#739), and `+`/`-`/`_` motions
+# (#724); CRLF is treated as a line ending, not content (#792);
+# git checkout/pull and the remote daemon refuse symlinked-parent
+# writes and traversal (#781/#787/#704/#756/#717/#733) and tasks
+# match the short-form buffer filename (#773). Remote protocol
+# stays v2 (remote-proto unchanged between the pins); the Swift
+# bridge now sends writes through `kestrel_remote_fs_write_bytes`.
+# Previous pin: wave-2B SSH carrier (core PR #830,
 # squash-merged to main @ c258500; pin re-pointed from the PR branch
 # tip 9404431 at the merged main SHA during the merge pass, as with
 # wave 2A below). Bumps the pin from 808f552;
@@ -69,7 +86,7 @@ CORE_REPO="${KESTREL_CORE_REPO:-https://github.com/WillCraig/kestrel-core.git}"
 # highlightedyank effect #471) is unchanged.
 # Bump deliberately, in its own commit, together with any Swift
 # bridge changes it requires.
-CORE_REF="${KESTREL_CORE_REF:-c258500f44cb45cbabc0a052bf165c55207d625c}"
+CORE_REF="${KESTREL_CORE_REF:-5edf9ab62d0e11fcec7195541132d2388abc79f6}"
 DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-17.0}"
 # x86_64-apple-ios is Rust's x86_64 *simulator* triple (there is no x86_64
 # iOS device); the -sim suffix exists only for aarch64.
@@ -108,7 +125,8 @@ elif ! command -v cargo >/dev/null 2>&1; then
 fi
 
 # --- Fetch / check out the pinned core --------------------------------------
-if [ ! -d "$CORE_DIR/.git" ]; then
+# `-e`, not `-d`: a linked git worktree has a `.git` file, not a directory.
+if [ ! -e "$CORE_DIR/.git" ]; then
   if [ -n "${KESTREL_CORE_DIR:-}" ]; then
     echo "error: KESTREL_CORE_DIR=$CORE_DIR is not a git checkout" >&2
     exit 1
@@ -136,11 +154,15 @@ for target in "${TARGETS[@]}"; do
     -p kestrel-capi --release --target "$target"
 done
 
+# Cargo honours CARGO_TARGET_DIR (shared across worktrees on this Mac);
+# default to the checkout-local target dir when it is unset.
+TARGET_DIR="${CARGO_TARGET_DIR:-$CORE_DIR/target}"
+
 # Fat simulator library (arm64 + x86_64) mirroring what Xcode builds for the
 # generic iOS Simulator destination.
 lipo -create \
-  "$CORE_DIR/target/aarch64-apple-ios-sim/release/libkestrel_capi.a" \
-  "$CORE_DIR/target/x86_64-apple-ios/release/libkestrel_capi.a" \
+  "$TARGET_DIR/aarch64-apple-ios-sim/release/libkestrel_capi.a" \
+  "$TARGET_DIR/x86_64-apple-ios/release/libkestrel_capi.a" \
   -output "$WORK/libKestrelCore-sim.a"
 
 # --- Package the XCFramework ---------------------------------------------------
@@ -196,7 +218,7 @@ make_framework() { # $1 = slice name, $2 = static library to embed as the binary
 EOF
 }
 
-make_framework device "$CORE_DIR/target/aarch64-apple-ios/release/libkestrel_capi.a"
+make_framework device "$TARGET_DIR/aarch64-apple-ios/release/libkestrel_capi.a"
 make_framework simulator "$WORK/libKestrelCore-sim.a"
 
 rm -rf "$OUT"

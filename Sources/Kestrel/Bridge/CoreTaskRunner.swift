@@ -122,10 +122,10 @@ final class CoreTaskRunner {
     /// `stdin_file`/`timeout_ms` optional). Unlike `start`, the
     /// plan path carries stdin and the per-step deadline into the
     /// `Exec` frame: `stdin` is the puzzle-input contents the
-    /// shell read from the run step's `stdin_file`, and it must
-    /// be non-nil exactly when the plan names one (the core
-    /// refuses missing/unexpected stdin and leaves the runner
-    /// untouched). A compile step runs first; the run step's
+    /// shell read from the run step's `stdin_file`; since core
+    /// #720 it attaches to the run step's `Exec` whenever supplied,
+    /// and omitting it for a plan that names one is refused
+    /// (runner untouched). A compile step runs first; the run step's
     /// `Exec` frame arrives as `feed(frame:)`'s `nextFrame` when
     /// the compile exits 0. Throws `CoreTaskRunnerError` with the
     /// core's message on failure.

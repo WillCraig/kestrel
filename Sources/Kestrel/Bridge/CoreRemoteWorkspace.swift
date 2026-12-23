@@ -123,13 +123,19 @@ final class CoreRemoteWorkspace {
 
     /// Builds an `FsWrite` frame replacing `path`'s contents with
     /// `data`; `atomic` asks the daemon for temp-file + rename.
+    /// Uses the length-prefixed `kestrel_remote_fs_write_bytes`
+    /// (core #738) so interior NULs survive instead of silently
+    /// truncating at the first `\0` as the C-string builder did.
     func fsWrite(path: String, data: String, atomic: Bool) throws -> (frame: Data, id: UInt64) {
         let ws = try requireHandle()
         var frame = KestrelString(ptr: nil, len: 0)
         var requestID: UInt64 = 0
+        let bytes = Array(data.utf8)
         let status: KestrelStatus = path.withCString { pathPtr in
-            data.withCString { dataPtr in
-                kestrel_remote_fs_write(ws, pathPtr, dataPtr, atomic ? 1 : 0, &frame, &requestID)
+            bytes.withUnsafeBufferPointer { buf in
+                kestrel_remote_fs_write_bytes(
+                    ws, pathPtr, buf.baseAddress, UInt(bytes.count),
+                    atomic ? 1 : 0, &frame, &requestID)
             }
         }
         let frameData = CoreTaskRunner.takeData(&frame)
