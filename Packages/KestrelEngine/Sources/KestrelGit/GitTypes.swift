@@ -261,10 +261,29 @@ public enum FileWorktreeStatus: String, Equatable, Hashable, Sendable {
 }
 
 public struct FileStatusEntry: Equatable, Hashable, Sendable, Identifiable {
-    public var path: String
+    /// Raw repository-relative path bytes (lossless for non-UTF-8 names).
+    public var pathBytes: [UInt8]
     public var indexStatus: FileIndexStatus
     public var worktreeStatus: FileWorktreeStatus
-    public var renameFrom: String?
+    /// Raw rename source bytes when `indexStatus == .renamed`.
+    public var renameFromBytes: [UInt8]?
+    /// Git mode observed on the index/HEAD axis (e.g. 0o160000 gitlink).
+    public var indexMode: UInt32?
+    /// Git mode observed on the worktree axis (0o160000 for a present
+    /// gitlink directory; nil when absent/untracked).
+    public var worktreeMode: UInt32?
+
+    /// Lossy display view of `pathBytes`; use `pathBytes` for lossless
+    /// round-trips of non-UTF-8 names.
+    public var path: String {
+        get { String(decoding: pathBytes, as: UTF8.self) }
+        set { pathBytes = Array(newValue.utf8) }
+    }
+
+    public var renameFrom: String? {
+        get { renameFromBytes.map { String(decoding: $0, as: UTF8.self) } }
+        set { renameFromBytes = newValue.map { Array($0.utf8) } }
+    }
 
     public var id: String { path }
 
@@ -272,10 +291,32 @@ public struct FileStatusEntry: Equatable, Hashable, Sendable, Identifiable {
         path: String, indexStatus: FileIndexStatus, worktreeStatus: FileWorktreeStatus,
         renameFrom: String? = nil
     ) {
-        self.path = path
+        self.pathBytes = Array(path.utf8)
         self.indexStatus = indexStatus
         self.worktreeStatus = worktreeStatus
-        self.renameFrom = renameFrom
+        self.renameFromBytes = renameFrom.map { Array($0.utf8) }
+        self.indexMode = nil
+        self.worktreeMode = nil
+    }
+
+    public init(
+        pathBytes: [UInt8],
+        indexStatus: FileIndexStatus,
+        worktreeStatus: FileWorktreeStatus,
+        renameFromBytes: [UInt8]? = nil,
+        indexMode: UInt32? = nil,
+        worktreeMode: UInt32? = nil
+    ) {
+        self.pathBytes = pathBytes
+        self.indexStatus = indexStatus
+        self.worktreeStatus = worktreeStatus
+        self.renameFromBytes = renameFromBytes
+        self.indexMode = indexMode
+        self.worktreeMode = worktreeMode
+    }
+
+    public var isGitlink: Bool {
+        indexMode == 0o160000 || worktreeMode == 0o160000
     }
 
     public var isConflicted: Bool {

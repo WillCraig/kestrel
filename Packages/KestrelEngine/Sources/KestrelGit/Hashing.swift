@@ -1,8 +1,8 @@
+import Compression
+import CryptoKit
+import Darwin
 // SHA-1 / zlib helpers and low-level filesystem support for KestrelGit.
 import Foundation
-import CryptoKit
-import Compression
-import Darwin
 
 // MARK: - Hashing
 
@@ -245,10 +245,10 @@ func lstatPath(_ path: String) -> POSIXStat? {
 func isModeType(_ mode: UInt32, _ type: UInt32) -> Bool {
     (mode & 0o170000) == type
 }
-private let modeTypeMask: UInt32 = 0o170000
-private let modeDirectory: UInt32 = 0o040000
-private let modeSymlink: UInt32 = 0o120000
-private let modeRegular: UInt32 = 0o100000
+let modeTypeMask: UInt32 = 0o170000
+let modeDirectory: UInt32 = 0o040000
+let modeSymlink: UInt32 = 0o120000
+let modeRegular: UInt32 = 0o100000
 
 func lstatExists(_ path: String) -> Bool { lstatPath(path) != nil }
 func lstatIsSymlink(_ path: String) -> Bool {
@@ -304,7 +304,8 @@ func readLinkBytes(_ path: String) throws -> [UInt8] {
         var buf = [UInt8](repeating: 0, count: capacity)
         let n = buf.withUnsafeMutableBytes { ptr in
             path.withCString { cpath in
-                Darwin.readlink(cpath, ptr.baseAddress!.assumingMemoryBound(to: CChar.self), ptr.count)
+                Darwin.readlink(
+                    cpath, ptr.baseAddress!.assumingMemoryBound(to: CChar.self), ptr.count)
             }
         }
         if n < 0 { throw IOFailure("readlink \(path): \(errnoString())") }
@@ -361,7 +362,7 @@ func nextAtomicCounter() -> UInt64 {
     return value
 }
 
-private func atomicTempName(fileName: String) -> String {
+func atomicTempName(fileName: String) -> String {
     var name = ".kestrel-git-tmp-\(getpid())-\(nextAtomicCounter())-\(fileName)"
     let bytes = Array(name.utf8)
     if bytes.count > 200 {
@@ -420,7 +421,10 @@ public func writeAtomicWithMode(_ path: String, bytes: [UInt8], modeOverride: UI
     }
 
     func cleanup() {
-        if fd >= 0 { close(fd); fd = -1 }
+        if fd >= 0 {
+            close(fd)
+            fd = -1
+        }
         _ = Darwin.unlink(tempPath)
     }
 
@@ -487,7 +491,8 @@ func pruneEmptyParents(root: String, dir: String?) {
     guard var current = dir else { return }
     let rootNorm = root.count > 1 && root.hasSuffix("/") ? String(root.dropLast()) : root
     while true {
-        let currentNorm = current.count > 1 && current.hasSuffix("/") ? String(current.dropLast()) : current
+        let currentNorm =
+            current.count > 1 && current.hasSuffix("/") ? String(current.dropLast()) : current
         if currentNorm == rootNorm { break }
         let prefix = rootNorm == "/" ? "/" : rootNorm + "/"
         if !currentNorm.hasPrefix(prefix) { break }
@@ -513,5 +518,23 @@ func writeBlobPath(abs: String, data: [UInt8], modeBits: UInt32) throws {
     if wantExec != hasExec {
         let adjusted = wantExec ? (mode | 0o111) : (mode & ~0o111)
         _ = chmodPath(abs, adjusted)
+    }
+}
+
+/// Byte-path counterpart of `write_blob_path` in transport.rs.
+func writeBlobPathBytes(abs: [UInt8], data: [UInt8], modeBits: UInt32) throws {
+    if modeBits == 0o120000 {
+        _ = try? removeFileIfExistsBytes(abs)
+        try createSymlinkBytesRaw(target: data, at: abs)
+        return
+    }
+    try writeAtomicBytes(abs, bytes: data)
+    guard let st = lstatBytes(abs), isModeType(st.mode, modeRegular) else { return }
+    let mode = st.permissions & 0o7777
+    let wantExec = modeBits == 0o100755
+    let hasExec = (mode & 0o111) != 0
+    if wantExec != hasExec {
+        let adjusted = wantExec ? (mode | 0o111) : (mode & ~0o111)
+        _ = chmodPathBytes(abs, adjusted)
     }
 }

@@ -37,10 +37,10 @@ extension Repository {
     /// Gitlink (mode 160000) entries are flagged distinctly and never read
     /// as blobs or recursed into submodule worktrees.
     public func fileDiffTexts(for entry: FileStatusEntry) throws -> FileDiffTexts {
-        let headPath = entry.renameFrom ?? entry.path
-        let headEntry = try self.headEntry(headPath)
+        let headPathBytes = entry.renameFromBytes ?? entry.pathBytes
+        let headEntry = try headEntryBytes(headPathBytes)
         let index = try loadIndexState()
-        let indexEntry = index.entry(forPath: entry.path)
+        let indexEntry = index.entry(forPathBytes: entry.pathBytes)
 
         if headEntry?.mode == 0o160000 || indexEntry?.mode == 0o160000 {
             return FileDiffTexts(
@@ -56,7 +56,7 @@ extension Repository {
         if let staged = indexEntry, !GitHash.isZeroId(staged.oidHex) {
             indexData = try readBlobData(staged.oidHex)
         }
-        let worktreeData = worktreeFileBytes(path: entry.path, indexEntry: indexEntry) ?? Data()
+        let worktreeData = worktreeFileBytes(pathBytes: entry.pathBytes) ?? Data()
 
         if gitContentIsBinary(headData) || gitContentIsBinary(indexData)
             || gitContentIsBinary(worktreeData)
@@ -107,25 +107,21 @@ extension Repository {
     /// same refusal the mutation paths use). A missing file is nil; a
     /// symlink contributes its link target bytes; a directory (including a
     /// submodule worktree) contributes nil.
-    private func worktreeFileBytes(path: String, indexEntry: GitIndexEntry?) -> Data? {
+    private func worktreeFileBytes(pathBytes: [UInt8]) -> Data? {
         guard let workDir = workDir else { return nil }
-        let abs = joinPath(workDir, path)
-        if let st = lstatPath(abs) {
+        let abs = joinBytes(Array(workDir.utf8), pathBytes)
+        if let st = lstatBytes(abs) {
             let kind = st.mode & 0o170000
             if kind == 0o120000 {
-                guard let target = try? readLinkBytes(abs) else { return nil }
+                guard let target = try? readLinkBytesRaw(abs) else { return nil }
                 return Data(target)
             }
             if kind == 0o100000 {
-                guard let bytes = try? readFileBytes(abs) else { return nil }
+                guard let bytes = try? readFileBytesRaw(abs) else { return nil }
                 return Data(bytes)
             }
-            if kind == 0o040000 {
-                // Gitlinks are handled above; any other directory has no
-                // blob content on this axis.
-                _ = indexEntry
-                return nil
-            }
+            // Gitlinks are handled above; any other directory has no
+            // blob content on this axis.
             return nil
         }
         return nil

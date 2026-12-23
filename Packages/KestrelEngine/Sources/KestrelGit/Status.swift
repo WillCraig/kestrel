@@ -1,8 +1,10 @@
+import Darwin
 // Working-tree status: staged (HEAD -> index) and worktree (index ->
 // worktree) axes, untracked/ignored directory walk. Ported from
-// core/crates/git/src/status.rs.
+// core/crates/git/src/status.rs. Paths are byte strings throughout so
+// non-UTF-8 file names round-trip losslessly (the `path` String field on
+// FileStatusEntry is a lossy display view).
 import Foundation
-import Darwin
 
 struct TreeEntryInfo: Equatable {
     var oid: String
@@ -42,11 +44,12 @@ extension Repository {
         guard let workDir = workDir else {
             throw GitError.object("bare repository has no worktree")
         }
+        let workDirBytes = Array(workDir.utf8)
 
-        let headMap: [String: TreeEntryInfo]
+        let headMap: [[UInt8]: TreeEntryInfo]
         if let treeOid = try headTreeOidIfBorn() {
-            var map: [String: TreeEntryInfo] = [:]
-            try flattenHeadTree(treeOid, prefix: "", into: &map, cancel: cancel)
+            var map: [[UInt8]: TreeEntryInfo] = [:]
+            try flattenHeadTree(treeOid, prefixBytes: [], into: &map, cancel: cancel)
             headMap = map
         } else {
             headMap = [:]
@@ -55,34 +58,36 @@ extension Repository {
 
         let index = try loadIndexState()
         try cancel.check()
-        var indexMap: [String: IndexEntryInfo] = [:]
+        var indexMap: [[UInt8]: IndexEntryInfo] = [:]
         for entry in index.entries {
             let mode = entry.mode
-            if (mode & 0o170000) == 0o040000 { continue } // sparse cone
+            if (mode & 0o170000) == 0o040000 { continue }  // sparse cone
             let conflicted = entry.stage != 0
-            if var existing = indexMap[entry.path] {
+            if var existing = indexMap[entry.pathBytes] {
                 existing.conflicted = true
-                indexMap[entry.path] = existing
+                indexMap[entry.pathBytes] = existing
             } else {
-                indexMap[entry.path] = IndexEntryInfo(
+                indexMap[entry.pathBytes] = IndexEntryInfo(
                     oid: entry.oidHex, mode: mode, conflicted: conflicted)
             }
         }
-        var entries = computeStaged(head: headMap, index: indexMap)
+        var entries = computeStagedBytes(head: headMap, index: indexMap)
 
         // Worktree axis for indexed paths.
-        var conflictedPaths = Set<String>()
+        var conflictedPaths = Set<[UInt8]>()
         for entry in index.entries where entry.stage > 0 {
-            conflictedPaths.insert(entry.path)
+            conflictedPaths.insert(entry.pathBytes)
         }
         for path in conflictedPaths {
-            setWorktreeStatus(&entries, path: path, status: .conflicted)
+            setWorktreeStatus(&entries, pathBytes: path, status: .conflicted, mode: nil)
         }
         for entry in index.entries where entry.stage == 0 {
-            if conflictedPaths.contains(entry.path) { continue }
+            if conflictedPaths.contains(entry.pathBytes) { continue }
             try cancel.check()
-            let status = worktreeStatus(for: entry, workDir: workDir)
-            setWorktreeStatus(&entries, path: entry.path, status: status)
+            let check = worktreeCheck(for: entry, workDirBytes: workDirBytes)
+            setWorktreeStatus(
+                &entries, pathBytes: entry.pathBytes,
+                status: check.status, mode: check.mode)
         }
         try cancel.check()
 
@@ -90,13 +95,14 @@ extension Repository {
         let effectiveMode = resolveUntrackedMode(options.untracked)
         if effectiveMode != .none {
             let trackedPaths = Set(indexMap.keys)
-            var trackedDirs = Set<String>()
+            var trackedDirs = Set<[UInt8]>()
             for path in trackedPaths {
-                let parts = path.split(separator: "/").map(String.init)
+                let parts = path.split(separator: UInt8(ascii: "/")).map { Array($0) }
                 if parts.count > 1 {
-                    var prefix = ""
+                    var prefix: [UInt8] = []
                     for part in parts.dropLast() {
-                        prefix = prefix.isEmpty ? part : prefix + "/" + part
+                        if !prefix.isEmpty { prefix.append(UInt8(ascii: "/")) }
+                        prefix.append(contentsOf: part)
                         trackedDirs.insert(prefix)
                     }
                 }
@@ -105,32 +111,36 @@ extension Repository {
             let configValues = configValues()
             if let excludes = configValues["core.excludesfile"] {
                 let expanded = expandTilde(excludes)
-                let url = expanded.hasPrefix("/")
+                let url =
+                    expanded.hasPrefix("/")
                     ? URL(fileURLWithPath: expanded)
                     : URL(fileURLWithPath: joinPath(workDir, expanded))
                 if let text = try? String(contentsOf: url, encoding: .utf8) {
-                    rootLayers.append(GitIgnoreStack.Layer(
-                        base: "", patterns: GitIgnoreStack.patterns(from: text)))
+                    rootLayers.append(
+                        GitIgnoreStack.Layer(
+                            base: "", patterns: GitIgnoreStack.patterns(from: text)))
                 }
             }
             let excludeURL = commonDir.appendingPathComponent("info/exclude")
             if let text = try? String(contentsOf: excludeURL, encoding: .utf8) {
-                rootLayers.append(GitIgnoreStack.Layer(
-                    base: "", patterns: GitIgnoreStack.patterns(from: text)))
+                rootLayers.append(
+                    GitIgnoreStack.Layer(
+                        base: "", patterns: GitIgnoreStack.patterns(from: text)))
             }
             let rootStack = GitIgnoreStack(layers: rootLayers)
             let walker = StatusWalker(
-                workDir: workDir,
+                workDirBytes: workDirBytes,
                 mode: effectiveMode,
                 includeIgnored: options.includeIgnored,
                 trackedPaths: trackedPaths,
                 trackedDirs: trackedDirs,
                 cancel: cancel)
-            try walker.walk(relativeDir: "", stack: rootStack) { path, isDirectory, status in
+            try walker.walk(relativeDirBytes: [], stack: rootStack) {
+                pathBytes, isDirectory, status in
                 if status == .ignored {
-                    setWorktreeStatus(&entries, path: path, status: .ignored)
+                    setWorktreeStatus(&entries, pathBytes: pathBytes, status: .ignored, mode: nil)
                 } else {
-                    setWorktreeStatus(&entries, path: path, status: .untracked)
+                    setWorktreeStatus(&entries, pathBytes: pathBytes, status: .untracked, mode: nil)
                 }
                 _ = isDirectory
             }
@@ -141,7 +151,7 @@ extension Repository {
             $0.indexStatus != .unmodified || $0.worktreeStatus != .unmodified
         }
         result.sort {
-            lexicographicallyPrecedesBytes(Array($0.path.utf8), Array($1.path.utf8))
+            lexicographicallyPrecedesBytes($0.pathBytes, $1.pathBytes)
         }
         return result
     }
@@ -180,8 +190,8 @@ extension Repository {
 
     private func flattenHeadTree(
         _ treeOid: String,
-        prefix: String,
-        into out: inout [String: TreeEntryInfo],
+        prefixBytes: [UInt8],
+        into out: inout [[UInt8]: TreeEntryInfo],
         cancel: CancelToken
     ) throws {
         try cancel.check()
@@ -193,57 +203,80 @@ extension Repository {
         }
         for entry in treeEntries {
             try cancel.check()
-            let path = prefix.isEmpty ? entry.name : prefix + "/" + entry.name
+            var pathBytes = prefixBytes
+            if !pathBytes.isEmpty { pathBytes.append(UInt8(ascii: "/")) }
+            pathBytes.append(contentsOf: entry.nameBytes)
             if (entry.mode & 0o170000) == 0o040000 {
-                try flattenHeadTree(entry.oidHex, prefix: path, into: &out, cancel: cancel)
+                try flattenHeadTree(
+                    entry.oidHex, prefixBytes: pathBytes, into: &out, cancel: cancel)
             } else {
-                out[path] = TreeEntryInfo(oid: entry.oidHex, mode: entry.mode)
+                out[pathBytes] = TreeEntryInfo(oid: entry.oidHex, mode: entry.mode)
             }
         }
     }
 }
 
+/// String-keyed compatibility wrapper for unit tests and callers that
+/// only handle UTF-8 paths. Repository code uses the byte overloads.
 func computeStaged(
     head: [String: TreeEntryInfo],
     index: [String: IndexEntryInfo]
 ) -> [String: FileStatusEntry] {
+    var byteHead: [[UInt8]: TreeEntryInfo] = [:]
+    for (key, value) in head { byteHead[Array(key.utf8)] = value }
+    var byteIndex: [[UInt8]: IndexEntryInfo] = [:]
+    for (key, value) in index { byteIndex[Array(key.utf8)] = value }
+    let staged = computeStagedBytes(head: byteHead, index: byteIndex)
     var out: [String: FileStatusEntry] = [:]
-    var deleted: [String: [String]] = [:]
-    var added: [(String, String, UInt32)] = []
+    for (key, value) in staged {
+        out[String(decoding: key, as: UTF8.self)] = value
+    }
+    return out
+}
+
+func computeStagedBytes(
+    head: [[UInt8]: TreeEntryInfo],
+    index: [[UInt8]: IndexEntryInfo]
+) -> [[UInt8]: FileStatusEntry] {
+    var out: [[UInt8]: FileStatusEntry] = [:]
+    var deleted: [String: [[UInt8]]] = [:]
+    var added: [([UInt8], IndexEntryInfo)] = []
 
     let indexPaths = index.keys.sorted {
-        lexicographicallyPrecedesBytes(Array($0.utf8), Array($1.utf8))
+        lexicographicallyPrecedesBytes($0, $1)
     }
     for path in indexPaths {
         guard let idx = index[path] else { continue }
         let status = classifyStaged(head: head[path], index: idx)
         if status == .added {
-            added.append((path, idx.oid, idx.mode))
+            added.append((path, idx))
         } else if status == .unmodified {
             continue
         }
         out[path] = FileStatusEntry(
-            path: path, indexStatus: status, worktreeStatus: .unmodified, renameFrom: nil)
+            pathBytes: path, indexStatus: status, worktreeStatus: .unmodified,
+            renameFromBytes: nil, indexMode: idx.mode, worktreeMode: nil)
     }
     let headPaths = head.keys.sorted {
-        lexicographicallyPrecedesBytes(Array($0.utf8), Array($1.utf8))
+        lexicographicallyPrecedesBytes($0, $1)
     }
     for path in headPaths {
         guard let headEntry = head[path], index[path] == nil else { continue }
         let key = "\(headEntry.oid)|\(headEntry.mode)"
         deleted[key, default: []].append(path)
         out[path] = FileStatusEntry(
-            path: path, indexStatus: .deleted, worktreeStatus: .unmodified, renameFrom: nil)
+            pathBytes: path, indexStatus: .deleted, worktreeStatus: .unmodified,
+            renameFromBytes: nil, indexMode: nil, worktreeMode: nil)
     }
-    for (path, oid, mode) in added {
-        let key = "\(oid)|\(mode)"
+    for (path, idx) in added {
+        let key = "\(idx.oid)|\(idx.mode)"
         if var queue = deleted[key], !queue.isEmpty {
             let source = queue.removeFirst()
             deleted[key] = queue
             out.removeValue(forKey: source)
             if var entry = out[path] {
                 entry.indexStatus = .renamed
-                entry.renameFrom = source
+                entry.renameFromBytes = source
                 out[path] = entry
             }
         }
@@ -260,95 +293,113 @@ func classifyStaged(head: TreeEntryInfo?, index: IndexEntryInfo) -> FileIndexSta
 }
 
 private func setWorktreeStatus(
-    _ map: inout [String: FileStatusEntry],
-    path: String,
-    status: FileWorktreeStatus
+    _ map: inout [[UInt8]: FileStatusEntry],
+    pathBytes: [UInt8],
+    status: FileWorktreeStatus,
+    mode: UInt32?
 ) {
-    if var existing = map[path] {
+    if var existing = map[pathBytes] {
         existing.worktreeStatus = status
-        map[path] = existing
+        if let mode { existing.worktreeMode = mode }
+        map[pathBytes] = existing
     } else {
-        map[path] = FileStatusEntry(
-            path: path, indexStatus: .unmodified, worktreeStatus: status, renameFrom: nil)
+        map[pathBytes] = FileStatusEntry(
+            pathBytes: pathBytes, indexStatus: .unmodified, worktreeStatus: status,
+            renameFromBytes: nil, indexMode: nil, worktreeMode: mode)
     }
 }
 
-private func worktreeStatus(for entry: GitIndexEntry, workDir: String) -> FileWorktreeStatus {
-    let abs = joinPath(workDir, entry.path)
-    var info = stat()
-    let exists = lstat(abs, &info) == 0
-    if entry.intentToAdd || GitHash.isZeroId(entry.oidHex) {
-        return exists ? .intentToAdd : .deleted
+private struct WorktreeCheck {
+    var status: FileWorktreeStatus
+    var mode: UInt32?
+}
+
+private func statGitMode(_ rawMode: UInt32) -> UInt32? {
+    let kind = rawMode & 0o170000
+    if kind == 0o100000 {
+        return (rawMode & 0o111) != 0 ? 0o100755 : 0o100644
     }
-    guard exists else { return .deleted }
-    let statMode = UInt32(info.st_mode)
+    if kind == 0o120000 { return 0o120000 }
+    return nil
+}
+
+private func worktreeCheck(for entry: GitIndexEntry, workDirBytes: [UInt8]) -> WorktreeCheck {
+    let abs = joinBytes(workDirBytes, entry.pathBytes)
+    let info = lstatBytes(abs)
+    let exists = info != nil
+    let observedMode = info.flatMap { statGitMode($0.mode) }
+    if entry.intentToAdd || GitHash.isZeroId(entry.oidHex) {
+        return WorktreeCheck(status: exists ? .intentToAdd : .deleted, mode: observedMode)
+    }
+    guard let info else { return WorktreeCheck(status: .deleted, mode: nil) }
+    let statMode = info.mode
     let statKindBits = statMode & 0o170000
     let entryKind = modeKind(entry.mode)
 
     if entryKind == .gitlink {
-        return statKindBits == 0o040000 ? .unmodified : .typeChanged
+        if statKindBits == 0o040000 {
+            return WorktreeCheck(status: .unmodified, mode: 0o160000)
+        }
+        return WorktreeCheck(status: .typeChanged, mode: observedMode)
     }
     let statKind: ModeKind
     switch statKindBits {
     case 0o100000: statKind = .regular
     case 0o120000: statKind = .symlink
-    default: return .typeChanged
+    default: return WorktreeCheck(status: .typeChanged, mode: nil)
     }
-    if statKind != entryKind { return .typeChanged }
+    if statKind != entryKind { return WorktreeCheck(status: .typeChanged, mode: observedMode) }
 
-    let st = POSIXStat(
-        mode: statMode, size: Int64(info.st_size),
-        ctimeSec: UInt32(clamping: info.st_ctimespec.tv_sec),
-        ctimeNsec: UInt32(clamping: info.st_ctimespec.tv_nsec),
-        mtimeSec: UInt32(clamping: info.st_mtimespec.tv_sec),
-        mtimeNsec: UInt32(clamping: info.st_mtimespec.tv_nsec),
-        dev: UInt32(clamping: info.st_dev),
-        ino: UInt32(clamping: info.st_ino),
-        uid: info.st_uid, gid: info.st_gid,
-        permissions: statMode & 0o7777)
-    let statModeGit: UInt32 = (statKind == .symlink)
+    let statModeGit: UInt32 =
+        (statKind == .symlink)
         ? 0o120000
         : ((statMode & 0o111) != 0 ? 0o100755 : 0o100644)
-    if statModeGit == entry.mode, st.size == Int64(entry.size),
-       st.mtimeSec == entry.mtimeSec, st.mtimeNsec == entry.mtimeNsec,
-       st.ctimeSec == entry.ctimeSec, st.ctimeNsec == entry.ctimeNsec,
-       st.ino == entry.ino, st.dev == entry.dev {
-        return .unmodified
+    if statModeGit == entry.mode, UInt32(clamping: info.size) == entry.size,
+        info.mtimeSec == entry.mtimeSec, info.mtimeNsec == entry.mtimeNsec,
+        info.ctimeSec == entry.ctimeSec, info.ctimeNsec == entry.ctimeNsec,
+        info.ino == entry.ino, info.dev == entry.dev
+    {
+        return WorktreeCheck(status: .unmodified, mode: statModeGit)
     }
 
     let bytes: [UInt8]
     if statKind == .symlink {
-        guard let target = try? readLinkBytes(abs) else { return .modified }
+        guard let target = try? readLinkBytesRaw(abs) else {
+            return WorktreeCheck(status: .modified, mode: statModeGit)
+        }
         bytes = target
     } else {
-        guard let data = try? readFileBytes(abs) else { return .modified }
+        guard let data = try? readFileBytesRaw(abs) else {
+            return WorktreeCheck(status: .modified, mode: statModeGit)
+        }
         bytes = data
     }
     if GitHash.blobID(for: bytes) != entry.oidHex.lowercased() {
-        return .modified
+        return WorktreeCheck(status: .modified, mode: statModeGit)
     }
-    return statModeGit == entry.mode ? .unmodified : .modified
+    return WorktreeCheck(
+        status: statModeGit == entry.mode ? .unmodified : .modified, mode: statModeGit)
 }
 
-// MARK: - Untracked / ignored directory walker
+// MARK: - Untracked / ignored directory walker (raw byte names)
 
 private final class StatusWalker {
-    let workDir: String
+    let workDirBytes: [UInt8]
     let mode: UntrackedFiles
     let includeIgnored: Bool
-    let trackedPaths: Set<String>
-    let trackedDirs: Set<String>
+    let trackedPaths: Set<[UInt8]>
+    let trackedDirs: Set<[UInt8]>
     let cancel: CancelToken
 
     init(
-        workDir: String,
+        workDirBytes: [UInt8],
         mode: UntrackedFiles,
         includeIgnored: Bool,
-        trackedPaths: Set<String>,
-        trackedDirs: Set<String>,
+        trackedPaths: Set<[UInt8]>,
+        trackedDirs: Set<[UInt8]>,
         cancel: CancelToken
     ) {
-        self.workDir = workDir
+        self.workDirBytes = workDirBytes
         self.mode = mode
         self.includeIgnored = includeIgnored
         self.trackedPaths = trackedPaths
@@ -356,98 +407,123 @@ private final class StatusWalker {
         self.cancel = cancel
     }
 
-    private func directoryStack(relativeDir: String, stack: GitIgnoreStack) -> GitIgnoreStack {
-        let dirURL = relativeDir.isEmpty ? workDir : joinPath(workDir, relativeDir)
-        let gitignoreURL = joinPath(dirURL, ".gitignore")
-        let text = try? String(contentsOfFile: gitignoreURL, encoding: .utf8)
-        return stack.extended(base: relativeDir, gitignoreText: text)
+    private func directoryStack(relativeDir: [UInt8], stack: GitIgnoreStack) -> GitIgnoreStack {
+        let dirBytes = relativeDir.isEmpty ? workDirBytes : joinBytes(workDirBytes, relativeDir)
+        let gitignoreBytes = joinBytes(dirBytes, Array(".gitignore".utf8))
+        let text = try? String(decoding: readFileBytesRaw(gitignoreBytes), as: UTF8.self)
+        return stack.extended(
+            base: String(decoding: relativeDir, as: UTF8.self), gitignoreText: text)
     }
 
     func walk(
-        relativeDir: String,
+        relativeDirBytes: [UInt8],
         stack: GitIgnoreStack,
-        emit: (String, Bool, FileWorktreeStatus) -> Void
+        emit: ([UInt8], Bool, FileWorktreeStatus) -> Void
     ) throws {
         try cancel.check()
-        let dirStack = directoryStack(relativeDir: relativeDir, stack: stack)
-        let dirURL = relativeDir.isEmpty ? workDir : joinPath(workDir, relativeDir)
-        guard let children = try? FileManager.default.contentsOfDirectory(atPath: dirURL) else {
-            return
-        }
+        let dirStack = directoryStack(relativeDir: relativeDirBytes, stack: stack)
+        let dirBytes =
+            relativeDirBytes.isEmpty
+            ? workDirBytes
+            : joinBytes(workDirBytes, relativeDirBytes)
+        guard let children = directoryEntryNamesBytes(dirBytes) else { return }
         let sortedChildren = children.sorted {
-            lexicographicallyPrecedesBytes(Array($0.utf8), Array($1.utf8))
+            lexicographicallyPrecedesBytes($0, $1)
         }
-        for name in sortedChildren {
+        for nameBytes in sortedChildren {
             try cancel.check()
-            if name == ".git" { continue }
-            let relPath = relativeDir.isEmpty ? name : relativeDir + "/" + name
-            let abs = joinPath(dirURL, name)
-            guard let st = lstatPath(abs) else { continue }
+            if nameBytes == Array(".git".utf8) { continue }
+            let relPathBytes: [UInt8]
+            if relativeDirBytes.isEmpty {
+                relPathBytes = nameBytes
+            } else {
+                relPathBytes = joinBytes(relativeDirBytes, nameBytes)
+            }
+            let abs = joinBytes(dirBytes, nameBytes)
+            guard let st = lstatBytes(abs) else { continue }
             let kindBits = st.mode & 0o170000
             let isDir = kindBits == 0o040000
-            let ignored = dirStack.isIgnored(path: relPath, isDirectory: isDir)
+            let relDisplay = String(decoding: relPathBytes, as: UTF8.self)
+            let ignored = dirStack.isIgnored(path: relDisplay, isDirectory: isDir)
 
             if isDir {
-                let hasTracked = trackedDirs.contains(relPath)
-                let nestedRepo = lstatExists(joinPath(abs, ".git"))
+                let hasTracked = trackedDirs.contains(relPathBytes)
+                let nestedRepo = lstatExistsBytes(joinBytes(abs, Array(".git".utf8)))
                 if ignored {
                     if dirStack.hasNegations || includeIgnored {
                         if includeIgnored && mode == .collapsed && !dirStack.hasNegations {
-                            emit(relPath, true, .ignored)
+                            emit(relPathBytes, true, .ignored)
                         } else {
-                            try walk(relativeDir: relPath, stack: dirStack, emit: emit)
+                            try walk(
+                                relativeDirBytes: relPathBytes, stack: dirStack, emit: emit)
                         }
                     }
                     continue
                 }
                 if nestedRepo {
                     if !hasTracked {
-                        emit(relPath, true, .untracked)
+                        emit(relPathBytes, true, .untracked)
                         continue
                     }
                 }
                 if !hasTracked && mode == .collapsed {
-                    if try containsUntracked(relativeDir: relPath, stack: dirStack) {
-                        emit(relPath, true, .untracked)
+                    if try containsUntracked(
+                        relativeDirBytes: relPathBytes, stack: dirStack)
+                    {
+                        emit(relPathBytes, true, .untracked)
                     }
                     continue
                 }
-                try walk(relativeDir: relPath, stack: dirStack, emit: emit)
+                try walk(relativeDirBytes: relPathBytes, stack: dirStack, emit: emit)
             } else {
-                if trackedPaths.contains(relPath) { continue }
+                if trackedPaths.contains(relPathBytes) { continue }
                 if ignored {
-                    if includeIgnored { emit(relPath, false, .ignored) }
+                    if includeIgnored { emit(relPathBytes, false, .ignored) }
                 } else {
-                    emit(relPath, false, .untracked)
+                    emit(relPathBytes, false, .untracked)
                 }
             }
         }
     }
 
-    private func containsUntracked(relativeDir: String, stack: GitIgnoreStack) throws -> Bool {
+    private func containsUntracked(
+        relativeDirBytes: [UInt8],
+        stack: GitIgnoreStack
+    ) throws -> Bool {
         try cancel.check()
-        let dirStack = directoryStack(relativeDir: relativeDir, stack: stack)
-        let dirURL = relativeDir.isEmpty ? workDir : joinPath(workDir, relativeDir)
-        guard let children = try? FileManager.default.contentsOfDirectory(atPath: dirURL) else {
-            return false
-        }
-        for name in children {
+        let dirStack = directoryStack(relativeDir: relativeDirBytes, stack: stack)
+        let dirBytes =
+            relativeDirBytes.isEmpty
+            ? workDirBytes
+            : joinBytes(workDirBytes, relativeDirBytes)
+        guard let children = directoryEntryNamesBytes(dirBytes) else { return false }
+        for nameBytes in children {
             try cancel.check()
-            if name == ".git" { continue }
-            let relPath = relativeDir.isEmpty ? name : relativeDir + "/" + name
-            let abs = joinPath(dirURL, name)
-            guard let st = lstatPath(abs) else { continue }
+            if nameBytes == Array(".git".utf8) { continue }
+            let relPathBytes: [UInt8]
+            if relativeDirBytes.isEmpty {
+                relPathBytes = nameBytes
+            } else {
+                relPathBytes = joinBytes(relativeDirBytes, nameBytes)
+            }
+            let abs = joinBytes(dirBytes, nameBytes)
+            guard let st = lstatBytes(abs) else { continue }
             let kindBits = st.mode & 0o170000
             let isDir = kindBits == 0o040000
-            let ignored = dirStack.isIgnored(path: relPath, isDirectory: isDir)
+            let relDisplay = String(decoding: relPathBytes, as: UTF8.self)
+            let ignored = dirStack.isIgnored(path: relDisplay, isDirectory: isDir)
             if isDir {
-                if lstatExists(joinPath(abs, ".git")) && !ignored {
-                    if !trackedDirs.contains(relPath) { return true }
+                if lstatExistsBytes(joinBytes(abs, Array(".git".utf8))) && !ignored {
+                    if !trackedDirs.contains(relPathBytes) { return true }
                 }
                 if ignored && !dirStack.hasNegations { continue }
-                if try containsUntracked(relativeDir: relPath, stack: dirStack) { return true }
+                if try containsUntracked(
+                    relativeDirBytes: relPathBytes, stack: dirStack)
+                {
+                    return true
+                }
             } else {
-                if trackedPaths.contains(relPath) { continue }
+                if trackedPaths.contains(relPathBytes) { continue }
                 if !ignored { return true }
             }
         }

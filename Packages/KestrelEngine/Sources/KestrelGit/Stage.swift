@@ -1,7 +1,8 @@
-// Staging/unstaging files and hunks and discarding hunks/files.
-// Ported from core/crates/git/src/stage.rs.
-import Foundation
 import Darwin
+// Staging/unstaging files and hunks and discarding hunks/files.
+// Ported from core/crates/git/src/stage.rs. Paths are raw byte strings
+// so non-UTF-8 worktree names stage/unstage/discard losslessly.
+import Foundation
 
 // MARK: - Pure hunk transforms
 
@@ -33,7 +34,8 @@ public func unstageHunkText(headText: String, indexText: String, hunks: [Hunk]) 
     try applyHunksTo(oldText: indexText, newText: headText, hunks: swapHunks(hunks))
 }
 
-public func discardHunkText(indexText: String, worktreeText: String, hunks: [Hunk]) throws -> String {
+public func discardHunkText(indexText: String, worktreeText: String, hunks: [Hunk]) throws -> String
+{
     try applyHunksTo(oldText: worktreeText, newText: indexText, hunks: swapHunks(hunks))
 }
 
@@ -50,14 +52,15 @@ func validateHunks(_ hunks: [Hunk], oldLen: Int, newLen: Int) throws {
         let newStart = hunk.newRange.lowerBound
         let newEnd = hunk.newRange.upperBound
         let degenerate = oldStart == oldEnd && newStart == newEnd
-        let outOfBounds = oldStart > oldEnd || newStart > newEnd
+        let outOfBounds =
+            oldStart > oldEnd || newStart > newEnd
             || oldStart < 0 || newStart < 0
             || oldEnd > oldLen || newEnd > newLen
         let overlapping = oldStart < prevOldEnd || newStart < prevNewEnd
         if degenerate || outOfBounds || overlapping {
             throw GitError.invalidHunk(
                 "hunk \(index) (\(hunk.oldRange) -> \(hunk.newRange)) is invalid "
-                + "for texts of \(oldLen) and \(newLen) lines")
+                    + "for texts of \(oldLen) and \(newLen) lines")
         }
         prevOldEnd = oldEnd
         prevNewEnd = newEnd
@@ -77,21 +80,27 @@ func verifyHunksCurrent(oldText: String, newText: String, hunks: [Hunk]) throws 
 /// Validates and normalizes a repository-relative path into git's byte
 /// form (`/`-joined components, `./` removed).
 public func relPathBytes(_ path: String) throws -> [UInt8] {
+    try normalizeRelPathBytes(Array(path.utf8))
+}
+
+/// Byte-path validation/normalization matching `stage.rs::rel_path_bytes`.
+public func normalizeRelPathBytes(_ pathBytes: [UInt8]) throws -> [UInt8] {
     func invalid(_ why: String) -> GitError {
-        .invalidPath("\(path) \(why)")
+        .invalidPath("\(displayPath(pathBytes)) \(why)")
     }
-    if path.isEmpty { throw invalid("is empty") }
-    if path.hasPrefix("/") { throw invalid("is absolute") }
-    if path.utf8.contains(0) { throw invalid("contains a NUL byte") }
+    if pathBytes.isEmpty { throw invalid("is empty") }
+    if pathBytes.first == UInt8(ascii: "/") { throw invalid("is absolute") }
+    if pathBytes.contains(0) { throw invalid("contains a NUL byte") }
     var parts: [[UInt8]] = []
-    for component in path.split(separator: "/", omittingEmptySubsequences: true) {
-        let text = String(component)
-        if text == "." {
+    for component in pathBytes.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: true)
+    {
+        let part = Array(component)
+        if part == [UInt8(ascii: ".")] {
             continue
-        } else if text == ".." {
+        } else if part == [UInt8(ascii: "."), UInt8(ascii: ".")] {
             throw invalid("contains `..`")
         } else {
-            parts.append(Array(component.utf8))
+            parts.append(part)
         }
     }
     if parts.isEmpty { throw invalid("is empty") }
@@ -105,7 +114,7 @@ public func relPathBytes(_ path: String) throws -> [UInt8] {
 }
 
 func relPathString(_ path: String) throws -> String {
-    String(decoding: try relPathBytes(path), as: UTF8.self)
+    displayPath(try relPathBytes(path))
 }
 
 // MARK: - Staging helpers
@@ -119,29 +128,28 @@ private func worktreeModeOf(_ st: POSIXStat) -> UInt32 {
     (st.mode & 0o100) != 0 ? 0o100755 : 0o100644
 }
 
-private func worktreeIndexMode(_ abs: String) -> UInt32? {
-    guard let st = lstatPath(abs) else { return nil }
+private func worktreeIndexMode(_ abs: [UInt8]) -> UInt32? {
+    guard let st = lstatBytes(abs) else { return nil }
     let kind = st.mode & 0o170000
     if kind == 0o120000 { return 0o120000 }
     if kind == 0o100000 { return worktreeModeOf(st) }
     return nil
 }
 
-private func stageOneWorktreeFile(repo: Repository, abs: String, rel: String) throws -> StagedWorktreeFile {
-    var info = stat()
-    if lstat(abs, &info) != 0 {
+private func stageOneWorktreeFile(
+    repo: Repository,
+    abs: [UInt8],
+    rel: [UInt8]
+) throws -> StagedWorktreeFile {
+    guard let st = lstatBytes(abs) else {
         if errno == ENOENT { return .deleted }
         throw GitError.io("stat worktree file: \(errnoString())")
     }
-    let st = POSIXStat(
-        mode: UInt32(info.st_mode), size: Int64(info.st_size),
-        ctimeSec: 0, ctimeNsec: 0, mtimeSec: 0, mtimeNsec: 0,
-        dev: 0, ino: 0, uid: 0, gid: 0, permissions: UInt32(info.st_mode) & 0o7777)
     let kind = st.mode & 0o170000
     if kind == 0o120000 {
         let target: [UInt8]
         do {
-            target = try readLinkBytes(abs)
+            target = try readLinkBytesRaw(abs)
         } catch {
             throw GitError.io("read symlink target: \(error)")
         }
@@ -149,14 +157,15 @@ private func stageOneWorktreeFile(repo: Repository, abs: String, rel: String) th
         return .blob(oid: oid, mode: 0o120000)
     }
     if kind == 0o040000 {
-        throw GitError.invalidPath("\(rel) is a directory; stage its files individually")
+        throw GitError.invalidPath(
+            "\(displayPath(rel)) is a directory; stage its files individually")
     }
     if kind != 0o100000 {
-        throw GitError.invalidPath("\(rel) is not a regular file")
+        throw GitError.invalidPath("\(displayPath(rel)) is not a regular file")
     }
     let bytes: [UInt8]
     do {
-        bytes = try readFileBytes(abs)
+        bytes = try readFileBytesRaw(abs)
     } catch {
         throw GitError.io("read worktree file: \(error)")
     }
@@ -166,41 +175,41 @@ private func stageOneWorktreeFile(repo: Repository, abs: String, rel: String) th
 
 /// Worktree content as UTF-8 text for hunk operations: missing file is
 /// empty, symlink contributes its target, anything else must be UTF-8.
-private func worktreeText(_ abs: String, rel: String) throws -> String {
-    var info = stat()
-    if lstat(abs, &info) != 0 {
+private func worktreeText(_ abs: [UInt8], rel: [UInt8]) throws -> String {
+    guard let info = lstatBytes(abs) else {
         if errno == ENOENT { return "" }
         throw GitError.io("stat worktree file: \(errnoString())")
     }
-    let kind = UInt32(info.st_mode) & 0o170000
+    let kind = info.mode & 0o170000
     let bytes: [UInt8]
     if kind == 0o120000 {
         do {
-            bytes = try readLinkBytes(abs)
+            bytes = try readLinkBytesRaw(abs)
         } catch {
             throw GitError.io("read symlink target: \(error)")
         }
     } else if kind == 0o100000 {
         do {
-            bytes = try readFileBytes(abs)
+            bytes = try readFileBytesRaw(abs)
         } catch {
             throw GitError.io("read worktree file: \(error)")
         }
     } else {
-        throw GitError.invalidPath("\(rel) is not a regular file")
+        throw GitError.invalidPath("\(displayPath(rel)) is not a regular file")
     }
     guard let text = String(data: Data(bytes), encoding: .utf8) else {
-        throw GitError.binaryFile(rel)
+        throw GitError.binaryFile(displayPath(rel))
     }
     return text
 }
 
-private func refuseReadonlyWorktreeFile(_ abs: String, display: String) throws {
-    guard let st = lstatPath(abs) else { return }
+private func refuseReadonlyWorktreeFile(_ abs: [UInt8], display: String) throws {
+    guard let st = lstatBytes(abs) else { return }
     guard (st.mode & 0o170000) == 0o100000 else { return }
     if st.permissions & 0o222 == 0 {
         throw GitError.io(
-            "refusing to discard hunks in read-only file \(display): Permission denied (chmod +w and retry)")
+            "refusing to discard hunks in read-only file \(display): Permission denied (chmod +w and retry)"
+        )
     }
 }
 
@@ -208,45 +217,84 @@ private func refuseReadonlyWorktreeFile(_ abs: String, display: String) throws {
 
 extension Repository {
     public func stageFile(_ path: String) throws {
-        try stageFiles([path])
+        try stageFilesBytes([Array(path.utf8)])
+    }
+
+    /// Stage one path given raw repository-relative bytes.
+    public func stageFile(pathBytes: [UInt8]) throws {
+        try stageFilesBytes([pathBytes])
     }
 
     /// Stage several files with a single atomic index write.
     public func stageFiles(_ paths: [String]) throws {
+        try stageFilesBytes(paths.map { Array($0.utf8) })
+    }
+
+    public func stageFiles(pathsBytes: [[UInt8]]) throws {
+        try stageFilesBytes(pathsBytes)
+    }
+
+    private func stageFilesBytes(_ rawPaths: [[UInt8]]) throws {
         let workDir = try requireWorktree()
-        let rels = try paths.map { String(decoding: try relPathBytes($0), as: UTF8.self) }
+        let workDirBytes = Array(workDir.utf8)
+        let rels = try rawPaths.map { try normalizeRelPathBytes($0) }
         if rels.isEmpty { return }
         for rel in rels {
-            try refuseSymlinkedParentPath(workDir: workDir, rel: rel)
+            try refuseSymlinkedParentPathBytes(workDir: workDirBytes, rel: rel)
         }
         var state = try loadIndexState()
         for rel in rels {
-            let abs = joinPath(workDir, rel)
+            let abs = joinBytes(workDirBytes, rel)
+            let indexEntry = state.entry(forPathBytes: rel)
+            let head = try headEntryBytes(rel)
+            let trackedGitlink = indexEntry?.mode == 0o160000 || head?.mode == 0o160000
+            if trackedGitlink, let st = lstatBytes(abs) {
+                if (st.mode & 0o170000) == 0o040000 {
+                    // Gitlink (mode 160000): keep the entry's commit id,
+                    // never store the submodule directory as a blob and
+                    // never recurse into its worktree.
+                    let oid = indexEntry?.oidHex ?? head!.oid
+                    upsertEntryBytes(&state, relBytes: rel, oid: oid, mode: 0o160000)
+                    continue
+                }
+            }
             switch try stageOneWorktreeFile(repo: self, abs: abs, rel: rel) {
             case .blob(let oid, let mode):
-                upsertEntry(&state, rel: rel, oid: oid, mode: mode)
+                upsertEntryBytes(&state, relBytes: rel, oid: oid, mode: mode)
             case .deleted:
-                state.removeAll(forPath: rel)
+                state.removeAll(forPathBytes: rel)
             }
         }
         try sortAndWriteIndex(&state)
     }
 
     public func unstageFile(_ path: String) throws {
-        try unstageFiles([path])
+        try unstageFilesBytes([Array(path.utf8)])
+    }
+
+    public func unstageFile(pathBytes: [UInt8]) throws {
+        try unstageFilesBytes([pathBytes])
     }
 
     /// Unstage several files with a single atomic index write.
     public func unstageFiles(_ paths: [String]) throws {
+        try unstageFilesBytes(paths.map { Array($0.utf8) })
+    }
+
+    public func unstageFiles(pathsBytes: [[UInt8]]) throws {
+        try unstageFilesBytes(pathsBytes)
+    }
+
+    private func unstageFilesBytes(_ rawPaths: [[UInt8]]) throws {
         _ = try requireWorktree()
-        let rels = try paths.map { String(decoding: try relPathBytes($0), as: UTF8.self) }
+        let rels = try rawPaths.map { try normalizeRelPathBytes($0) }
         if rels.isEmpty { return }
         var state = try loadIndexState()
         for rel in rels {
-            if let head = try headEntry(rel) {
-                upsertEntry(&state, rel: rel, oid: head.oid, mode: head.mode)
+            if let head = try headEntryBytes(rel) {
+                upsertEntryBytes(&state, relBytes: rel, oid: head.oid, mode: head.mode)
             } else {
-                state.removeAll(forPath: rel)
+                state.removeAll(forPathBytes: rel)
             }
         }
         try sortAndWriteIndex(&state)
@@ -256,21 +304,34 @@ extension Repository {
         try stageHunks(path, [hunk])
     }
 
+    public func stageHunk(pathBytes: [UInt8], _ hunk: Hunk) throws {
+        try stageHunks(pathBytes: pathBytes, [hunk])
+    }
+
     public func stageHunks(_ path: String, _ hunks: [Hunk]) throws {
+        try stageHunks(relBytes: try normalizeRelPathBytes(Array(path.utf8)), hunks)
+    }
+
+    public func stageHunks(pathBytes: [UInt8], _ hunks: [Hunk]) throws {
+        try stageHunks(relBytes: try normalizeRelPathBytes(pathBytes), hunks)
+    }
+
+    private func stageHunks(relBytes rel: [UInt8], _ hunks: [Hunk]) throws {
         let workDir = try requireWorktree()
-        let rel = try relPathString(path)
         if hunks.isEmpty { return }
-        try refuseSymlinkedParentPath(workDir: workDir, rel: rel)
-        let abs = joinPath(workDir, rel)
+        let workDirBytes = Array(workDir.utf8)
+        try refuseSymlinkedParentPathBytes(workDir: workDirBytes, rel: rel)
+        let abs = joinBytes(workDirBytes, rel)
         var state = try loadIndexState()
-        try rejectConflicted(state, rel: rel)
-        let indexContent = try indexText(state, rel: rel)
+        try rejectConflicted(state, relBytes: rel)
+        let indexContent = try indexText(state, relBytes: rel)
         let worktreeContent = try worktreeText(abs, rel: rel)
         try verifyHunksCurrent(oldText: indexContent, newText: worktreeContent, hunks: hunks)
-        let newText = try applyHunksTo(oldText: indexContent, newText: worktreeContent, hunks: hunks)
+        let newText = try applyHunksTo(
+            oldText: indexContent, newText: worktreeContent, hunks: hunks)
         let oid = try writeBlob(Array(newText.utf8))
-        let mode = indexMode(state, rel: rel) ?? worktreeIndexMode(abs) ?? 0o100644
-        upsertEntry(&state, rel: rel, oid: oid, mode: mode)
+        let mode = indexMode(state, relBytes: rel) ?? worktreeIndexMode(abs) ?? 0o100644
+        upsertEntryBytes(&state, relBytes: rel, oid: oid, mode: mode)
         try sortAndWriteIndex(&state)
     }
 
@@ -278,21 +339,32 @@ extension Repository {
         try unstageHunks(path, [hunk])
     }
 
+    public func unstageHunk(pathBytes: [UInt8], _ hunk: Hunk) throws {
+        try unstageHunks(pathBytes: pathBytes, [hunk])
+    }
+
     public func unstageHunks(_ path: String, _ hunks: [Hunk]) throws {
+        try unstageHunks(relBytes: try normalizeRelPathBytes(Array(path.utf8)), hunks)
+    }
+
+    public func unstageHunks(pathBytes: [UInt8], _ hunks: [Hunk]) throws {
+        try unstageHunks(relBytes: try normalizeRelPathBytes(pathBytes), hunks)
+    }
+
+    private func unstageHunks(relBytes rel: [UInt8], _ hunks: [Hunk]) throws {
         _ = try requireWorktree()
-        let rel = try relPathString(path)
         if hunks.isEmpty { return }
         var state = try loadIndexState()
-        try rejectConflicted(state, rel: rel)
-        let head = try headEntry(rel)
-        let headContent = try (head.map { try blobText($0.oid, rel: rel) } ?? "")
-        let indexContent = try indexText(state, rel: rel)
+        try rejectConflicted(state, relBytes: rel)
+        let head = try headEntryBytes(rel)
+        let headContent = try (head.map { try blobText($0.oid, relBytes: rel) } ?? "")
+        let indexContent = try indexText(state, relBytes: rel)
         try verifyHunksCurrent(oldText: headContent, newText: indexContent, hunks: hunks)
         let newText = try unstageHunkText(
             headText: headContent, indexText: indexContent, hunks: hunks)
         let oid = try writeBlob(Array(newText.utf8))
-        let mode = indexMode(state, rel: rel) ?? head?.mode ?? 0o100644
-        upsertEntry(&state, rel: rel, oid: oid, mode: mode)
+        let mode = indexMode(state, relBytes: rel) ?? head?.mode ?? 0o100644
+        upsertEntryBytes(&state, relBytes: rel, oid: oid, mode: mode)
         try sortAndWriteIndex(&state)
     }
 
@@ -300,38 +372,52 @@ extension Repository {
         try discardHunks(path, [hunk], confirmed: confirmed)
     }
 
+    public func discardHunk(pathBytes: [UInt8], _ hunk: Hunk, confirmed: Bool) throws {
+        try discardHunks(pathBytes: pathBytes, [hunk], confirmed: confirmed)
+    }
+
     public func discardHunks(_ path: String, _ hunks: [Hunk], confirmed: Bool) throws {
+        try discardHunks(
+            relBytes: try normalizeRelPathBytes(Array(path.utf8)), hunks, confirmed: confirmed)
+    }
+
+    public func discardHunks(pathBytes: [UInt8], _ hunks: [Hunk], confirmed: Bool) throws {
+        try discardHunks(
+            relBytes: try normalizeRelPathBytes(pathBytes), hunks, confirmed: confirmed)
+    }
+
+    private func discardHunks(relBytes rel: [UInt8], _ hunks: [Hunk], confirmed: Bool) throws {
         if !confirmed { throw GitError.confirmationRequired }
         let workDir = try requireWorktree()
-        let rel = try relPathString(path)
         if hunks.isEmpty { return }
-        try refuseSymlinkedParentPath(workDir: workDir, rel: rel)
-        let abs = joinPath(workDir, rel)
-        if lstatIsSymlink(abs) {
-            throw GitError.invalidPath("refusing to discard hunks in symlink \(path)")
+        let workDirBytes = Array(workDir.utf8)
+        try refuseSymlinkedParentPathBytes(workDir: workDirBytes, rel: rel)
+        let abs = joinBytes(workDirBytes, rel)
+        if lstatIsSymlinkBytes(abs) {
+            throw GitError.invalidPath(
+                "refusing to discard hunks in symlink \(displayPath(rel))")
         }
-        try refuseReadonlyWorktreeFile(abs, display: path)
+        try refuseReadonlyWorktreeFile(abs, display: displayPath(rel))
         let state = try loadIndexState()
-        try rejectConflicted(state, rel: rel)
-        let indexContent = try indexText(state, rel: rel)
+        try rejectConflicted(state, relBytes: rel)
+        let indexContent = try indexText(state, relBytes: rel)
         let worktreeContent = try worktreeText(abs, rel: rel)
         try verifyHunksCurrent(oldText: indexContent, newText: worktreeContent, hunks: hunks)
         let newText = try discardHunkText(
             indexText: indexContent, worktreeText: worktreeContent, hunks: hunks)
         let bytes = Array(newText.utf8)
-        var info = stat()
-        if lstat(abs, &info) == 0 {
+        if lstatBytes(abs) != nil {
             do {
-                try writeAtomic(abs, bytes: bytes)
+                try writeAtomicBytes(abs, bytes: bytes)
             } catch {
                 throw GitError.io("writing worktree file: \(error)")
             }
         } else if errno == ENOENT {
             if newText.isEmpty { return }
-            let parent = (abs as NSString).deletingLastPathComponent
+            let parent = parentPathBytes(abs)
             do {
-                if !parent.isEmpty { try createDirectoryAll(parent) }
-                try writeAtomic(abs, bytes: bytes)
+                if !parent.isEmpty { try createDirectoryAllBytes(parent) }
+                try writeAtomicBytes(abs, bytes: bytes)
             } catch let error as IOFailure where error.message.hasPrefix("create directory") {
                 throw GitError.io("creating parent directories: \(error)")
             } catch {
@@ -343,33 +429,41 @@ extension Repository {
     }
 
     public func discardFile(_ path: String, confirmed: Bool) throws {
+        try discardFile(
+            relBytes: try normalizeRelPathBytes(Array(path.utf8)), confirmed: confirmed)
+    }
+
+    public func discardFile(pathBytes: [UInt8], confirmed: Bool) throws {
+        try discardFile(relBytes: try normalizeRelPathBytes(pathBytes), confirmed: confirmed)
+    }
+
+    private func discardFile(relBytes rel: [UInt8], confirmed: Bool) throws {
         if !confirmed { throw GitError.confirmationRequired }
         let workDir = try requireWorktree()
-        let rel = try relPathString(path)
-        try refuseSymlinkedParentPath(workDir: workDir, rel: rel)
-        let abs = joinPath(workDir, rel)
-        if lstatIsSymlink(abs) {
-            throw GitError.invalidPath("refusing to discard symlink \(path)")
+        let workDirBytes = Array(workDir.utf8)
+        try refuseSymlinkedParentPathBytes(workDir: workDirBytes, rel: rel)
+        let abs = joinBytes(workDirBytes, rel)
+        if lstatIsSymlinkBytes(abs) {
+            throw GitError.invalidPath("refusing to discard symlink \(displayPath(rel))")
         }
         let state = try loadIndexState()
-        try rejectConflicted(state, rel: rel)
-        if indexModeAndOid(state, rel: rel) != nil {
-            try refuseReadonlyWorktreeFile(abs, display: path)
-            let indexContent = try indexText(state, rel: rel)
+        try rejectConflicted(state, relBytes: rel)
+        if indexModeAndOid(state, relBytes: rel) != nil {
+            try refuseReadonlyWorktreeFile(abs, display: displayPath(rel))
+            let indexContent = try indexText(state, relBytes: rel)
             let bytes = Array(indexContent.utf8)
-            var info = stat()
-            if lstat(abs, &info) == 0 {
+            if lstatBytes(abs) != nil {
                 do {
-                    try writeAtomic(abs, bytes: bytes)
+                    try writeAtomicBytes(abs, bytes: bytes)
                 } catch {
                     throw GitError.io("writing worktree file: \(error)")
                 }
             } else if errno == ENOENT {
                 if indexContent.isEmpty { return }
-                let parent = (abs as NSString).deletingLastPathComponent
+                let parent = parentPathBytes(abs)
                 do {
-                    if !parent.isEmpty { try createDirectoryAll(parent) }
-                    try writeAtomic(abs, bytes: bytes)
+                    if !parent.isEmpty { try createDirectoryAllBytes(parent) }
+                    try writeAtomicBytes(abs, bytes: bytes)
                 } catch let error as IOFailure where error.message.hasPrefix("create directory") {
                     throw GitError.io("creating parent directories: \(error)")
                 } catch {
@@ -380,7 +474,7 @@ extension Repository {
             }
         } else {
             do {
-                try removeFileIfExists(abs)
+                try removeFileIfExistsBytes(abs)
             } catch {
                 throw GitError.io("removing untracked file: \(error)")
             }
@@ -396,27 +490,29 @@ extension Repository {
         return workDir
     }
 
-    func rejectConflicted(_ state: GitIndex, rel: String) throws {
-        if state.entries.contains(where: { $0.path == rel && $0.stage > 0 }) {
-            throw GitError.unmergedEntries(rel)
+    func rejectConflicted(_ state: GitIndex, relBytes: [UInt8]) throws {
+        if state.entries.contains(where: { $0.pathBytes == relBytes && $0.stage > 0 }) {
+            throw GitError.unmergedEntries(displayPath(relBytes))
         }
     }
 
-    func indexModeAndOid(_ state: GitIndex, rel: String) -> (oid: String, mode: UInt32)? {
-        guard let entry = state.entry(forPath: rel) else { return nil }
+    func indexModeAndOid(
+        _ state: GitIndex, relBytes: [UInt8]
+    ) -> (oid: String, mode: UInt32)? {
+        guard let entry = state.entry(forPathBytes: relBytes) else { return nil }
         return (entry.oidHex, entry.mode)
     }
 
-    func indexMode(_ state: GitIndex, rel: String) -> UInt32? {
-        indexModeAndOid(state, rel: rel)?.mode
+    func indexMode(_ state: GitIndex, relBytes: [UInt8]) -> UInt32? {
+        indexModeAndOid(state, relBytes: relBytes)?.mode
     }
 
-    func indexText(_ state: GitIndex, rel: String) throws -> String {
-        guard let pair = indexModeAndOid(state, rel: rel) else { return "" }
-        return try blobText(pair.oid, rel: rel)
+    func indexText(_ state: GitIndex, relBytes: [UInt8]) throws -> String {
+        guard let pair = indexModeAndOid(state, relBytes: relBytes) else { return "" }
+        return try blobText(pair.oid, relBytes: relBytes)
     }
 
-    func blobText(_ oid: String, rel: String) throws -> String {
+    func blobText(_ oid: String, relBytes: [UInt8]) throws -> String {
         let data: Data
         do {
             data = try readBlobData(oid)
@@ -424,22 +520,25 @@ extension Repository {
             throw GitError.object("object \(oid): \(error)")
         }
         guard let text = String(data: data, encoding: .utf8) else {
-            throw GitError.binaryFile(rel)
+            throw GitError.binaryFile(displayPath(relBytes))
         }
         return text
     }
 
-    func upsertEntry(_ state: inout GitIndex, rel: String, oid: String, mode: UInt32) {
-        if let index = state.entries.firstIndex(where: { $0.path == rel && $0.stage == 0 }) {
+    func upsertEntryBytes(
+        _ state: inout GitIndex, relBytes: [UInt8], oid: String, mode: UInt32
+    ) {
+        if let index = state.entries.firstIndex(where: {
+            $0.pathBytes == relBytes && $0.stage == 0
+        }) {
             state.entries[index].oidHex = oid
             state.entries[index].mode = mode
             state.entries[index].zeroStat()
             state.entries[index].stage = 0
             state.entries[index].intentToAdd = false
-            state.entries[index].assumeValid = state.entries[index].assumeValid
         } else {
-            state.removeAll(forPath: rel)
-            var entry = GitIndexEntry(oidHex: oid, path: rel, mode: mode, stage: 0)
+            state.removeAll(forPathBytes: relBytes)
+            var entry = GitIndexEntry(oidHex: oid, pathBytes: relBytes, mode: mode, stage: 0)
             entry.zeroStat()
             entry.intentToAdd = false
             state.entries.append(entry)

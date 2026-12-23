@@ -1,9 +1,9 @@
+import Darwin
 // Repository access: opening/discovering, refs, config, trees, blob
 // reads, index read/write, ahead/behind and the remote transport seam.
 // Ported from core/crates/git/src/repo.rs (and shared helpers used by
 // the other modules).
 import Foundation
-import Darwin
 
 public final class Repository: @unchecked Sendable {
     public let gitDir: URL
@@ -28,7 +28,8 @@ public final class Repository: @unchecked Sendable {
         self.commonDir = commonDir
         self.workDirURL = workDir
         self.isBare = isBare
-        self.objectStore = GitObjectStore(objectsDir: commonDir.appendingPathComponent("objects", isDirectory: true))
+        self.objectStore = GitObjectStore(
+            objectsDir: commonDir.appendingPathComponent("objects", isDirectory: true))
         self.remoteTransport = remoteTransport
     }
 
@@ -38,7 +39,9 @@ public final class Repository: @unchecked Sendable {
         try open(path, remoteTransport: UnavailableRemoteTransport())
     }
 
-    public static func open(_ path: String, remoteTransport: GitRemoteTransport) throws -> Repository {
+    public static func open(_ path: String, remoteTransport: GitRemoteTransport) throws
+        -> Repository
+    {
         let url = URL(fileURLWithPath: path).standardizedFileURL
         if let resolved = try resolveAt(url) {
             return Repository(
@@ -55,10 +58,14 @@ public final class Repository: @unchecked Sendable {
         try discover(path, remoteTransport: UnavailableRemoteTransport())
     }
 
-    public static func discover(_ path: String, remoteTransport: GitRemoteTransport) throws -> Repository {
+    public static func discover(_ path: String, remoteTransport: GitRemoteTransport) throws
+        -> Repository
+    {
         var directory = URL(fileURLWithPath: path).standardizedFileURL
         var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDir), !isDir.boolValue {
+        if FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDir),
+            !isDir.boolValue
+        {
             directory = directory.deletingLastPathComponent()
         }
         while true {
@@ -98,7 +105,8 @@ public final class Repository: @unchecked Sendable {
             }
             if kind == 0o100000 {
                 guard let text = try? String(contentsOf: candidate, encoding: .utf8),
-                      text.hasPrefix("gitdir:") else {
+                    text.hasPrefix("gitdir:")
+                else {
                     throw GitError.open("\(candidate.path) is not a valid gitdir file")
                 }
                 let raw = String(text.dropFirst("gitdir:".count))
@@ -114,8 +122,9 @@ public final class Repository: @unchecked Sendable {
         let headPath = directory.appendingPathComponent("HEAD").path
         let objectsPath = directory.appendingPathComponent("objects").path
         if FileManager.default.fileExists(atPath: headPath),
-           FileManager.default.fileExists(atPath: objectsPath),
-           lstatIsDirectory(objectsPath) {
+            FileManager.default.fileExists(atPath: objectsPath),
+            lstatIsDirectory(objectsPath)
+        {
             let commonDir = resolveCommonDir(directory)
             let configValues = configAt(commonDir: commonDir, gitDir: directory)
             let configBare = configValues["core.bare"] == "true"
@@ -176,7 +185,8 @@ public final class Repository: @unchecked Sendable {
         }
         if let inclusive = values["include.path"] {
             let expanded = (inclusive as NSString).expandingTildeInPath
-            let url = expanded.hasPrefix("/")
+            let url =
+                expanded.hasPrefix("/")
                 ? URL(fileURLWithPath: expanded)
                 : configURL.deletingLastPathComponent().appendingPathComponent(expanded)
             if let text = try? String(contentsOf: url, encoding: .utf8) {
@@ -263,7 +273,10 @@ public final class Repository: @unchecked Sendable {
                         index = raw.index(after: next)
                         continue
                     }
-                    if !out.isEmpty || inQuotes { out += pendingSpace; pendingSpace = "" }
+                    if !out.isEmpty || inQuotes {
+                        out += pendingSpace
+                        pendingSpace = ""
+                    }
                     switch esc {
                     case "n": out += "\n"
                     case "t": out += "\t"
@@ -277,7 +290,10 @@ public final class Repository: @unchecked Sendable {
                 }
             }
             if ch == "\"" {
-                if !out.isEmpty || inQuotes { out += pendingSpace; pendingSpace = "" }
+                if !out.isEmpty || inQuotes {
+                    out += pendingSpace
+                    pendingSpace = ""
+                }
                 inQuotes.toggle()
                 index = raw.index(after: index)
                 continue
@@ -310,7 +326,8 @@ public final class Repository: @unchecked Sendable {
     public func identity() -> Identity? {
         let values = configValues()
         guard let name = values["user.name"], !name.isEmpty,
-              let email = values["user.email"], !email.isEmpty else { return nil }
+            let email = values["user.email"], !email.isEmpty
+        else { return nil }
         return Identity(name: name, email: email)
     }
 
@@ -430,7 +447,8 @@ public final class Repository: @unchecked Sendable {
     }
 
     private func collectLooseRefs(directory: URL, prefix: String, into names: inout Set<String>) {
-        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else {
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory.path)
+        else {
             return
         }
         for name in entries {
@@ -507,15 +525,29 @@ public final class Repository: @unchecked Sendable {
     }
 
     func treeEntryMap(_ treeOid: String) throws -> [String: (oid: String, mode: UInt32)] {
+        let byteMap = try treeEntryMapBytes(treeOid)
         var result: [String: (oid: String, mode: UInt32)] = [:]
-        try flattenTreeEntries(treeOid, prefix: "", into: &result)
+        for (key, value) in byteMap {
+            result[String(decoding: key, as: UTF8.self)] = value
+        }
         return result
     }
 
-    private func flattenTreeEntries(
+    /// Byte-keyed flattened tree entries excluding gitlinks (mode 160000),
+    /// matching `branch.rs::tree_entries` (submodules are never treated as
+    /// plain files by checkout).
+    func treeEntryMapBytes(
+        _ treeOid: String
+    ) throws -> [[UInt8]: (oid: String, mode: UInt32)] {
+        var result: [[UInt8]: (oid: String, mode: UInt32)] = [:]
+        try flattenTreeEntriesBytes(treeOid, prefixBytes: [], into: &result)
+        return result
+    }
+
+    private func flattenTreeEntriesBytes(
         _ treeOid: String,
-        prefix: String,
-        into result: inout [String: (oid: String, mode: UInt32)]
+        prefixBytes: [UInt8],
+        into result: inout [[UInt8]: (oid: String, mode: UInt32)]
     ) throws {
         let entries: [GitTreeEntry]
         do {
@@ -524,32 +556,37 @@ public final class Repository: @unchecked Sendable {
             throw GitError.object("tree \(treeOid): \(error)")
         }
         for entry in entries {
-            let path = prefix.isEmpty ? entry.name : prefix + "/" + entry.name
+            var pathBytes = prefixBytes
+            if !pathBytes.isEmpty { pathBytes.append(UInt8(ascii: "/")) }
+            pathBytes.append(contentsOf: entry.nameBytes)
             let kind = entry.mode & 0o170000
             if kind == 0o040000 {
-                try flattenTreeEntries(entry.oidHex, prefix: path, into: &result)
+                try flattenTreeEntriesBytes(entry.oidHex, prefixBytes: pathBytes, into: &result)
             } else if kind == 0o160000 {
                 // gitlink: skipped in tree_entry_map / tree_entries.
                 continue
             } else {
-                result[path] = (entry.oidHex, entry.mode)
+                result[pathBytes] = (entry.oidHex, entry.mode)
             }
         }
     }
 
     func headEntry(_ rel: String) throws -> (oid: String, mode: UInt32)? {
+        try headEntryBytes(Array(rel.utf8))
+    }
+
+    func headEntryBytes(_ relBytes: [UInt8]) throws -> (oid: String, mode: UInt32)? {
         guard let treeOid = try headTreeOidIfBorn() else { return nil }
         var currentTree = treeOid
-        let parts = rel.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        let parts = splitPathComponentsBytes(relBytes)
         guard !parts.isEmpty else { return nil }
-        for (index, part) in parts.enumerated() {
+        for (index, partBytes) in parts.enumerated() {
             let entries: [GitTreeEntry]
             do {
                 entries = try objectStore.readTree(currentTree)
             } catch {
                 throw GitError.object("tree \(currentTree): \(error)")
             }
-            let partBytes = Array(part.utf8)
             guard let entry = entries.first(where: { $0.nameBytes == partBytes }) else {
                 return nil
             }
@@ -649,7 +686,8 @@ public final class Repository: @unchecked Sendable {
         } else {
             let old = resolveRef("HEAD") ?? GitHash.zeroOid()
             do {
-                try writeAtomic(gitDir.appendingPathComponent("HEAD").path, bytes: Array("\(hex)\n".utf8))
+                try writeAtomic(
+                    gitDir.appendingPathComponent("HEAD").path, bytes: Array("\(hex)\n".utf8))
             } catch {
                 throw GitError.object("moving HEAD: \(error)")
             }
@@ -807,7 +845,7 @@ public final class Repository: @unchecked Sendable {
         for dir in [gitDir, commonDir] where seen.insert(dir.path).inserted {
             let url = dir.appendingPathComponent(fullName)
             guard lstatIsRegularFile(url.path),
-                  let text = try? String(contentsOf: url, encoding: .utf8)
+                let text = try? String(contentsOf: url, encoding: .utf8)
             else { continue }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.hasPrefix("ref:") {
@@ -841,29 +879,35 @@ public final class Repository: @unchecked Sendable {
     }
 
     func branchTrackingRefName(_ branchFullName: String) -> String? {
-        let short = branchFullName.hasPrefix("refs/heads/")
+        let short =
+            branchFullName.hasPrefix("refs/heads/")
             ? String(branchFullName.dropFirst("refs/heads/".count))
             : branchFullName
         let values = configValues()
         guard let remote = values["branch.\(short).remote"],
-              let merge = values["branch.\(short).merge"] else { return nil }
+            let merge = values["branch.\(short).merge"]
+        else { return nil }
         if remote == "." {
             return merge
         }
-        let branchPart = merge.hasPrefix("refs/heads/")
+        let branchPart =
+            merge.hasPrefix("refs/heads/")
             ? String(merge.dropFirst("refs/heads/".count))
             : merge
         return "refs/remotes/\(remote)/\(branchPart)"
     }
 
     func branchRemoteName(_ branchFullName: String) -> String? {
-        let short = branchFullName.hasPrefix("refs/heads/")
+        let short =
+            branchFullName.hasPrefix("refs/heads/")
             ? String(branchFullName.dropFirst("refs/heads/".count))
             : branchFullName
         return configValues()["branch.\(short).remote"]
     }
 
-    func aheadBehindCounts(local: String, upstream: String, cancel: CancelToken? = nil) throws -> AheadBehind {
+    func aheadBehindCounts(local: String, upstream: String, cancel: CancelToken? = nil) throws
+        -> AheadBehind
+    {
         let localSet = try ancestorSet(local, cancel: cancel)
         let upstreamSet = try ancestorSet(upstream, cancel: cancel)
         return AheadBehind(
@@ -902,10 +946,13 @@ public final class Repository: @unchecked Sendable {
         return try remoteTransport.pull(repository: self, remote: remote, options: options)
     }
 
-    public func push(remote: RemoteRef, refspecs: [String], options: RemoteOptions) throws -> PushOutcome {
+    public func push(remote: RemoteRef, refspecs: [String], options: RemoteOptions) throws
+        -> PushOutcome
+    {
         try options.cancel.check()
         options.emit("push")
-        return try remoteTransport.push(repository: self, remote: remote, refspecs: refspecs, options: options)
+        return try remoteTransport.push(
+            repository: self, remote: remote, refspecs: refspecs, options: options)
     }
 }
 
@@ -945,7 +992,7 @@ func parseTagTargetOid(tagOid: String, data: Data) throws -> String {
         let key = String(line[..<space])
         let value = String(line[line.index(after: space)...])
         guard isValidGitHeaderKey(key), !value.isEmpty,
-              !value.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
+            !value.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
         else {
             throw GitError.object("tag \(tagOid) has a malformed header field \(key)")
         }
