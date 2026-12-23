@@ -483,6 +483,10 @@ public struct EditorFrameOptions: Equatable, Sendable {
     /// and per-glyph `EncodedGlyph.faceIdentity`; glyphs whose identity is
     /// carried are not reported as unsupported.
     public var perFaceGlyphs: Bool
+    /// Paint the editor's live `selections` before overlay ranges (default
+    /// true). Hosts with a rectangular/column selection suppress the linear
+    /// primary selection while keeping the caret cell and additional ranges.
+    public var showPrimarySelection: Bool
 
     public init(
         showGutter: Bool? = nil,
@@ -492,7 +496,8 @@ public struct EditorFrameOptions: Equatable, Sendable {
         showCurrentLine: Bool = true,
         showFoldBackground: Bool = true,
         showFoldPlaceholder: Bool = true,
-        perFaceGlyphs: Bool = false
+        perFaceGlyphs: Bool = false,
+        showPrimarySelection: Bool = true
     ) {
         self.showGutter = showGutter
         self.gutterStyle = gutterStyle
@@ -502,6 +507,7 @@ public struct EditorFrameOptions: Equatable, Sendable {
         self.showFoldBackground = showFoldBackground
         self.showFoldPlaceholder = showFoldPlaceholder
         self.perFaceGlyphs = perFaceGlyphs
+        self.showPrimarySelection = showPrimarySelection
     }
 
     public static let frame = EditorFrameOptions()
@@ -578,6 +584,53 @@ extension Editor {
         fontKey: FontKey = .monospace()
     ) -> EncodedFrame {
         frameWithCoreTextResult(request, font: font, fontKey: fontKey).frame
+    }
+
+    /// Primes the active CoreText layout context (font metrics, advance,
+    /// gutter/text width, and wrap map) for `font` at `widthPoints`
+    /// without building a frame or touching `lastFrameInfo` / fold-anchor
+    /// state. Hosts use this before the first live frame so
+    /// `visibleDisplayRows` / `visibleLogicalLines` agree with the
+    /// CoreText metrics about to be rendered. The subsequent frame with the
+    /// same font and options records the identical context.
+    public func primeCoreTextLayout(
+        font: CTFont,
+        widthPoints: Float,
+        options: EditorFrameOptions = .shell
+    ) {
+        let shaper = ensureCoreTextShaper()
+        let fontInfo = coreTextFontEntry(for: font, shaper: shaper)
+        let metrics = fontInfo.fontMetrics
+        let advance = fontInfo.advance
+        let width = sanitizeWidth(widthPoints)
+        let insetLeft = options.contentInsetLeft.isFinite
+            ? max(0, options.contentInsetLeft) : 0
+        let showGutter = options.showGutter ?? config.showGutter
+        let gutterW = editorFrameGutterWidth(
+            showGutter: showGutter,
+            lineCount: buffer.lineCount,
+            advance: advance,
+            style: options.gutterStyle)
+        let textLeft = insetLeft + gutterW
+        let textWidth = max(0, width - textLeft)
+        let wrapGutter = gutterWidth(charAdvance: advance)
+        let wrapWidth = max(0, width - wrapGutter)
+        ensureWrapMap(textWidth: wrapWidth, charAdvance: advance)
+        lastFrameLayoutContextStorage = EditorLayoutContext(
+            isCoreText: true,
+            fontKey: .monospace(),
+            fontIdentity: CoreTextMonospaceShaper.fontIdentity(for: font),
+            fontSize: fontInfo.fontSize,
+            charAdvance: advance,
+            tabWidth: max(1, config.tabWidth),
+            ascent: metrics.ascent,
+            descent: metrics.descent,
+            lineHeight: metrics.lineHeight,
+            viewportWidth: width,
+            viewportRowCount: 0,
+            gutterWidth: gutterW,
+            textWidth: textWidth)
+        activeLayoutFontStorage = font
     }
 
     public func frameWithCoreTextResult(
@@ -957,8 +1010,10 @@ extension Editor {
                 }
             }
         }
-        for sel in selections.asSlice where sel.start < sel.end {
-            appendSelection(sel.start..<sel.end, rgba: theme.selection)
+        if options.showPrimarySelection {
+            for sel in selections.asSlice where sel.start < sel.end {
+                appendSelection(sel.start..<sel.end, rgba: theme.selection)
+            }
         }
         for rawRange in overlay.additionalSelectionRanges {
             let lo = max(0, min(rawRange.lowerBound, len))

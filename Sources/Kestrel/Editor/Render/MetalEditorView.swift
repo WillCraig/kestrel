@@ -1,5 +1,6 @@
 import CoreText
 import KestrelEditor
+import KestrelRender
 import KestrelSyntax
 import Metal
 import QuartzCore
@@ -460,7 +461,8 @@ public final class MetalEditorView: UIView {
             uiFont = preferredFontFamily.scaledUIFont()
         }
         fontMetrics = EditorFontMetrics.metrics(for: ctFont)
-        renderer?.atlas.reset()
+        directRenderer?.atlas.reset()
+        legacyRenderer?.atlas.reset()
         cachedContentKey = nil
         clampScrollOffset()
         refreshTouchOverlays()
@@ -474,7 +476,29 @@ public final class MetalEditorView: UIView {
 
     // MARK: - Private state
 
-    private let renderer: MetalDisplayListRenderer?
+    /// Live direct-frame Metal renderer (U1c2): consumes the CoreText
+    /// per-face frame straight from the single Editor authority.
+    let directRenderer: MetalEditorRenderer?
+    /// Legacy KDL1 display-list renderer kept only as a fallback when
+    /// direct init fails (and as the parity/golden path until U3 retires
+    /// `EditorFrameBuilder`). The live path never touches it while
+    /// `directRenderer` is available.
+    var legacyRenderer: MetalDisplayListRenderer?
+    /// Last display scale the atlases were built for; a change resets them.
+    private var lastRenderScale: CGFloat?
+    /// Telemetry/test seams: direct frames built vs legacy KDL1 encodes on
+    /// the live path.
+    private(set) var liveDirectFrameBuilds = 0
+    private(set) var legacyFrameEncodes = 0
+    /// Test seam: force the legacy fallback branch.
+    var disableDirectFramePathForTesting = false
+    /// Test seam: intercept legacy `DisplayListCodec.encode` to prove the
+    /// live direct path never calls it.
+    var legacyFrameEncoderForTesting: ((DisplayListFrame) throws -> [UInt8])?
+    /// True when live frames use the direct CoreText/Metal pipeline.
+    var usesDirectFramePath: Bool {
+        directRenderer != nil && !disableDirectFramePathForTesting
+    }
     private var displayLink: CADisplayLink?
     private let signposter = OSSignposter(
         subsystem: "com.willcraig.kestrel", category: "EditorRender")
@@ -567,11 +591,21 @@ public final class MetalEditorView: UIView {
         case damage([DisplayListDamageRect])
     }
 
+    /// Payload chosen by `prepareDisplayFrame` for one display-link tick.
+    enum PreparedDisplayFrame {
+        case direct(LiveEditorFrameResult)
+        case legacy([UInt8])
+        case unavailable
+    }
+
     // MARK: - Init / layer
 
     public init(document: NativeEditorDocument) {
         let device = MTLCreateSystemDefaultDevice()
-        renderer = device.flatMap { MetalDisplayListRenderer(device: $0) }
+        let direct = device.flatMap { MetalEditorRenderer(device: $0) }
+        directRenderer = direct
+        legacyRenderer = direct == nil
+            ? device.flatMap { MetalDisplayListRenderer(device: $0) } : nil
         uiFont = MetalEditorView.makeEditorFont()
         fontMetrics = EditorFontMetrics.metrics(for: MetalEditorView.ctFont(from: uiFont))
         super.init(frame: .zero)
@@ -1157,13 +1191,19 @@ public final class MetalEditorView: UIView {
 
     public override func layoutSubviews() {
         super.layoutSubviews()
-        if let metalLayer, let renderer {
-            metalLayer.device = renderer.device
+        if let metalLayer, let device = directRenderer?.device ?? legacyRenderer?.device {
+            metalLayer.device = device
             metalLayer.pixelFormat = .bgra8Unorm
             metalLayer.framebufferOnly = false
             metalLayer.drawableSize = CGSize(
                 width: max(1, bounds.width * displayScale),
                 height: max(1, bounds.height * displayScale))
+        }
+        let scale = displayScale
+        if lastRenderScale != scale {
+            lastRenderScale = scale
+            directRenderer?.atlas.reset()
+            legacyRenderer?.atlas.reset()
         }
         clampScrollOffset()
         refreshTouchOverlays()
@@ -1211,7 +1251,9 @@ public final class MetalEditorView: UIView {
             pendingDamage.removeAll()
             needsFrame = true
         }
-        guard needsFrame, let renderer, let metalLayer,
+        guard needsFrame,
+              directRenderer != nil || legacyRenderer != nil,
+              let metalLayer,
               bounds.width > 0, bounds.height > 0,
               let drawable = metalLayer.nextDrawable()
         else { return }
@@ -1224,17 +1266,104 @@ public final class MetalEditorView: UIView {
             fullRedrawPending = false
         }
 
-        let damage = fullRedrawPending ? [] : pendingDamage
-        // One line split serves the highlight window, the
-        // extractor zip, and the frame build (wave-2C S3);
-        // `builder` memoizes it by exact text, so unchanged-text
-        // frames (scroll, caret blink) pay no re-split.
-        let frameLines = builder.splitLines(text)
+        let prepared = prepareDisplayFrame(
+            fullRedraw: fullRedrawPending, damage: pendingDamage)
+        let c = displayListColorComponents(theme.background)
+        let clearColor = MTLClearColor(
+            red: Double(c.r), green: Double(c.g),
+            blue: Double(c.b), alpha: Double(c.a))
+        var presented = false
+        switch prepared {
+        case .direct(let result):
+            if let directRenderer {
+                presented = directRenderer.render(
+                    frame: result.frame, to: drawable, font: ctFont,
+                    scale: displayScale, clearColor: clearColor)
+            }
+        case .legacy(let blob):
+            if let legacyRenderer {
+                presented = legacyRenderer.renderToDrawable(
+                    frameBytes: blob, drawable: drawable, font: ctFont,
+                    scale: displayScale, clearColor: clearColor)
+            }
+        case .unavailable:
+            break
+        }
+        if presented && !didRenderFirstFrame {
+            // First editable frame presented (issue #9): end the
+            // launch clock and release work deferred until now.
+            didRenderFirstFrame = true
+            LaunchProfiler.shared.markFirstFrame()
+            DeferredStartupTasks.shared.runDeferredTasks()
+        }
+    }
+
+    /// Builds one live direct CoreText/per-face frame through the attached
+    /// document's single Editor authority. No `EditorFrameBuilder.build`
+    /// layout and no KDL1 encode happen here; the result is consumed
+    /// directly by `MetalEditorRenderer`.
+    func makeDirectFrame(
+        fullRedraw: Bool,
+        damage: [DisplayListDamageRect]
+    ) -> LiveEditorFrameResult {
+        let snapshotText = text
+        // Memoized per exact text for the syntax highlighter's line
+        // mapping only; no per-frame full-string frame layout.
+        let lines = builder.splitLines(snapshotText)
+        let additional = (columnSelectionRanges ?? vimAdditionalSelectionRanges ?? [])
+            + findHighlightRanges + (vimYankFlashRanges ?? [])
+        let explicitDamage: EditorFrameDamage = fullRedraw
+            ? .fullRedraw
+            : .rects(damage.map {
+                DamageRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
+            })
+        let request = LiveEditorFrameRequest(
+            document: document,
+            viewportSize: bounds.size,
+            scrollOffset: scrollOffset,
+            font: ctFont,
+            metrics: fontMetrics,
+            theme: theme,
+            contentInsetTop: builder.contentInsetTop,
+            contentInsetLeft: builder.contentInsetLeft,
+            tabWidth: builder.tabWidth,
+            characterMap: document == nil ? UTF16OffsetMap("") : utf16Map,
+            additionalSelectionRanges: additional,
+            showPrimarySelection: columnSelectionRanges == nil,
+            syntaxSpans: [],
+            syntaxSpansProvider: { [self] range in
+                guard !range.isEmpty else { return [] }
+                return highlightSpans(
+                    forText: snapshotText,
+                    firstLine: range.lowerBound, rowCount: range.count,
+                    lines: lines)
+            },
+            problemUnderlines: problemUnderlines,
+            easymotionLabels: vimEasymotionLabels ?? [],
+            caretShape: vimCaretShape,
+            caretColor: nil,
+            vimMode: vimEnabled ? vimCurrentMode : nil,
+            damage: explicitDamage)
+        liveDirectFrameBuilds += 1
+        return LiveEditorFrameSource.makeFrame(request)
+    }
+
+    /// Selects the live direct frame pipeline, falling back to the legacy
+    /// builder + KDL1 renderer only when direct Metal init failed (or a
+    /// test forces the fallback branch).
+    func prepareDisplayFrame(
+        fullRedraw: Bool,
+        damage: [DisplayListDamageRect]
+    ) -> PreparedDisplayFrame {
+        if usesDirectFramePath, directRenderer != nil {
+            return .direct(makeDirectFrame(fullRedraw: fullRedraw, damage: damage))
+        }
+        guard legacyRenderer != nil else { return .unavailable }
+
+        let snapshotText = text
+        let frameDamage = fullRedraw ? [] : damage
+        let frameLines = builder.splitLines(snapshotText)
         let currentFoldMap = foldMap
-        // Syntax colours for the logical lines covered by the display
-        // rows being painted (issue #39, fold-aware since #741);
-        // memoized inside the highlighter, so an unchanged window
-        // costs one cache-key comparison.
         let visibleRows = builder.visibleLineRange(
             scrollOffsetY: scrollOffset.y, viewportHeight: bounds.height,
             lineCount: currentFoldMap.displayRowCount, metrics: fontMetrics)
@@ -1246,12 +1375,12 @@ public final class MetalEditorView: UIView {
             ?? firstLogicalLine
         let visibleLogicalRowCount = max(
             1, min(frameLines.count - 1, lastLogicalLine) - firstLogicalLine + 1)
-        let highlightSpans = highlightSpans(
-            forText: text,
+        let spans = highlightSpans(
+            forText: snapshotText,
             firstLine: firstLogicalLine, rowCount: visibleLogicalRowCount,
             lines: frameLines)
         let frame = builder.build(
-            text: text,
+            text: snapshotText,
             viewportSize: bounds.size,
             scrollOffset: scrollOffset,
             caretCharIndex: caretCharIndex,
@@ -1265,28 +1394,17 @@ public final class MetalEditorView: UIView {
             // current mode's palette colour while Vim is on.
             caretColor: vimEnabled
                 ? theme.vimPalette.color(for: vimCurrentMode) : nil,
-            damage: damage,
-            highlightSpans: highlightSpans,
+            damage: frameDamage,
+            highlightSpans: spans,
             problemUnderlines: problemUnderlines,
             easymotionLabels: vimEasymotionLabels ?? [],
             precomputedLines: frameLines,
             foldMap: currentFoldMap)
-        guard let blob = try? DisplayListCodec.encode(frame) else { return }
-        let c = displayListColorComponents(theme.background)
-        renderer.renderToDrawable(
-            frameBytes: blob,
-            drawable: drawable,
-            font: ctFont,
-            scale: displayScale,
-            clearColor: MTLClearColor(red: Double(c.r), green: Double(c.g),
-                                      blue: Double(c.b), alpha: Double(c.a)))
-        if !didRenderFirstFrame {
-            // First editable frame presented (issue #9): end the
-            // launch clock and release work deferred until now.
-            didRenderFirstFrame = true
-            LaunchProfiler.shared.markFirstFrame()
-            DeferredStartupTasks.shared.runDeferredTasks()
-        }
+        let encode = legacyFrameEncoderForTesting
+            ?? { try DisplayListCodec.encode($0) }
+        guard let blob = try? encode(frame) else { return .unavailable }
+        legacyFrameEncodes += 1
+        return .legacy(blob)
     }
 
     /// Highlight spans for one window of `text` (issue #39,

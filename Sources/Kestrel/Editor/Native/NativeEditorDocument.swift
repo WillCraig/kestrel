@@ -1,3 +1,4 @@
+import CoreText
 import Foundation
 import KestrelBuffer
 import KestrelEditor
@@ -899,6 +900,20 @@ public final class NativeEditorDocument {
 
     public func displayRowForLogicalLine(_ line: Int, widthPoints: Float) -> Int? {
         engine.displayRowForLogicalLine(line, widthPoints: widthPoints)
+    }
+
+    // MARK: - Live frame source (U1c2)
+
+    /// Builds one direct CoreText frame for the attached single Editor
+    /// authority (per-face glyphs via `EditorFrameOptions.perFaceGlyphs`,
+    /// overlay/theme/damage as requested). This is the live view path's
+    /// only frame source: no `EditorFrameBuilder.build` full-string layout
+    /// and no KDL1 encode/decode runs here.
+    public func frameWithCoreTextResult(
+        _ request: EditorFrameRequest,
+        font: CTFont
+    ) -> CoreTextFrameResult {
+        engine.frameWithCoreTextResult(request, font: font)
     }
 
     // MARK: - Syntax highlights (thin pass-through)

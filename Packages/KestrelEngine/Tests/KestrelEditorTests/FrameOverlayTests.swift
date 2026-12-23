@@ -1781,4 +1781,46 @@ final class FrameOverlayTests: XCTestCase {
         let legacyBlob = try encode(legacy)
         XCTAssertEqual(try decode(legacyBlob), legacy)
     }
+
+    // U1c2 shell column-selection host contract: suppress the linear
+    // primary selection while keeping overlay ranges and the caret cell.
+    func testShowPrimarySelectionFalseSuppressesPrimaryButKeepsOverlayRanges() {
+        let editor = Editor.fromText("hello world")
+        setSelections(editor, [Selection(anchor: 0, head: 5)])
+        let selection: UInt32 = 0x444444FF
+        let theme = EditorFrameTheme(
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: selection)
+        let viewport = Viewport(0, 1, 300)
+        let shown = editor.frame(
+            EditorFrameRequest(viewport: viewport, theme: theme))
+        XCTAssertEqual(rects(shown, rgba: selection).count, 1)
+
+        let primaryHidden = editor.frame(
+            EditorFrameRequest(
+                viewport: viewport, theme: theme,
+                options: EditorFrameOptions(
+                    showGutter: false, showPrimarySelection: false)))
+        XCTAssertTrue(
+            rects(primaryHidden, rgba: selection).isEmpty,
+            "primary selection must be suppressed for a column selection")
+
+        let overlayShown = editor.frame(
+            EditorFrameRequest(
+                viewport: viewport, theme: theme,
+                overlay: EditorFrameOverlay(
+                    additionalSelectionRanges: [6..<11]),
+                options: EditorFrameOptions(
+                    showGutter: false, showPrimarySelection: false)))
+        let overlayRects = rects(overlayShown, rgba: selection)
+        XCTAssertEqual(overlayRects.count, 1)
+        XCTAssertGreaterThan(overlayRects[0].x, 5 * editor.shaper.charAdvance(size: editor.fontSize))
+        XCTAssertEqual(
+            editor.frame(
+                EditorFrameRequest(
+                    viewport: viewport, theme: theme,
+                    options: EditorFrameOptions(showGutter: false))),
+            shown,
+            "default keep-primary option stays equivalent to the legacy frame")
+    }
 }

@@ -1055,4 +1055,70 @@ final class LayoutFacadeTests: XCTestCase {
             widthPoints: 400, options: EditorLayoutOptions(showGutter: true))
         XCTAssertGreaterThan(shownSize.width, hiddenSize.width)
     }
+
+    // U1c2 live-view priming: paint-time CoreText layout context/wrap map
+    // without fabricating rendered frame info or fold-anchor state.
+    func testPrimeCoreTextLayoutPrimesContextWithoutFrameInfo() throws {
+        let text = "aaa bbb ccc\nddd"
+        let editor = Editor(
+            buffer: Buffer.fromText(text),
+            config: EditorConfig(wrapEnabled: true, fontSize: 14))
+        let font = monoFont(14)
+        let shaper = CoreTextMonospaceShaper()
+        let advance = shaper.charAdvance(for: font)
+        let metrics = shaper.fontMetrics(font)
+        let width = Float(6) * advance
+        let options = EditorFrameOptions(
+            showGutter: false, contentInsetTop: 10, contentInsetLeft: 14,
+            gutterStyle: .padded(), perFaceGlyphs: true)
+        XCTAssertNil(editor.lastFrameInfo)
+
+        editor.primeCoreTextLayout(
+            font: font, widthPoints: width, options: options)
+        XCTAssertNil(editor.lastFrameInfo, "priming must not record a frame")
+        let context = editor.activeLayoutContext
+        XCTAssertTrue(context.isCoreText)
+        XCTAssertEqual(
+            context.fontIdentity,
+            CoreTextMonospaceShaper.fontIdentity(for: font))
+        XCTAssertEqual(context.fontSize, 14, accuracy: 1e-5)
+        XCTAssertEqual(context.charAdvance, advance, accuracy: 1e-5)
+        XCTAssertEqual(context.lineHeight, metrics.lineHeight, accuracy: 1e-5)
+        XCTAssertEqual(context.ascent, metrics.ascent, accuracy: 1e-5)
+        XCTAssertEqual(context.descent, metrics.descent, accuracy: 1e-5)
+        XCTAssertEqual(context.viewportWidth, width, accuracy: 1e-5)
+        XCTAssertEqual(context.tabWidth, 4)
+        XCTAssertEqual(context.gutterWidth, 0, accuracy: 1e-5)
+        XCTAssertEqual(context.textWidth, width, accuracy: 1e-5)
+        let activeFont = try XCTUnwrap(editor.activeLayoutFont)
+        XCTAssertTrue(CFEqual(activeFont, font))
+
+        let layoutOptions = EditorLayoutOptions(
+            contentInsetTop: 10, contentInsetLeft: 14,
+            gutterStyle: .padded(), showGutter: false)
+        XCTAssertGreaterThan(
+            editor.displayRowCount(widthPoints: width), 1,
+            "wrap map must use the primed CoreText advance")
+        let rows = editor.visibleDisplayRows(
+            scrollOffsetY: 0, viewportHeight: 60,
+            widthPoints: width, options: layoutOptions)
+        XCTAssertEqual(rows.lowerBound, 0)
+        XCTAssertGreaterThan(rows.upperBound, 0)
+        let lines = editor.visibleLogicalLines(
+            scrollOffsetY: 0, viewportHeight: 60,
+            widthPoints: width, options: layoutOptions)
+        XCTAssertEqual(lines.lowerBound, 0)
+        XCTAssertGreaterThanOrEqual(lines.upperBound, 1)
+
+        // A real frame with the same font/options keeps the same context
+        // and now records frame info.
+        let result = editor.frameWithCoreTextResult(
+            EditorFrameRequest(
+                viewport: Viewport(0, 2, width), options: options),
+            font: font)
+        XCTAssertFalse(result.hasUnsupportedFallback)
+        XCTAssertNotNil(editor.lastFrameInfo)
+        XCTAssertEqual(editor.activeLayoutContext.charAdvance, advance, accuracy: 1e-5)
+        XCTAssertEqual(editor.activeLayoutContext.viewportWidth, width, accuracy: 1e-5)
+    }
 }
