@@ -29,7 +29,7 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
 | KestrelGit | git | 183 | 247 | green | loose+packed delta object store, index v2/v3/v4, diff/gutter, ignore, status/stage/commit/amend/branch/log, local fixtures; #146 bounded smart-HTTP fetch, pack/delta ingest with thin-base/alternates limits, strict OID/commit/tag validation, transactional ref locks/CAS/rollback and redirect/body hardening. Pull/push/SSH/local/HTTP auth, reflog/FETCH_HEAD parity, streaming HTTP body limits, openat/crash-journal hardening and shell wiring remain open; default transport stays unavailable |
 | KestrelTerminal | terminal | 30 | 48 | green | VT parser/SGR/cursor/scroll/alt screen, styled grid/scrollback/reflow/links, lossy UTF-8 + output batching (incl. 15 daemon decoder/batcher tests) |
 | KestrelRemoteDaemon | remote binary | (included above) | 4 | green | macOS-only package builds; CLI --version/--help/--stdio/--root/--require-token, frame loop, token/roots/capability/protocol gates, stateful Exec/PTY/LSP/Fs+watch/Search managers, v2 mutations, Cancel and EOF bounded shutdown; 4 binary stdio integration tests (CLI/token/root/session journeys) |
-| App shell (`Tests/KestrelTests`) | capi + shell | 247 + 836 Swift | 836 existing | green (main) | full C ABI migration/cutover lands with S4 (Metal/UIKit shell) and S11 removal; app target links local KestrelBuffer/Project/Editor/Syntax/Theme/Tasks/Vim/RemoteProto/Remote/SSH products. Swift-engine paths: CoreRecoveryStore, CoreFindEngine, CoreExternalClassifier, CoreTaskProblems, SyntaxHighlighter, EditorFoldController, VimBridge, CoreTaskRunner, CoreRemoteWorkspace, live SSH daemon carrier, KestrelCore. #147 ported the four oracle suites to Swift APIs (82/82 focused simulator tests green); KestrelEditorHandle has no callers, but its file still houses the native CoreExternalClassifier used by EditorWindowModel and must be split before deletion. #145 adds the unwired direct Metal renderer foundation (17 renderer tests; 853 integration app tests green, 1 skip); #154 adds per-face glyph identity/atlas adoption in the direct renderer (23 renderer tests total; 859 app tests green, 1 skip, UI 3/3 after one flake rerun, device build green); #156 adds the `NativeEditorDocument` foundation (16 focused app tests; 875 app tests green, 1 skip, UI 3/3, device build green); #157 hardens it (`@MainActor`, stable id/metadata, `Change`+`onChange`, reload rules, strict no-baseline parity; 25 NativeEditorDocument tests; 884 app tests green, 1 skip, UI 3/3, device build green). Shell still uses SwiftUI + MetalEditorRepresentable and has not adopted NativeEditorDocument yet |
+| App shell (`Tests/KestrelTests`) | capi + shell | 247 + 836 Swift | 903 existing | green (main) | full C ABI migration/cutover lands with S4 (Metal/UIKit shell) and S11 removal; app target links local KestrelBuffer/Project/Editor/Syntax/Theme/Tasks/Vim/RemoteProto/Remote/SSH products. Swift-engine paths: CoreRecoveryStore, CoreFindEngine, CoreExternalClassifier, CoreTaskProblems, SyntaxHighlighter, EditorFoldController, VimBridge, CoreTaskRunner, CoreRemoteWorkspace, live SSH daemon carrier, KestrelCore. #147 ported the four oracle suites to Swift APIs (82/82 focused simulator tests green); KestrelEditorHandle has no callers, but its file still houses the native CoreExternalClassifier definition (no production caller after #158) and must be split before deletion. #145 adds the unwired direct Metal renderer foundation (17 renderer tests; 853 integration app tests green, 1 skip); #154 adds per-face glyph identity/atlas adoption in the direct renderer (23 renderer tests total; 859 app tests green, 1 skip, UI 3/3 after one flake rerun, device build green); #156 adds the `NativeEditorDocument` foundation (16 focused app tests; 875 app tests green, 1 skip, UI 3/3, device build green); #157 hardens it (`@MainActor`, stable id/metadata, `Change`+`onChange`, reload rules, strict no-baseline parity; 25 NativeEditorDocument tests; 884 app tests green, 1 skip, UI 3/3, device build green); #158 adopts it as EditorWindowModel's single authority (registry/projection/lifecycle/save/recovery/external parity; 17 EditorWindowModelDocumentTests + 27 NativeEditorDocument tests; 903 app tests green, 1 skip, UI 3/3, device build green). SwiftUI + MetalEditorRepresentable view/input path still uses transitional whole-text updateText; U1c wire-up remains |
 
 ## Package verification
 
@@ -70,6 +70,9 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   (KestrelEditor 212); app **884 KestrelTests passed, 1 existing skip** (25 NativeEditorDocument
   tests); serial UI **3/3 passed**; generic iOS device build succeeded; merged files identical at
   `f5e9135`.
+- #158 exact-head gates on `e0a52ec`: app **903 KestrelTests passed, 1 existing skip**
+  (17 EditorWindowModelDocumentTests, 27 NativeEditorDocument tests); serial UI **3/3 passed**;
+  generic iOS device build succeeded; merged files identical at `774ada2`.
 - `swift test --package-path Packages/KestrelRemoteDaemon`: 4 daemon binary stdio integration tests pass.
 - App simulator unit tests (`KestrelTests`): **836 tests passed, 1 existing skip, 0 failures**;
   serial `KestrelUITests`: **3/3 passed** (Folds, Smoke, Scratchpad journey). Device build
@@ -218,8 +221,18 @@ Status legend: **green** = ported suite green on `main`/`rewrite/swift-core`;
   engine baseline docs/tests. Review blocker fixed by adding epoch so clean untouched reload emits
   a distinguishable Change. Exact-head gates: engine 2,021 (Editor 212), app 884 unit tests (1 skip,
   25 NativeEditorDocument tests), UI 3/3, device build; merged files match tested head at
-  `f5e9135`. Remaining: model/view/Vim/find/syntax wiring and `CoreExternalClassifier` relocation.
-- **Pending next slices**: S4 native Metal editor surface + UIKit shell host cutover and
-  CoreExternalClassifier cleanup, S9 git pull/push/SSH/local transport and shell Source Control
-  parity, S8 SSH algorithm/e2e polish, S10 benchmark report + Swift 6 strict mode flip, S11
+  `f5e9135`.
+- **U1b2 EditorWindowModel authority adoption (#158)**: replaced stored document text/baseline
+  with an ordered `NativeEditorDocument` registry + reconciled projection, routed lifecycle/save/
+  recovery/reload/rename/memory-pressure through native docs, switched external verdicts to
+  `NativeEditorDocument.checkExternalChange` (removing production `CoreExternalClassifier` caller),
+  and confined model to `@MainActor`. Review rounds fixed large-file version-only dirty projection,
+  production late-`apply` carried baselines, recovery-store serialization/generation checks, custom
+  equality, and equal-text recovery scheduling. Exact-head gates: app 903 unit tests (1 skip,
+  17 model-authority + 27 NativeEditorDocument tests), UI 3/3, device build; merged files match
+  tested head at `774ada2`. Remaining U1c: view/representable command routing and Vim/find/syntax
+  controllers + CoreExternalClassifier relocation.
+- **Pending next slices**: S4 native Metal editor surface + UIKit shell host cutover (U1c live
+  view/controller wiring), S9 git pull/push/SSH/local transport and shell Source Control parity,
+  S8 SSH algorithm/e2e polish, S10 benchmark report + Swift 6 strict mode flip, S11
   Rust/XCFramework/C ABI removal with Will's approval.
