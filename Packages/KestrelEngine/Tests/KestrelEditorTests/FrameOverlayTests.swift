@@ -481,6 +481,22 @@ final class FrameOverlayTests: XCTestCase {
             glyphRuns(frameC, rgba: pink).flatMap { $0.glyphs }.count, 2)
         XCTAssertEqual(
             glyphRuns(frameC, rgba: red).flatMap { $0.glyphs }.count, 8)
+
+        // Same-start tie with different ends: later array entry still wins.
+        let editorD = Editor.fromText(text)
+        let frameD = editorD.frame(
+            EditorFrameRequest(
+                viewport: Viewport(0, 1, 400), theme: theme,
+                overlay: EditorFrameOverlay(
+                    highlightSpans: [
+                        HighlightSpan(range: 0..<10, rgba: red),
+                        HighlightSpan(range: 0..<4, rgba: pink),
+                    ]),
+                options: options))
+        XCTAssertEqual(
+            glyphRuns(frameD, rgba: pink).flatMap { $0.glyphs }.count, 4)
+        XCTAssertEqual(
+            glyphRuns(frameD, rgba: red).flatMap { $0.glyphs }.count, 6)
     }
 
     // MARK: - Overlay primitives
@@ -729,6 +745,55 @@ final class FrameOverlayTests: XCTestCase {
         XCTAssertEqual(crlfRects.count, 1)
         XCTAssertEqual(crlfRects[0].x, 2 * advance, accuracy: 1e-3)
         XCTAssertEqual(crlfRects[0].y, 0, accuracy: 1e-3)
+        XCTAssertEqual(crlfRects[0].w, advance, accuracy: 1e-3)
+        let crlfMetrics = crlf.shaper.fontMetrics(
+            .monospace(), size: crlf.fontSize)
+        XCTAssertEqual(crlfRects[0].h, crlfMetrics.lineHeight, accuracy: 1e-3)
+
+        // Shell parity: a selection spanning the newline plus next-line text
+        // paints only the next-line cell, not an extra line-end cell on row 0.
+        let spanning = Editor.fromText("abcd\nxy")
+        setSelections(spanning, [Selection(anchor: 4, head: 6)])
+        let spanningFrame = spanning.frame(
+            EditorFrameRequest(
+                viewport: Viewport(0, 2, 300), theme: theme, options: options))
+        let spanningRects = rects(spanningFrame, rgba: selection)
+        XCTAssertEqual(spanningRects.count, 1)
+        XCTAssertEqual(spanningRects[0].y, metrics.lineHeight, accuracy: 1e-3)
+        XCTAssertEqual(spanningRects[0].x, 0, accuracy: 1e-3)
+    }
+
+    // Follow-up: padded gutter number alignment honors the associated
+    // minimumPadding/ratio values (not hardcoded shell defaults).
+    func testPaddedGutterNumberAlignmentUsesAssociatedPadding() throws {
+        let editor = Editor.fromText("1\n2")
+        let advance = editor.shaper.charAdvance(size: editor.fontSize)
+        let theme = EditorFrameTheme(
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: 0x444444FF,
+            gutterBackground: 0x111111FF, gutterForeground: 0x222222FF,
+            gutterActiveForeground: 0x333333FF, showLineNumbers: true)
+        for (minimumPadding, ratio) in [
+            (Float(10), Float(0.25)), (Float(1), Float(0.5)),
+        ] {
+            let style = EditorGutterStyle.padded(
+                minimumPadding: minimumPadding, ratio: ratio)
+            let options = EditorFrameOptions(
+                gutterStyle: style, contentInsetTop: 0, contentInsetLeft: 0)
+            let frame = editor.frame(
+                EditorFrameRequest(
+                    viewport: Viewport(0, 2, 200), theme: theme,
+                    options: options))
+            let padding = max(minimumPadding, advance * ratio)
+            let gutterW = advance + 2 * padding
+            let numberRuns = glyphRuns(
+                frame, rgba: theme.gutterForeground)
+                .filter { $0.x < gutterW }
+            XCTAssertEqual(numberRuns.count, 1)
+            XCTAssertEqual(
+                numberRuns[0].x, gutterW - padding - advance, accuracy: 1e-3,
+                "pad \(minimumPadding)/\(ratio) should align number with gutterW - pad - width")
+        }
     }
 
     // Follow-up: multi-cursor primary-caret rule. The current-line rect and
@@ -1260,6 +1325,48 @@ final class FrameOverlayTests: XCTestCase {
             setSelections(editor, [Selection.cursor(8)])
         }
 
+        // Monospace default-source path uses the same row formula.
+        let monoConfig = EditorConfig(wrapEnabled: true, fontSize: 14)
+        let monoEditor = Editor.withConfig(
+            Buffer.fromText("aaa bbb ccc"), monoConfig)
+        setSelections(monoEditor, [Selection.cursor(8)])
+        let monoWidth: Float = 90
+        let monoAdvance = monoEditor.shaper.charAdvance(
+            size: monoEditor.fontSize)
+        for options in [EditorFrameOptions.shell, EditorFrameOptions.frame] {
+            let layoutOptions = EditorLayoutOptions(
+                contentInsetTop: options.contentInsetTop,
+                contentInsetLeft: options.contentInsetLeft,
+                gutterStyle: options.gutterStyle,
+                showGutter: options.showGutter)
+            let frame = monoEditor.frame(
+                EditorFrameRequest(
+                    viewport: Viewport(0, 2, monoWidth), theme: theme,
+                    options: options))
+            let info = try XCTUnwrap(monoEditor.lastFrameInfo)
+            let geometry = monoEditor.layoutGeometry(
+                widthPoints: monoWidth, options: layoutOptions)
+            XCTAssertEqual(info.totalDisplayRows, geometry.totalDisplayRows)
+            XCTAssertEqual(
+                monoEditor.displayRowCount(widthPoints: monoWidth),
+                geometry.totalDisplayRows)
+            XCTAssertGreaterThan(geometry.totalDisplayRows, 1)
+            let caretCell = try XCTUnwrap(frame.primitives.last.flatMap {
+                primitive -> (x: Float, y: Float)? in
+                if case .caret(let x, let y, _, _) = primitive {
+                    return (x, y)
+                }
+                return nil
+            })
+            let layoutCaret = monoEditor.caretRect(
+                forCharIndex: 8, widthPoints: monoWidth,
+                options: layoutOptions)
+            XCTAssertEqual(caretCell.y, Float(layoutCaret.minY), accuracy: 1e-3)
+            XCTAssertEqual(caretCell.x, Float(layoutCaret.minX), accuracy: 1e-3)
+            XCTAssertTrue(monoAdvance > 0)
+        }
+        _ = advance
+
         // Reviewer repro width: rendered frame, displayRowCount, and
         // layoutGeometry all agree for .shell options.
         let shellOptions = EditorFrameOptions.shell
@@ -1282,7 +1389,6 @@ final class FrameOverlayTests: XCTestCase {
             editor.displayRowCount(widthPoints: reproWidth),
             editor.layoutGeometry(
                 widthPoints: reproWidth, options: shellLayout).totalDisplayRows)
-        _ = advance
     }
 
     // MARK: - Damage metadata
@@ -1449,6 +1555,34 @@ final class FrameOverlayTests: XCTestCase {
         let scrollDamage = EditorFrameDamageCalculator.compute(
             old: before, new: scrolled, viewportWidth: 200)
         XCTAssertEqual(scrollDamage, .fullRedraw)
+    }
+
+    // Review blocker: damage snapshots use scalar-correct CRLF stripping so
+    // edit "ab\r\n" -> "ac\r\n" is detected (legacy grapheme dropLast(2)
+    // truncated both to "a") and unchanged CRLF snapshots stay .none.
+    func testDamageStateUsesScalarCorrectCRLFLineSnapshots() throws {
+        let editor = Editor.fromText("ab\r\ncd")
+        let viewport = Viewport(0, 2, 200)
+        let before = editor.frameDamageState(for: viewport)
+        XCTAssertEqual(before.lines, ["ab", "cd"])
+        let unchanged = editor.frameDamageState(for: viewport)
+        XCTAssertEqual(
+            EditorFrameDamageCalculator.compute(
+                old: before, new: unchanged, viewportWidth: 200),
+            .none)
+        _ = try editor.applyReplaceRange(
+            0..<2, "ac", selectionsAfter: SelectionSet([Selection.cursor(0)]),
+            groupableTyping: false)
+        let after = editor.frameDamageState(for: viewport)
+        XCTAssertEqual(after.lines, ["ac", "cd"])
+        let damage = EditorFrameDamageCalculator.compute(
+            old: before, new: after, viewportWidth: 200)
+        guard case .rects(let rects) = damage else {
+            return XCTFail("expected CRLF edit damage, got \(damage)")
+        }
+        XCTAssertEqual(rects.count, 1)
+        XCTAssertEqual(rects[0].y, 0, accuracy: 1e-3)
+        XCTAssertEqual(rects[0].h, before.lineHeight, accuracy: 1e-3)
     }
 
     // Shell damage view wiring / KDL1 compatibility: explicit request

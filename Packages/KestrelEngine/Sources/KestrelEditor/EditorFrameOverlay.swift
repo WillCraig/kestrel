@@ -76,7 +76,14 @@
 // queries, caret/selection rects, and hit-testing agree for `.shell` and
 // `.frame` options. Multi-cursor current-line and active-gutter colour use
 // the same primary-caret rule: the first selection in `SelectionSet` order.
-// Newline-only/empty-line selections paint the line-end cell.
+// Newline-only/empty-line selections paint the line-end cell; like the
+// shell adapter, the cell is emitted only when the selection ends exactly
+// after the full terminator (LF or CRLF) and covers no text on that row.
+// Legacy `frameWithTheme`/`frameWithCoreText` keep historical CRLF
+// terminator handling for byte identity; scalar-correct terminator handling
+// applies to non-legacy overlay requests. The active layout context records
+// the last rendered frame's actual primitive gutter/text area (shell padded
+// and inset values for shell overlay requests).
 //
 // Known gaps / non-claims (honest remaining cutover work):
 // - This is an engine seam only. The app's `MetalEditorView`/renderer and
@@ -608,11 +615,25 @@ func editorFrameGutterWidth(
     switch style {
     case .frame:
         return Float(digits + 2) * advance
+    case .padded:
+        return Float(digits) * advance
+            + 2 * editorFrameGutterPadding(style: style, advance: advance)
+    }
+}
+
+/// Horizontal gutter padding for the chosen style: engine frame uses
+/// half an advance; shell padded uses the style's associated
+/// `minimumPadding`/`ratio` (not hardcoded shell defaults).
+func editorFrameGutterPadding(
+    style: EditorGutterStyle, advance: Float
+) -> Float {
+    switch style {
+    case .frame:
+        return advance * 0.5
     case .padded(let minimumPadding, let ratio):
         let minPad = minimumPadding.isFinite ? max(0, minimumPadding) : 0
         let resolvedRatio = ratio.isFinite ? max(0, ratio) : 0.75
-        let padding = max(minPad, advance * resolvedRatio)
-        return Float(digits) * advance + 2 * padding
+        return max(minPad, advance * resolvedRatio)
     }
 }
 
@@ -879,10 +900,13 @@ extension Editor {
                     row.logicalLine + 1 < buffer.lineCount
                     ? max(0, buffer.lineStartChar(row.logicalLine + 1) - contentEnd)
                     : 0
+                // Shell selectionRects paints the line-end cell only when
+                // the selection ends exactly after the terminator and has
+                // no text on this row (newline-only/empty-line).
                 let coversTerminator =
                     terminatorLength > 0 && row.isLineEnd
-                    && range.upperBound > contentEnd
-                    && range.lowerBound < contentEnd + terminatorLength
+                    && range.upperBound == contentEnd + terminatorLength
+                    && range.lowerBound <= contentEnd
                 let y = insetTop + Float(slot) * lineHeight
                 if lo >= hi {
                     if coversHidden && textWidth > 0 {
@@ -1073,9 +1097,8 @@ extension Editor {
         let clipX = textWidth + advance
         let gutterCursorLine = primaryLine
         let cursorVisibleIndex = gutterCursorLine.map { visibleLogicalIndex($0) }
-        let gutterNumberPad: Float =
-            options.gutterStyle == .frame
-            ? advance * 0.5 : max(6, advance * 0.75)
+        let gutterNumberPad = editorFrameGutterPadding(
+            style: options.gutterStyle, advance: advance)
         let foldSuffixColor = theme.resolvedFoldPlaceholder
         let foldIndicatorColor = theme.resolvedFoldIndicator
 

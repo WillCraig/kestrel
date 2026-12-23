@@ -15,7 +15,10 @@
 // used points with content insets/scroll offset; the host maps its
 // scroll offset to `firstRow` before calling this helper. Folds or soft
 // wrap make logical lines and display rows diverge, so those layouts
-// fall back to a full redraw rather than guessing a band.
+// fall back to a full redraw rather than guessing a band. Identical
+// snapshots return `.none` before that check, so hosts must force a full
+// redraw on any fold range/open-state change even when the snapshot is
+// otherwise unchanged.
 
 import Foundation
 import KestrelRender
@@ -57,7 +60,10 @@ public enum EditorFrameDamage: Equatable, Sendable {
 /// spans/find/easymotion/diagnostics, caret shape/colour, fold content
 /// changes, or other style/overlay state; the host must request a full
 /// redraw when those change. Damage is row-based and intentionally falls
-/// back to full redraw for folds/soft wrap and scroll changes.
+/// back to full redraw for folds/soft wrap and scroll changes. Because
+/// identical snapshots return `.none` before the fold/wrap flag is checked,
+/// the host must also force a full redraw on any fold range/open-state
+/// change (or wrap-config change) regardless of snapshot equality.
 public struct EditorFrameDamageState: Equatable, Sendable {
     public var lines: [String]
     public var lineStarts: [Int]
@@ -68,7 +74,9 @@ public struct EditorFrameDamageState: Equatable, Sendable {
     public var selections: [Range<Int>]
     /// True when folds or soft wrap are active (logical lines and
     /// display rows no longer map 1:1). Any non-identical change then
-    /// reports a full redraw.
+    /// reports a full redraw. Identical snapshots still return `.none`, so
+    /// the host must force full redraw on fold range/open-state changes
+    /// regardless of equality.
     public var hasVariableRowLayout: Bool
 
     public init(
@@ -308,7 +316,7 @@ extension Editor {
         lines.reserveCapacity(lineCount)
         starts.reserveCapacity(lineCount)
         for index in 0..<lineCount {
-            lines.append(stripTerminator(buffer.line(index)))
+            lines.append(stripTerminatorScalars(buffer.line(index)))
             starts.append(buffer.lineStartChar(index))
         }
         let len = buffer.lenChars
