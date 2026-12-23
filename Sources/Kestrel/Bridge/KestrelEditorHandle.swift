@@ -1,6 +1,5 @@
 import Foundation
 import KestrelCore
-import KestrelEditor
 
 /// Swift bridge to the kestrel-core editor-handle C ABI: document
 /// open/close and frame production (`kestrel_editor_open`,
@@ -639,43 +638,6 @@ extension ExternalChangeVerdict {
         case 3: self = .conflict
         case 4: self = .deleted
         default: self = .conflict
-        }
-    }
-}
-
-/// Asks kestrel-core to classify an external change (issue #50).
-///
-/// The shell owns the live buffer string, so the oracle editor is
-/// seeded with the *saved* bytes (becoming core's saved state),
-/// the live buffer text is replayed as a select-all + paste edit,
-/// and `kestrel_editor_check_external` then compares disk vs
-/// saved and buffer vs saved over the true contents. `reseed`
-/// cannot be used for the replay — it re-baselines as clean by
-/// contract. Returns nil when core cannot run (inert handle,
-/// rejected paste), leaving the caller to its Swift planner,
-/// whose truth table is identical.
-enum CoreExternalClassifier {
-    static func classify(
-        savedText: String,
-        bufferText: String,
-        diskBytes: [UInt8]?
-    ) -> ExternalChangeVerdict? {
-        let editor = KestrelEditor.Editor.fromText(savedText)
-        let all = KestrelEditor.SelectionSet([
-            KestrelEditor.Selection(anchor: 0, head: editor.buffer.lenChars)
-        ])
-        do {
-            _ = try editor.handle(.setSelections(all))
-            _ = try editor.handle(.paste(bufferText))
-        } catch {
-            return nil
-        }
-        switch editor.checkExternalChange(diskBytes: diskBytes) {
-        case .unchanged: return .unchanged
-        case .externalOnly: return .externalOnly
-        case .localOnly: return .localOnly
-        case .conflict: return .conflict
-        case .deleted: return .deleted
         }
     }
 }
