@@ -61,6 +61,23 @@
 // clip to the text width plus one advance; selection/easymotion rects
 // clip to the text area; folds hide body rows and paint header suffix /
 // indicator; wrap composes before rows.
+//
+// Known gaps / non-claims (honest remaining cutover work):
+// - This is an engine seam only. The app's `MetalEditorView`/renderer and
+//   `EditorFrameBuilder` wiring still need to adopt it (U1/U2), convert the
+//   shell's `Character`/UTF-16 offsets to scalar offsets, and pass the full
+//   app theme palettes through `EditorFrameTheme` (only the shell
+//   `kestrelNight` subset and engine default are provided here).
+// - `tokenRemap` maps source colours supplied by the caller; it does not
+//   duplicate the app `SyntaxPalette.coreColorMap` identity table.
+// - Left/top content insets are supported; there is no right/bottom frame
+//   padding option. Wrapped problem underlines anchor to the logical line's
+//   first visible row (unwrapped lines match shell coordinates).
+// - Damage calculation is a pure row-band helper for host use; it is not
+//   wired into the renderer or `MetalEditorView` yet. Folds/soft wrap and
+//   scroll changes intentionally fall back to a full redraw.
+// - The builder still allocates per frame; no zero-allocation or device
+//   frame-budget claim is made.
 
 import CoreText
 import Foundation

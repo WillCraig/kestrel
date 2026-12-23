@@ -28,10 +28,13 @@ public enum EditorFrameDamage: Equatable, Sendable {
     case fullRedraw
     case rects([DamageRect])
 
-    /// Whether this damage covers the whole viewport.
+    /// Whether this damage covers the whole viewport. `.none` means the
+    /// host may skip rendering entirely, so it is not a full redraw.
     public var isFullRedraw: Bool {
         switch self {
-        case .none, .fullRedraw:
+        case .none:
+            return false
+        case .fullRedraw:
             return true
         case .rects(let rects):
             return rects.isEmpty
