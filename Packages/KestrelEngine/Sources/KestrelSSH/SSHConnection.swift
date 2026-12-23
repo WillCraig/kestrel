@@ -10,6 +10,7 @@ struct SSHHandshakeResult {
     let serverVersion: String
     let sessionID: [UInt8]
     let serverSignatureAlgorithms: [String]
+    let hostKeyBlob: [UInt8]
 }
 
 /// Parses SSH_MSG_EXT_INFO and returns extension name -> value strings.
@@ -302,7 +303,8 @@ func sshPerformHandshake(
             return SSHHandshakeResult(
                 serverVersion: serverVersion,
                 sessionID: sessionID,
-                serverSignatureAlgorithms: serverSignatureAlgorithms
+                serverSignatureAlgorithms: serverSignatureAlgorithms,
+                hostKeyBlob: hostKeyBlob
             )
         case SSHMessage.userauthFailure:
             throw SSHError.authFailed
@@ -326,6 +328,7 @@ final class SSHConnectionCore: @unchecked Sendable {
     let serverVersion: String
     let sessionID: [UInt8]
     let serverSignatureAlgorithms: [String]
+    let hostKeyBlob: [UInt8]
 
     private let stateLock = NSCondition()
     private enum State {
@@ -338,6 +341,18 @@ final class SSHConnectionCore: @unchecked Sendable {
     private var nextChannelID: UInt32 = 0
     private var readerFinished = false
 
+    // Outbound wire gate / rekey state. Held across a whole key exchange so
+    // no application packet can be written between KEXINIT and NEWKEYS.
+    private let sendGate = NSCondition()
+    private var rekeyActive = false
+    private var pendingOutbound: [[UInt8]] = []
+    private var rekeyRequested = false
+    private var rekeyGeneration: UInt64 = 0
+    private var bytesSinceRekey = 0
+    private var lastRekeyNanos: UInt64 = SSHConnectionCore.monotonicNanos()
+    private var readerThreadID: pthread_t?
+    private var keepalive: SSHKeepaliveTracker
+
     init(
         stream: SSHSocketStream, codec: SSHPacketCodec, config: ConnectionConfig,
         handshake: SSHHandshakeResult
@@ -348,6 +363,26 @@ final class SSHConnectionCore: @unchecked Sendable {
         self.serverVersion = handshake.serverVersion
         self.sessionID = handshake.sessionID
         self.serverSignatureAlgorithms = handshake.serverSignatureAlgorithms
+        self.hostKeyBlob = handshake.hostKeyBlob
+        self.keepalive = SSHKeepaliveTracker(
+            interval: config.keepaliveInterval, countMax: config.keepaliveCountMax,
+            now: SSHConnectionCore.monotonicNanos())
+    }
+
+    static func monotonicNanos() -> UInt64 {
+        DispatchTime.now().uptimeNanoseconds
+    }
+
+    var closeReason: SSHError? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return closeError
+    }
+
+    var rekeyCount: UInt64 {
+        sendGate.lock()
+        defer { sendGate.unlock() }
+        return rekeyGeneration
     }
 
     func startReader() {
@@ -365,20 +400,100 @@ final class SSHConnectionCore: @unchecked Sendable {
     }
 
     func sendPacket(_ payload: [UInt8], deadline: SSHDeadline?) throws {
+        sendGate.lock()
+        if rekeyActive {
+            // During key re-exchange application packets (channel data,
+            // replies, window adjusts) are queued until NEWKEYS completes.
+            stateLock.lock()
+            let closed = state == .closed
+            let error = closeError ?? SSHError.closed
+            stateLock.unlock()
+            if closed {
+                sendGate.unlock()
+                throw error
+            }
+            pendingOutbound.append(payload)
+            sendGate.unlock()
+            return
+        }
         stateLock.lock()
         if state == .closed {
             let error = closeError ?? SSHError.closed
             stateLock.unlock()
+            sendGate.unlock()
             throw error
         }
         stateLock.unlock()
         do {
             try codec.writePacket(payload, to: stream, deadline: deadline)
         } catch {
+            sendGate.unlock()
             let mapped = sshMapEstablishedError(error)
             failConnection(mapped)
             throw mapped
         }
+        bytesSinceRekey += payload.count + 16
+        if config.rekeyBytesLimit > 0 && bytesSinceRekey >= config.rekeyBytesLimit {
+            rekeyRequested = true
+        }
+        sendGate.unlock()
+    }
+
+    /// Best-effort request for a client-initiated rekey (the reader thread
+    /// performs it between packets).
+    func requestRekey() {
+        sendGate.lock()
+        rekeyRequested = true
+        sendGate.broadcast()
+        sendGate.unlock()
+    }
+
+    /// Requests a client-initiated rekey and waits until it completes or the
+    /// deadline/connection closes.
+    func rekeyAndWait(deadline: SSHDeadline?) throws {
+        sendGate.lock()
+        stateLock.lock()
+        let closed = state == .closed
+        let closeError = self.closeError ?? SSHError.closed
+        stateLock.unlock()
+        if closed {
+            sendGate.unlock()
+            throw closeError
+        }
+        rekeyRequested = true
+        let target = rekeyGeneration + 1
+        sendGate.broadcast()
+        while rekeyGeneration < target {
+            stateLock.lock()
+            let closedNow = state == .closed
+            let errorNow = self.closeError ?? SSHError.closed
+            stateLock.unlock()
+            if closedNow {
+                sendGate.unlock()
+                throw errorNow
+            }
+            if let deadline {
+                if deadline.expired {
+                    sendGate.unlock()
+                    throw SSHError.deadlineExceeded(
+                        operation: "SshConnection::rekey", timeout: deadline.timeout)
+                }
+                let wait = deadline.waitSeconds
+                if wait <= 0 {
+                    sendGate.unlock()
+                    throw SSHError.deadlineExceeded(
+                        operation: "SshConnection::rekey", timeout: deadline.timeout)
+                }
+                if !sendGate.wait(until: Date(timeIntervalSinceNow: wait)) {
+                    sendGate.unlock()
+                    throw SSHError.deadlineExceeded(
+                        operation: "SshConnection::rekey", timeout: deadline.timeout)
+                }
+            } else {
+                sendGate.wait()
+            }
+        }
+        sendGate.unlock()
     }
 
     func sendChannelEOF(remoteID: UInt32, deadline: SSHDeadline?) throws {
@@ -504,6 +619,9 @@ final class SSHConnectionCore: @unchecked Sendable {
             channel.fail(error)
         }
         stream.shutdown()
+        sendGate.lock()
+        sendGate.broadcast()
+        sendGate.unlock()
     }
 
     private func channelFor(_ id: UInt32) -> SSHChannel? {
@@ -512,14 +630,67 @@ final class SSHConnectionCore: @unchecked Sendable {
         return channels[id]
     }
 
+    private func pollTimeoutMilliseconds() -> Int64 {
+        var milliseconds: Int64 = 50
+        if keepalive.isEnabled {
+            let intervalMs = Int64(max(1, keepalive.intervalNanos / 1_000_000))
+            milliseconds = min(milliseconds, max(1, intervalMs / 2))
+        }
+        return milliseconds
+    }
+
+    private func shouldStartRekey(now: UInt64) -> Bool {
+        sendGate.lock()
+        defer { sendGate.unlock() }
+        if rekeyRequested { return true }
+        let timeLimit = sshDurationNanoseconds(config.rekeyTimeLimit)
+        if timeLimit > 0 && now >= lastRekeyNanos {
+            if now - lastRekeyNanos >= timeLimit { return true }
+        }
+        return false
+    }
+
     private func readLoop() {
+        readerThreadID = pthread_self()
         while true {
+            let deadline = SSHDeadline(
+                timeout: .milliseconds(pollTimeoutMilliseconds()))
             let payload: [UInt8]
             do {
-                payload = try codec.readPacket(from: stream, deadline: nil)
+                payload = try codec.readPacket(from: stream, deadline: deadline)
+            } catch let streamError as SSHStreamError {
+                if case .timeout = streamError {
+                    if !handleIdleTick() { break }
+                    continue
+                }
+                failConnection(sshMapEstablishedError(streamError))
+                break
             } catch {
                 failConnection(sshMapEstablishedError(error))
                 break
+            }
+            keepalive.noteInbound(now: Self.monotonicNanos())
+            if payload.first == SSHMessage.kexInit {
+                do {
+                    let deferred = try performRekey(serverKexInitPayload: payload)
+                    keepalive.noteInbound(now: Self.monotonicNanos())
+                    var keepGoing = true
+                    for packet in deferred {
+                        keepGoing = try handlePacket(packet)
+                        if !keepGoing { break }
+                    }
+                    if !keepGoing {
+                        failConnection(.closed)
+                        break
+                    }
+                } catch let error as SSHError {
+                    failConnection(error)
+                    break
+                } catch {
+                    failConnection(.io(String(describing: error)))
+                    break
+                }
+                continue
             }
             do {
                 let keepGoing = try handlePacket(payload)
@@ -534,12 +705,299 @@ final class SSHConnectionCore: @unchecked Sendable {
                 failConnection(.io(String(describing: error)))
                 break
             }
+            if shouldStartRekey(now: Self.monotonicNanos()) {
+                do {
+                    let deferred = try performRekey(serverKexInitPayload: nil)
+                    keepalive.noteInbound(now: Self.monotonicNanos())
+                    var keepGoing = true
+                    for packet in deferred {
+                        keepGoing = try handlePacket(packet)
+                        if !keepGoing { break }
+                    }
+                    if !keepGoing {
+                        failConnection(.closed)
+                        break
+                    }
+                } catch let error as SSHError {
+                    failConnection(error)
+                    break
+                } catch {
+                    failConnection(.io(String(describing: error)))
+                    break
+                }
+            }
         }
         stream.close()
+        sendGate.lock()
+        rekeyActive = false
+        sendGate.broadcast()
+        sendGate.unlock()
         stateLock.lock()
         readerFinished = true
         stateLock.broadcast()
         stateLock.unlock()
+    }
+
+    /// Periodic work while no packet is arriving (poll deadline expired).
+    private func handleIdleTick() -> Bool {
+        let now = Self.monotonicNanos()
+        if keepalive.isEnabled {
+            switch keepalive.tick(now: now) {
+            case .none:
+                break
+            case .send:
+                do {
+                    try sendPacket(sshKeepaliveRequestPayload(), deadline: nil)
+                } catch {
+                    return false
+                }
+            case .timeout:
+                failConnection(.timeout)
+                return false
+            }
+        }
+        if shouldStartRekey(now: now) {
+            do {
+                let deferred = try performRekey(serverKexInitPayload: nil)
+                keepalive.noteInbound(now: Self.monotonicNanos())
+                for packet in deferred {
+                    if !(try handlePacket(packet)) {
+                        failConnection(.closed)
+                        return false
+                    }
+                }
+            } catch let error as SSHError {
+                failConnection(error)
+                return false
+            } catch {
+                failConnection(.io(String(describing: error)))
+                return false
+            }
+        }
+        return true
+    }
+
+    private func writeKexPacket(_ payload: [UInt8]) throws {
+        sendGate.lock()
+        defer { sendGate.unlock() }
+        do {
+            try codec.writePacket(payload, to: stream, deadline: nil)
+        } catch {
+            throw sshMapEstablishedError(error)
+        }
+    }
+
+    private func writePacketGateHeld(_ payload: [UInt8]) throws {
+        do {
+            try codec.writePacket(payload, to: stream, deadline: nil)
+        } catch {
+            throw sshMapEstablishedError(error)
+        }
+    }
+
+    /// Performs a key re-exchange (client- or server-initiated). Runs on the
+    /// reader thread and holds `sendGate` for the whole exchange so other
+    /// threads' application packets are queued until NEWKEYS. Sequence
+    /// numbers are never reset; key derivation uses the original session ID.
+    private func performRekey(serverKexInitPayload initialServerKex: [UInt8]?) throws
+        -> [[UInt8]]
+    {
+        sendGate.lock()
+        if rekeyActive {
+            sendGate.unlock()
+            throw SSHError.protocolError("overlapping SSH key exchange")
+        }
+        rekeyActive = true
+        rekeyRequested = false
+        sendGate.unlock()
+        var completed = false
+        defer {
+            if !completed {
+                sendGate.lock()
+                rekeyActive = false
+                pendingOutbound.removeAll()
+                sendGate.broadcast()
+                sendGate.unlock()
+            }
+        }
+        let clientKexInit = SSHKexInit.clientDefault(cookie: sshRandomBytes(16))
+        let clientKexInitPayload = clientKexInit.payload()
+        let ephemeral = Curve25519.KeyAgreement.PrivateKey()
+        let clientEphemeral = Array(ephemeral.publicKey.rawRepresentation)
+        try writeKexPacket(clientKexInitPayload)
+        var initWriter = SSHWriter()
+        initWriter.writeByte(SSHMessage.kexECDHInit)
+        initWriter.writeString(clientEphemeral)
+        try writeKexPacket(initWriter.bytes)
+
+        var serverKexInitPayload: [UInt8]?
+        var serverKexInitParsed: SSHKexInit?
+        var negotiated: SSHNegotiatedAlgorithms?
+        if let initialServerKex {
+            serverKexInitPayload = initialServerKex
+            let parsed = try SSHKexInit.parse(payload: initialServerKex)
+            serverKexInitParsed = parsed
+            negotiated = try SSHNegotiatedAlgorithms.negotiate(
+                client: clientKexInit, server: parsed)
+        }
+        var discardGuessedReply = false
+        var deferredPackets: [[UInt8]] = []
+        var replyPayload: [UInt8]?
+        while replyPayload == nil {
+            let packet = try codec.readPacket(from: stream, deadline: nil)
+            guard let type = packet.first else {
+                throw SSHError.protocolError("empty SSH packet during rekey")
+            }
+            switch type {
+            case SSHMessage.kexInit:
+                guard serverKexInitPayload == nil else {
+                    throw SSHError.protocolError("duplicate SSH_MSG_KEXINIT during rekey")
+                }
+                let parsed = try SSHKexInit.parse(payload: packet)
+                serverKexInitPayload = packet
+                serverKexInitParsed = parsed
+                let negotiatedNow = try SSHNegotiatedAlgorithms.negotiate(
+                    client: clientKexInit, server: parsed)
+                negotiated = negotiatedNow
+                if parsed.firstKexPacketFollows {
+                    let guessedKex = parsed.kexAlgorithms.first
+                    let guessedHostKey = parsed.hostKeyAlgorithms.first
+                    if guessedKex != negotiatedNow.kex
+                        || guessedHostKey != negotiatedNow.hostKeyAlgorithm
+                    {
+                        discardGuessedReply = true
+                    }
+                }
+            case SSHMessage.kexECDHReply:
+                if discardGuessedReply {
+                    discardGuessedReply = false
+                    continue
+                }
+                replyPayload = packet
+            case SSHMessage.ignore, SSHMessage.debug:
+                continue
+            case SSHMessage.disconnect:
+                throw SSHError.closed
+            default:
+                // In-flight application packets sent before the peer saw
+                // our KEXINIT are legal; deliver them after NEWKEYS.
+                if serverKexInitPayload == nil {
+                    deferredPackets.append(packet)
+                    continue
+                }
+                throw SSHError.protocolError(
+                    "unexpected message \(type) during key re-exchange")
+            }
+        }
+        guard let serverKexInitPayload, let negotiated, let replyPayload,
+            serverKexInitParsed != nil
+        else {
+            throw SSHError.protocolError("incomplete key re-exchange")
+        }
+        var replyReader = SSHReader(replyPayload)
+        _ = try replyReader.readByte()
+        let hostKeyBlob = try replyReader.readString()
+        let serverEphemeral = try replyReader.readString()
+        let signatureBlob = try replyReader.readString()
+        guard replyReader.isAtEnd else {
+            throw SSHError.protocolError("trailing bytes in SSH_MSG_KEX_ECDH_REPLY")
+        }
+        guard hostKeyBlob == self.hostKeyBlob else {
+            throw SSHError.cryptoError("server host key changed during rekey")
+        }
+        guard serverEphemeral.count == 32 else {
+            throw SSHError.protocolError("invalid X25519 server ephemeral key length")
+        }
+        let hostKey = try SSHHostKey(blob: hostKeyBlob)
+        guard sshHostKeyMatchesAlgorithm(hostKey, negotiated.hostKeyAlgorithm) else {
+            throw SSHError.protocolError("server host key type does not match negotiated algorithm")
+        }
+        let serverPublicKey: Curve25519.KeyAgreement.PublicKey
+        do {
+            serverPublicKey = try Curve25519.KeyAgreement.PublicKey(
+                rawRepresentation: Data(serverEphemeral))
+        } catch {
+            throw SSHError.protocolError("invalid X25519 server public key")
+        }
+        let sharedSecret: SharedSecret
+        do {
+            sharedSecret = try ephemeral.sharedSecretFromKeyAgreement(with: serverPublicKey)
+        } catch {
+            throw SSHError.cryptoError("X25519 key agreement failed during rekey")
+        }
+        let sharedSecretRaw = sharedSecret.withUnsafeBytes { Array($0) }
+        guard sharedSecretRaw.contains(where: { $0 != 0 }) else {
+            throw SSHError.protocolError("all-zero X25519 shared secret")
+        }
+        let exchangeHash = SSHKeyDerivation.exchangeHash(
+            clientVersion: SSHDefaults.clientVersion,
+            serverVersion: serverVersion,
+            clientKexInit: clientKexInitPayload,
+            serverKexInit: serverKexInitPayload,
+            hostKeyBlob: hostKeyBlob,
+            clientEphemeral: clientEphemeral,
+            serverEphemeral: serverEphemeral,
+            sharedSecret: sharedSecretRaw
+        )
+        let signatureValid = try hostKey.verifySignature(
+            signatureBlob: signatureBlob,
+            negotiatedAlgorithm: negotiated.hostKeyAlgorithm,
+            data: exchangeHash
+        )
+        guard signatureValid else {
+            throw SSHError.cryptoError("server host key signature is invalid during rekey")
+        }
+        let mpintEncodedSharedSecret = SSHWriter.mpintEncoded(sharedSecretRaw)
+        func derive(_ letter: UInt8, _ length: Int) -> [UInt8] {
+            SSHKeyDerivation.deriveKey(
+                letter: letter,
+                length: length,
+                mpintEncodedSharedSecret: mpintEncodedSharedSecret,
+                exchangeHash: exchangeHash,
+                sessionID: sessionID
+            )
+        }
+        let ivClientToServer = derive(
+            UInt8(ascii: "A"), negotiated.cipherClientToServer.ivLength)
+        let ivServerToClient = derive(
+            UInt8(ascii: "B"), negotiated.cipherServerToClient.ivLength)
+        let keyClientToServer = derive(
+            UInt8(ascii: "C"), negotiated.cipherClientToServer.keyLength)
+        let keyServerToClient = derive(
+            UInt8(ascii: "D"), negotiated.cipherServerToClient.keyLength)
+        try writeKexPacket([SSHMessage.newKeys])
+        try codec.installSendCipher(
+            suite: negotiated.cipherClientToServer, key: keyClientToServer, iv: ivClientToServer)
+        while true {
+            let packet = try codec.readPacket(from: stream, deadline: nil)
+            if packet == [SSHMessage.newKeys] { break }
+            if let type = packet.first, type == SSHMessage.ignore || type == SSHMessage.debug {
+                continue
+            }
+            throw SSHError.protocolError("expected SSH_MSG_NEWKEYS from server during rekey")
+        }
+        try codec.installReceiveCipher(
+            suite: negotiated.cipherServerToClient, key: keyServerToClient, iv: ivServerToClient)
+        // Flush application packets queued during the exchange, in order,
+        // under the new send keys, then release the gate.
+        sendGate.lock()
+        for pending in pendingOutbound {
+            do {
+                try codec.writePacket(pending, to: stream, deadline: nil)
+            } catch {
+                sendGate.unlock()
+                throw sshMapEstablishedError(error)
+            }
+        }
+        pendingOutbound.removeAll()
+        bytesSinceRekey = 0
+        lastRekeyNanos = Self.monotonicNanos()
+        rekeyGeneration += 1
+        rekeyActive = false
+        completed = true
+        sendGate.broadcast()
+        sendGate.unlock()
+        return deferredPackets
     }
 
     /// Returns false when the connection should stop reading (peer
@@ -557,7 +1015,7 @@ final class SSHConnectionCore: @unchecked Sendable {
             _ = try? reader.readStringUTF8()
             return false
         case SSHMessage.ignore, SSHMessage.debug, SSHMessage.unimplemented,
-            SSHMessage.extInfo:
+            SSHMessage.extInfo, SSHMessage.requestSuccess, SSHMessage.requestFailure:
             return true
         case SSHMessage.globalRequest:
             _ = try reader.readStringUTF8()
@@ -686,6 +1144,11 @@ final class SSHConnectionCore: @unchecked Sendable {
     }
 }
 
+private func sshRandomBytes(_ count: Int) -> [UInt8] {
+    var rng = SystemRandomNumberGenerator()
+    return (0..<count).map { _ in UInt8.random(in: 0...255, using: &rng) }
+}
+
 private func sshMapEstablishedError(_ error: Error) -> SSHError {
     if let error = error as? SSHError { return error }
     if let streamError = error as? SSHStreamError {
@@ -736,6 +1199,32 @@ public final class SshConnection: @unchecked Sendable {
 
     /// True once the connection is closed.
     public var isClosed: Bool { core.isClosed }
+
+    /// Typed reason the connection closed, if it has closed (e.g. `.timeout`
+    /// after unanswered keepalives).
+    public var closeError: SSHError? { core.closeReason }
+
+    /// Number of completed key re-exchanges after the initial handshake.
+    public var rekeyCount: UInt64 { core.rekeyCount }
+
+    /// Requests a client-initiated key re-exchange without waiting.
+    public func requestRekey() {
+        core.requestRekey()
+    }
+
+    /// Performs a client-initiated key re-exchange and waits for its
+    /// completion (or `timeout` / connection close).
+    public func rekeySync(timeout: Duration = .seconds(10)) throws {
+        let deadline = SSHDeadline(timeout: timeout)
+        try core.rekeyAndWait(deadline: deadline)
+    }
+
+    /// Async variant of `rekeySync`.
+    public func rekey(timeout: Duration = .seconds(10)) async throws {
+        try await sshRunBlocking {
+            try self.rekeySync(timeout: timeout)
+        }
+    }
 
     /// Connects and authenticates according to `config` without blocking the
     /// caller's cooperative executor.
@@ -908,6 +1397,9 @@ public final class SshConnection: @unchecked Sendable {
             case .exitStatus(let status):
                 output.status = status
             case .closed:
+                if output.status == nil, case .timeout? = core.closeReason {
+                    throw SSHError.timeout
+                }
                 return output
             default:
                 break

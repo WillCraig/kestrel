@@ -17,6 +17,33 @@ private func hexString(_ bytes: [UInt8]) -> String {
     bytes.map { String(format: "%02x", $0) }.joined()
 }
 
+private final class ScriptedTimeoutStream: SSHByteStream {
+    private var data: [UInt8]
+    private var offset = 0
+    private var call = 0
+    private let timeoutCalls: Set<Int>
+
+    init(_ data: [UInt8], timeoutCalls: Set<Int>) {
+        self.data = data
+        self.timeoutCalls = timeoutCalls
+    }
+
+    func writeAll(_ bytes: [UInt8], deadline: SSHDeadline?) throws {}
+    func readExactly(_ count: Int, deadline: SSHDeadline?) throws -> [UInt8] {
+        call += 1
+        if timeoutCalls.contains(call) { throw SSHStreamError.timeout }
+        guard data.count - offset >= count else { throw SSHStreamError.eof }
+        let slice = Array(data[offset..<(offset + count)])
+        offset += count
+        return slice
+    }
+    func readLine(maxLength: Int, deadline: SSHDeadline?) throws -> [UInt8] {
+        throw SSHStreamError.eof
+    }
+    func shutdown() {}
+    func close() {}
+}
+
 final class SSHChaChaPolyTests: XCTestCase {
     // RFC 8439 section 2.3.2 ChaCha20 block function test vector.
     func testChaCha20BlockRFC8439Vector() {
@@ -94,4 +121,45 @@ final class SSHChaChaPolyTests: XCTestCase {
             try reader.readPacket(from: MemoryByteStream(readBytes: stream.written)), payload)
         XCTAssertEqual(reader.receiveSequence, 1)
     }
+    func testPacketCodecResumesAfterTimeoutBetweenHeaderAndBody() throws {
+        let payload = Array("resume-after-timeout".utf8)
+        for suite in [SSHCipherSuite.aes128GCM, .chacha20Poly1305] {
+            let key =
+                suite == .chacha20Poly1305
+                ? Array(UInt8(0)...UInt8(63)) : Array(UInt8(0)..<UInt8(16))
+            let iv = suite == .chacha20Poly1305 ? [] : Array(UInt8(0)..<UInt8(12))
+            let writer = SSHPacketCodec(padding: { count in [UInt8](repeating: 0, count: count) })
+            try writer.installSendCipher(suite: suite, key: key, iv: iv)
+            let bytes = MemoryByteStream()
+            try writer.writePacket(payload, to: bytes)
+
+            // Timeout before the header bytes arrive.
+            let reader1 = SSHPacketCodec()
+            try reader1.installReceiveCipher(suite: suite, key: key, iv: iv)
+            let stream1 = ScriptedTimeoutStream(bytes.written, timeoutCalls: [1])
+            XCTAssertThrowsError(try reader1.readPacket(from: stream1)) { error in
+                guard case SSHStreamError.timeout = error else {
+                    return XCTFail("expected stream timeout, got \(error)")
+                }
+            }
+            XCTAssertEqual(reader1.receiveSequence, 0)
+            XCTAssertEqual(try reader1.readPacket(from: stream1), payload)
+            XCTAssertEqual(reader1.receiveSequence, 1)
+
+            // Timeout after header and encrypted length were consumed but
+            // before body bytes arrive; the codec must retain state.
+            let reader2 = SSHPacketCodec()
+            try reader2.installReceiveCipher(suite: suite, key: key, iv: iv)
+            let stream2 = ScriptedTimeoutStream(bytes.written, timeoutCalls: [2])
+            XCTAssertThrowsError(try reader2.readPacket(from: stream2)) { error in
+                guard case SSHStreamError.timeout = error else {
+                    return XCTFail("expected stream timeout, got \(error)")
+                }
+            }
+            XCTAssertEqual(reader2.receiveSequence, 0)
+            XCTAssertEqual(try reader2.readPacket(from: stream2), payload)
+            XCTAssertEqual(reader2.receiveSequence, 1)
+        }
+    }
+
 }

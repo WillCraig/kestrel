@@ -53,11 +53,12 @@ protocol SSHPacketCipherState: AnyObject {
     /// Returns the complete wire packet (header || ciphertext || tag).
     func seal(body: [UInt8], sequence: UInt32) throws -> [UInt8]
 
-    /// Reads one complete packet from `stream` and returns the plaintext
-    /// payload. The header length field may itself be encrypted.
-    func open(
-        from stream: SSHByteStream, deadline: SSHDeadline?, sequence: UInt32,
-        maxPacketLength: Int
+    /// Decodes the 4-byte packet header into the SSH packet length field.
+    func decodeLength(header: [UInt8], sequence: UInt32) throws -> Int
+
+    /// Authenticates/decrypts the body+tag and returns the parsed payload.
+    func decrypt(
+        header: [UInt8], bodyAndTag: [UInt8], sequence: UInt32
     ) throws -> [UInt8]
 }
 
@@ -111,18 +112,22 @@ final class SSHAEADState: SSHPacketCipherState {
         return lengthBytes + Array(sealed.ciphertext) + Array(sealed.tag)
     }
 
-    func open(
-        from stream: SSHByteStream, deadline: SSHDeadline?, sequence: UInt32,
-        maxPacketLength: Int
+    func decodeLength(header: [UInt8], sequence: UInt32) throws -> Int {
+        Int(SSHPacketCodec.decodeUInt32(header))
+    }
+
+    func decrypt(
+        header: [UInt8], bodyAndTag: [UInt8], sequence: UInt32
     ) throws -> [UInt8] {
-        let header = try stream.readExactly(4, deadline: deadline)
-        let packetLength = SSHPacketCodec.decodeUInt32(header)
-        guard packetLength >= 1, packetLength <= UInt32(maxPacketLength) else {
-            throw SSHError.protocolError("invalid SSH packet length \(packetLength)")
+        guard bodyAndTag.count >= 16 else {
+            throw SSHError.protocolError("truncated AEAD packet")
         }
-        let body = try stream.readExactly(Int(packetLength) + 16, deadline: deadline)
-        let ciphertext = Data(body[0..<Int(packetLength)])
-        let tag = Data(body[Int(packetLength)...])
+        let packetLength = Int(SSHPacketCodec.decodeUInt32(header))
+        guard bodyAndTag.count == packetLength + 16 else {
+            throw SSHError.protocolError("AEAD packet length mismatch")
+        }
+        let ciphertext = Data(bodyAndTag[0..<packetLength])
+        let tag = Data(bodyAndTag[packetLength...])
         let nonce = try nextNonce()
         let box: AES.GCM.SealedBox
         do {
@@ -137,7 +142,7 @@ final class SSHAEADState: SSHPacketCipherState {
         } catch {
             throw SSHError.cryptoError("SSH packet AEAD authentication failed")
         }
-        guard plaintext.count == Int(packetLength) else {
+        guard plaintext.count == packetLength else {
             throw SSHError.protocolError("decrypted packet length mismatch")
         }
         return try SSHPacketCodec.parseBody(Array(plaintext), blockSize: suite.blockSize)
@@ -177,23 +182,30 @@ final class SSHChaChaPolyState: SSHPacketCipherState {
         return encryptedLength + encryptedBody + tag
     }
 
-    func open(
-        from stream: SSHByteStream, deadline: SSHDeadline?, sequence: UInt32,
-        maxPacketLength: Int
-    ) throws -> [UInt8] {
-        let seq = UInt64(sequence)
-        let encryptedLength = try stream.readExactly(4, deadline: deadline)
-        let lengthBytes = SSHChaCha20.xor(
-            key: headerKey, counter: 0, sequence: seq, data: encryptedLength)
-        let packetLength = SSHPacketCodec.decodeUInt32(lengthBytes)
-        guard packetLength >= 1, packetLength <= UInt32(maxPacketLength) else {
-            throw SSHError.protocolError("invalid SSH packet length \(packetLength)")
+    func decodeLength(header: [UInt8], sequence: UInt32) throws -> Int {
+        guard header.count == 4 else {
+            throw SSHError.protocolError("invalid encrypted length header")
         }
-        let rest = try stream.readExactly(Int(packetLength) + 16, deadline: deadline)
-        let encryptedBody = Array(rest[0..<Int(packetLength)])
-        let tag = Array(rest[Int(packetLength)...])
+        let lengthBytes = SSHChaCha20.xor(
+            key: headerKey, counter: 0, sequence: UInt64(sequence), data: header)
+        return Int(SSHPacketCodec.decodeUInt32(lengthBytes))
+    }
+
+    func decrypt(
+        header: [UInt8], bodyAndTag: [UInt8], sequence: UInt32
+    ) throws -> [UInt8] {
+        guard bodyAndTag.count >= 16 else {
+            throw SSHError.protocolError("truncated chacha20-poly1305 packet")
+        }
+        let packetLength = try decodeLength(header: header, sequence: sequence)
+        guard bodyAndTag.count == packetLength + 16 else {
+            throw SSHError.protocolError("chacha20-poly1305 packet length mismatch")
+        }
+        let encryptedBody = Array(bodyAndTag[0..<packetLength])
+        let tag = Array(bodyAndTag[packetLength...])
+        let seq = UInt64(sequence)
         let expected = SSHPoly1305.authenticate(
-            key: polyKey(sequence: seq), message: encryptedLength + encryptedBody)
+            key: polyKey(sequence: seq), message: header + encryptedBody)
         guard SSHPoly1305.tagsEqual(expected, tag) else {
             throw SSHError.cryptoError("SSH packet Poly1305 authentication failed")
         }
@@ -273,21 +285,47 @@ final class SSHPacketCodec {
         try stream.writeAll(packet, deadline: deadline)
     }
 
+    // Partial-packet state so a poll deadline expiring between the header
+    // and body does not desynchronize the stream (SSHSocketStream keeps
+    // undrained bytes buffered; we retain the header/length here).
+    private var pendingHeader: [UInt8]?
+    private var pendingPacketLength: Int?
+
     /// Reads one SSH binary packet, validating framing and authentication.
     func readPacket(from stream: SSHByteStream, deadline: SSHDeadline? = nil) throws -> [UInt8] {
-        let payload: [UInt8]
-        if let cipher = receiveCipher {
-            payload = try cipher.open(
-                from: stream, deadline: deadline, sequence: receiveSequence,
-                maxPacketLength: SSHDefaults.maxPacketLength)
+        let header: [UInt8]
+        if let pendingHeader {
+            header = pendingHeader
         } else {
-            let header = try stream.readExactly(4, deadline: deadline)
-            let packetLength = Self.decodeUInt32(header)
-            guard packetLength >= 1, packetLength <= UInt32(SSHDefaults.maxPacketLength) else {
+            header = try stream.readExactly(4, deadline: deadline)
+            pendingHeader = header
+        }
+        let packetLength: Int
+        if let pendingPacketLength {
+            packetLength = pendingPacketLength
+        } else {
+            if let cipher = receiveCipher {
+                packetLength = try cipher.decodeLength(header: header, sequence: receiveSequence)
+            } else {
+                packetLength = Int(Self.decodeUInt32(header))
+            }
+            guard packetLength >= 1, packetLength <= SSHDefaults.maxPacketLength else {
+                pendingHeader = nil
+                pendingPacketLength = nil
                 throw SSHError.protocolError("invalid SSH packet length \(packetLength)")
             }
-            let body = try stream.readExactly(Int(packetLength), deadline: deadline)
-            payload = try Self.parseBody(body, blockSize: 8)
+            pendingPacketLength = packetLength
+        }
+        let trailerLength = receiveCipher?.suite.tagLength ?? 0
+        let bodyAndTag = try stream.readExactly(packetLength + trailerLength, deadline: deadline)
+        pendingHeader = nil
+        pendingPacketLength = nil
+        let payload: [UInt8]
+        if let cipher = receiveCipher {
+            payload = try cipher.decrypt(
+                header: header, bodyAndTag: bodyAndTag, sequence: receiveSequence)
+        } else {
+            payload = try Self.parseBody(bodyAndTag, blockSize: 8)
         }
         receiveSequence &+= 1
         return payload

@@ -174,6 +174,18 @@ public struct ConnectionConfig: @unchecked Sendable {
     public var connectTimeout: Duration
     /// Bound on an unknown-host prompt. `.zero` disables the bound.
     public var hostKeyPromptTimeout: Duration
+    /// Idle interval between `keepalive@openssh.com` global requests.
+    /// `.zero` disables keepalives.
+    public var keepaliveInterval: Duration
+    /// Number of unanswered keepalives tolerated before closing with a
+    /// typed timeout error.
+    public var keepaliveCountMax: Int
+    /// Client-initiated rekey byte threshold (payload bytes sent since the
+    /// last key exchange). `0` disables byte-triggered rekeying.
+    public var rekeyBytesLimit: Int
+    /// Client-initiated rekey time threshold. `.zero` disables
+    /// time-triggered rekeying.
+    public var rekeyTimeLimit: Duration
 
     public init(
         host: String,
@@ -188,6 +200,10 @@ public struct ConnectionConfig: @unchecked Sendable {
         self.verifier = verifier
         self.connectTimeout = SSHDefaults.connectTimeout
         self.hostKeyPromptTimeout = SSHDefaults.hostKeyPromptTimeout
+        self.keepaliveInterval = .zero
+        self.keepaliveCountMax = 3
+        self.rekeyBytesLimit = 1 << 30
+        self.rekeyTimeLimit = .seconds(3600)
     }
 
     /// Builder-style port override.
@@ -208,6 +224,23 @@ public struct ConnectionConfig: @unchecked Sendable {
     public func withHostKeyPromptTimeout(_ timeout: Duration) -> ConnectionConfig {
         var copy = self
         copy.hostKeyPromptTimeout = timeout
+        return copy
+    }
+
+    /// Builder-style keepalive configuration (`interval == .zero` disables).
+    public func withKeepalive(interval: Duration, countMax: Int = 3) -> ConnectionConfig {
+        var copy = self
+        copy.keepaliveInterval = interval
+        copy.keepaliveCountMax = countMax
+        return copy
+    }
+
+    /// Builder-style client-initiated rekey thresholds (`bytes == 0` or
+    /// `time == .zero` disables that trigger).
+    public func withRekeyLimits(bytes: Int, time: Duration) -> ConnectionConfig {
+        var copy = self
+        copy.rekeyBytesLimit = bytes
+        copy.rekeyTimeLimit = time
         return copy
     }
 }

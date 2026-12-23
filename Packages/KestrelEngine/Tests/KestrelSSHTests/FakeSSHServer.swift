@@ -199,6 +199,14 @@ final class FakeSSHState: @unchecked Sendable {
     var lastAuthUsername: String?
     var lastAuthAlgorithm: String?
     var authAttempts = 0
+    var keepaliveRequests = 0
+    var dropKeepalives = false
+    var initiateRekey = false
+    var holdRekey = false
+    var rekeyHeld = false
+    var releaseRekey = false
+    var kexCount = 0
+    var derivedClientKeys: [String] = []
     var errors: [String] = []
     var stop = false
     var clientFDs: [Int32] = []
@@ -212,11 +220,36 @@ final class FakeSSHState: @unchecked Sendable {
     func update(_ body: (FakeSSHState) -> Void) {
         condition.lock()
         body(self)
+        condition.broadcast()
         condition.unlock()
     }
 
     func recordError(_ message: String) {
         update { $0.errors.append(message) }
+    }
+
+    func releaseRekeyHold() {
+        condition.lock()
+        releaseRekey = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    @discardableResult
+    func waitUntil(timeout: TimeInterval, _ predicate: (FakeSSHState) -> Bool) -> Bool {
+        condition.lock()
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        var satisfied = false
+        while true {
+            if predicate(self) {
+                satisfied = true
+                break
+            }
+            if Date() >= deadline { break }
+            _ = condition.wait(until: deadline)
+        }
+        condition.unlock()
+        return satisfied
     }
 }
 
@@ -410,6 +443,7 @@ private final class FakeServerConnection {
     var channels: [UInt32: Channel] = [:]
     var nextServerChannelID: UInt32 = 0
     let serverVersion: String
+    var clientVersion = ""
 
     init(
         stream: SSHSocketStream, state: FakeSSHState, hostKey: FakeHostKey,
@@ -443,6 +477,7 @@ private final class FakeServerConnection {
         letter: UInt8, length: Int, mpintEncodedK: [UInt8], exchangeHash: [UInt8],
         sessionID: [UInt8]
     ) -> [UInt8] {
+        guard length > 0 else { return [] }
         var output: [UInt8] = []
         var block = Array(
             SHA256.hash(
@@ -456,22 +491,16 @@ private final class FakeServerConnection {
         return Array(output.prefix(length))
     }
 
-    private func handshake() throws {
-        // Version exchange.
-        try stream.writeAll(Array("\(serverVersion)\r\n".utf8), deadline: deadline)
-        let rawClientVersion = try stream.readLine(maxLength: 512, deadline: deadline)
-        var clientVersionBytes = rawClientVersion
-        if clientVersionBytes.last == 0x0A { clientVersionBytes.removeLast() }
-        if clientVersionBytes.last == 0x0D { clientVersionBytes.removeLast() }
-        guard let clientVersion = String(bytes: clientVersionBytes, encoding: .utf8),
-            clientVersion.hasPrefix("SSH-2.0-")
-        else {
-            throw NSError(domain: "FakeSSHServer", code: 10, userInfo: nil)
-        }
-
-        // KEXINIT exchange.
+    /// Runs one server-side curve25519 KEX. Handles initial handshake,
+    /// client-initiated rekey (`serverInitiated == false` with the already
+    /// read client KEXINIT), and server-initiated rekey. Sequence numbers
+    /// stay in the single codec and rekey derivations reuse the original
+    /// session identifier.
+    private func performServerKex(
+        serverInitiated: Bool, preloadedClientKex: [UInt8]? = nil
+    ) throws {
         let serverKexInit = SSHKexInit(
-            cookie: [UInt8](repeating: 0x42, count: 16),
+            cookie: [UInt8](repeating: serverInitiated ? 0x42 : 0x43, count: 16),
             kexAlgorithms: ["curve25519-sha256"],
             hostKeyAlgorithms: [hostKey.algorithm],
             encryptionClientToServer: [cipher.rawValue],
@@ -486,14 +515,27 @@ private final class FakeServerConnection {
             reserved: 0
         )
         let serverKexInitPayload = serverKexInit.payload()
-        try writePacket(serverKexInitPayload)
-        let clientKexInitPayload = try readPacket()
+        if serverInitiated {
+            try writePacket(serverKexInitPayload)
+        }
+        let clientKexInitPayload: [UInt8]
+        if let preloadedClientKex {
+            clientKexInitPayload = preloadedClientKex
+        } else {
+            let payload = try readPacket()
+            guard payload.first == SSHMessage.kexInit else {
+                throw NSError(domain: "FakeSSHServer", code: 11, userInfo: nil)
+            }
+            clientKexInitPayload = payload
+        }
+        if !serverInitiated {
+            try writePacket(serverKexInitPayload)
+        }
         let clientKexInit = try SSHKexInit.parse(payload: clientKexInitPayload)
         guard clientKexInit.kexAlgorithms.contains("curve25519-sha256") else {
             throw NSError(domain: "FakeSSHServer", code: 11, userInfo: nil)
         }
 
-        // KEX_ECDH_INIT -> KEX_ECDH_REPLY.
         let initPayload = try readPacket()
         var initReader = SSHReader(initPayload)
         guard try initReader.readByte() == SSHMessage.kexECDHInit else {
@@ -502,6 +544,19 @@ private final class FakeServerConnection {
         let clientEphemeral = try initReader.readString()
         guard clientEphemeral.count == 32 else {
             throw NSError(domain: "FakeSSHServer", code: 13, userInfo: nil)
+        }
+        if !sessionID.isEmpty && state.snapshot({ $0.holdRekey }) {
+            state.condition.lock()
+            state.rekeyHeld = true
+            state.condition.broadcast()
+            let holdDeadline = Date(timeIntervalSinceNow: 15)
+            while !state.releaseRekey && Date() < holdDeadline {
+                _ = state.condition.wait(until: holdDeadline)
+            }
+            state.releaseRekey = false
+            state.rekeyHeld = false
+            state.condition.broadcast()
+            state.condition.unlock()
         }
         let serverEphemeralKey = Curve25519.KeyAgreement.PrivateKey()
         let serverEphemeral = Array(serverEphemeralKey.publicKey.rawRepresentation)
@@ -519,7 +574,9 @@ private final class FakeServerConnection {
         hashWriter.writeString(serverEphemeral)
         hashWriter.writeMPInt(sharedRaw)
         let exchangeHash = Array(SHA256.hash(data: Data(hashWriter.bytes)))
-        sessionID = exchangeHash
+        if sessionID.isEmpty {
+            sessionID = exchangeHash
+        }
         let signatureBlob = hostKey.sign(exchangeHash)
         var reply = SSHWriter()
         reply.writeByte(SSHMessage.kexECDHReply)
@@ -528,7 +585,6 @@ private final class FakeServerConnection {
         reply.writeString(signatureBlob)
         try writePacket(reply.bytes)
 
-        // Key derivation and NEWKEYS.
         let mpintEncodedK = SSHWriter.mpintEncoded(sharedRaw)
         let ivC2S = Self.serverDerive(
             letter: UInt8(ascii: "A"), length: cipher.ivLength, mpintEncodedK: mpintEncodedK,
@@ -549,6 +605,29 @@ private final class FakeServerConnection {
             throw NSError(domain: "FakeSSHServer", code: 14, userInfo: nil)
         }
         try codec.installReceiveCipher(suite: cipher, key: keyC2S, iv: ivC2S)
+        let keyHex = keyC2S.map { String(format: "%02x", $0) }.joined()
+        state.update {
+            $0.kexCount += 1
+            $0.derivedClientKeys.append(keyHex)
+        }
+    }
+
+    private func handshake() throws {
+        // Version exchange.
+        try stream.writeAll(Array("\(serverVersion)\r\n".utf8), deadline: deadline)
+        let rawClientVersion = try stream.readLine(maxLength: 512, deadline: deadline)
+        var clientVersionBytes = rawClientVersion
+        if clientVersionBytes.last == 0x0A { clientVersionBytes.removeLast() }
+        if clientVersionBytes.last == 0x0D { clientVersionBytes.removeLast() }
+        guard let clientVersion = String(bytes: clientVersionBytes, encoding: .utf8),
+            clientVersion.hasPrefix("SSH-2.0-")
+        else {
+            throw NSError(domain: "FakeSSHServer", code: 10, userInfo: nil)
+        }
+        self.clientVersion = clientVersion
+
+        // Initial KEXINIT exchange and curve25519 KEX.
+        try performServerKex(serverInitiated: true)
 
         // EXT_INFO: advertise server-sig-algs like OpenSSH does.
         if let sigAlgs = state.snapshot({ $0.serverSignatureAlgorithms }) {
@@ -704,8 +783,21 @@ private final class FakeServerConnection {
 
     private func serveSession() throws {
         while true {
+            if state.snapshot({ $0.initiateRekey }) {
+                state.update { $0.initiateRekey = false }
+                try performServerKex(serverInitiated: true)
+                continue
+            }
             let payload = try readPacket()
             guard let message = payload.first else { continue }
+            if message == SSHMessage.kexInit {
+                try performServerKex(serverInitiated: false, preloadedClientKex: payload)
+                continue
+            }
+            if state.snapshot({ $0.initiateRekey }) {
+                state.update { $0.initiateRekey = false }
+                try performServerKex(serverInitiated: true)
+            }
             var reader = SSHReader(payload)
             _ = try reader.readByte()
             switch message {
@@ -713,6 +805,15 @@ private final class FakeServerConnection {
                 return
             case SSHMessage.ignore, SSHMessage.debug:
                 continue
+            case SSHMessage.globalRequest:
+                let requestName = try reader.readStringUTF8()
+                let wantReply = try reader.readBoolean()
+                if requestName == "keepalive@openssh.com" {
+                    state.update { $0.keepaliveRequests += 1 }
+                }
+                if wantReply && !state.snapshot({ $0.dropKeepalives }) {
+                    try writePacket([SSHMessage.requestSuccess])
+                }
             case SSHMessage.channelOpen:
                 let type = try reader.readStringUTF8()
                 let clientChannelID = try reader.readUInt32()

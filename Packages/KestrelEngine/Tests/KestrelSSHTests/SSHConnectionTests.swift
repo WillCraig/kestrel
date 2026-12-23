@@ -665,6 +665,75 @@ final class SSHConnectionTests: XCTestCase {
         XCTAssertEqual(sha1Server.state.snapshot { $0.authAttempts }, 0)
     }
 
+    func testLoopbackEndToEndJourneyPinnedHostKeyChachaRSAAndEncryptedKey() throws {
+        let tmp = TestTempDir()
+        let server = try FakeSSHServer(cipher: .chacha20Poly1305)
+        defer { server.stop() }
+        // Pin the wrong host key first: must fail closed before auth.
+        let otherKey = try SSHHostKey(blob: Identity.generateEd25519().publicKeyBlob)
+        try KnownHostsFile.learnFile(
+            path: tmp.knownHosts, host: "127.0.0.1", port: server.port, key: otherKey)
+        let fixtureDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures")
+        let rsaIdentity = try Identity(
+            opensshPEM: try String(
+                contentsOf: fixtureDir.appendingPathComponent("id_rsa"), encoding: .utf8))
+        let wrongPinConfig = ConnectionConfig(
+            host: "127.0.0.1", username: "testuser", identity: rsaIdentity,
+            verifier: KnownHostsVerifier.strict(path: tmp.knownHosts)
+        ).withPort(server.port).withTimeout(.seconds(10))
+        XCTAssertThrowsError(try SshConnection.connectSync(wrongPinConfig)) { error in
+            guard case SSHError.hostKeyChanged = error else {
+                return XCTFail("expected hostKeyChanged, got \(error)")
+            }
+        }
+        XCTAssertEqual(server.state.snapshot { $0.authAttempts }, 0)
+
+        // Learn the real key; subsequent strict connects pin it.
+        try KnownHostsFile.learnFile(
+            path: tmp.knownHosts, host: "127.0.0.1", port: server.port,
+            key: try SSHHostKey(blob: server.hostKey.blob))
+        let encryptedKeyPEM = """
+            -----BEGIN OPENSSH PRIVATE KEY-----
+            b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABAg8BZ9j+
+            pjtjqw3hlNFE++AAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIPJB4YsgtEi0l780
+            3OBUqrREkNqfA+Xvr9KwbKIQwb8XAAAAkFlS9+uha716ic2gpT/7rpRB4zeAS5NZMRSlG9
+            uYZkGBKRPFIiqs+Wgxs94Nj/KgrYpp00CdlPzripaa6ew/tZnR1w3XIKsS9W21TvnXEHep
+            YEtoyhk/nnrJLve02PbR1TC1K1KVjho4kbREsSdee8XH4vhnxUScb7TE51IdtubvsVTxx6
+            bn7QW8vJ0IY9kLCA==
+            -----END OPENSSH PRIVATE KEY-----
+            """
+        let encryptedIdentity = try Identity(
+            opensshPEM: encryptedKeyPEM, passphrase: "test-pass")
+        let identities: [(Identity, String)] = [
+            (rsaIdentity, "rsa-sha2-512"), (encryptedIdentity, "ssh-ed25519"),
+        ]
+        for (identity, expectedAlgorithm) in identities {
+            let config = ConnectionConfig(
+                host: "127.0.0.1", username: "testuser", identity: identity,
+                verifier: KnownHostsVerifier.strict(path: tmp.knownHosts)
+            ).withPort(server.port).withTimeout(.seconds(10))
+            let connection = try SshConnection.connectSync(config)
+            let output = try connection.execSync("both-probe")
+            XCTAssertEqual(output.stdoutStr, "out\n")
+            XCTAssertEqual(output.stderrStr, "err\n")
+            XCTAssertEqual(output.status, 7)
+            XCTAssertFalse(output.success)
+            let channel = try connection.openExecChannelSync("echo-probe", timeout: .seconds(5))
+            let deadline = SSHDeadline(timeout: .seconds(5))!
+            var sawClosed = false
+            while let event = try channel.nextEvent(deadline: deadline, operation: "journey") {
+                if case .closed = event {
+                    sawClosed = true
+                    break
+                }
+            }
+            XCTAssertTrue(sawClosed)
+            XCTAssertEqual(server.state.snapshot { $0.lastAuthAlgorithm }, expectedAlgorithm)
+            connection.disconnectSync()
+        }
+    }
+
     // MARK: - Async API
 
     func testAsyncConnectExecAndDisconnect() async throws {
