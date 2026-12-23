@@ -1747,10 +1747,11 @@ public final class MetalEditorView: UIView {
         // caret instead of toggling the first fold).
         let rawRow = (point.y + scrollOffset.y - geometry.contentInsetTop)
             / geometry.lineHeight
-        guard rawRow.isFinite else { return nil }
+        guard rawRow.isFinite, rawRow >= 0,
+              rawRow < Double(geometry.displayRowCount)
+        else { return nil }
         let displayRow = Int(floor(rawRow))
-        guard displayRow >= 0, displayRow < geometry.displayRowCount,
-              let row = map.row(at: displayRow), row.isClosedHeader,
+        guard let row = map.row(at: displayRow), row.isClosedHeader,
               let line = geometry.line(at: row.logicalLine)
         else { return nil }
         let leftInset = geometry.textLeftInset

@@ -875,6 +875,20 @@ final class EditorGeometryAdapterTests: XCTestCase {
         XCTAssertGreaterThan(adapter.graphemeMapBuildCount, beforeMapBuilds)
     }
 
+    func testIntraClusterScalarSelectionShowsNoHandles() throws {
+        let view = makeView(text: "e\u{301}x")
+        _ = try XCTUnwrap(view.document).setSelection(anchor: 0, head: 1)
+        XCTAssertEqual(view.selectedRange, 0..<0)
+        XCTAssertTrue(view.selectionStartHandleView.isHidden)
+        XCTAssertTrue(view.selectionEndHandleView.isHidden)
+
+        let flagView = makeView(text: "a🇺🇸b")
+        _ = try XCTUnwrap(flagView.document).setSelection(anchor: 1, head: 2)
+        XCTAssertEqual(flagView.selectedRange, 1..<1)
+        XCTAssertTrue(flagView.selectionStartHandleView.isHidden)
+        XCTAssertTrue(flagView.selectionEndHandleView.isHidden)
+    }
+
     func testWrapIsGuardedForAttachedLiveView() {
         let config = EditorConfig(wrapEnabled: true, fontSize: 14, showGutter: false)
         let document = NativeEditorDocument(
@@ -1052,6 +1066,8 @@ final class EditorGeometryAdapterTests: XCTestCase {
         // Inside the top content inset: no row is under the point.
         XCTAssertNil(view.foldToggleTarget(forPoint: CGPoint(x: 2, y: 2)))
         XCTAssertNil(view.foldToggleTarget(forPoint: CGPoint(x: 2, y: -100)))
+        XCTAssertNil(view.foldToggleTarget(
+            forPoint: CGPoint(x: 2, y: CGFloat.greatestFiniteMagnitude)))
         XCTAssertTrue(view.foldMap.hasFolds)
         // Gutter indicator on the actual header row still toggles.
         let headerY = geometry.contentInsetTop
@@ -1068,4 +1084,3 @@ private final class GeometryAnnouncementSpy: AccessibilityAnnouncer {
         messages.append((message, priority))
     }
 }
-

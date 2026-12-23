@@ -356,7 +356,18 @@ extension MetalEditorView {
         let hasSelection: Bool
         if let document {
             if let selection = document.primarySelection {
-                hasSelection = selection.anchor != selection.head
+                if selection.anchor == selection.head {
+                    hasSelection = false
+                } else {
+                    // Compare Character positions: a host-set scalar
+                    // selection inside one grapheme is a zero-Character
+                    // selection in the view and must not show handles.
+                    let anchorChar = geometry.characterIndex(
+                        forScalarIndex: selection.anchor)
+                    let headChar = geometry.characterIndex(
+                        forScalarIndex: selection.head)
+                    hasSelection = anchorChar != headChar
+                }
             } else {
                 hasSelection = false
             }

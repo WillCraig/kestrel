@@ -384,11 +384,14 @@ public final class NativeEditorDocument {
             caretColumn: position.column)
     }
 
-    /// 1-based logical line and unexpanded scalar column for the status
-    /// projection. Scalar offsets on a CRLF terminator clamp to the line's
-    /// content end rather than counting the terminator as columns. Computes
-    /// the content bound from the line's scalar range and at most the last
-    /// two terminator scalars; never materializes the full line String.
+    /// 1-based logical line and unexpanded **Character** (grapheme
+    /// cluster) column for the status/Change projection, matching the live
+    /// view/accessibility column contract. Scalar offsets on a CRLF
+    /// terminator clamp to the line's content end rather than counting the
+    /// terminator as columns; offsets inside a multi-scalar cluster snap to
+    /// the cluster start. Computes the content bound from the line's scalar
+    /// range and materializes only the caret's line (never the full
+    /// document String).
     private func caretLineAndColumn(forCharIndex charIndex: Int) -> (line: Int, column: Int) {
         let buffer = engine.buffer
         let clamped = max(0, min(charIndex, buffer.lenChars))
@@ -408,7 +411,19 @@ public final class NativeEditorDocument {
             }
         }
         let contentScalars = max(0, contentEnd - lineRange.lowerBound)
-        let column = max(0, min(clamped - lineRange.lowerBound, contentScalars))
+        let offsetScalar = max(0, min(clamped - lineRange.lowerBound, contentScalars))
+        guard offsetScalar > 0, let line = engine.line(at: lineIndex) else {
+            return (lineIndex + 1, 1)
+        }
+        var consumed = 0
+        var column = 0
+        for character in line.text {
+            let scalarCount = character.unicodeScalars.count
+            if consumed + scalarCount > offsetScalar { break }
+            consumed += scalarCount
+            column += 1
+            if consumed == offsetScalar { break }
+        }
         return (lineIndex + 1, column + 1)
     }
 

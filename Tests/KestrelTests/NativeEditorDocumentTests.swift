@@ -808,6 +808,33 @@ final class NativeEditorDocumentTests: XCTestCase {
         XCTAssertEqual(reversedChanges.last?.caretColumn, 3)
     }
 
+    func testChangeCaretColumnCountsCharactersOnNonASCIILines() throws {
+        let cases: [(text: String, offsets: [(Int, Int, Int)])] = [
+            ("e\u{301}x", [(0, 1, 1), (1, 1, 1), (2, 1, 2), (3, 1, 3)]),
+            ("🇺🇸x", [(0, 1, 1), (1, 1, 1), (2, 1, 2), (3, 1, 3)]),
+            ("👨‍👩‍👧‍👦x", [(0, 1, 1), (4, 1, 1), (7, 1, 2), (8, 1, 3)]),
+            ("क्x", [(0, 1, 1), (1, 1, 1), (2, 1, 2), (3, 1, 3)]),
+            ("a\r\ne\u{301}x", [(3, 2, 1), (5, 2, 2), (6, 2, 3)]),
+        ]
+        for item in cases {
+            let document = NativeEditorDocument(
+                path: "/tmp/columns", text: item.text, baseline: .currentText)
+            var changes: [NativeEditorDocument.Change] = []
+            document.onChange = { changes.append($0) }
+            for (offset, expectedLine, expectedColumn) in item.offsets {
+                changes.removeAll()
+                try cursor(document, offset)
+                let change = changes.last ?? document.currentChange()
+                XCTAssertEqual(
+                    change.caretLine, expectedLine,
+                    "\(item.text.debugDescription) scalar \(offset) line")
+                XCTAssertEqual(
+                    change.caretColumn, expectedColumn,
+                    "\(item.text.debugDescription) scalar \(offset) column")
+            }
+        }
+    }
+
     // MARK: - Editing and undo grouping
 
     func testTypingGroupFlushUndoRedoAndSelections() throws {
