@@ -1,4 +1,4 @@
-# Swift rewrite handoff (2026-12-22)
+# Swift rewrite handoff (2026-12-23)
 
 Fresh starter brief for the next execution thread. The architecture contract is
 [`swift-rewrite-architecture.md`](swift-rewrite-architecture.md); per-module status and known
@@ -168,6 +168,23 @@ Integration increments:
   Durations, check host/port fields in verifier adapter, decoder flush-boundary edge, buffered
   receive-pack response, real-sshd integration; reflog/FETCH_HEAD/remote-HEAD parity, streaming
   HTTP body limits, quarantine cleanup and shell Source Control wiring remain.
+- [#165](https://github.com/WillCraig/kestrel/pull/165) completed S9d transport side-effect parity
+  and #164 decoder/SSH hardening: shared fetch finalization for HTTP/local/SSH writes Git-compatible
+  atomic, symlink-safe `FETCH_HEAD` (merge/not-for-merge ordering, branches/tags, up-to-date and
+  empty-remote rules) and updates named-remote `refs/remotes/<remote>/HEAD` only from advertised
+  `HEAD`/fallback OID targets whose branch is mapped by configured fetch refspecs; transactional
+  fetches, pulls, branch create/delete and local push deletions write reflogs honoring
+  `core.logAllRefUpdates`/existing/bare rules, with rollback cleanup and aggregated post-commit
+  failure surfacing. Review fixes redact URL authority credentials from `FETCH_HEAD`/URL reflog
+  labels, stage temp files outside `refs/` with stale cleanup and transient-name filtering, bound
+  forced-fetch ancestry walks with cancellation, revert pull branch refs when post-commit logging
+  fails, and refuse non-regular/symlinked reflogs and parents. Decoder/SSH hardening removes an
+  upload-pack copy, handles flush/split-raw-pack boundaries, requires sideband flush completion,
+  clamps huge timeouts, asserts host/port in the verifier adapter and ignores non-stderr extended
+  data. Added 20 focused tests (15 `FetchParityTests`, 5 `TransportHardeningTests`; KestrelGit 341),
+  full engine gate 2,119 across 19 targets. Remaining S9: streaming HTTP body limits,
+  quarantine/dangling cleanup, deeper cancellation in pack collection/checkout, optional real-sshd
+  integration, openat/crash-journal hardening and shell Source Control wiring.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
@@ -379,14 +396,15 @@ out of the C-ABI bridge file, and U4+ UIKit chrome/scene cutover.
   packed-refs-deletion safety), smart-HTTP push/pull + Basic authentication (#161, strict
   fail-closed report-status, shared push validation/packing, same-origin auth and redirect
   hardening), and opt-in pure-Swift SSH fetch/push/pull over `KestrelSSH` channels (#164,
-  ssh/scp URLs, PEM key + host-key verification, streaming decoders, shared push/pull helpers).
-  Transports are opt-in; `Repository.open` defaults to `UnavailableRemoteTransport`, and the shell
-  does not yet wire the transport.
-- Complete remaining remote Git I/O polish: verifier host/port assertion and huge-timeout clamp,
-  HTTP upload-pack decoder copy avoidance, decoder flush-boundary edge and streaming HTTP body
-  limits, transport reflog/FETCH_HEAD/remote-HEAD parity, quarantine/dangling-object cleanup on
-  failed push and cancellation inside pack collection/checkout, optional real-sshd integration, and
-  shell Source Control wiring. Port the remaining Rust `core/crates/git/src/transport.rs` behavior
+  ssh/scp URLs, PEM key + host-key verification, streaming decoders, shared push/pull helpers), plus
+  shared `FETCH_HEAD`/remote-HEAD/reflog parity across transports and decoder/SSH hardening (#165,
+  bounded forced-fetch ancestry, credential redaction, temp staging outside `refs/`, post-commit
+  reflog failure surfacing). Transports are opt-in; `Repository.open` defaults to
+  `UnavailableRemoteTransport`, and the shell does not yet wire the transport.
+- Complete remaining remote Git I/O polish: streaming HTTP body limits, quarantine/dangling-object
+  cleanup on failed push and cancellation inside pack collection/checkout, optional real-sshd
+  integration, openat/crash-journal hardening, and shell Source Control wiring. Port the remaining
+  Rust `core/crates/git/src/transport.rs` behavior
   without spawning processes on iOS. Local transport documents non-bare refs-only push (no
   worktree/index update or `receive.denyCurrentBranch`); SSH keys are limited to KestrelSSH-supported
   OpenSSH PEM Ed25519/ECDSA (encrypted/RSA user keys remain S8 gaps).
@@ -410,8 +428,9 @@ out of the C-ABI bridge file, and U4+ UIKit chrome/scene cutover.
   advanced `:s`/`:g`/`:normal`/`:echo`, marks adjusted through edits, per-language smart indent,
   editor transaction/undo-tree bridge, `VimKeyPlanner` shell routing, remaining Rust
   integration/property tests. Vim search still uses Foundation regex instead of `KestrelRegex`.
-- `KestrelGit`: remote transport I/O, non-UTF-8 worktree paths/gitlinks, histogram diff parity
-  for ambiguous hunk attribution.
+- `KestrelGit`: HTTP streaming body limits/quarantine cleanup/deeper cancellation, optional
+  real-sshd integration, openat/crash-journal hardening, non-UTF-8 worktree paths/gitlinks,
+  histogram diff parity for ambiguous hunk attribution.
 - `KestrelProject` (37/79), `KestrelSearch` (65/93), `KestrelEditor` (107/240): remaining Rust
   corpus edge/property tests; port before Rust removal. `Buffer` keeps its chunk-directory COW
   rope; profile against Rust budgets and consider persistent B+ tree/arena optimization if needed.
