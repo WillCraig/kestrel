@@ -883,7 +883,8 @@ public struct Identity: @unchecked Sendable, Equatable, CustomStringConvertible,
 
     /// Returns the SSH signature blob (string algorithm + string signature)
     /// over `signedData` for public-key authentication.
-    func signatureBlob(signedData: [UInt8], algorithm: String) throws -> [UInt8] {
+    public func signatureBlob(signedData: [UInt8], algorithm: String? = nil) throws -> [UInt8] {
+        let algorithm = try algorithm ?? resolveAuthAlgorithm(serverSignatureAlgorithms: [])
         var writer = SSHWriter()
         writer.writeString(algorithm)
         switch material {

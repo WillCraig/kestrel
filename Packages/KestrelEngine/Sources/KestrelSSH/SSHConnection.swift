@@ -484,10 +484,10 @@ final class SSHConnectionCore: @unchecked Sendable {
                     throw SSHError.deadlineExceeded(
                         operation: "SshConnection::rekey", timeout: deadline.timeout)
                 }
-                if !sendGate.wait(until: Date(timeIntervalSinceNow: wait)) {
-                    sendGate.unlock()
-                    throw SSHError.deadlineExceeded(
-                        operation: "SshConnection::rekey", timeout: deadline.timeout)
+                if !sendGate.wait(until: Date(timeIntervalSinceNow: wait)),
+                    rekeyGeneration < target
+                {
+                    continue
                 }
             } else {
                 sendGate.wait()
