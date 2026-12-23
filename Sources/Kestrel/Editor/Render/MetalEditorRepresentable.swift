@@ -161,7 +161,7 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         view.highlightFilename = highlightFilename
         view.vimWorkspaceRoot = vimWorkspaceRoot
         if uiViewVimEnabled {
-            view.vimEnabled = true
+            context.coordinator.scheduleVimEnable(on: view)
         }
         context.coordinator.applyPendingVimrcIfNeeded(to: view)
         view.preferredPointSize = fontSize
@@ -193,7 +193,8 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
                         document: document,
                         vimFilename: vimFilename,
                         highlightFilename: highlightFilename,
-                        vimWorkspaceRoot: vimWorkspaceRoot)
+                        vimWorkspaceRoot: vimWorkspaceRoot,
+                        deferVimInstall: true)
                     switchedDocument = true
                 }
             } else if uiView.document != nil {
@@ -204,8 +205,16 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
             uiView.vimFilename = vimFilename
             uiView.highlightFilename = highlightFilename
             uiView.vimWorkspaceRoot = vimWorkspaceRoot
-            if uiView.vimEnabled != uiViewVimEnabled {
-                uiView.vimEnabled = uiViewVimEnabled
+            if uiViewVimEnabled {
+                if switchedDocument {
+                    context.coordinator.scheduleVimAfterDocumentSwitch(on: uiView)
+                } else if !uiView.vimEnabled {
+                    context.coordinator.scheduleVimEnable(on: uiView)
+                }
+            } else if uiView.vimEnabled {
+                // Disabling Vim stops its timer only and mutates no
+                // document state, so it is safe synchronously.
+                uiView.vimEnabled = false
             }
             context.coordinator.applyPendingVimrcIfNeeded(to: uiView)
             if switchedDocument {
@@ -240,13 +249,19 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
             }
             if let pendingReveal, pendingReveal.token != context.coordinator.lastRevealToken {
                 context.coordinator.lastRevealToken = pendingReveal.token
-                uiView.reveal(
-                    line: pendingReveal.line, column: pendingReveal.column,
-                    selectionRange: pendingReveal.selectionRange)
+                let request = pendingReveal
+                DispatchQueue.main.async { [weak uiView] in
+                    uiView?.reveal(
+                        line: request.line, column: request.column,
+                        selectionRange: request.selectionRange)
+                }
             }
             if let pendingFindReplace, pendingFindReplace.token != context.coordinator.lastFindReplaceToken {
                 context.coordinator.lastFindReplaceToken = pendingFindReplace.token
-                uiView.applyFindReplace(pendingFindReplace)
+                let request = pendingFindReplace
+                DispatchQueue.main.async { [weak uiView] in
+                    uiView?.applyFindReplace(request)
+                }
             }
         }
     }
@@ -303,6 +318,8 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         /// Last settings theme pushed into the view (issue #32).
         var lastAppliedTheme: EditorFrameBuilder.Theme?
         var lastThemeExplicit = false
+        private var vimEnableScheduled = false
+        private var vimSwitchInstallScheduled = false
 
         /// A document switch behaves like the former per-document view
         /// recreation: per-document one-shot tokens and vimrc install
@@ -311,21 +328,60 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
             lastAppliedVimrcID = nil
             lastRevealToken = nil
             lastFindReplaceToken = nil
+            vimSwitchInstallScheduled = false
+        }
+
+        /// Enables Vim on the next main turn so engine snapshot
+        /// application never mutates the document/publishes during a
+        /// SwiftUI view update.
+        func scheduleVimEnable(on view: MetalEditorView) {
+            guard !view.vimEnabled, !vimEnableScheduled else { return }
+            vimEnableScheduled = true
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let view else { return }
+                self.vimEnableScheduled = false
+                guard self.parent?.vimUI.isEnabled == true else { return }
+                view.vimEnabled = true
+            }
+        }
+
+        /// Completes deferred Vim installation after a document switch.
+        func scheduleVimAfterDocumentSwitch(on view: MetalEditorView) {
+            guard !vimSwitchInstallScheduled else { return }
+            vimSwitchInstallScheduled = true
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let view else { return }
+                self.vimSwitchInstallScheduled = false
+                guard self.parent?.vimUI.isEnabled == true else { return }
+                if view.vimEnabled {
+                    view.installDeferredVimAfterAttach()
+                } else {
+                    view.vimEnabled = true
+                }
+            }
         }
 
         /// Applies a pending vimrc load/reset request from the
-        /// SwiftUI chrome once per request (issue #16). Diagnostics
-        /// are reported back asynchronously — publishing state
-        /// during `updateUIView` would warn.
+        /// SwiftUI chrome once per request (issue #16), on the next
+        /// main turn so Vim snapshot application preserves selection
+        /// without mutating/publishing inside `updateUIView`.
         func applyPendingVimrcIfNeeded(to view: MetalEditorView) {
             guard let parent, let request = parent.vimUI.vimrcRequest,
                   request.id != lastAppliedVimrcID
             else { return }
             lastAppliedVimrcID = request.id
-            let warnings = view.loadVimrc(request.text)
             let vimUI = parent.vimUI
-            DispatchQueue.main.async {
-                vimUI.reportVimrcDiagnostics(warnings)
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self, let view else { return }
+                if let current = self.parent?.vimUI.vimrcRequest,
+                   current.id != request.id {
+                    return
+                }
+                self.lastAppliedVimrcID = request.id
+                let warnings = view.loadVimrc(request.text)
+                DispatchQueue.main.async {
+                    vimUI.reportVimrcDiagnostics(warnings)
+                }
             }
         }
     }

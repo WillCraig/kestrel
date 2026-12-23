@@ -179,6 +179,7 @@ public final class NativeEditorDocument {
     /// same compact Change projection and never document text.
     public typealias ChangeObserver = @MainActor (Change) -> Void
     private var changeObservers: [(id: UUID, observer: ChangeObserver)] = []
+    private var beforeChangeHandlers: [(id: UUID, handler: @MainActor () -> Void)] = []
     private var isNotifyingChange = false
     private var pendingChangeNotification = false
 
@@ -191,6 +192,22 @@ public final class NativeEditorDocument {
 
     public func removeChangeObserver(_ id: UUID) {
         changeObservers.removeAll { $0.id == id }
+    }
+
+    /// View-internal pre-notification hook run after an engine mutation
+    /// and before the Change projection is built/delivered. The live
+    /// editor view uses it to install syntax folds silently so every
+    /// observer (including the model's `onChange`) sees the final
+    /// buffer/fold state in one coalesced Change.
+    @discardableResult
+    func addBeforeChangeHandler(_ handler: @escaping @MainActor () -> Void) -> UUID {
+        let id = UUID()
+        beforeChangeHandlers.append((id, handler))
+        return id
+    }
+
+    func removeBeforeChangeHandler(_ id: UUID) {
+        beforeChangeHandlers.removeAll { $0.id == id }
     }
 
     /// Current compact document projection (identity/path/versions/
@@ -403,12 +420,19 @@ public final class NativeEditorDocument {
         defer { isNotifyingChange = false }
         repeat {
             pendingChangeNotification = false
-            let change = makeChange()
-            onChange?(change)
+            let handlers = beforeChangeHandlers
+            for entry in handlers
+            where beforeChangeHandlers.contains(where: { $0.id == entry.id }) {
+                entry.handler()
+            }
+            // Recompute per delivery: an earlier callback may have
+            // mutated the document reentrantly; later observers must
+            // receive the current projection, not a stale snapshot.
+            onChange?(makeChange())
             let observers = changeObservers
             for entry in observers
             where changeObservers.contains(where: { $0.id == entry.id }) {
-                entry.observer(change)
+                entry.observer(makeChange())
             }
         } while pendingChangeNotification
     }

@@ -373,20 +373,24 @@ extension MetalEditorView: UITextInput {
     /// ranges stay valid. No-op when nothing is being composed.
     func commitMarkedTextIfNeeded() {
         guard let document, document.isComposingMarkedText else { return }
-        performViewDocumentMutation {
-            document.commitMarkedCompositionIfNeeded()
+        withSuppressedHostUpdates {
+            performViewDocumentMutation {
+                document.commitMarkedCompositionIfNeeded()
+            }
+            ensureVimControllerAfterCompositionIfNeeded()
+            // Marked composition was kept out of the Vim mirror and
+            // syntax fold sync; sync the committed text once and refresh
+            // folds, accessibility, overlays and repaint.
+            _ = syncFoldsForCurrentText()
+            clampScrollOffset()
+            syncTextToVimIfNeeded()
+            requestRedraw(.full)
+            updateAccessibility()
+            refreshTouchOverlays()
+            notifyTextInputDelegateTextDidChange()
+            onTextChange?(text, caretCharIndex)
+            seedObservedDocumentState()
         }
-        // Marked composition was kept out of the Vim mirror and syntax
-        // fold sync; sync the committed text once and refresh folds,
-        // accessibility, overlays and the host projection/repaint.
-        _ = syncFoldsForCurrentText()
-        clampScrollOffset()
-        syncTextToVimIfNeeded()
-        requestRedraw(.full)
-        updateAccessibility()
-        refreshTouchOverlays()
-        notifyTextInputDelegateTextDidChange()
-        onTextChange?(text, caretCharIndex)
         emitHostDocumentChange()
     }
 
@@ -399,8 +403,10 @@ extension MetalEditorView: UITextInput {
         notifyTextInputDelegateSelectionWillChange()
         _ = document.cancelMarkedComposition()
         // Observer refreshes text/selection/accessibility/overlays and
-        // routes the restored text to the Vim mirror; fold sync was
-        // skipped while composing and runs now in the observer.
+        // routes the restored text to the Vim mirror; finish a deferred
+        // Vim install if the host enabled Vim mid-composition.
+        ensureVimControllerAfterCompositionIfNeeded()
+        syncTextToVimIfNeeded()
     }
 
     /// Forwards a text change to the stored `UITextInputDelegate`.

@@ -283,6 +283,8 @@ final class MetalEditorDocumentCutoverTests: XCTestCase {
     func testViewMarkedCancelRestoresReplacedSelectionWithoutUndo() {
         let (view, document) = makeView("hello world")
         select(6..<11, in: view)
+        var hostChanges: [NativeEditorDocument.Change] = []
+        view.onDocumentChange = { hostChanges.append($0) }
 
         view.setMarkedText("わーるど", selectedRange: NSRange(location: 4, length: 0))
         XCTAssertEqual(view.text, "hello わーるど")
@@ -297,6 +299,10 @@ final class MetalEditorDocumentCutoverTests: XCTestCase {
                        "cancel restores the pre-composition selection")
         XCTAssertEqual(document.undoTree.transactionCount, 0,
                        "cancel records no undo branch")
+        assertHostChangeMatchesDocument(hostChanges.last, document: document)
+        XCTAssertEqual(hostChanges.last?.selectedRange, 6..<11)
+        XCTAssertEqual(hostChanges.last?.caretLine, 1)
+        XCTAssertEqual(hostChanges.last?.caretColumn, 12)
     }
 
     func testViewMarkedCompositionSkipsVimMirrorUntilCommit() {
@@ -409,7 +415,11 @@ final class MetalEditorDocumentCutoverTests: XCTestCase {
     func testDeferredHostBatchCoalescesUntilNextMainTurn() {
         let (view, document) = makeView("ab")
         var changes: [NativeEditorDocument.Change] = []
-        view.onDocumentChange = { changes.append($0) }
+        let delivered = expectation(description: "deferred host change delivered")
+        view.onDocumentChange = { change in
+            changes.append(change)
+            if changes.count == 1 { delivered.fulfill() }
+        }
         view.withDeferredHostDocumentChange {
             view.insertText("X")
             viewedCaretMove(view)
@@ -417,6 +427,7 @@ final class MetalEditorDocumentCutoverTests: XCTestCase {
         XCTAssertEqual(document.text, "Xab")
         XCTAssertTrue(changes.isEmpty,
                       "no synchronous host state mutation inside a view update batch")
+        wait(for: [delivered], timeout: 1.0)
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         XCTAssertEqual(changes.count, 1,
                        "coalesced batch emits one current projection")
@@ -527,14 +538,21 @@ final class MetalEditorDocumentCutoverTests: XCTestCase {
         let a = NativeEditorDocument(
             path: "/tmp/a.txt", text: "alpha beta", baseline: .currentText)
         let view = MetalEditorView(document: a)
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 400)
         view.setSelectedTextRange(EditorTextRange(startOffset16: 0, endOffset16: 5))
         XCTAssertEqual(view.selectedRange, 0..<5)
+        var hostChanges: [NativeEditorDocument.Change] = []
+        view.onDocumentChange = { hostChanges.append($0) }
 
         view.vimEnabled = true
         XCTAssertEqual(view.selectedRange, 0..<5,
                        "enabling Vim preserves the existing selection anchor")
         XCTAssertEqual(view.selectionAnchor, 0)
         XCTAssertEqual(view.caretCharIndex, 5)
+        XCTAssertEqual(hostChanges.last?.selectedRange, 0..<5,
+                       "last host callback is the restored selection, not the collapsed install step")
+        XCTAssertFalse(view.selectionStartHandleView.isHidden,
+                       "restored selection refreshes handles/overlays")
 
         let b = NativeEditorDocument(
             path: "/tmp/b.txt", text: "gamma delta", baseline: .currentText)
@@ -544,11 +562,119 @@ final class MetalEditorDocumentCutoverTests: XCTestCase {
                        "Vim-enabled attach preserves the new document's anchor")
         XCTAssertEqual(view.selectionAnchor, 6)
         XCTAssertEqual(view.caretCharIndex, 11)
+        XCTAssertEqual(hostChanges.last?.selectedRange, 6..<11)
 
         view.attach(document: a)
         XCTAssertEqual(view.selectedRange, 0..<5,
                        "switching back restores the preserved anchor with Vim on")
         XCTAssertEqual(view.selectionAnchor, 0)
+        XCTAssertEqual(hostChanges.last?.selectedRange, 0..<5)
+    }
+
+    func testVimRuntimePreservesSelectionAcrossLoadVimrcAndPendingSwitch() throws {
+        let suiteName = "MetalEditorDocumentCutoverTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let vimUI = VimUIState(defaults: defaults)
+        XCTAssertTrue(vimUI.isEnabled)
+
+        let a = NativeEditorDocument(
+            path: "/tmp/vim-a.txt", text: "alpha beta", baseline: .currentText)
+        let view = MetalEditorView(document: a)
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 400)
+        var hostChanges: [NativeEditorDocument.Change] = []
+        view.onDocumentChange = { hostChanges.append($0) }
+        view.setSelectedTextRange(EditorTextRange(startOffset16: 0, endOffset16: 5))
+        view.vimEnabled = true
+        XCTAssertEqual(view.selectedRange, 0..<5)
+
+        // Direct vimrc load (startup/file-watcher path) must not collapse
+        // the preserved selection via its applied snapshot.
+        let warnings = view.loadVimrc("set number\n")
+        XCTAssertTrue(warnings.isEmpty)
+        XCTAssertEqual(view.selectedRange, 0..<5)
+        XCTAssertEqual(hostChanges.last?.selectedRange, 0..<5)
+
+        // Representable switch ordering with the persistent pending
+        // vimrc request: reset coordinator, attach with deferred Vim,
+        // then scheduled Vim install + pending vimrc application.
+        vimUI.requestVimrcLoad(text: "set number\n")
+        let b = NativeEditorDocument(
+            path: "/tmp/vim-b.txt", text: "gamma delta", baseline: .currentText)
+        _ = try b.setSelection(anchor: 6, head: 11)
+        let representable = MetalEditorRepresentable(document: b, vimUI: vimUI)
+        let coordinator = representable.makeCoordinator()
+        coordinator.parent = representable
+        coordinator.resetForDocumentSwitch()
+        view.attach(
+            document: b,
+            vimFilename: nil,
+            highlightFilename: nil,
+            vimWorkspaceRoot: nil,
+            deferVimInstall: true)
+        coordinator.scheduleVimAfterDocumentSwitch(on: view)
+        coordinator.applyPendingVimrcIfNeeded(to: view)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+
+        XCTAssertTrue(view.document === b)
+        XCTAssertEqual(view.selectedRange, 6..<11)
+        XCTAssertEqual(hostChanges.last?.selectedRange, 6..<11)
+        XCTAssertTrue(vimUI.vimrcWarnings.isEmpty)
+        XCTAssertNotNil(view.vimController)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.text, b.text)
+    }
+
+    func testIMECompositionSurvivesVimHardwareKeysAndVimrcLoad() throws {
+        let source = "class A {\n    int alpha = 1;\n}\n"
+        let document = NativeEditorDocument(
+            path: "/tmp/ime-vim.java", text: source, baseline: .currentText)
+        let view = MetalEditorView(document: document)
+        view.highlightFilename = "/tmp/ime-vim.java"
+        _ = view.syncFoldsForCurrentText()
+        view.vimEnabled = true
+        XCTAssertNotNil(view.vimController)
+        placedCaret(at: 0, in: view)
+
+        view.setMarkedText("に", selectedRange: NSRange(location: 1, length: 0))
+        XCTAssertTrue(document.isComposingMarkedText)
+        XCTAssertNotNil(view.markedTextRange)
+        let previewText = document.text
+        let undoBefore = document.undoTree.transactionCount
+        let snapshotText = view.vimController?.lastSnapshot?.text
+        XCTAssertEqual(snapshotText, source,
+                       "marked preview stays out of the Vim mirror")
+
+        // Hardware arrow key while composing must not feed Vim, apply a
+        // stale snapshot, or pre-commit the composition.
+        let commands = EditorKeyCommands.makeUIKeyCommands(actionSelector: #selector(
+            MetalEditorView.handleEditorKeyCommand(_:)))
+        let binding = try XCTUnwrap(EditorKeyCommands.all.first { $0.action == .moveRight })
+        let command = try XCTUnwrap(commands.first {
+            $0.input == binding.keystroke.uiInput
+                && $0.modifierFlags == binding.keystroke.modifiers.uiKeyModifierFlags
+        })
+        view.handleEditorKeyCommand(command)
+        XCTAssertTrue(document.isComposingMarkedText)
+        XCTAssertNotNil(view.markedTextRange)
+        XCTAssertEqual(document.text, previewText)
+        XCTAssertEqual(document.undoTree.transactionCount, undoBefore)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.text, snapshotText)
+
+        // Vimrc load during composition must keep the marked preview.
+        let warnings = view.loadVimrc("set number\n")
+        XCTAssertTrue(warnings.isEmpty)
+        XCTAssertTrue(document.isComposingMarkedText)
+        XCTAssertNotNil(view.markedTextRange)
+        XCTAssertEqual(document.text, previewText)
+        XCTAssertEqual(document.undoTree.transactionCount, undoBefore)
+
+        // Commit is the first point Vim sees the composed text.
+        view.unmarkText()
+        XCTAssertFalse(document.isComposingMarkedText)
+        XCTAssertNil(view.markedTextRange)
+        XCTAssertEqual(document.text, "に" + source)
+        XCTAssertEqual(document.undoTree.transactionCount, undoBefore + 1)
+        XCTAssertEqual(view.vimController?.lastSnapshot?.text, "に" + source)
     }
 
     func testDocumentObserverRemovalAndReentrantMutationCoalesce() throws {
@@ -599,20 +725,100 @@ final class MetalEditorDocumentCutoverTests: XCTestCase {
         _ = view.syncFoldsForCurrentText()
         XCTAssertFalse(document.foldRanges.isEmpty)
         placedCaret(at: 0, in: view)
+        var onChangeChanges: [NativeEditorDocument.Change] = []
+        document.onChange = { onChangeChanges.append($0) }
         var observerChanges: [NativeEditorDocument.Change] = []
         let token = document.addChangeObserver { observerChanges.append($0) }
-        defer { document.removeChangeObserver(token) }
+        defer {
+            document.removeChangeObserver(token)
+            document.onChange = nil
+        }
         var hostChanges: [NativeEditorDocument.Change] = []
         view.onDocumentChange = { hostChanges.append($0) }
 
         view.insertText("X")
 
+        XCTAssertEqual(onChangeChanges.count, 1)
         XCTAssertEqual(observerChanges.count, 1,
                        "syntax fold install coalesces into the edit change")
+        XCTAssertEqual(observerChanges.last?.foldVersion, document.foldVersion,
+                       "observer Change carries the final fold version")
+        XCTAssertEqual(onChangeChanges.last?.foldVersion, document.foldVersion)
         XCTAssertEqual(hostChanges.count, 1)
         XCTAssertEqual(hostChanges.last?.foldVersion, document.foldVersion,
                        "host projection carries the final fold version")
         XCTAssertEqual(hostChanges.last?.selectedRange, document.primarySelectionRange)
+    }
+
+    func testHostPayloadsForColumnFindRevealAndUndo() throws {
+        let document = NativeEditorDocument(
+            path: "/tmp/payloads.txt", text: "abcd\nef\nghijkl", baseline: .currentText)
+        let view = MetalEditorView(document: document)
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 400)
+        var changes: [NativeEditorDocument.Change] = []
+        view.onDocumentChange = { changes.append($0) }
+
+        view.performColumnEdit(
+            ranges: [1..<3, 6..<7, 9..<11], insertions: ["X", "X", "X"])
+        XCTAssertEqual(view.text, "aXd\neX\ngXjkl")
+        assertHostChangeMatchesDocument(changes.last, document: document)
+
+        changes.removeAll()
+        view.applyFindReplace(EditorFindReplaceRequest(range: 0..<3, insertion: "Y"))
+        XCTAssertEqual(view.text, "Y\neX\ngXjkl")
+        assertHostChangeMatchesDocument(changes.last, document: document)
+
+        changes.removeAll()
+        view.reveal(line: 2, column: 1, selectionRange: 2..<4)
+        XCTAssertEqual(view.selectedRange, 2..<4)
+        assertHostChangeMatchesDocument(changes.last, document: document)
+
+        changes.removeAll()
+        view.undoManager?.undo()
+        XCTAssertEqual(view.text, "aXd\neX\ngXjkl")
+        assertHostChangeMatchesDocument(changes.last, document: document)
+
+        changes.removeAll()
+        view.undoManager?.undo()
+        XCTAssertEqual(view.text, "abcd\nef\nghijkl")
+        assertHostChangeMatchesDocument(changes.last, document: document)
+    }
+
+    func testFilenameFoldInstallOutsideEditRefreshesHostAndVersions() {
+        let source = "class A {\n    int alpha = 1;\n}\n"
+        let document = NativeEditorDocument(
+            path: "/tmp/FileFold.java", text: source, baseline: .currentText)
+        let view = MetalEditorView(document: document)
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 400)
+        var changes: [NativeEditorDocument.Change] = []
+        view.onDocumentChange = { changes.append($0) }
+
+        let beforeInstall = document.foldVersion
+        view.highlightFilename = "/tmp/FileFold.java"
+        XCTAssertGreaterThan(document.foldVersion, beforeInstall)
+        XCTAssertEqual(changes.last?.foldVersion, document.foldVersion)
+        XCTAssertFalse(document.foldRanges.isEmpty)
+
+        changes.removeAll()
+        let beforeClear = document.foldVersion
+        view.highlightFilename = nil
+        XCTAssertGreaterThan(document.foldVersion, beforeClear)
+        XCTAssertEqual(changes.last?.foldVersion, document.foldVersion,
+                       "silent fold clear outside edit still emits current host version")
+        XCTAssertTrue(document.foldRanges.isEmpty)
+    }
+
+    private func assertHostChangeMatchesDocument(
+        _ change: NativeEditorDocument.Change?,
+        document: NativeEditorDocument,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        guard let change else {
+            XCTFail("expected host document change", file: file, line: line)
+            return
+        }
+        XCTAssertEqual(change, document.currentChange(), file: file, line: line)
     }
 }
 

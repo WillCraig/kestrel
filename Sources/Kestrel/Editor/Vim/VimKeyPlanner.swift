@@ -124,7 +124,9 @@ public enum VimKeyPlanner {
         isCommand: Bool,
         context: VimRouteContext
     ) -> VimRouteAction {
-        guard context.vimEnabled, !isCommand else { return .fallThrough }
+        guard context.vimEnabled, !isCommand, !context.hasMarkedText else {
+            return .fallThrough
+        }
         if charactersIgnoringModifiers == "\u{1B}" { return .feed([.esc]) }
         if isControl && charactersIgnoringModifiers == "[" { return .feed([.esc]) }
         return .fallThrough
@@ -140,7 +142,7 @@ public enum VimKeyPlanner {
         modifiers: EditorKeyModifiers,
         context: VimRouteContext
     ) -> VimRouteAction {
-        guard context.vimEnabled else { return .fallThrough }
+        guard context.vimEnabled, !context.hasMarkedText else { return .fallThrough }
         guard !modifiers.contains(.command) else { return .fallThrough }
 
         if context.cmdline != nil {
@@ -246,7 +248,7 @@ public enum VimKeyPlanner {
         modifiers: EditorKeyModifiers,
         context: VimRouteContext
     ) -> VimRouteAction {
-        guard context.vimEnabled else { return .fallThrough }
+        guard context.vimEnabled, !context.hasMarkedText else { return .fallThrough }
         guard !modifiers.contains(.command) else { return .fallThrough }
         guard input.count == 1, let character = input.lowercased().first else {
             return .fallThrough
