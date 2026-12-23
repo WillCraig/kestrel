@@ -75,12 +75,12 @@ func mapFetchRefspec(_ spec: FetchRefspec, remoteRef: String) -> String? {
 
 // MARK: - Remote resolution
 
-private struct ResolvedFetchRemote {
+struct ResolvedFetchRemote {
     var url: String
     var refspecStrings: [String]
 }
 
-private func resolveFetchRemote(repository: Repository, remote: RemoteRef) throws -> ResolvedFetchRemote {
+func resolveFetchRemote(repository: Repository, remote: RemoteRef) throws -> ResolvedFetchRemote {
     switch remote {
     case .url(let url):
         return ResolvedFetchRemote(url: url, refspecStrings: defaultFetchRefspecStrings)
@@ -373,7 +373,7 @@ private final class SmartHTTPClient {
 
 // MARK: - Fetch planning and ref updates
 
-private struct PlannedFetchUpdate {
+struct PlannedFetchUpdate {
     var remoteRef: String
     var localRef: String
     var oldOid: String?
@@ -381,12 +381,12 @@ private struct PlannedFetchUpdate {
     var force: Bool
 }
 
-private struct FetchPlan {
+struct FetchPlan {
     var updates: [PlannedFetchUpdate]
     var wants: [String]
 }
 
-private func planFetchUpdates(
+func planFetchUpdates(
     repository: Repository,
     advertisement: RefAdvertisement,
     refspecs: [FetchRefspec]
@@ -424,7 +424,7 @@ private func planFetchUpdates(
     return FetchPlan(updates: updates, wants: wants)
 }
 
-private func collectFetchHaves(repository: Repository) -> [String] {
+func collectFetchHaves(repository: Repository) -> [String] {
     var oids = Set<String>()
     if let head = repository.resolveRef("HEAD"), !GitHash.isZeroId(head) {
         oids.insert(head)
@@ -437,7 +437,7 @@ private func collectFetchHaves(repository: Repository) -> [String] {
     return Array(oids.sorted().prefix(1024))
 }
 
-private func fetchCommitOid(
+func fetchCommitOid(
     repository: Repository,
     oid: String,
     for localRef: String
@@ -461,7 +461,7 @@ private func fetchCommitOid(
 /// Strict fetch-only ancestry check: both endpoints must peel to valid
 /// commits and the full ancestor walk fails closed on missing/malformed
 /// commit objects (unlike push arbitration's fail-open helper).
-private func fetchCommitIsAncestor(
+func fetchCommitIsAncestor(
     repository: Repository,
     ancestorOid: String,
     descendantOid: String,
@@ -489,7 +489,7 @@ private func fetchCommitIsAncestor(
     return false
 }
 
-private func applyFetchUpdates(
+func applyFetchUpdates(
     repository: Repository,
     planned: [PlannedFetchUpdate],
     cancel: CancelToken
