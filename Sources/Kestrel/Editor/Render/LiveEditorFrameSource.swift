@@ -70,6 +70,7 @@ struct LiveEditorFrameRequest {
     var damage: EditorFrameDamage?
 }
 
+@MainActor
 enum LiveEditorFrameSource {
     static func makeFrame(_ request: LiveEditorFrameRequest) -> LiveEditorFrameResult {
         let viewportWidth = max(0, Float(request.viewportSize.width))
