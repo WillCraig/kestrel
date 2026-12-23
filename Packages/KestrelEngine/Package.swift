@@ -64,7 +64,7 @@ let package = Package(
         .target(name: "KestrelProject", dependencies: ["KestrelBuffer"], path: "Sources/KestrelProject", swiftSettings: swiftSettings),
         .target(name: "KestrelSearch", dependencies: ["KestrelBuffer", "KestrelRegex", "KestrelProject"], path: "Sources/KestrelSearch", swiftSettings: swiftSettings),
         .target(name: "KestrelRemoteProto", path: "Sources/KestrelRemoteProto", swiftSettings: swiftSettings),
-        .target(name: "KestrelVim", dependencies: ["KestrelEditor", "KestrelCommands", "KestrelSearch"], path: "Sources/KestrelVim", resources: [.copy("Resources")], swiftSettings: swiftSettings),
+        .target(name: "KestrelVim", dependencies: ["KestrelEditor", "KestrelCommands", "KestrelSearch", "KestrelRegex"], path: "Sources/KestrelVim", resources: [.copy("Resources")], swiftSettings: swiftSettings),
         .target(name: "KestrelLsp", dependencies: ["KestrelBuffer", "KestrelRemoteProto", "KestrelSettings", "KestrelSearch"], path: "Sources/KestrelLsp", swiftSettings: swiftSettings),
         .target(name: "KestrelSSH", dependencies: ["KestrelRemoteProto"], path: "Sources/KestrelSSH", swiftSettings: swiftSettings),
         .target(name: "KestrelRemote", dependencies: ["KestrelRemoteProto", "KestrelSSH", "KestrelProject", "KestrelSearch"], path: "Sources/KestrelRemote", swiftSettings: swiftSettings),
@@ -92,6 +92,16 @@ let package = Package(
         .testTarget(name: "KestrelTasksTests", dependencies: ["KestrelTasks", "KestrelTestSupport"], path: "Tests/KestrelTasksTests"),
         .testTarget(name: "KestrelGitTests", dependencies: ["KestrelGit", "KestrelSSH", "KestrelTestSupport"], path: "Tests/KestrelGitTests"),
         .testTarget(name: "KestrelTerminalTests", dependencies: ["KestrelTerminal", "KestrelTestSupport"], path: "Tests/KestrelTerminalTests"),
+        .testTarget(
+            name: "KestrelIntegrationTests",
+            dependencies: [
+                "KestrelBuffer", "KestrelEditor", "KestrelVim", "KestrelTasks",
+                "KestrelTerminal", "KestrelSyntax", "KestrelTheme", "KestrelLsp",
+                "KestrelSearch", "KestrelProject", "KestrelRender", "KestrelRegex",
+                "KestrelTestSupport",
+            ],
+            path: "Tests/KestrelIntegrationTests"
+        ),
     ],
     swiftLanguageModes: [.v5]
 )
