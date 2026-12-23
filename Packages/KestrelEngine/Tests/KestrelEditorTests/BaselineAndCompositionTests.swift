@@ -1117,3 +1117,146 @@ final class MarkedCompositionTests: XCTestCase {
         XCTAssertEqual(replaceAll.buffer.text, "k1 k2")
     }
 }
+
+/// U1a additive baseline adoption seam: establish a saved baseline from
+/// restored/saved text or disk bytes without replacing the live buffer
+/// or disturbing undo, selections, composition, or pending save captures.
+final class AdoptSavedBaselineTests: XCTestCase {
+    private func cursor(_ editor: Editor, _ at: Int) throws {
+        _ = try editor.handle(.setSelections(SelectionSet([.cursor(at)])))
+    }
+
+    func testAdoptSavedBaselineTextPreservesLiveStateAndTruthTable() throws {
+        let editor = Editor.fromText("base")
+        _ = try editor.handle(.setSelections(SelectionSet([
+            Selection(anchor: 0, head: editor.buffer.lenChars),
+        ])))
+        _ = try editor.handle(.paste("BASE!"))
+        try cursor(editor, 2)
+        let txBefore = editor.undoTree.transactionCount
+        let pendingBefore = editor.undoTree.pendingEditCount
+        let versionBefore = editor.buffer.version
+        let selectionsBefore = editor.selections
+
+        XCTAssertTrue(editor.adoptSavedBaseline(text: "base"))
+        XCTAssertEqual(editor.buffer.text, "BASE!")
+        XCTAssertEqual(editor.buffer.version, versionBefore)
+        XCTAssertEqual(editor.selections, selectionsBefore)
+        XCTAssertEqual(editor.undoTree.transactionCount, txBefore)
+        XCTAssertEqual(editor.undoTree.pendingEditCount, pendingBefore)
+        XCTAssertTrue(editor.savedBaselinePresent)
+        XCTAssertNotNil(editor.savedBaselineFingerprint)
+        XCTAssertTrue(
+            editor.savedBaselineFingerprint!.matchesContent(
+                SavedFingerprint.fromDiskBytes(Array("base".utf8))))
+        XCTAssertTrue(editor.isDirty)
+
+        XCTAssertEqual(
+            editor.checkExternalChange(diskBytes: Array("base".utf8)), .localOnly)
+        XCTAssertEqual(
+            editor.checkExternalChange(diskBytes: Array("BASE!".utf8)), .unchanged)
+        XCTAssertEqual(
+            editor.checkExternalChange(diskBytes: Array("other".utf8)), .conflict)
+        XCTAssertEqual(editor.checkExternalChange(diskBytes: nil), .deleted)
+
+        // Editing back to the adopted baseline reads clean via hash
+        // fallback even though the buffer version does not match the
+        // baseline capture version.
+        _ = try editor.handle(.undo)
+        XCTAssertEqual(editor.buffer.text, "base")
+        XCTAssertFalse(editor.isDirty)
+        _ = try editor.handle(.redo)
+        XCTAssertEqual(editor.buffer.text, "BASE!")
+        XCTAssertTrue(editor.isDirty)
+        XCTAssertEqual(
+            editor.checkExternalChange(diskBytes: Array("BASE!".utf8)), .unchanged)
+    }
+
+    func testAdoptSavedBaselineMatchingLiveContentCleans() throws {
+        let editor = Editor.fromText("live")
+        editor.clearSavedBaseline()
+        XCTAssertTrue(editor.isDirty)
+        XCTAssertTrue(editor.adoptSavedBaseline(text: "live"))
+        XCTAssertTrue(editor.savedBaselinePresent)
+        XCTAssertFalse(editor.isDirty)
+        XCTAssertEqual(
+            editor.checkExternalChange(diskBytes: Array("live".utf8)), .unchanged)
+        XCTAssertEqual(
+            editor.checkExternalChange(diskBytes: Array("changed".utf8)), .externalOnly)
+    }
+
+    func testAdoptSavedBaselineBytesDecodeLikeExternalCheck() throws {
+        // UTF-16LE BOM bytes for "saved\n"; comparison is over decoded
+        // content, so UTF-8 disk bytes with the same text also match.
+        let discBytes: [UInt8] = [0xFF, 0xFE]
+            + Array("saved\n".utf16.flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] })
+        let editor = Editor.fromText("live\n")
+        XCTAssertTrue(editor.adoptSavedBaseline(bytes: discBytes))
+        XCTAssertTrue(editor.isDirty)
+        XCTAssertEqual(editor.checkExternalChange(diskBytes: discBytes), .localOnly)
+        XCTAssertEqual(
+            editor.checkExternalChange(diskBytes: Array("saved\n".utf8)), .localOnly)
+        XCTAssertEqual(
+            editor.checkExternalChange(diskBytes: Array("live\n".utf8)), .unchanged)
+        XCTAssertEqual(
+            editor.checkExternalChange(diskBytes: Array("other\n".utf8)), .conflict)
+        XCTAssertEqual(editor.checkExternalChange(diskBytes: []), .conflict)
+    }
+
+    func testAdoptSavedBaselinePreservesPendingSaveCaptureRules() throws {
+        let editor = Editor.fromText("live")
+        XCTAssertEqual(editor.captureSaveBytes(), Array("live".utf8))
+        XCTAssertTrue(editor.hasPendingSaveCapture)
+
+        // Adopting a baseline never clears or refreshes the pending
+        // async-save capture.
+        XCTAssertTrue(editor.adoptSavedBaseline(text: "saved"))
+        XCTAssertTrue(editor.hasPendingSaveCapture)
+        XCTAssertTrue(editor.isDirty)
+
+        // Stale capture still blocks markSaved from adopting the live
+        // buffer (and leaves the capture pending).
+        try cursor(editor, 4)
+        _ = try editor.handle(.paste("!"))
+        editor.markSaved()
+        XCTAssertTrue(editor.isDirty)
+        XCTAssertTrue(editor.hasPendingSaveCapture)
+        XCTAssertEqual(
+            editor.checkExternalChange(diskBytes: Array("live!".utf8)), .unchanged)
+
+        // A fresh capture adopts the live buffer and clears the capture.
+        XCTAssertEqual(editor.captureSaveBytes(), Array("live!".utf8))
+        editor.markSaved()
+        XCTAssertFalse(editor.hasPendingSaveCapture)
+        XCTAssertFalse(editor.isDirty)
+        XCTAssertEqual(
+            editor.checkExternalChange(diskBytes: Array("live!".utf8)), .unchanged)
+        XCTAssertEqual(
+            editor.checkExternalChange(diskBytes: Array("saved".utf8)), .externalOnly)
+    }
+
+    func testAdoptSavedBaselineDoesNotCommitActiveComposition() throws {
+        let editor = Editor.fromText("ab")
+        try cursor(editor, 2)
+        _ = try editor.updateMarkedComposition(
+            replacing: 2..<2, with: "に",
+            selectedRange16: NSRange(location: 1, length: 0))
+        XCTAssertTrue(editor.isComposingMarkedText)
+        XCTAssertEqual(editor.buffer.text, "abに")
+        XCTAssertTrue(editor.adoptSavedBaseline(text: "ab"))
+        XCTAssertTrue(editor.isComposingMarkedText)
+        XCTAssertEqual(editor.buffer.text, "abに")
+        XCTAssertEqual(editor.undoTree.transactionCount, 0)
+        XCTAssertTrue(editor.isDirty)
+        XCTAssertEqual(
+            editor.checkExternalChange(diskBytes: Array("ab".utf8)), .localOnly)
+
+        let cancel = editor.cancelMarkedComposition()
+        XCTAssertNil(cancel.transaction)
+        XCTAssertEqual(editor.buffer.text, "ab")
+        XCTAssertFalse(editor.isComposingMarkedText)
+        XCTAssertFalse(editor.isDirty)
+        XCTAssertEqual(
+            editor.checkExternalChange(diskBytes: Array("ab".utf8)), .unchanged)
+    }
+}
