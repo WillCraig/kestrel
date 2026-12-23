@@ -311,6 +311,7 @@ final class NativeEditorDocumentTests: XCTestCase {
         let document = NativeEditorDocument(
             path: "/tmp/reload", text: "old\nline\nlast", savedText: "old\nline\nlast")
         _ = try document.insertText("!")
+        _ = document.flushUndoGroup()
         XCTAssertTrue(document.isDirty)
         XCTAssertTrue(document.setFoldRanges([
             foldRange(document, startRow: 1, endRow: 2),
@@ -425,6 +426,7 @@ final class NativeEditorDocumentTests: XCTestCase {
             metadata: NativeEditorDocument.DocumentMetadata())
         XCTAssertTrue(captureDocument.hasPendingSaveCapture)
         XCTAssertFalse(captureDocument.isDirty)
+        try cursor(captureDocument, 3)
         _ = try captureDocument.insertText("!")
         XCTAssertEqual(captureDocument.text, "xyz!")
         XCTAssertFalse(captureDocument.markSaved(diskFingerprint: nil))
