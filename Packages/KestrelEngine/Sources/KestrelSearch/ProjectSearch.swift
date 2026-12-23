@@ -1,17 +1,20 @@
 // Ported from core/crates/search/src/project.rs
 import Foundation
-import KestrelRegex
 import KestrelProject
+import KestrelRegex
 
 public final class CancellationToken: @unchecked Sendable {
     private let lock = NSLock()
     private var flag = false
     public init() {}
     public func cancel() {
-        lock.lock(); flag = true; lock.unlock()
+        lock.lock()
+        flag = true
+        lock.unlock()
     }
     public var isCancelled: Bool {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        defer { lock.unlock() }
         return flag
     }
 }
@@ -45,35 +48,72 @@ public struct SearchOptions: Equatable, Sendable {
 
     public init(pattern: String) { self = .literal(pattern) }
     public static func literal(_ pattern: String) -> SearchOptions {
-        SearchOptions(pattern: pattern, kind: .literal, caseSensitivity: .smart, wholeWord: false,
-                      includeGlobs: [], excludeGlobs: [], maxResults: nil, followLinks: false,
-                      searchHidden: false, respectIgnore: true, threads: 0)
+        SearchOptions(
+            pattern: pattern, kind: .literal, caseSensitivity: .smart, wholeWord: false,
+            includeGlobs: [], excludeGlobs: [], maxResults: nil, followLinks: false,
+            searchHidden: false, respectIgnore: true, threads: 0)
     }
     public static func regex(_ pattern: String) -> SearchOptions {
         var o = SearchOptions.literal(pattern)
         o.kind = .regex
         return o
     }
-    private init(pattern: String, kind: PatternKind, caseSensitivity: CaseSensitivity, wholeWord: Bool,
-                 includeGlobs: [String], excludeGlobs: [String], maxResults: Int?, followLinks: Bool,
-                 searchHidden: Bool, respectIgnore: Bool, threads: Int) {
-        self.pattern = pattern; self.kind = kind; self.caseSensitivity = caseSensitivity
-        self.wholeWord = wholeWord; self.includeGlobs = includeGlobs; self.excludeGlobs = excludeGlobs
-        self.maxResults = maxResults; self.followLinks = followLinks; self.searchHidden = searchHidden
-        self.respectIgnore = respectIgnore; self.threads = threads
+    private init(
+        pattern: String, kind: PatternKind, caseSensitivity: CaseSensitivity, wholeWord: Bool,
+        includeGlobs: [String], excludeGlobs: [String], maxResults: Int?, followLinks: Bool,
+        searchHidden: Bool, respectIgnore: Bool, threads: Int
+    ) {
+        self.pattern = pattern
+        self.kind = kind
+        self.caseSensitivity = caseSensitivity
+        self.wholeWord = wholeWord
+        self.includeGlobs = includeGlobs
+        self.excludeGlobs = excludeGlobs
+        self.maxResults = maxResults
+        self.followLinks = followLinks
+        self.searchHidden = searchHidden
+        self.respectIgnore = respectIgnore
+        self.threads = threads
     }
-    public func withCase(_ c: CaseSensitivity) -> SearchOptions { var o = self; o.caseSensitivity = c; return o }
-    public func withWholeWord(_ v: Bool) -> SearchOptions { var o = self; o.wholeWord = v; return o }
-    public func withIncludeGlob(_ g: String) -> SearchOptions { var o = self; o.includeGlobs.append(g); return o }
-    public func withExcludeGlob(_ g: String) -> SearchOptions { var o = self; o.excludeGlobs.append(g); return o }
-    public func withMaxResults(_ v: Int) -> SearchOptions { var o = self; o.maxResults = v; return o }
-    public func withThreads(_ v: Int) -> SearchOptions { var o = self; o.threads = v; return o }
+    public func withCase(_ c: CaseSensitivity) -> SearchOptions {
+        var o = self
+        o.caseSensitivity = c
+        return o
+    }
+    public func withWholeWord(_ v: Bool) -> SearchOptions {
+        var o = self
+        o.wholeWord = v
+        return o
+    }
+    public func withIncludeGlob(_ g: String) -> SearchOptions {
+        var o = self
+        o.includeGlobs.append(g)
+        return o
+    }
+    public func withExcludeGlob(_ g: String) -> SearchOptions {
+        var o = self
+        o.excludeGlobs.append(g)
+        return o
+    }
+    public func withMaxResults(_ v: Int) -> SearchOptions {
+        var o = self
+        o.maxResults = v
+        return o
+    }
+    public func withThreads(_ v: Int) -> SearchOptions {
+        var o = self
+        o.threads = v
+        return o
+    }
 }
 
 public struct MatchRange: Hashable, Comparable, Sendable {
     public var start: Int
     public var end: Int
-    public init(start: Int, end: Int) { self.start = start; self.end = end }
+    public init(start: Int, end: Int) {
+        self.start = start
+        self.end = end
+    }
     public static func new(_ s: Int, _ e: Int) -> MatchRange { MatchRange(start: s, end: e) }
     public var len: Int { max(0, end - start) }
     public var isEmpty: Bool { start == end }
@@ -89,9 +129,12 @@ public struct SearchMatch: Equatable, Sendable {
     public var ranges: [MatchRange]
     public var firstRange: MatchRange? { ranges.first }
     public func matchedText(_ range: MatchRange) -> String? {
-        guard range.start >= 0, range.end >= range.start, range.end <= line.utf8.count else { return nil }
+        guard range.start >= 0, range.end >= range.start else { return nil }
         let bytes = Array(line.utf8)
-        return String(decoding: bytes[range.start..<range.end], as: UTF8.self)
+        guard range.end <= bytes.count else { return nil }
+        let boundaries = scalarToUTF8Offsets(Array(line.unicodeScalars))
+        guard boundaries.contains(range.start), boundaries.contains(range.end) else { return nil }
+        return String(bytes: bytes[range.start..<range.end], encoding: .utf8)
     }
 }
 
@@ -107,12 +150,23 @@ public struct SearchStats: Equatable, Sendable {
     public init() {}
 }
 
-public enum SearchError: Error, Equatable {
+public enum SearchError: Error, Equatable, CustomStringConvertible {
     case emptyPattern
     case invalidRegex(String)
     case invalidGlob(pattern: String, message: String)
     case rootNotFound(String)
     case io(String)
+
+    public var description: String {
+        switch self {
+        case .emptyPattern: return "search pattern is empty"
+        case .invalidRegex(let message): return "invalid search pattern: \(message)"
+        case .invalidGlob(let pattern, let message):
+            return "invalid glob \"\(pattern)\": \(message)"
+        case .rootNotFound(let path): return "search root does not exist: \(path)"
+        case .io(let message): return "search I/O error: \(message)"
+        }
+    }
 }
 
 // MARK: - Glob matching
@@ -121,15 +175,25 @@ private func validateGlob(_ pattern: String) throws {
     var escaped = false
     var depth = 0
     for ch in pattern {
-        if escaped { escaped = false; continue }
-        if ch == "\\" { escaped = true; continue }
+        if escaped {
+            escaped = false
+            continue
+        }
+        if ch == "\\" {
+            escaped = true
+            continue
+        }
         if ch == "[" { depth += 1 }
         if ch == "]" {
-            if depth == 0 { throw SearchError.invalidGlob(pattern: pattern, message: "unmatched ]") }
+            if depth == 0 {
+                throw SearchError.invalidGlob(pattern: pattern, message: "unmatched ]")
+            }
             depth -= 1
         }
     }
-    if depth != 0 { throw SearchError.invalidGlob(pattern: pattern, message: "unclosed character class") }
+    if depth != 0 {
+        throw SearchError.invalidGlob(pattern: pattern, message: "unclosed character class")
+    }
 }
 
 private func globToRegex(_ glob: String) -> String {
@@ -141,7 +205,8 @@ private func globToRegex(_ glob: String) -> String {
         switch c {
         case "*":
             if i + 1 < chars.count && chars[i + 1] == "*" {
-                out += ".*"; i += 2
+                out += ".*"
+                i += 2
                 if i < chars.count && chars[i] == "/" { i += 1 }
                 continue
             }
@@ -151,17 +216,28 @@ private func globToRegex(_ glob: String) -> String {
         case "[":
             var j = i + 1
             var cls = "["
-            if j < chars.count && (chars[j] == "!" || chars[j] == "^") { cls += "^"; j += 1 }
+            if j < chars.count && (chars[j] == "!" || chars[j] == "^") {
+                cls += "^"
+                j += 1
+            }
             var first = true
             while j < chars.count && (chars[j] != "]" || first) {
-                if chars[j] == "\\" && j + 1 < chars.count { cls += "\\"; j += 1 }
-                cls.append(chars[j]); j += 1; first = false
+                if chars[j] == "\\" && j + 1 < chars.count {
+                    cls += "\\"
+                    j += 1
+                }
+                cls.append(chars[j])
+                j += 1
+                first = false
             }
             cls += "]"
             out += cls
             i = j
         case "\\":
-            if i + 1 < chars.count { out += NSRegularExpression.escapedPattern(for: String(chars[i + 1])); i += 1 }
+            if i + 1 < chars.count {
+                out += NSRegularExpression.escapedPattern(for: String(chars[i + 1]))
+                i += 1
+            }
         default:
             out += NSRegularExpression.escapedPattern(for: String(c))
         }
@@ -188,8 +264,13 @@ private func compileGlobs(_ patterns: [String]) throws -> [CompiledGlob] {
 
 private func globMatches(_ globs: [CompiledGlob], root: String, path: String) -> Bool {
     let rel: String
-    if path.hasPrefix(root + "/") { rel = String(path.dropFirst(root.count + 1)) }
-    else if path == root { rel = "" } else { rel = path }
+    if path.hasPrefix(root + "/") {
+        rel = String(path.dropFirst(root.count + 1))
+    } else if path == root {
+        rel = ""
+    } else {
+        rel = path
+    }
     let name = (rel as NSString).lastPathComponent
     for g in globs {
         let candidates: [String]
@@ -224,8 +305,9 @@ private enum Matcher {
         }
         var ropts: RegexOptions = [.multiLine]
         if insensitive { ropts.insert(.caseInsensitive) }
-        do { return .regex(try Regex(options.pattern, options: ropts), caseInsensitive: insensitive) }
-        catch { throw SearchError.invalidRegex(String(describing: error)) }
+        do {
+            return .regex(try Regex(options.pattern, options: ropts), caseInsensitive: insensitive)
+        } catch { throw SearchError.invalidRegex(String(describing: error)) }
     }
 }
 
@@ -236,7 +318,10 @@ private func isWordScalar(_ c: Unicode.Scalar) -> Bool {
 private func scalarToUTF8Offsets(_ scalars: [Unicode.Scalar]) -> [Int] {
     var out = [0]
     var off = 0
-    for sc in scalars { off += sc.utf8.count; out.append(off) }
+    for sc in scalars {
+        off += sc.utf8.count
+        out.append(off)
+    }
     return out
 }
 
@@ -251,15 +336,22 @@ private func matchLine(_ line: String, matcher: Matcher, wholeWord: Bool) -> [Ma
         return beforeOK && afterOK
     }
     switch matcher {
-    case let .literal(folded, caseInsensitive):
+    case .literal(let folded, let caseInsensitive):
         let hay: [Unicode.Scalar]
         var map: [Int] = []
         if caseInsensitive {
             var f: [Unicode.Scalar] = []
             for (i, sc) in scalars.enumerated() {
                 let lower = String(sc).lowercased().unicodeScalars
-                if lower.isEmpty { f.append(sc); map.append(i) }
-                else { for l in lower { f.append(l); map.append(i) } }
+                if lower.isEmpty {
+                    f.append(sc)
+                    map.append(i)
+                } else {
+                    for l in lower {
+                        f.append(l)
+                        map.append(i)
+                    }
+                }
             }
             hay = f
         } else {
@@ -270,7 +362,10 @@ private func matchLine(_ line: String, matcher: Matcher, wholeWord: Bool) -> [Ma
         var i = 0
         while i + folded.count <= hay.count {
             var ok = true
-            for k in 0..<folded.count where hay[i + k] != folded[k] { ok = false; break }
+            for k in 0..<folded.count where hay[i + k] != folded[k] {
+                ok = false
+                break
+            }
             if ok {
                 let endNorm = i + folded.count
                 let sIdx = map[i]
@@ -283,7 +378,7 @@ private func matchLine(_ line: String, matcher: Matcher, wholeWord: Bool) -> [Ma
                 i += 1
             }
         }
-    case let .regex(regex, _):
+    case .regex(let regex, _):
         var at = 0
         var prevNonemptyEnd: Int? = nil
         while at <= scalars.count {
@@ -326,7 +421,8 @@ private func splitLines(_ bytes: [UInt8]) -> [[UInt8]] {
     while i < bytes.count {
         if bytes[i] == 0x0A {
             lines.append(Array(bytes[start..<i]))
-            i += 1; start = i
+            i += 1
+            start = i
         } else if bytes[i] == 0x0D {
             lines.append(Array(bytes[start..<i]))
             if i + 1 < bytes.count && bytes[i + 1] == 0x0A { i += 2 } else { i += 1 }
@@ -368,11 +464,26 @@ private func prepareSearch(root: String, options: SearchOptions) throws -> Prepa
     let matcher = try Matcher.compile(options)
     let include = try compileGlobs(options.includeGlobs)
     let exclude = try compileGlobs(options.excludeGlobs)
-    return PreparedSearch(root: root, rootIsFile: meta.isFile, matcher: matcher, include: include, exclude: exclude)
+    return PreparedSearch(
+        root: root, rootIsFile: meta.isFile, matcher: matcher, include: include, exclude: exclude)
 }
 
-private func collectSearchFiles(prepared: PreparedSearch, options: SearchOptions, token: CancellationToken) -> (files: [String], skipped: UInt64) {
-    if prepared.rootIsFile { return ([prepared.root], 0) }
+private func collectSearchFiles(
+    prepared: PreparedSearch, options: SearchOptions, token: CancellationToken
+) -> (files: [String], skipped: UInt64) {
+    if prepared.rootIsFile {
+        if !prepared.exclude.isEmpty
+            && globMatches(prepared.exclude, root: prepared.root, path: prepared.root)
+        {
+            return ([], 0)
+        }
+        if !prepared.include.isEmpty
+            && !globMatches(prepared.include, root: prepared.root, path: prepared.root)
+        {
+            return ([], 0)
+        }
+        return ([prepared.root], 0)
+    }
     var scanOpts = ScanOptions()
     scanOpts.followLinks = options.followLinks
     scanOpts.includeHidden = options.searchHidden
@@ -388,10 +499,22 @@ private func collectSearchFiles(prepared: PreparedSearch, options: SearchOptions
         skipped += UInt64(tree.errors.count)
         for entry in tree.allEntries where entry.kind == .file || entry.kind == .symlink {
             if token.isCancelled { break }
-            if entry.fileName == ".git" || entry.path == ".git" || entry.path.hasPrefix(".git/") || entry.path.contains("/.git/") { continue }
+            if entry.fileName == ".git" || entry.path == ".git" || entry.path.hasPrefix(".git/")
+                || entry.path.contains("/.git/")
+            {
+                continue
+            }
             let full = entry.path.isEmpty ? prepared.root : prepared.root + "/" + entry.path
-            if !prepared.exclude.isEmpty && globMatches(prepared.exclude, root: prepared.root, path: full) { continue }
-            if !prepared.include.isEmpty && !globMatches(prepared.include, root: prepared.root, path: full) { continue }
+            if !prepared.exclude.isEmpty
+                && globMatches(prepared.exclude, root: prepared.root, path: full)
+            {
+                continue
+            }
+            if !prepared.include.isEmpty
+                && !globMatches(prepared.include, root: prepared.root, path: full)
+            {
+                continue
+            }
             files.append(full)
         }
     } else {
@@ -401,11 +524,17 @@ private func collectSearchFiles(prepared: PreparedSearch, options: SearchOptions
     return (files, skipped)
 }
 
-private func searchFile(_ path: String, prepared: PreparedSearch, options: SearchOptions, emit: (SearchMatch) -> Bool) -> (matches: Int, bytes: UInt64) {
+private func searchFile(
+    _ path: String, prepared: PreparedSearch, options: SearchOptions, emit: (SearchMatch) -> Bool
+) -> (matches: Int, bytes: UInt64) {
     guard let data = FileManager.default.contents(atPath: path) else { return (0, 0) }
-    let bytes = Array(data)
+    var bytes = Array(data)
     // Binary skip (NUL byte anywhere).
     if bytes.contains(0) { return (0, UInt64(bytes.count)) }
+    // Strip a leading UTF-8 BOM so line 1 coordinates begin after it.
+    if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        bytes.removeFirst(3)
+    }
     let lines = splitLines(bytes)
     for (idx, rawLine) in lines.enumerated() {
         let lineBytes = stripTerminator(rawLine)
@@ -427,7 +556,9 @@ private final class SearchShared {
     var matchedLines: UInt64 = 0
     var totalMatches: UInt64 = 0
     init(token: CancellationToken, options: SearchOptions, sink: @escaping (SearchMatch) -> Bool) {
-        self.token = token; self.options = options; self.sink = sink
+        self.token = token
+        self.options = options
+        self.sink = sink
         if options.maxResults == 0 { truncated = true }
     }
     func stopped() -> Bool {
@@ -457,8 +588,10 @@ private final class SearchShared {
     }
 }
 
-private func runSearch(root: String, options: SearchOptions, token: CancellationToken,
-                       sink: @escaping (SearchMatch) -> Bool) throws -> SearchStats {
+private func runSearch(
+    root: String, options: SearchOptions, token: CancellationToken,
+    sink: @escaping (SearchMatch) -> Bool
+) throws -> SearchStats {
     let prepared = try prepareSearch(root: root, options: options)
     let shared = SearchShared(token: token, options: options, sink: sink)
     let (files, skipped) = collectSearchFiles(prepared: prepared, options: options, token: token)
@@ -474,25 +607,35 @@ private func runSearch(root: String, options: SearchOptions, token: Cancellation
         _ = searchFile(path, prepared: prepared, options: options) { match in
             shared.emit(match, firstInFile: &first)
         }
-        let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.uint64Value ?? 0
+        let size =
+            (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?
+            .uint64Value ?? 0
         shared.stats.bytesSearched += size
-        if token.isCancelled { shared.stats.cancelled = true; break }
+        if token.isCancelled {
+            shared.stats.cancelled = true
+            break
+        }
     }
     shared.stats.cancelled = token.isCancelled
     shared.stats.truncated = shared.truncated || shared.stats.truncated
     return shared.stats
 }
 
-public func searchWithSink(root: String, options: SearchOptions, token: CancellationToken = CancellationToken(),
-                           sink: @escaping (SearchMatch) -> Bool) throws -> SearchStats {
+public func searchWithSink(
+    root: String, options: SearchOptions, token: CancellationToken = CancellationToken(),
+    sink: @escaping (SearchMatch) -> Bool
+) throws -> SearchStats {
     try runSearch(root: root, options: options, token: token, sink: sink)
 }
 
-public func collectMatches(root: String, options: SearchOptions,
-                           token: CancellationToken = CancellationToken()) throws -> (matches: [SearchMatch], stats: SearchStats) {
+public func collectMatches(
+    root: String, options: SearchOptions,
+    token: CancellationToken = CancellationToken()
+) throws -> (matches: [SearchMatch], stats: SearchStats) {
     var collected: [SearchMatch] = []
     let stats = try runSearch(root: root, options: options, token: token) { m in
-        collected.append(m); return true
+        collected.append(m)
+        return true
     }
     return (collected, stats)
 }
@@ -517,10 +660,13 @@ public final class SearchStream {
         let t = Thread { [weak self] in
             guard let self else { return }
             do {
-                let stats = try runSearch(root: root, options: options, token: token) { [weak self] match in
+                let stats = try runSearch(root: root, options: options, token: token) {
+                    [weak self] match in
                     guard let self else { return false }
                     self.condition.lock()
-                    while self.queue.count >= self.capacity && !self.token.isCancelled && !self.cancelledByConsumer {
+                    while self.queue.count >= self.capacity && !self.token.isCancelled
+                        && !self.cancelledByConsumer
+                    {
                         self.condition.wait()
                     }
                     if self.token.isCancelled || self.cancelledByConsumer {
@@ -574,7 +720,8 @@ public final class SearchStream {
     }
 
     public var isFinished: Bool {
-        condition.lock(); defer { condition.unlock() }
+        condition.lock()
+        defer { condition.unlock() }
         return finished
     }
 
@@ -601,13 +748,17 @@ public final class SearchStream {
     }
 }
 
-public func searchStreaming(root: String, options: SearchOptions,
-                            token: CancellationToken = CancellationToken()) throws -> SearchStream {
+public func searchStreaming(
+    root: String, options: SearchOptions,
+    token: CancellationToken = CancellationToken()
+) throws -> SearchStream {
     try searchStreaming(root: root, options: options, token: token, capacity: 256)
 }
 
-public func searchStreaming(root: String, options: SearchOptions, token: CancellationToken,
-                            capacity: Int) throws -> SearchStream {
+public func searchStreaming(
+    root: String, options: SearchOptions, token: CancellationToken,
+    capacity: Int
+) throws -> SearchStream {
     try SearchStream(root: root, options: options, token: token, capacity: capacity)
 }
 
@@ -631,12 +782,16 @@ public struct ReplacePreview: Equatable, Sendable {
     public var totalMatches: Int = 0
     public init() {}
     public init(files: [FileReplacePreview], totalFiles: Int, totalMatches: Int) {
-        self.files = files; self.totalFiles = totalFiles; self.totalMatches = totalMatches
+        self.files = files
+        self.totalFiles = totalFiles
+        self.totalMatches = totalMatches
     }
 }
 
-private func spliceLine(_ line: String, ranges: [MatchRange],
-                        replacement: (MatchRange) -> [UInt8]) -> (String, Int) {
+private func spliceLine(
+    _ line: String, ranges: [MatchRange],
+    replacement: (MatchRange) -> [UInt8]
+) -> (String, Int) {
     let bytes = Array(line.utf8)
     var out: [UInt8] = []
     var cursor = 0
@@ -653,8 +808,10 @@ private func spliceLine(_ line: String, ranges: [MatchRange],
     return (String(decoding: out, as: UTF8.self), spliced)
 }
 
-private func buildPreview(_ matches: [SearchMatch], options: SearchOptions?,
-                          replacement: String) -> ReplacePreview {
+private func buildPreview(
+    _ matches: [SearchMatch], options: SearchOptions?,
+    replacement: String
+) -> ReplacePreview {
     var files: [FileReplacePreview] = []
     var total = 0
     let regex: Regex? = options.flatMap { o in
@@ -677,7 +834,8 @@ private func buildPreview(_ matches: [SearchMatch], options: SearchOptions?,
                 let scalars = Array(match.line.unicodeScalars)
                 let offsets = scalarToUTF8Offsets(scalars)
                 let scalarStart = offsets.firstIndex(of: range.start) ?? 0
-                let scalarEnd = offsets.firstIndex(of: min(range.end, match.line.utf8.count)) ?? scalars.count
+                let scalarEnd =
+                    offsets.firstIndex(of: min(range.end, match.line.utf8.count)) ?? scalars.count
                 var it = regex.findIter(in: match.line)
                 while let m = it.next() {
                     if m.start == scalarStart && m.end == scalarEnd {
@@ -689,8 +847,10 @@ private func buildPreview(_ matches: [SearchMatch], options: SearchOptions?,
             return Array(replacement.utf8)
         }
         total += spliced
-        files[idx].lines.append(LineReplacePreview(lineNumber: match.lineNumber, original: match.line,
-                                                   replaced: replaced, ranges: match.ranges))
+        files[idx].lines.append(
+            LineReplacePreview(
+                lineNumber: match.lineNumber, original: match.line,
+                replaced: replaced, ranges: match.ranges))
     }
     for i in files.indices {
         files[i].lines.sort { $0.lineNumber < $1.lineNumber }
@@ -702,8 +862,10 @@ public func previewReplace(_ matches: [SearchMatch], replacement: String) -> Rep
     buildPreview(matches, options: nil, replacement: replacement)
 }
 
-public func previewReplaceWithOptions(_ matches: [SearchMatch], options: SearchOptions,
-                                      replacement: String) throws -> ReplacePreview {
+public func previewReplaceWithOptions(
+    _ matches: [SearchMatch], options: SearchOptions,
+    replacement: String
+) throws -> ReplacePreview {
     _ = try Matcher.compile(options)
     return buildPreview(matches, options: options, replacement: replacement)
 }

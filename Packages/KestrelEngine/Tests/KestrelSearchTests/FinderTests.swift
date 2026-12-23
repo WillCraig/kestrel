@@ -1,4 +1,5 @@
 import XCTest
+
 @testable import KestrelSearch
 
 final class FinderTests: XCTestCase {
