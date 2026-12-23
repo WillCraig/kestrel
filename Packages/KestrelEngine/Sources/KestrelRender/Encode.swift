@@ -25,6 +25,9 @@ public struct EncodedGlyph: Equatable , Sendable {
     /// a fallback glyph whose `glyphID` belongs to that face rather than
     /// the primary CTFont. KDL1 v1 cannot encode non-primary faces and
     /// rejects them explicitly rather than silently dropping identity.
+    ///
+    /// Equatable includes `faceIdentity`: a face-tagged glyph is not equal
+    /// to a hand-built primary glyph with the same id/dx/dy.
     public var faceIdentity: GlyphFaceIdentity?
     public init(
         glyphID: UInt32 = 0, dx: Float = 0, dy: Float = 0,

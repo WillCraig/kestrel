@@ -117,8 +117,13 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
     /// Shapes one non-ASCII cluster through CoreText and returns every
     /// glyph in CTRun visual order with its line-relative x offset, advance,
     /// and primary/fallback face metadata. Glyph 0 (`.notdef`) is never
-    /// emitted.
-    private func shapedGlyphs(for cluster: String, font: CTFont) -> [ShapedClusterGlyph] {
+    /// emitted. `primaryIdentity` is materialized once per line so primary
+    /// runs reuse it; only real fallback runs capture a fresh identity.
+    private func shapedGlyphs(
+        for cluster: String,
+        font: CTFont,
+        primaryIdentity: GlyphFaceIdentity
+    ) -> [ShapedClusterGlyph] {
         let attributes = [kCTFontAttributeName as String: font] as CFDictionary
         guard
             let attributed = CFAttributedStringCreate(nil, cluster as CFString, attributes)
@@ -143,8 +148,10 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
             CTRunGetAdvances(run, range, &advances)
             let runAttributes = CTRunGetAttributes(run) as NSDictionary
             let runFont = runAttributes[kCTFontAttributeName as String] as! CTFont
-            let face: GlyphFace = CFEqual(runFont, font) ? .primary : .fallback
-            let faceIdentity = GlyphFaceIdentity(font: runFont)
+            let isPrimary = CFEqual(runFont, font)
+            let face: GlyphFace = isPrimary ? .primary : .fallback
+            let faceIdentity =
+                isPrimary ? primaryIdentity : GlyphFaceIdentity(font: runFont)
             // Zero-advance (and negative-advance) glyphs are retained in
             // visual order; only .notdef/control placeholder ids are skipped.
             for index in 0..<count {
@@ -193,12 +200,15 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
         byteRange: Range<Int>,
         x: Float,
         advance: Float,
-        font: CTFont
+        font: CTFont,
+        primaryIdentity: GlyphFaceIdentity
     ) {
         let clusterIndex = UInt32(clusters.count)
         clusters.append(
             Cluster(charRange: charRange, byteRange: byteRange, x: x, advance: advance))
-        for shaped in shapedGlyphs(for: text, font: font) {
+        for shaped in shapedGlyphs(
+            for: text, font: font, primaryIdentity: primaryIdentity)
+        {
             glyphs.append(
                 Glyph(
                     clusterIndex: clusterIndex, glyphId: shaped.glyphId,
@@ -369,6 +379,7 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
     ) -> LaidOutLine {
         var clusters: [Cluster] = []
         var glyphs: [Glyph] = []
+        let primaryIdentity = GlyphFaceIdentity(font: font)
         var x: Float = 0.0
         var columns = 0
         var charIdx = 0
@@ -389,7 +400,8 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
                     text: grapheme.text,
                     charRange: charIdx..<charEnd,
                     byteRange: grapheme.byteStart..<grapheme.byteEnd,
-                    x: x, advance: advance, font: font
+                    x: x, advance: advance, font: font,
+                    primaryIdentity: primaryIdentity
                 )
                 x += advance
                 columns += tabCols
@@ -422,7 +434,8 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
                             text: grapheme.text,
                             charRange: charIdx..<charEnd,
                             byteRange: grapheme.byteStart..<grapheme.byteEnd,
-                            x: x, advance: 0.0, font: font
+                            x: x, advance: 0.0, font: font,
+                            primaryIdentity: primaryIdentity
                         )
                     }
                 } else {
@@ -432,7 +445,8 @@ public final class CoreTextMonospaceShaper: Shaper, @unchecked Sendable {
                         text: grapheme.text,
                         charRange: charIdx..<charEnd,
                         byteRange: grapheme.byteStart..<grapheme.byteEnd,
-                        x: x, advance: advance, font: font
+                        x: x, advance: advance, font: font,
+                        primaryIdentity: primaryIdentity
                     )
                     x += advance
                     columns += widthCols

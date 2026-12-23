@@ -23,6 +23,17 @@ final class FaceIdentityFrameTests: XCTestCase {
         CTFontCreateWithName("Menlo-Regular" as CFString, CGFloat(size), nil)
     }
 
+    private func cgGlyphs(
+        _ string: String, font: CTFont,
+        file: StaticString = #filePath, line: UInt = #line
+    ) -> [UInt32] {
+        var utf16 = Array(string.utf16)
+        var glyphs = [CGGlyph](repeating: 0, count: utf16.count)
+        let ok = CTFontGetGlyphsForCharacters(font, &utf16, &glyphs, utf16.count)
+        XCTAssertTrue(ok, "test font must resolve \(string)", file: file, line: line)
+        return glyphs.map { UInt32($0) }
+    }
+
     private func glyphRuns(
         _ frame: EncodedFrame, rgba: UInt32? = nil
     ) -> [GlyphRun] {
@@ -32,6 +43,15 @@ final class FaceIdentityFrameTests: XCTestCase {
             if let rgba, runRGBA != rgba { return nil }
             return GlyphRun(x: x, y: y, rgba: runRGBA, glyphs: glyphs)
         }
+    }
+
+    private func fnv1a64(_ bytes: [UInt8]) -> UInt64 {
+        var hash: UInt64 = 0xCBF29CE484222325
+        for byte in bytes {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001B3
+        }
+        return hash
     }
 
     // Legacy/default CoreText frames continue withholding fallback glyphs and
@@ -73,6 +93,9 @@ final class FaceIdentityFrameTests: XCTestCase {
         let bytes = try encode(legacy.frame)
         XCTAssertEqual(try decode(bytes), legacy.frame)
         XCTAssertEqual(try encode(explicitOff.frame), bytes)
+        XCTAssertEqual(
+            fnv1a64(bytes), 4916713774813204006,
+            "pinned legacy CoreText bytes")
     }
 
     // Opt-in per-face mode emits fallback glyphs with real CGGlyph ids,
@@ -321,5 +344,84 @@ final class FaceIdentityFrameTests: XCTestCase {
             editor.frameWithCoreTextResult(offRequest, font: font),
             editor.frameWithCoreTextResult(
                 EditorFrameRequest(viewport: viewport), font: font))
+    }
+
+    // Auxiliary overlay paths (gutter numbers, fold indicator, easymotion
+    // labels) work in per-face mode with gutter visible: primary auxiliary
+    // glyphs stay primary, fallback text/easymotion glyphs carry identity,
+    // and no unsupported spans are reported for carried faces.
+    func testPerFaceOverlayAuxiliaryGutterFoldIndicatorAndEasymotion() throws {
+        let text = "head 中\nhidden\n中tail"
+        let editor = Editor.fromText(text)
+        let font = monoFont()
+        editor.setFoldRanges([
+            FoldRange(
+                startByte: editor.buffer.charToByte(editor.buffer.lineStartChar(0)),
+                endByte: editor.buffer.charToByte(editor.buffer.lineStartChar(2) - 1),
+                startRow: 0, endRow: 1)
+        ])
+        editor.applyFoldAction(.close, line: 0)
+        let theme = EditorFrameTheme(
+            background: 0x282A36FF, foreground: 0xF8F8F2FF,
+            caret: 0xF8F8F2FF, selection: 0x44475AD9,
+            gutterBackground: 0x21222CFF, gutterForeground: 0x6272A4FF,
+            gutterActiveForeground: 0x012345FF,
+            showLineNumbers: true, foldPlaceholder: 0x445566FF,
+            foldIndicator: 0xABCDEFFF, showFoldIndicator: true,
+            easymotionBackground: 0x112233FF)
+        let overlay = EditorFrameOverlay(
+            easymotionLabels: [
+                EditorFrameEasymotionLabel(scalarOffset: 0, label: "文")
+            ])
+        let viewport = Viewport(0, 2, 400)
+        let request = EditorFrameRequest(
+            viewport: viewport, theme: theme, overlay: overlay,
+            options: EditorFrameOptions(perFaceGlyphs: true))
+        let result = editor.frameWithCoreTextResult(request, font: font)
+        XCTAssertTrue(result.unsupportedFallbackSpans.isEmpty)
+        XCTAssertEqual(editor.lastFrameInfo?.rows.map { $0.logicalLine }, [0, 2])
+
+        let allGlyphs = glyphRuns(result.frame).flatMap { $0.glyphs }
+        let fallbackGlyphs = allGlyphs.filter { $0.faceIdentity != nil }
+        XCTAssertEqual(fallbackGlyphs.count, 3)
+        XCTAssertTrue(
+            fallbackGlyphs.allSatisfy {
+                $0.faceIdentity?.postScriptName == "PingFangSC-Regular"
+            })
+
+        // Active gutter number "1" and inactive gutter number "3" are menlo
+        // primary glyphs; fold indicator "+" is also primary.
+        let activeGutter = glyphRuns(
+            result.frame, rgba: theme.gutterActiveForeground)
+            .flatMap { $0.glyphs }
+        XCTAssertEqual(activeGutter.map { $0.glyphID }, cgGlyphs("1", font: font))
+        XCTAssertTrue(activeGutter.allSatisfy { $0.faceIdentity == nil })
+        let inactiveGutter = glyphRuns(
+            result.frame, rgba: theme.gutterForeground)
+            .flatMap { $0.glyphs }
+        XCTAssertEqual(inactiveGutter.map { $0.glyphID }, cgGlyphs("3", font: font))
+        XCTAssertTrue(inactiveGutter.allSatisfy { $0.faceIdentity == nil })
+        let foldIndicator = glyphRuns(result.frame, rgba: theme.foldIndicator)
+            .flatMap { $0.glyphs }
+        XCTAssertEqual(foldIndicator.map { $0.glyphID }, cgGlyphs("+", font: font))
+        XCTAssertTrue(foldIndicator.allSatisfy { $0.faceIdentity == nil })
+
+        // Easymotion fallback cell rect exists under the label glyph.
+        XCTAssertTrue(
+            result.frame.primitives.contains { primitive in
+                if case .rect(_, _, let w, _, let rgba) = primitive {
+                    return rgba == theme.resolvedEasymotionBackground && w >= 0
+                }
+                return false
+            })
+
+        // Legacy false over the same auxiliary request withholds all three
+        // fallback spans (easymotion label, header 中, tail 中).
+        let legacy = editor.frameWithCoreTextResult(
+            EditorFrameRequest(
+                viewport: viewport, theme: theme, overlay: overlay),
+            font: font)
+        XCTAssertEqual(legacy.unsupportedFallbackSpans.count, 3)
+        XCTAssertNoThrow(try encode(legacy.frame))
     }
 }
