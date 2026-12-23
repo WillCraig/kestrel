@@ -36,9 +36,11 @@ struct LastVisual {
 enum SurroundState {
     case add
     case addAwaitChar(range: OpRange, bodyAfter: String)
+    case addAwaitTag(range: OpRange, bodyAfter: String, buf: String)
     case deleteAwaitChar
     case changeAwaitOld
     case changeAwaitNew(old: Unicode.Scalar)
+    case changeAwaitNewTag(old: Unicode.Scalar, buf: String)
 }
 
 struct OpCtx {
@@ -107,7 +109,9 @@ enum SurroundJob: Equatable {
 enum SurroundPending: Equatable {
     case motion(count: Int?)
     case char(SurroundJob)
+    case tag(job: SurroundJob, buf: String)
     case visualChar
+    case visualTag(buf: String)
     case deleteChar
     case changeOld
 }
@@ -192,6 +196,10 @@ public final class VimState {
     var confirmations: [Bool] = []
     var effects: [VimEffect] = []
     public var options = VimOptions()
+    /// Additive per-language indent hook: consulted for newline entry
+    /// (`o`/`O`/Insert `<CR>`) and the `=` operator. When unset, the
+    /// built-in filename-derived Vim smartindent applies.
+    public var indentProvider: VimIndentProvider?
     public var foldState = FoldState()
     public var mappingTable = MappingTable()
     public var whichKeyModel = WhichKeyModel()
@@ -237,7 +245,202 @@ public final class VimState {
     }
 
     func assignText(_ newChars: VChars) {
+        if !foldState.ranges.isEmpty {
+            remapFoldTextChange(oldText: chars, newText: newChars)
+        }
+        adjustMarksBetween(&motionCtx.marks, chars, newChars)
         chars = newChars
+    }
+
+    /// Remaps the fold snapshot through a whole-buffer replacement using
+    /// the editor's hunk-level diff (core/crates/editor/src/edit.rs::
+    /// remap_fold_text_change and kestrel_vim state.rs::remap_fold_change).
+    func remapFoldTextChange(oldText: VChars, newText: VChars) {
+        if foldState.ranges.isEmpty || oldText == newText { return }
+        let oldStr = charsToString(oldText)
+        let newStr = charsToString(newText)
+        let hunks = diffHunks(oldStr, newStr)
+        var workBytes = Array(oldStr.utf8)
+        let oldBytes = Array(oldStr.utf8)
+        let newBytes = Array(newStr.utf8)
+        func countNewlines(_ bytes: ArraySlice<UInt8>) -> Int {
+            bytes.reduce(0) { $0 + ($1 == 10 ? 1 : 0) }
+        }
+        for hunk in hunks.reversed() {
+            let oldLo = min(max(hunk.old.lowerBound, 0), oldBytes.count)
+            let oldHi = min(max(hunk.old.upperBound, oldLo), oldBytes.count)
+            let newLo = min(max(hunk.new.lowerBound, 0), newBytes.count)
+            let newHi = min(max(hunk.new.upperBound, newLo), newBytes.count)
+            let oldNewlines = oldBytes[oldLo..<oldHi].filter { $0 == 10 }.count
+            let replBytes = Array(newBytes[newLo..<newHi])
+            let newNewlines = replBytes.filter { $0 == 10 }.count
+            let lineDelta = newNewlines - oldNewlines
+            workBytes.replaceSubrange(oldLo..<oldHi, with: replBytes)
+            let snapshot = workBytes
+            foldState.remapEdit(
+                replacedBytes: oldLo..<oldHi,
+                newByteLen: replBytes.count,
+                lineDelta: lineDelta
+            ) { byte in
+                let end = min(max(0, byte), snapshot.count)
+                return snapshot[0..<end].filter { $0 == 10 }.count
+            }
+        }
+    }
+
+    /// Remaps marks this edit changed in place (State.swift mapped_marks_for_edit
+    /// / core/crates/vim/src/state.rs). Call before mutating `chars`, then
+    /// `installMarksForEdit` after.
+    func mappedMarksForEdit(start: Int, oldLen: Int, newLen: Int) -> [(Unicode.Scalar, Int)] {
+        mapMarkOffsets(motionCtx.marks, chars, start, oldLen, newLen)
+    }
+
+    func installMarksForEdit(_ mapped: [(Unicode.Scalar, Int)]) {
+        installMappedMarks(&motionCtx.marks, chars, mapped)
+    }
+
+    /// Applies an in-place text mutation while keeping marks and the fold
+    /// snapshot coherent (Rust maps marks before mutating and installs them
+    /// after, and remaps folds through the edit).
+    func withTextEditEdit(start: Int, oldLen: Int, newLen: Int, _ body: () -> Void) {
+        let mapped = mappedMarksForEdit(start: start, oldLen: oldLen, newLen: newLen)
+        let oldText = chars
+        body()
+        installMarksForEdit(mapped)
+        if !foldState.ranges.isEmpty {
+            remapFoldTextChange(oldText: oldText, newText: chars)
+        }
+    }
+
+    func indentContext(at offsetIn: Int, isEqualReindent: Bool) -> VimIndentContext {
+        let p = min(max(0, offsetIn), chars.count)
+        let ls = lineStart(chars, p)
+        let le = lineEnd(chars, p)
+        return VimIndentContext(
+            text: charsToString(chars), offset: p, line: lineOf(chars, p),
+            column: p - ls, linePrefix: sliceToString(chars, ls..<p),
+            lineSuffix: sliceToString(chars, p..<le), filename: filename,
+            shiftwidth: shiftwidth, isEqualReindent: isEqualReindent)
+    }
+
+    func suggestedNewlineIndent(at offset: Int) -> VChars? {
+        if let provider = indentProvider {
+            let ctx = indentContext(at: offset, isEqualReindent: false)
+            if let supplied = provider(ctx) { return toChars(supplied) }
+        }
+        guard let name = filename, let lang = vimLanguageForPath(name) else { return nil }
+        return vimSuggestIndent(text: chars, at: offset, language: lang, shiftwidth: shiftwidth)
+    }
+
+    func reindentRangeWithProvider(_ range: OpRange) -> Bool {
+        guard let provider = indentProvider else { return false }
+        let (first, last) = range.lines(chars)
+        var working = chars
+        var changed = false
+        let lineCount = lineRanges(working).count
+        let upper = max(first, last)
+        if upper < first { return false }
+        for li in stride(from: upper, through: first, by: -1) where li >= 0 && li < lineCount {
+            let (ls, le) = lineRangeByIndex(working, li)
+            let rawLine = Array(working[ls..<le])
+            let isBlankLine = rawLine.allSatisfy { isBlankScalar($0) || $0 == "\r" }
+            if isBlankLine { continue }
+            let ctx = indentContext(at: ls, isEqualReindent: true)
+            guard let desired = provider(ctx) else { continue }
+            let existing = leadingWhitespace(rawLine)
+            if charsToString(existing) == desired { continue }
+            let rest = Array(rawLine.dropFirst(existing.count))
+            let newLine = toChars(desired) + rest
+            working.replaceSubrange(ls..<le, with: newLine)
+            changed = true
+        }
+        if changed { chars = working }
+        return changed
+    }
+
+    func copiedIndent(from ls: Int, to le: Int) -> VChars {
+        var indent: VChars = []
+        var i = ls
+        while i < le && isBlank(chars[i]) {
+            indent.append(chars[i])
+            i += 1
+        }
+        return indent
+    }
+
+    func mapMarkOffsets(
+        _ marks: [Unicode.Scalar: (Int, Int)], _ oldChars: VChars,
+        _ start: Int, _ oldLen: Int, _ newLen: Int
+    ) -> [(Unicode.Scalar, Int)] {
+        marks.map { name, lineCol in
+            let offset = offsetOfLineCol(oldChars, lineCol)
+            let mapped: Int
+            if offset < start {
+                mapped = offset
+            } else if offset >= start + oldLen {
+                mapped = offset - oldLen + newLen
+            } else {
+                mapped = start
+            }
+            return (name, mapped)
+        }
+    }
+
+    func installMappedMarks(
+        _ marks: inout [Unicode.Scalar: (Int, Int)],
+        _ newChars: VChars, _ mapped: [(Unicode.Scalar, Int)]
+    ) {
+        for (name, offset) in mapped {
+            marks[name] = lineColOf(newChars, offset)
+        }
+    }
+
+    func adjustMarksBetween(
+        _ marks: inout [Unicode.Scalar: (Int, Int)],
+        _ oldChars: VChars, _ newChars: VChars
+    ) {
+        if marks.isEmpty || oldChars == newChars { return }
+        let oldStr = charsToString(oldChars)
+        let newStr = charsToString(newChars)
+        let oldLines = oldStr.split(separator: "\n", omittingEmptySubsequences: false).map(
+            String.init)
+        let newLines = newStr.split(separator: "\n", omittingEmptySubsequences: false).map(
+            String.init)
+        var prefix = 0
+        while prefix < oldLines.count && prefix < newLines.count
+            && oldLines[prefix] == newLines[prefix]
+        {
+            prefix += 1
+        }
+        var suffix = 0
+        while suffix < oldLines.count - prefix && suffix < newLines.count - prefix
+            && oldLines[oldLines.count - 1 - suffix] == newLines[newLines.count - 1 - suffix]
+        {
+            suffix += 1
+        }
+        let oldMidEnd = oldLines.count - suffix
+        let newMidCount = newLines.count - prefix - suffix
+        let lineDelta = newMidCount - (oldMidEnd - prefix)
+        let lastOldLine = oldLines.count - 1
+        let newLineCounts = newLines.map { $0.unicodeScalars.count }
+        for (name, mark) in marks {
+            let (rawLine, col) = mark
+            let line = min(rawLine, lastOldLine)
+            let mapped: (Int, Int)
+            if line < prefix {
+                mapped = (line, col)
+            } else if line >= oldMidEnd {
+                mapped = (max(0, line + lineDelta), col)
+            } else if newMidCount > 0 {
+                let rel = min(line - prefix, newMidCount - 1)
+                let newLine = prefix + rel
+                mapped = (newLine, min(col, newLineCounts[newLine]))
+            } else {
+                let newLine = min(prefix, max(0, newLines.count - 1))
+                mapped = (newLine, min(col, newLineCounts[newLine]))
+            }
+            marks[name] = mapped
+        }
     }
 
     public func setCursor(_ pos: Int) {
@@ -256,7 +459,7 @@ public final class VimState {
             modified = true
             bumpTextVersion()
         }
-        chars = newChars
+        assignText(newChars)
         self.cursor = min(max(0, cursor), chars.count)
         visual = nil
         lastVisual = nil
@@ -301,8 +504,18 @@ public final class VimState {
 
     public func setFilename(_ name: String) {
         registers.setFilename(name)
+        if !shiftwidthExplicit, let w = vimIndentWidthForPath(name) {
+            shiftwidth = w
+            options.shiftwidth = w
+        }
         filename = name
     }
+
+    public func setIndentProvider(_ provider: VimIndentProvider?) {
+        indentProvider = provider
+    }
+
+    public func shiftwidthValue() -> Int { shiftwidth }
 
     public func setWorkspaceRoot(_ root: String) {
         workspaceRoot = root.isEmpty ? nil : root
@@ -430,7 +643,9 @@ public final class VimState {
         return search.incsearchMatch(chars, input.origin, input.buf, input.dir)
     }
     public func exInput() -> String? { pendingEx }
-    public func queueSubstituteConfirmations(_ answers: [Bool]) { confirmations.append(contentsOf: answers) }
+    public func queueSubstituteConfirmations(_ answers: [Bool]) {
+        confirmations.append(contentsOf: answers)
+    }
     public func markLines() -> [(Character, Int)] {
         motionCtx.marks.map { (Character(String($0.key)), $0.value.0) }
     }
@@ -550,10 +765,12 @@ public final class VimState {
     func feedKeyInner(_ key: Key) {
         if keyBudget == 0 { return }
         keyBudget -= 1
-        let watch = (mappingDepth == 0 && macroDepth == 0 && dotDepth == 0)
+        let watch =
+            (mappingDepth == 0 && macroDepth == 0 && dotDepth == 0)
             ? (textVersion, cursor, mode) : nil
         lastUnconsumedKey = nil
-        let recordingTerminates = recording != nil && macroDepth == 0 && mappingDepth == 0
+        let recordingTerminates =
+            recording != nil && macroDepth == 0 && mappingDepth == 0
             && mode == .normal && key == .char("q") && pendingSearch == nil && pendingEx == nil
             && insertSession == nil
         if let reg = recording, macroDepth == 0, mappingDepth == 0, !recordingTerminates {
@@ -562,7 +779,8 @@ public final class VimState {
         feedMapped(key)
         maybeResumeInsertAfterCtrlO()
         if let (ver, cur, startMode) = watch,
-           startMode != .insert && startMode != .replace && textVersion != ver {
+            startMode != .insert && startMode != .replace && textVersion != ver
+        {
             recordChange(cur)
         }
     }
@@ -577,7 +795,8 @@ public final class VimState {
             insertNormalOnce = false
             return
         }
-        let busy = pendingOperator != nil || pendingPluginOp != nil || pendingSurround != nil
+        let busy =
+            pendingOperator != nil || pendingPluginOp != nil || pendingSurround != nil
             || pendingSneak != nil || pendingReplace || pendingCtrlW || pendingZ || pendingGS
             || pendingG || pendingBracket != nil || pendingRegisterName || pendingMacro != nil
             || pendingFind != nil || pendingTextobj != nil || pendingSearch != nil
@@ -591,7 +810,14 @@ public final class VimState {
     // MARK: - Mapping layer
 
     func mappingBypass() -> Bool {
-        pendingSearch != nil || pendingEx != nil || pendingMacro != nil || pendingRegisterName
+        if let surround = pendingOperator?.surround {
+            switch surround {
+            case .addAwaitTag, .changeAwaitNewTag: return true
+            default: break
+            }
+        }
+        return pendingSearch != nil || pendingEx != nil || pendingMacro != nil
+            || pendingRegisterName
             || pendingEasymotion != nil || pendingFind != nil || pendingTextobj != nil
             || pendingReplace || pendingG || pendingPluginOp != nil || pendingSurround != nil
             || pendingCtrlW || pendingZ || pendingGS || pendingInsertRegister
@@ -726,7 +952,8 @@ public final class VimState {
     }
 
     func enterPlug(_ name: String) {
-        if !options.surround && ["YSurround", "VSurround", "DSurround", "CSurround"].contains(name) {
+        if !options.surround && ["YSurround", "VSurround", "DSurround", "CSurround"].contains(name)
+        {
             return
         }
         switch name {
@@ -748,17 +975,22 @@ public final class VimState {
             pendingOperator = nil
             let motionCount = count
             count = nil
-            pendingSneak = PendingSneak(backward: false, buf: "", op: op,
-                                        motionCount: motionCount, easymotion: true)
+            pendingSneak = PendingSneak(
+                backward: false, buf: "", op: op,
+                motionCount: motionCount, easymotion: true)
         case "(easymotion-f)":
             let op = pendingOperator
             pendingOperator = nil
             let motionCount = count
             count = nil
-            pendingFind = PendingFind(kind: .toNext, op: op, motionCount: motionCount, easymotion: true)
+            pendingFind = PendingFind(
+                kind: .toNext, op: op, motionCount: motionCount, easymotion: true)
         default:
             if name.hasPrefix("(easymotion-") {
-                effects.append(.message("Unsupported <Plug> mapping: <Plug>\(name) (easymotion label jumps are not available yet; use <Plug>(easymotion-s) or f instead)"))
+                effects.append(
+                    .message(
+                        "Unsupported <Plug> mapping: <Plug>\(name) (easymotion label jumps are not available yet; use <Plug>(easymotion-s) or f instead)"
+                    ))
             } else {
                 effects.append(.message("Unknown <Plug> mapping: <Plug>\(name)"))
             }
@@ -809,8 +1041,10 @@ public final class VimState {
             count = nil
             if case .char(let c) = keyIn {
                 if c == "Z" {
-                    effects.append(.writeQuit(onlyIfModified: true, force: false,
-                                              path: filename, range: nil))
+                    effects.append(
+                        .writeQuit(
+                            onlyIfModified: true, force: false,
+                            path: filename, range: nil))
                 } else if c == "Q" {
                     effects.append(.quit)
                 }
@@ -823,8 +1057,9 @@ public final class VimState {
             return
         }
         if let po = pendingPluginOp, mode == .normal, pendingOperator == nil,
-           pendingFind == nil, pendingTextobj == nil, !pendingG,
-           keyIn == .char("c"), case .comment(let opCount) = po {
+            pendingFind == nil, pendingTextobj == nil, !pendingG,
+            keyIn == .char("c"), case .comment(let opCount) = po
+        {
             pendingPluginOp = nil
             let total = multiplyCounts(opCount, count) ?? 1
             count = nil
@@ -852,13 +1087,15 @@ public final class VimState {
         }
         var key = keyIn
         if mode == .normal, [Key.left, .right, .up, .down, .home, .end].contains(key),
-           pendingFind == nil, pendingTextobj == nil, !pendingReplace,
-           pendingMacro == nil, !pendingRegisterName, !pendingG, !pendingGsSurround {
+            pendingFind == nil, pendingTextobj == nil, !pendingReplace,
+            pendingMacro == nil, !pendingRegisterName, !pendingG, !pendingGsSurround
+        {
             key = arrowMotionChar(key)
-        } else if (mode == .visual || mode == .visualLine || mode == .visualBlock),
-                  [Key.left, .right, .up, .down, .home, .end].contains(key),
-                  pendingFind == nil, pendingTextobj == nil, !pendingRegisterName,
-                  !pendingG, !pendingVisualSurround, !pendingReplace, !pendingGsVisual {
+        } else if mode == .visual || mode == .visualLine || mode == .visualBlock,
+            [Key.left, .right, .up, .down, .home, .end].contains(key),
+            pendingFind == nil, pendingTextobj == nil, !pendingRegisterName,
+            !pendingG, !pendingVisualSurround, !pendingReplace, !pendingGsVisual
+        {
             key = arrowMotionChar(key)
         }
         switch mode {
@@ -898,7 +1135,10 @@ public final class VimState {
         }
         if pendingSetMark {
             pendingSetMark = false
-            if case .char(let c) = key, c.properties.isASCIIHexDigit || (c.value >= 65 && c.value <= 90) || (c.value >= 97 && c.value <= 122) {
+            if case .char(let c) = key,
+                c.properties.isASCIIHexDigit || (c.value >= 65 && c.value <= 90)
+                    || (c.value >= 97 && c.value <= 122)
+            {
                 motionCtx.marks[c] = (lineOf(chars, cursor), colOf(chars, cursor))
             }
             count = nil
@@ -925,7 +1165,8 @@ public final class VimState {
             pendingFind = nil
             if case .char(let c) = key {
                 if find.easymotion && find.kind == .toNext && easymotionLabelsActive(true) {
-                    beginEasymotionInner(.oneChar, String(Character(c)), find.op, "f\(Character(c))")
+                    beginEasymotionInner(
+                        .oneChar, String(Character(c)), find.op, "f\(Character(c))")
                 } else {
                     let motion: Motion
                     switch find.kind {
@@ -975,8 +1216,9 @@ public final class VimState {
                 let (prefix, register) = takeRegister()
                 let opCount = count
                 count = nil
-                pendingOperator = OpCtx(op: op, opCount: opCount, register: register,
-                                        prefixKeys: prefix, surround: surround)
+                pendingOperator = OpCtx(
+                    op: op, opCount: opCount, register: register,
+                    prefixKeys: prefix, surround: surround)
             } else {
                 cancelPending()
             }
@@ -996,13 +1238,27 @@ public final class VimState {
             return
         }
         switch key {
-        case .ctrl("d"): doPage(true); return
-        case .ctrl("u"): doPage(false); return
-        case .ctrl("f"): doPageFull(true); return
-        case .ctrl("b"): doPageFull(false); return
-        case .ctrl("v"): enterVisual(.block); return
-        case .ctrl("w"): pendingCtrlW = true; return
-        case .ctrl("^"): effects.append(.command("buffer.alternate")); return
+        case .ctrl("d"):
+            doPage(true)
+            return
+        case .ctrl("u"):
+            doPage(false)
+            return
+        case .ctrl("f"):
+            doPageFull(true)
+            return
+        case .ctrl("b"):
+            doPageFull(false)
+            return
+        case .ctrl("v"):
+            enterVisual(.block)
+            return
+        case .ctrl("w"):
+            pendingCtrlW = true
+            return
+        case .ctrl("^"):
+            effects.append(.command("buffer.alternate"))
+            return
         default: break
         }
         if pendingOperator != nil {
@@ -1011,7 +1267,9 @@ public final class VimState {
         }
         switch key {
         case .esc, .ctrl("c"): cancelPending()
-        case .ctrl("r"): count = nil; doRedo()
+        case .ctrl("r"):
+            count = nil
+            doRedo()
         case .ctrl("a"): doAddSubtract(1)
         case .ctrl("x"): doAddSubtract(-1)
         case .ctrl("o"): doJumpList(-1)
@@ -1039,8 +1297,9 @@ public final class VimState {
             return
         }
         if sneakEnabled && (c == "s" || c == "S") {
-            pendingSneak = PendingSneak(backward: c == "S", buf: "", op: nil,
-                                        motionCount: count, easymotion: false)
+            pendingSneak = PendingSneak(
+                backward: c == "S", buf: "", op: nil,
+                motionCount: count, easymotion: false)
             count = nil
             return
         }
@@ -1081,9 +1340,11 @@ public final class VimState {
         case "v": enterVisual(.char)
         case "V": enterVisual(.line)
         case "i" where pendingPluginOp != nil:
-            pendingTextobj = (outer: false, op: nil, count: count); count = nil
+            pendingTextobj = (outer: false, op: nil, count: count)
+            count = nil
         case "a" where pendingPluginOp != nil:
-            pendingTextobj = (outer: true, op: nil, count: count); count = nil
+            pendingTextobj = (outer: true, op: nil, count: count)
+            count = nil
         case "i": enterInsertSimple(.beforeCursor)
         case "a": enterInsertSimple(.afterCursor)
         case "I": enterInsertSimple(.firstNonBlank)
@@ -1091,11 +1352,14 @@ public final class VimState {
         case "o": enterInsertSimple(.newLineBelow)
         case "O": enterInsertSimple(.newLineAbove)
         case "R":
-            let cnt = count; count = nil
-            let dot = DotChange(prefix: takeRegisterPrefix(), count: cnt, body: "R",
-                                insert: "", enterInsert: true)
-            startInsertSession(dot: dot, insertStart: cursor, times: 1,
-                               snapshot: (chars, cursor, undoSeq))
+            let cnt = count
+            count = nil
+            let dot = DotChange(
+                prefix: takeRegisterPrefix(), count: cnt, body: "R",
+                insert: "", enterInsert: true)
+            startInsertSession(
+                dot: dot, insertStart: cursor, times: 1,
+                snapshot: (chars, cursor, undoSeq))
             mode = .replace
         case "x": doX(false)
         case "X": doX(true)
@@ -1106,8 +1370,12 @@ public final class VimState {
         case "Y": doYankLines()
         case "p": doPut(true)
         case "P": doPut(false)
-        case "u": count = nil; doUndo()
-        case "U": count = nil; doUndoLine()
+        case "u":
+            count = nil
+            doUndo()
+        case "U":
+            count = nil
+            doUndoLine()
         case ".": doDot()
         case "r": pendingReplace = true
         case "J": doJoin(false)
@@ -1206,7 +1474,8 @@ public final class VimState {
         case ";": doChangeList(true)
         case ",": doChangeList(false)
         case "e", "E":
-            let spec = MotionSpec(motion: c == "e" ? .wordEndBackward : .wordEndBackwardBig, count: count)
+            let spec = MotionSpec(
+                motion: c == "e" ? .wordEndBackward : .wordEndBackwardBig, count: count)
             count = nil
             completeMotion(spec)
         case "h":
@@ -1220,11 +1489,17 @@ public final class VimState {
         case "*": doWordSearch(false, .forward)
         case "#": doWordSearch(false, .backward)
         case "s":
-            if pendingOperator == nil && options.surround { pendingGsSurround = true } else { cancelPending() }
+            if pendingOperator == nil && options.surround {
+                pendingGsSurround = true
+            } else {
+                cancelPending()
+            }
         case "p", "P":
             if pendingOperator == nil {
                 doPutInner(after: c == "p", cursorAfter: true, body: c == "p" ? "gp" : "gP")
-            } else { cancelPending() }
+            } else {
+                cancelPending()
+            }
         case "J": doJoin(true)
         case "U", "u", "~", "q": cancelPending()
         default: cancelPending()
@@ -1234,8 +1509,11 @@ public final class VimState {
     // MARK: - Operator pending
 
     func dispatchOperatorPending(_ key: Key) {
-        if let opCtx = pendingOperator, let s = opCtx.surround {
+        if let s = pendingOperator?.surround {
             switch s {
+            case .addAwaitTag, .changeAwaitNewTag:
+                dispatchSurroundTagInput(key)
+                return
             case .addAwaitChar, .deleteAwaitChar, .changeAwaitOld, .changeAwaitNew:
                 if case .char(let c) = key {
                     completeSurroundChar(c)
@@ -1299,11 +1577,13 @@ public final class VimState {
                 let range = linewiseRange(chars, cursor, total)
                 let motionDigits = motionCount.map(String.init) ?? ""
                 let bodyAfter = "ys\(motionDigits)s"
-                pendingOperator = OpCtx(op: ctx.op, opCount: ctx.opCount,
-                                        register: ctx.register, prefixKeys: ctx.prefixKeys,
-                                        surround: .addAwaitChar(range: range, bodyAfter: bodyAfter))
+                pendingOperator = OpCtx(
+                    op: ctx.op, opCount: ctx.opCount,
+                    register: ctx.register, prefixKeys: ctx.prefixKeys,
+                    surround: .addAwaitChar(range: range, bodyAfter: bodyAfter))
             } else if options.surround, let ctx = pendingOperator, ctx.surround == nil,
-               (ctx.op == .yank || !sneakEnabled) {
+                ctx.op == .yank || !sneakEnabled
+            {
                 let s: SurroundState?
                 switch ctx.op {
                 case .yank: s = .add
@@ -1312,15 +1592,19 @@ public final class VimState {
                 default: s = nil
                 }
                 if let s = s {
-                    pendingOperator = OpCtx(op: ctx.op, opCount: ctx.opCount,
-                                            register: ctx.register, prefixKeys: ctx.prefixKeys,
-                                            surround: s)
-                } else { cancelPending() }
+                    pendingOperator = OpCtx(
+                        op: ctx.op, opCount: ctx.opCount,
+                        register: ctx.register, prefixKeys: ctx.prefixKeys,
+                        surround: s)
+                } else {
+                    cancelPending()
+                }
             } else if sneakEnabled {
                 let op = pendingOperator
                 pendingOperator = nil
-                pendingSneak = PendingSneak(backward: false, buf: "", op: op,
-                                            motionCount: count, easymotion: false)
+                pendingSneak = PendingSneak(
+                    backward: false, buf: "", op: op,
+                    motionCount: count, easymotion: false)
                 count = nil
             } else {
                 cancelPending()
@@ -1328,8 +1612,9 @@ public final class VimState {
         case .char("S") where sneakEnabled:
             let op = pendingOperator
             pendingOperator = nil
-            pendingSneak = PendingSneak(backward: true, buf: "", op: op,
-                                        motionCount: count, easymotion: false)
+            pendingSneak = PendingSneak(
+                backward: true, buf: "", op: op,
+                motionCount: count, easymotion: false)
             count = nil
         case .char(let c) where (c == "n" || c == "N") && !search.pattern.isEmpty:
             doOperatorSearch(c == "N")
@@ -1348,9 +1633,10 @@ public final class VimState {
                 let range = linewiseRange(chars, cursor, total)
                 let motionDigits = motionCount.map(String.init) ?? ""
                 let bodyAfter = "ys\(motionDigits)\(Character(c))"
-                pendingOperator = OpCtx(op: opCtx.op, opCount: opCtx.opCount,
-                                        register: opCtx.register, prefixKeys: opCtx.prefixKeys,
-                                        surround: .addAwaitChar(range: range, bodyAfter: bodyAfter))
+                pendingOperator = OpCtx(
+                    op: opCtx.op, opCount: opCtx.opCount,
+                    register: opCtx.register, prefixKeys: opCtx.prefixKeys,
+                    surround: .addAwaitChar(range: range, bodyAfter: bodyAfter))
                 return
             }
             if isDoubled(opCtx.op, c) {
@@ -1359,9 +1645,11 @@ public final class VimState {
                 count = nil
                 let range = linewiseRange(chars, cursor, total ?? 1)
                 let body = opCtx.op.keys + opCtx.op.charKey
-                executeOperator(opCtx.op, range, opCtx.register,
-                                DotParts(prefix: opCtx.prefixKeys, count: opCtx.opCount,
-                                         bodyAfter: body))
+                executeOperator(
+                    opCtx.op, range, opCtx.register,
+                    DotParts(
+                        prefix: opCtx.prefixKeys, count: opCtx.opCount,
+                        bodyAfter: body))
                 return
             }
             if let parsed = parseMotion(String(Character(c))) {
@@ -1415,7 +1703,9 @@ public final class VimState {
             if var range = rangeForMotion(chars, cursor, spec, &ctx) {
                 motionCtx = ctx
                 if range.kind == .charwise {
-                    while range.end > range.start && (chars[range.end - 1] == " " || chars[range.end - 1] == "\t") {
+                    while range.end > range.start
+                        && (chars[range.end - 1] == " " || chars[range.end - 1] == "\t")
+                    {
                         range.end -= 1
                     }
                 }
@@ -1430,7 +1720,7 @@ public final class VimState {
         }
         switch rawSpec.motion {
         case .findChar, .findCharBackward, .tillChar, .tillCharBackward,
-             .repeatFind, .repeatFindReverse:
+            .repeatFind, .repeatFindReverse:
             lastSneak = nil
         default: break
         }
@@ -1447,20 +1737,26 @@ public final class VimState {
                 }
                 motionCtx = ctx
                 if range.kind == .charwise {
-                    while range.end > range.start && (chars[range.end - 1] == " " || chars[range.end - 1] == "\t") {
+                    while range.end > range.start
+                        && (chars[range.end - 1] == " " || chars[range.end - 1] == "\t")
+                    {
                         range.end -= 1
                     }
                 }
                 let bodyAfter = "ys\(motionDigits)\(motion.bodyKeys)"
-                pendingOperator = OpCtx(op: opCtx.op, opCount: opCtx.opCount,
-                                        register: opCtx.register, prefixKeys: opCtx.prefixKeys,
-                                        surround: .addAwaitChar(range: range, bodyAfter: bodyAfter))
+                pendingOperator = OpCtx(
+                    op: opCtx.op, opCount: opCtx.opCount,
+                    register: opCtx.register, prefixKeys: opCtx.prefixKeys,
+                    surround: .addAwaitChar(range: range, bodyAfter: bodyAfter))
                 return
             }
             var specMotion = rawSpec.motion
             if opCtx.op == .change {
-                if specMotion == .wordForward { specMotion = .wordEndForward }
-                else if specMotion == .wordForwardBig { specMotion = .wordEndForwardBig }
+                if specMotion == .wordForward {
+                    specMotion = .wordEndForward
+                } else if specMotion == .wordForwardBig {
+                    specMotion = .wordEndForwardBig
+                }
             }
             let adjustedRaw = MotionSpec(motion: specMotion, count: rawSpec.count)
             let spec = effectiveSpec(adjustedRaw, opCtx.opCount)
@@ -1472,9 +1768,11 @@ public final class VimState {
             motionCtx = ctx
             let motionDigits = rawSpec.count.map(String.init) ?? ""
             let bodyAfter = "\(opCtx.op.keys)\(motionDigits)\(specMotion.bodyKeys)"
-            executeOperator(opCtx.op, range, opCtx.register,
-                            DotParts(prefix: opCtx.prefixKeys, count: opCtx.opCount,
-                                     bodyAfter: bodyAfter))
+            executeOperator(
+                opCtx.op, range, opCtx.register,
+                DotParts(
+                    prefix: opCtx.prefixKeys, count: opCtx.opCount,
+                    bodyAfter: bodyAfter))
             return
         }
         let goalBefore = motionCtx.goalColumn
@@ -1498,9 +1796,9 @@ public final class VimState {
             }
             switch rawSpec.motion {
             case .firstLine, .lastLine, .screenTop, .screenMiddle, .screenBottom,
-                 .percent, .sentenceForward, .sentenceBackward, .sectionOpenBackward,
-                 .sectionOpenForward, .sectionCloseForward, .sectionCloseBackward,
-                 .unmatchedBraceBackward, .unmatchedBraceForward, .markToLine, .markToExact:
+                .percent, .sentenceForward, .sentenceBackward, .sectionOpenBackward,
+                .sectionOpenForward, .sectionCloseForward, .sectionCloseBackward,
+                .unmatchedBraceBackward, .unmatchedBraceForward, .markToLine, .markToExact:
                 recordJump(cursor)
                 setContextMark()
             default: break
@@ -1510,9 +1808,9 @@ public final class VimState {
                 switch rawSpec.motion {
                 case .lineEnd: visual?.toEol = true
                 case .left, .right, .wordForward, .wordForwardBig, .wordBackward,
-                     .wordBackwardBig, .wordEndForward, .wordEndForwardBig,
-                     .wordEndBackward, .wordEndBackwardBig, .lineStart,
-                     .lastNonBlank, .firstNonBlank:
+                    .wordBackwardBig, .wordEndForward, .wordEndForwardBig,
+                    .wordEndBackward, .wordEndBackwardBig, .lineStart,
+                    .lastNonBlank, .firstNonBlank:
                     visual?.toEol = false
                 default: break
                 }
@@ -1527,7 +1825,8 @@ public final class VimState {
         switch spec.kind {
         case .anyQuote where !options.miniAI: return nil
         case .argument where !options.argtextobj: return nil
-        case .anyBracket where !options.miniAI: s = TextObjectSpec(kind: .bracket("("), outer: spec.outer)
+        case .anyBracket where !options.miniAI:
+            s = TextObjectSpec(kind: .bracket("("), outer: spec.outer)
         default: break
         }
         return rangeForTextObject(chars, cursor, s, count)
@@ -1569,9 +1868,10 @@ public final class VimState {
                 }
                 let digits = motionCount.map(String.init) ?? ""
                 let bodyAfter = "ys\(digits)\(spec.keys)"
-                pendingOperator = OpCtx(op: opCtx.op, opCount: opCtx.opCount,
-                                        register: opCtx.register, prefixKeys: opCtx.prefixKeys,
-                                        surround: .addAwaitChar(range: range, bodyAfter: bodyAfter))
+                pendingOperator = OpCtx(
+                    op: opCtx.op, opCount: opCtx.opCount,
+                    register: opCtx.register, prefixKeys: opCtx.prefixKeys,
+                    surround: .addAwaitChar(range: range, bodyAfter: bodyAfter))
                 return
             }
             let count = multiplyCounts(opCtx.opCount, motionCount) ?? 1
@@ -1582,9 +1882,11 @@ public final class VimState {
             var bodyAfter = opCtx.op.keys
             if let mc = motionCount { bodyAfter += String(mc) }
             bodyAfter += spec.keys
-            executeOperator(opCtx.op, range, opCtx.register,
-                            DotParts(prefix: opCtx.prefixKeys, count: opCtx.opCount,
-                                     bodyAfter: bodyAfter))
+            executeOperator(
+                opCtx.op, range, opCtx.register,
+                DotParts(
+                    prefix: opCtx.prefixKeys, count: opCtx.opCount,
+                    bodyAfter: bodyAfter))
             if opCtx.op == .yank && range.kind == .linewise {
                 cursor = clampNormalCursor(chars, range.start)
             }
@@ -1593,16 +1895,32 @@ public final class VimState {
 
     // MARK: - Operators and small commands
 
-    func executeOperator(_ op: Operator, _ rangeIn: OpRange, _ register: RegisterName, _ dot: DotParts) {
+    func executeOperator(
+        _ op: Operator, _ rangeIn: OpRange, _ register: RegisterName, _ dot: DotParts
+    ) {
         let range = rangeIn.normalized()
         let large = range.isLarge(chars)
         let pre: (VChars, Int, Int)? = op.modifiesText ? (chars, cursor, undoSeq) : nil
         var working = chars
-        let out = applyOperatorInPlace(&working, cursor, op, range, shiftwidth)
+        var out: OpApply
+        if op == .equal, indentProvider != nil {
+            let preText = working
+            if reindentRangeWithProvider(range) {
+                working = chars
+                chars = preText
+                let (first, _) = range.lines(chars)
+                let cur = firstNonblank(chars, lineRangeByIndex(chars, first))
+                out = OpApply(cursor: cur, content: nil, enterInsert: false, changed: true)
+            } else {
+                out = applyOperatorInPlace(&working, cursor, op, range, shiftwidth)
+            }
+        } else {
+            out = applyOperatorInPlace(&working, cursor, op, range, shiftwidth)
+        }
         let changed = out.changed
         if changed {
             bumpTextVersion()
-            chars = working
+            assignText(working)
         }
         cursor = out.cursor
         if op == .format || op == .equal {
@@ -1618,13 +1936,15 @@ public final class VimState {
         }
         if op.modifiesText && changed, let snap = pre {
             if op.entersInsert {
-                let dotChange = DotChange(prefix: dot.prefix, count: dot.count,
-                                          body: dot.bodyAfter, insert: "", enterInsert: true)
+                let dotChange = DotChange(
+                    prefix: dot.prefix, count: dot.count,
+                    body: dot.bodyAfter, insert: "", enterInsert: true)
                 startInsertSession(dot: dotChange, insertStart: cursor, times: 1, snapshot: snap)
             } else {
                 pushUndoSnapshotTaken(snap)
-                lastChange = DotChange(prefix: dot.prefix, count: dot.count,
-                                       body: dot.bodyAfter, insert: "", enterInsert: false)
+                lastChange = DotChange(
+                    prefix: dot.prefix, count: dot.count,
+                    body: dot.bodyAfter, insert: "", enterInsert: false)
             }
         }
         syncGoal()
@@ -1647,8 +1967,9 @@ public final class VimState {
             if end == cursor { return }
             range = OpRange(start: cursor, end: end, kind: .charwise)
         }
-        executeOperator(.delete, range, register,
-                        DotParts(prefix: prefix, count: cnt, bodyAfter: backward ? "X" : "x"))
+        executeOperator(
+            .delete, range, register,
+            DotParts(prefix: prefix, count: cnt, bodyAfter: backward ? "X" : "x"))
     }
 
     func doSubstituteChar() {
@@ -1658,9 +1979,11 @@ public final class VimState {
         if cursor >= le && !chars.isEmpty { return }
         let end = min(satAdd(cursor, cnt), le)
         let (prefix, register) = takeRegister()
-        let range = OpRange(start: cursor, end: min(max(satAdd(cursor, 1), end), chars.count), kind: .charwise)
-        executeOperator(.change, range, register,
-                        DotParts(prefix: prefix, count: cnt, bodyAfter: "s"))
+        let range = OpRange(
+            start: cursor, end: min(max(satAdd(cursor, 1), end), chars.count), kind: .charwise)
+        executeOperator(
+            .change, range, register,
+            DotParts(prefix: prefix, count: cnt, bodyAfter: "s"))
     }
 
     func doChangeLines() {
@@ -1668,18 +1991,22 @@ public final class VimState {
         count = nil
         let (prefix, register) = takeRegister()
         let range = linewiseRange(chars, cursor, cnt)
-        executeOperator(.change, range, register,
-                        DotParts(prefix: prefix, count: cnt, bodyAfter: "S"))
+        executeOperator(
+            .change, range, register,
+            DotParts(prefix: prefix, count: cnt, bodyAfter: "S"))
     }
 
     func doDollarChange(_ change: Bool) {
         let (prefix, register) = takeRegister()
         let op: Operator = change ? .change : .delete
         var ctx = motionCtx
-        guard let range = rangeForMotion(chars, cursor, MotionSpec(motion: .lineEnd), &ctx) else { return }
+        guard let range = rangeForMotion(chars, cursor, MotionSpec(motion: .lineEnd), &ctx) else {
+            return
+        }
         motionCtx = ctx
-        executeOperator(op, range, register,
-                        DotParts(prefix: prefix, count: nil, bodyAfter: change ? "C" : "D"))
+        executeOperator(
+            op, range, register,
+            DotParts(prefix: prefix, count: nil, bodyAfter: change ? "C" : "D"))
     }
 
     func doYankLines() {
@@ -1694,25 +2021,30 @@ public final class VimState {
         let cnt = count ?? 1
         count = nil
         let le = lineEndContent(chars, cursor)
-        let end = min(min(satAdd(cursor, cnt), le), max(satAdd(cursor, 1), min(satAdd(cursor, cnt), le)))
-        let finalEnd = max(satAdd(cursor, 1), min(max(satAdd(cursor, cnt), satAdd(cursor, 1)), chars.count))
+        let end = min(
+            min(satAdd(cursor, cnt), le), max(satAdd(cursor, 1), min(satAdd(cursor, cnt), le)))
+        let finalEnd = max(
+            satAdd(cursor, 1), min(max(satAdd(cursor, cnt), satAdd(cursor, 1)), chars.count))
         _ = end
         let e = min(finalEnd, chars.count)
+        var working = chars
         var changed = false
         if cursor < e {
             for i in cursor..<e {
-                let m = mapCase(chars[i], .toggleCase)
-                if m != chars[i] { changed = true }
-                chars[i] = m
+                let m = mapCase(working[i], .toggleCase)
+                if m != working[i] { changed = true }
+                working[i] = m
             }
         }
         if changed {
             pushUndo()
+            assignText(working)
             bumpTextVersion()
             modified = true
             cursor = min(satAdd(cursor, cnt), max(cursor, le - 1))
             clampCursor()
-            lastChange = DotChange(prefix: "", count: cnt, body: "~", insert: "", enterInsert: false)
+            lastChange = DotChange(
+                prefix: "", count: cnt, body: "~", insert: "", enterInsert: false)
         }
         syncGoal()
     }
@@ -1724,12 +2056,15 @@ public final class VimState {
         if cursor >= le || satAdd(cursor, cnt) > le { return }
         pushUndo()
         let end = min(satAdd(cursor, cnt), chars.count)
-        for i in cursor..<end { chars[i] = c }
+        withTextEditEdit(start: cursor, oldLen: end - cursor, newLen: end - cursor) {
+            for i in cursor..<end { chars[i] = c }
+        }
         bumpTextVersion()
         modified = true
         cursor = end - 1
-        lastChange = DotChange(prefix: "", count: cnt, body: "r\(Character(c))",
-                               insert: "", enterInsert: false)
+        lastChange = DotChange(
+            prefix: "", count: cnt, body: "r\(Character(c))",
+            insert: "", enterInsert: false)
         syncGoal()
         clampCursor()
     }
@@ -1743,11 +2078,14 @@ public final class VimState {
         let term: VChars = le < rawLe ? ["\r", "\n"] : ["\n"]
         pushUndo()
         let end = min(satAdd(cursor, cnt), chars.count)
-        chars.replaceSubrange(cursor..<end, with: term)
+        withTextEditEdit(start: cursor, oldLen: end - cursor, newLen: term.count) {
+            chars.replaceSubrange(cursor..<end, with: term)
+        }
         bumpTextVersion()
         modified = true
         cursor += term.count
-        lastChange = DotChange(prefix: "", count: cnt, body: "r<CR>", insert: "", enterInsert: false)
+        lastChange = DotChange(
+            prefix: "", count: cnt, body: "r<CR>", insert: "", enterInsert: false)
         syncGoal()
         clampCursor()
     }
@@ -1797,8 +2135,9 @@ public final class VimState {
         modified = true
         cursor = start + joinedCursor
         clampCursor()
-        lastChange = DotChange(prefix: "", count: cnt, body: noSpace ? "gJ" : "J",
-                               insert: "", enterInsert: false)
+        lastChange = DotChange(
+            prefix: "", count: cnt, body: noSpace ? "gJ" : "J",
+            insert: "", enterInsert: false)
         syncGoal()
     }
 
@@ -1810,8 +2149,9 @@ public final class VimState {
         let plainNormal = mode == .normal && visual == nil
         let prefix = takeRegisterPrefix()
         if moveLines(down: down, count: cnt) && plainNormal {
-            lastChange = DotChange(prefix: prefix, count: cnt, body: down ? "<A-j>" : "<A-k>",
-                                   insert: "", enterInsert: false)
+            lastChange = DotChange(
+                prefix: prefix, count: cnt, body: down ? "<A-j>" : "<A-k>",
+                insert: "", enterInsert: false)
         }
     }
 
@@ -1820,7 +2160,9 @@ public final class VimState {
         if ranges.count <= 1 { return false }
         let first: Int
         var last: Int
-        if let v = visual, [.visual, .visualLine, .visualBlock, .select, .selectLine, .selectBlock].contains(mode) {
+        if let v = visual,
+            [.visual, .visualLine, .visualBlock, .select, .selectLine, .selectBlock].contains(mode)
+        {
             let sel = v.selection(chars, cursor)
             first = sel.ranges.map { lineOf(chars, $0.lowerBound) }.min() ?? 0
             if v.kind == .line && !sel.ranges.isEmpty {
@@ -1889,8 +2231,10 @@ public final class VimState {
                 let total = multiplyCounts(preCount, count) ?? 1
                 count = nil
                 let range = linewiseRange(chars, cursor, total)
-                pendingSurround = .char(.wrapRange(start: range.start, end: range.end,
-                                                    dot: "yss"))
+                pendingSurround = .char(
+                    .wrapRange(
+                        start: range.start, end: range.end,
+                        dot: "yss"))
             case .char("i"), .char("a"):
                 if case .char(let c) = key {
                     pendingTextobj = (outer: c == "a", op: nil, count: count)
@@ -1907,26 +2251,31 @@ public final class VimState {
                     case "t": kind = .tillNext
                     default: kind = .tillPrev
                     }
-                    pendingFind = PendingFind(kind: kind, op: nil, motionCount: count, easymotion: false)
+                    pendingFind = PendingFind(
+                        kind: kind, op: nil, motionCount: count, easymotion: false)
                     count = nil
                 }
             case .char(let c) where c.value >= 48 && c.value <= 57 && (count != nil || c != "0"):
                 pushCountDigit(c)
             case .char(let c):
-                let spec = MotionSpec(motion: parseMotion(String(Character(c)))?.motion ?? .left,
-                                      count: count)
+                let spec = MotionSpec(
+                    motion: parseMotion(String(Character(c)))?.motion ?? .left,
+                    count: count)
                 count = nil
                 let totalSpec = effectiveSpec(spec, preCount)
                 var ctx = motionCtx
                 if var range = rangeForMotion(chars, cursor, totalSpec, &ctx) {
                     motionCtx = ctx
                     if range.kind == .charwise {
-                        while range.end > range.start && isBlank(chars[range.end - 1]) { range.end -= 1 }
+                        while range.end > range.start && isBlank(chars[range.end - 1]) {
+                            range.end -= 1
+                        }
                     }
                     let total = multiplyCounts(preCount, spec.count) ?? 1
                     let digits = total > 1 ? String(total) : ""
                     let dot = "gsa\(digits)\(spec.motion.bodyKeys)"
-                    pendingSurround = .char(.wrapRange(start: range.start, end: range.end, dot: dot))
+                    pendingSurround = .char(
+                        .wrapRange(start: range.start, end: range.end, dot: dot))
                 } else {
                     cancelPendingCounts()
                 }
@@ -1934,42 +2283,235 @@ public final class VimState {
                 cancelPendingCounts()
             }
         case .char(let job):
-            pendingSurround = nil
-            if case .char(let c) = key {
-                switch job {
-                case .wrapRange(let start, let end, let dot):
-                    let (text, newCursor) = addSurround(charsToString(chars), start, end, c)
-                    finishSurround(text, newCursor, "", nil, dotBody: (dot ?? "") + String(Character(c)))
-                case .changeNew(let old):
-                    if let pair = surroundPair(chars, cursor, old) {
-                        let (text, newCursor) = changeSurround(charsToString(chars), cursor, pair, c)
-                        finishSurround(text, newCursor, "", nil, dotBody: "cs\(Character(old))\(Character(c))")
-                    } else {
-                        cancelPendingCounts()
-                    }
-                }
+            if key == .esc || key == .ctrl("c") {
+                pendingSurround = nil
+                cancelPendingCounts()
+            } else if key == .char("t") {
+                pendingSurround = .tag(job: job, buf: "")
+            } else if case .char(let c) = key {
+                finishSurroundChar(job, c)
             } else {
+                pendingSurround = nil
                 cancelPendingCounts()
             }
+        case .tag(let job, var buf):
+            switch key {
+            case .esc, .ctrl("c"):
+                pendingSurround = nil
+                cancelPendingCounts()
+            case .char(">"), .enter:
+                pendingSurround = nil
+                finishSurroundTag(job, buf)
+            case .backspace:
+                if !buf.isEmpty { buf.removeLast() }
+                pendingSurround = .tag(job: job, buf: buf)
+            case .char(let c):
+                buf.append(Character(c))
+                pendingSurround = .tag(job: job, buf: buf)
+            default:
+                break
+            }
         case .visualChar:
-            pendingSurround = nil
-            if case .char(let c) = key { doVisualSurround(c) }
-        case .deleteChar:
-            pendingSurround = nil
-            if case .char(let c) = key {
-                if let pair = surroundPair(chars, cursor, c) {
-                    let (text, newCursor) = deleteSurround(charsToString(chars), cursor, pair)
-                    finishSurround(text, newCursor, "", nil, dotBody: "ds\(Character(c))")
+            switch key {
+            case .esc, .ctrl("c"):
+                pendingSurround = nil
+                cancelPendingCounts()
+            case .char("t"):
+                pendingSurround = .visualTag(buf: "")
+            case .char(let c):
+                pendingSurround = nil
+                doVisualSurround(c)
+            default:
+                pendingSurround = nil
+                cancelPendingCounts()
+            }
+        case .visualTag(var buf):
+            switch key {
+            case .esc, .ctrl("c"):
+                pendingSurround = nil
+                cancelPendingCounts()
+            case .char(">"), .enter:
+                pendingSurround = nil
+                if validTagInput(buf) {
+                    wrapVisualSelectionTag(buf)
                 } else {
-                    effects.append(.message("No surrounding \(Character(c))"))
+                    effects.append(.message("Invalid tag name: \(buf)"))
                 }
+            case .backspace:
+                if !buf.isEmpty { buf.removeLast() }
+                pendingSurround = .visualTag(buf: buf)
+            case .char(let c):
+                buf.append(Character(c))
+                pendingSurround = .visualTag(buf: buf)
+            default:
+                break
+            }
+        case .deleteChar:
+            if key == .esc || key == .ctrl("c") {
+                pendingSurround = nil
+                cancelPendingCounts()
+            } else if case .char(let c) = key {
+                pendingSurround = nil
+                executeSurroundDelete(c)
+            } else {
+                pendingSurround = nil
+                cancelPendingCounts()
             }
         case .changeOld:
-            pendingSurround = nil
-            if case .char(let c) = key {
+            if key == .esc || key == .ctrl("c") {
+                pendingSurround = nil
+                cancelPendingCounts()
+            } else if key == .char("t") {
+                pendingSurround = .tag(job: .changeNew(old: "t"), buf: "")
+            } else if case .char(let c) = key {
                 pendingSurround = .char(.changeNew(old: c))
+            } else {
+                pendingSurround = nil
+                cancelPendingCounts()
             }
         }
+    }
+
+    func finishSurroundChar(_ job: SurroundJob, _ c: Unicode.Scalar) {
+        pendingSurround = nil
+        switch job {
+        case .wrapRange(let start, let end, let dot):
+            guard let newText = wrapRange(charsToString(chars), start, end, .single(c)) else {
+                effects.append(.message("Invalid surround target: \(Character(c))"))
+                return
+            }
+            let dotBody = dot.map { $0 + String(Character(c)) }
+            let delims = surroundTargetDelimiters(.single(c))
+            let openLen =
+                (delims?.0.unicodeScalars.count ?? 0)
+                + ((delims?.2 ?? false) && end > start ? 1 : 0)
+            finishSurround(newText, start + openLen, "", nil, dotBody: dotBody)
+        case .changeNew(let old):
+            executeSurroundChange(old, .single(c), dotBody: "cs\(Character(old))\(Character(c))")
+        }
+    }
+
+    func finishSurroundTag(_ job: SurroundJob, _ name: String) {
+        guard let (_, full) = tagInputParts(name) else {
+            effects.append(.message("Invalid tag name: \(name)"))
+            return
+        }
+        let target = SurroundTarget.tag(full)
+        switch job {
+        case .wrapRange(let start, let end, let dot):
+            let dotBody = dot.map { $0 + "t\(full)>" }
+            guard let newText = wrapRange(charsToString(chars), start, end, target) else {
+                effects.append(.message("Invalid tag"))
+                return
+            }
+            finishSurround(newText, start, "", nil, dotBody: dotBody)
+        case .changeNew(let old):
+            executeSurroundChange(old, target, dotBody: "cs\(Character(old))t\(full)>")
+        }
+    }
+
+    func surroundTargetForChar(_ c: Unicode.Scalar) -> SurroundTarget {
+        c == "t" ? .tag("") : .single(c)
+    }
+
+    func plugSurroundCursor(
+        _ pair: Surrounding, _ newOpenLen: Int,
+        _ newCloseLen: Int, _ newPad: Bool
+    ) -> Int {
+        if cursor <= pair.openStart { return cursor }
+        let inner = Array(chars[pair.innerStart..<pair.innerEnd])
+        let lead = (pair.pad && inner.first == " ") ? 1 : 0
+        let trail = (pair.pad && inner.count > lead && inner.last == " ") ? 1 : 0
+        let strippedLen = inner.count - lead - trail
+        let padSpace = (newPad && strippedLen > 0) ? 1 : 0
+        let newInnerStart = pair.openStart + newOpenLen + padSpace
+        let newInnerEnd = newInnerStart + strippedLen
+        let newCloseEnd = newInnerEnd + newCloseLen + padSpace
+        if cursor < pair.innerStart {
+            return newInnerStart
+        } else if cursor < pair.innerEnd {
+            return newInnerStart + max(0, cursor - pair.innerStart - lead)
+        } else if cursor < pair.closeEnd {
+            return newInnerEnd
+        } else {
+            return newCloseEnd + (cursor - pair.closeEnd)
+        }
+    }
+
+    func executeSurroundDelete(_ c: Unicode.Scalar) {
+        let target = surroundTargetForChar(c)
+        guard let pair = findSurrounding(charsToString(chars), cursor, target) else {
+            effects.append(.message("No surrounding \(Character(c))"))
+            return
+        }
+        guard let newText = deleteSurrounding(charsToString(chars), cursor, target) else {
+            effects.append(.message("No surrounding \(Character(c))"))
+            return
+        }
+        let newCursor = plugSurroundCursor(pair, 0, 0, false)
+        finishSurround(newText, newCursor, "", nil, dotBody: "ds\(Character(c))")
+    }
+
+    func executeSurroundChange(
+        _ old: Unicode.Scalar, _ newTarget: SurroundTarget,
+        dotBody: String
+    ) {
+        let oldTarget = surroundTargetForChar(old)
+        guard let pair = findSurrounding(charsToString(chars), cursor, oldTarget) else {
+            effects.append(.message("No surrounding \(Character(old))"))
+            return
+        }
+        guard let newText = changeSurrounding(charsToString(chars), cursor, oldTarget, newTarget)
+        else {
+            effects.append(.message("No surrounding \(Character(old))"))
+            return
+        }
+        let delims = surroundTargetDelimiters(newTarget)
+        let openLen = delims?.0.unicodeScalars.count ?? 0
+        let closeLen = delims?.1.unicodeScalars.count ?? 0
+        let pad = delims?.2 ?? false
+        let newCursor = plugSurroundCursor(pair, openLen, closeLen, pad)
+        finishSurround(newText, newCursor, "", nil, dotBody: dotBody)
+    }
+
+    func wrapVisualSelectionTag(_ input: String) {
+        guard let v = visual else { return }
+        let sel = v.selection(chars, cursor)
+        noteLastVisual(v)
+        guard let first = sel.ranges.first else { return }
+        let start = first.lowerBound
+        var newText = charsToString(chars)
+        var ok = true
+        let target = SurroundTarget.tag(input)
+        if v.kind == .block {
+            for seg in sel.ranges.reversed() {
+                guard let t = wrapRange(newText, seg.lowerBound, seg.upperBound, target) else {
+                    ok = false
+                    break
+                }
+                newText = t
+            }
+        } else if let t = wrapRange(newText, first.lowerBound, first.upperBound, target) {
+            newText = t
+        } else {
+            ok = false
+        }
+        if !ok {
+            effects.append(.message("Invalid surround target"))
+            return
+        }
+        let pre = (chars, cursor, undoSeq)
+        if newText != charsToString(chars) {
+            pushUndoSnapshotTaken(pre)
+            assignText(toChars(newText))
+            bumpTextVersion()
+            modified = true
+        }
+        cursor = start
+        visual = nil
+        mode = .normal
+        clampCursor()
+        syncGoal()
     }
 
     func completeSurroundChar(_ c: Unicode.Scalar) {
@@ -1977,36 +2519,163 @@ public final class VimState {
         pendingOperator = nil
         switch opCtx.surround {
         case .changeAwaitOld:
-            pendingOperator = OpCtx(op: opCtx.op, opCount: opCtx.opCount,
-                                    register: opCtx.register, prefixKeys: opCtx.prefixKeys,
-                                    surround: .changeAwaitNew(old: c))
+            pendingOperator = OpCtx(
+                op: opCtx.op, opCount: opCtx.opCount,
+                register: opCtx.register, prefixKeys: opCtx.prefixKeys,
+                surround: c == "t"
+                    ? .changeAwaitNewTag(old: "t", buf: "")
+                    : .changeAwaitNew(old: c))
         case .changeAwaitNew(let old):
+            if c == "t" {
+                pendingOperator = OpCtx(
+                    op: opCtx.op, opCount: opCtx.opCount,
+                    register: opCtx.register, prefixKeys: opCtx.prefixKeys,
+                    surround: .changeAwaitNewTag(old: old, buf: ""))
+                return
+            }
             if let pair = surroundPair(chars, cursor, old) {
                 let (text, newCursor) = changeSurround(charsToString(chars), cursor, pair, c)
-                finishSurround(text, newCursor, opCtx.prefixKeys, opCtx.opCount,
-                               dotBody: "cs\(Character(old))\(Character(c))")
+                finishSurround(
+                    text, newCursor, opCtx.prefixKeys, opCtx.opCount,
+                    dotBody: "cs\(Character(old))\(Character(c))")
             } else {
                 cancelPendingCounts()
             }
         case .deleteAwaitChar:
+            if c == "t" {
+                executeSurroundDelete("t")
+                return
+            }
             if let pair = surroundPair(chars, cursor, c) {
                 let (text, newCursor) = deleteSurround(charsToString(chars), cursor, pair)
-                finishSurround(text, newCursor, opCtx.prefixKeys, opCtx.opCount,
-                               dotBody: "ds\(Character(c))")
+                finishSurround(
+                    text, newCursor, opCtx.prefixKeys, opCtx.opCount,
+                    dotBody: "ds\(Character(c))")
             } else {
                 cancelPendingCounts()
             }
         case .addAwaitChar(let range, let bodyAfter):
+            if c == "t" {
+                pendingOperator = OpCtx(
+                    op: opCtx.op, opCount: opCtx.opCount,
+                    register: opCtx.register, prefixKeys: opCtx.prefixKeys,
+                    surround: .addAwaitTag(range: range, bodyAfter: bodyAfter, buf: ""))
+                return
+            }
             let (text, newCursor) = addSurround(charsToString(chars), range.start, range.end, c)
-            finishSurround(text, newCursor, opCtx.prefixKeys, opCtx.opCount,
-                           dotBody: bodyAfter + String(Character(c)))
+            finishSurround(
+                text, newCursor, opCtx.prefixKeys, opCtx.opCount,
+                dotBody: bodyAfter + String(Character(c)))
         default:
             cancelPending()
         }
     }
 
-    func finishSurround(_ newText: String, _ newCursor: Int, _ prefix: String,
-                        _ count: Int?, dotBody: String) {
+    func dispatchSurroundTagInput(_ key: Key) {
+        guard var opCtx = pendingOperator else { return }
+        pendingOperator = nil
+        enum TagAction {
+            case cancel
+            case finish(String)
+            case keep
+        }
+        let action: TagAction
+        switch key {
+        case .esc, .ctrl("c"):
+            action = .cancel
+        case .char(">"), .enter:
+            var buf = ""
+            if case .addAwaitTag(_, _, let b) = opCtx.surround { buf = b }
+            if case .changeAwaitNewTag(_, let b) = opCtx.surround { buf = b }
+            switch opCtx.surround {
+            case .addAwaitTag(let range, let bodyAfter, _):
+                opCtx.surround = .addAwaitTag(range: range, bodyAfter: bodyAfter, buf: "")
+            case .changeAwaitNewTag(let old, _):
+                opCtx.surround = .changeAwaitNewTag(old: old, buf: "")
+            default: break
+            }
+            action = .finish(buf)
+        case .backspace:
+            switch opCtx.surround {
+            case .addAwaitTag(let range, let bodyAfter, var buf):
+                if !buf.isEmpty { buf.removeLast() }
+                opCtx.surround = .addAwaitTag(range: range, bodyAfter: bodyAfter, buf: buf)
+            case .changeAwaitNewTag(let old, var buf):
+                if !buf.isEmpty { buf.removeLast() }
+                opCtx.surround = .changeAwaitNewTag(old: old, buf: buf)
+            default: break
+            }
+            action = .keep
+        case .char(let c):
+            switch opCtx.surround {
+            case .addAwaitTag(let range, let bodyAfter, var buf):
+                buf.append(Character(c))
+                opCtx.surround = .addAwaitTag(range: range, bodyAfter: bodyAfter, buf: buf)
+            case .changeAwaitNewTag(let old, var buf):
+                buf.append(Character(c))
+                opCtx.surround = .changeAwaitNewTag(old: old, buf: buf)
+            default: break
+            }
+            action = .keep
+        default:
+            action = .keep
+        }
+        switch action {
+        case .cancel:
+            cancelPending()
+        case .finish(let input):
+            finishSurroundTagTyped(opCtx, input)
+        case .keep:
+            pendingOperator = opCtx
+        }
+    }
+
+    func finishSurroundTagTyped(_ opCtx: OpCtx, _ input: String) {
+        guard let (_, full) = tagInputParts(input) else {
+            effects.append(.message("Invalid tag name: \(input)"))
+            cancelPending()
+            return
+        }
+        let target = SurroundTarget.tag(full)
+        switch opCtx.surround {
+        case .addAwaitTag(let range, let bodyAfter, _):
+            guard let newText = wrapRange(charsToString(chars), range.start, range.end, target)
+            else {
+                cancelPending()
+                return
+            }
+            let openLen = surroundTargetDelimiters(target)?.0.unicodeScalars.count ?? 0
+            let body = bodyAfter + "t\(full)>"
+            finishSurround(
+                newText, range.start + openLen, opCtx.prefixKeys, opCtx.opCount,
+                dotBody: body)
+        case .changeAwaitNewTag(let old, _):
+            let oldTarget = surroundTargetForChar(old)
+            guard let pair = findSurrounding(charsToString(chars), cursor, oldTarget) else {
+                cancelPending()
+                return
+            }
+            guard let newText = changeSurrounding(charsToString(chars), cursor, oldTarget, target)
+            else {
+                cancelPending()
+                return
+            }
+            let delims = surroundTargetDelimiters(target)
+            let openLen = delims?.0.unicodeScalars.count ?? 0
+            let closeLen = delims?.1.unicodeScalars.count ?? 0
+            let pad = delims?.2 ?? false
+            let newCursor = plugSurroundCursor(pair, openLen, closeLen, pad)
+            let body = "cs\(Character(old))t\(full)>"
+            finishSurround(newText, newCursor, opCtx.prefixKeys, opCtx.opCount, dotBody: body)
+        default:
+            cancelPending()
+        }
+    }
+
+    func finishSurround(
+        _ newText: String, _ newCursor: Int, _ prefix: String,
+        _ count: Int?, dotBody: String?
+    ) {
         let changed = newText != charsToString(chars)
         let pre = (chars, cursor, undoSeq)
         let newChars = toChars(newText)
@@ -2016,8 +2685,11 @@ public final class VimState {
         if changed {
             modified = true
             pushUndoSnapshotTaken(pre)
-            lastChange = DotChange(prefix: prefix, count: count, body: dotBody,
-                                   insert: "", enterInsert: false)
+            if let dotBody = dotBody {
+                lastChange = DotChange(
+                    prefix: prefix, count: count, body: dotBody,
+                    insert: "", enterInsert: false)
+            }
         }
         syncGoal()
         clampCursor()
@@ -2033,7 +2705,8 @@ public final class VimState {
         switch v.kind {
         case .char:
             let r = sel.ranges[0]
-            (newText, newCursor) = addSurround(charsToString(chars), r.lowerBound, r.upperBound, target)
+            (newText, newCursor) = addSurround(
+                charsToString(chars), r.lowerBound, r.upperBound, target)
         case .line:
             let first = lineOf(chars, sel.ranges[0].lowerBound)
             let last = lineOf(chars, min(chars.count, max(0, sel.ranges[0].upperBound - 1)))
@@ -2075,8 +2748,9 @@ public final class VimState {
             cursor = out.cursor
             modified = true
             pushUndoSnapshotTaken(pre)
-            lastChange = DotChange(prefix: "", count: dotCount, body: dotBody,
-                                   insert: "", enterInsert: false)
+            lastChange = DotChange(
+                prefix: "", count: dotCount, body: dotBody,
+                insert: "", enterInsert: false)
         }
         count = nil
         clampCursor()
@@ -2243,8 +2917,11 @@ public final class VimState {
             let s = String(seg)
             if s == "." { continue }
             if s == ".." {
-                if let last = parts.last, last != ".." { parts.removeLast() }
-                else if !absolute { parts.append("..") }
+                if let last = parts.last, last != ".." {
+                    parts.removeLast()
+                } else if !absolute {
+                    parts.append("..")
+                }
                 continue
             }
             parts.append(s)
@@ -2301,7 +2978,8 @@ public final class VimState {
         }
         if schemeStart == d { return nil }
         let first = chars[schemeStart]
-        let isAlpha = (first.value >= 65 && first.value <= 90) || (first.value >= 97 && first.value <= 122)
+        let isAlpha =
+            (first.value >= 65 && first.value <= 90) || (first.value >= 97 && first.value <= 122)
         if !isAlpha || end <= d + 3 || cursor < schemeStart { return nil }
         return sliceToString(chars, schemeStart..<end)
     }
@@ -2323,7 +3001,9 @@ public final class VimState {
             return
         }
         if let raw = filenameAtCursor(),
-           (raw.contains(".") || raw.contains("/")) && raw.unicodeScalars.contains(where: { isAlphanumericScalar($0) }) {
+            (raw.contains(".") || raw.contains("/"))
+                && raw.unicodeScalars.contains(where: { isAlphanumericScalar($0) })
+        {
             let path = resolveOpenFilePath(raw, filename: filename, workspaceRoot: workspaceRoot)
             effects.append(.openFile(path: path, raw: raw))
             return
@@ -2346,8 +3026,9 @@ public final class VimState {
 
     func beginOperator(_ op: Operator) {
         let (prefix, register) = takeRegister()
-        pendingOperator = OpCtx(op: op, opCount: count, register: register,
-                                prefixKeys: prefix, surround: nil)
+        pendingOperator = OpCtx(
+            op: op, opCount: count, register: register,
+            prefixKeys: prefix, surround: nil)
         count = nil
     }
 

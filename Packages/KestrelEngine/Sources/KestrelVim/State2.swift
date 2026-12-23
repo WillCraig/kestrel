@@ -44,15 +44,12 @@ extension VimState {
             let le = lineEnd(chars, cursor)
             let ce = contentEnd(chars, le)
             let ls = lineStart(chars, cursor)
-            var indent: VChars = []
-            var i = ls
-            while i < le && isBlank(chars[i]) {
-                indent.append(chars[i])
-                i += 1
-            }
+            let indent = suggestedNewlineIndent(at: ce) ?? copiedIndent(from: ls, to: le)
             let term: VChars = ce < le ? ["\r", "\n"] : ["\n"]
-            chars.insert(contentsOf: term, at: ce)
-            chars.insert(contentsOf: indent, at: ce + term.count)
+            var out = chars
+            out.insert(contentsOf: term, at: ce)
+            out.insert(contentsOf: indent, at: ce + term.count)
+            assignText(out)
             bumpTextVersion()
             cursor = ce + term.count + indent.count
             insertStart = cursor
@@ -60,15 +57,18 @@ extension VimState {
         case .newLineAbove:
             let ls = lineStart(chars, cursor)
             let le = lineEnd(chars, cursor)
-            var indent: VChars = []
-            var i = ls
-            while i < le && isBlank(chars[i]) {
-                indent.append(chars[i])
-                i += 1
+            let copied = copiedIndent(from: ls, to: le)
+            let indent: VChars
+            if ls == 0 {
+                indent = copied
+            } else {
+                indent = suggestedNewlineIndent(at: ls - 1) ?? copied
             }
             let term: VChars = contentEnd(chars, le) < le ? ["\r", "\n"] : ["\n"]
-            chars.insert(contentsOf: indent, at: ls)
-            chars.insert(contentsOf: term, at: ls + indent.count)
+            var out = chars
+            out.insert(contentsOf: indent, at: ls)
+            out.insert(contentsOf: term, at: ls + indent.count)
+            assignText(out)
             bumpTextVersion()
             cursor = ls + indent.count
             insertStart = cursor
@@ -138,7 +138,9 @@ extension VimState {
             if cursor >= 2 && chars[cursor - 1] == "\n" && chars[cursor - 2] == "\r" {
                 delChars = 2
             }
-            chars.removeSubrange((cursor - delChars)..<cursor)
+            withTextEditEdit(start: cursor - delChars, oldLen: delChars, newLen: 0) {
+                chars.removeSubrange((cursor - delChars)..<cursor)
+            }
             cursor -= delChars
             bumpTextVersion()
         }
@@ -157,7 +159,9 @@ extension VimState {
         }
         let start = wordBeforeStart(chars, cursor)
         if start < cursor {
-            chars.removeSubrange(start..<cursor)
+            withTextEditEdit(start: start, oldLen: cursor - start, newLen: 0) {
+                chars.removeSubrange(start..<cursor)
+            }
             cursor = start
             bumpTextVersion()
         }
@@ -176,7 +180,9 @@ extension VimState {
         }
         let start = lineStart(chars, cursor)
         if start < cursor {
-            chars.removeSubrange(start..<cursor)
+            withTextEditEdit(start: start, oldLen: cursor - start, newLen: 0) {
+                chars.removeSubrange(start..<cursor)
+            }
             cursor = start
             bumpTextVersion()
         }
@@ -190,7 +196,9 @@ extension VimState {
         let fnb = firstNonblank(chars, (ls, le))
         if right {
             if ls == le { return }
-            chars.insert(contentsOf: Array(repeating: " ", count: sw), at: ls)
+            withTextEditEdit(start: ls, oldLen: 0, newLen: sw) {
+                chars.insert(contentsOf: Array(repeating: " ", count: sw), at: ls)
+            }
             bumpTextVersion()
             if cursor >= fnb { cursor += sw }
             noteInsertKey(key)
@@ -210,7 +218,9 @@ extension VimState {
             }
             if removeEnd == ls { return }
             let removed = removeEnd - ls
-            chars.removeSubrange(ls..<removeEnd)
+            withTextEditEdit(start: ls, oldLen: removed, newLen: 0) {
+                chars.removeSubrange(ls..<removeEnd)
+            }
             bumpTextVersion()
             if cursor >= fnb {
                 cursor -= removed
@@ -271,9 +281,22 @@ extension VimState {
         }
         let rawLe = lineEnd(chars, cursor)
         let contentLe = lineEndContent(chars, cursor)
-        let term: VChars = contentLe < rawLe ? ["\r", "\n"] : ["\n"]
         let at = min(cursor, chars.count)
-        chars.insert(contentsOf: term, at: at)
+        if let indent = suggestedNewlineIndent(at: cursor) {
+            let term: VChars = contentLe < rawLe ? ["\r", "\n"] : ["\n"]
+            let newLen = term.count + indent.count
+            withTextEditEdit(start: at, oldLen: 0, newLen: newLen) {
+                chars.insert(contentsOf: term + indent, at: at)
+            }
+            bumpTextVersion()
+            cursor += newLen
+            noteInsertKey(key)
+            return
+        }
+        let term: VChars = contentLe < rawLe ? ["\r", "\n"] : ["\n"]
+        withTextEditEdit(start: at, oldLen: 0, newLen: term.count) {
+            chars.insert(contentsOf: term, at: at)
+        }
         bumpTextVersion()
         cursor += term.count
         noteInsertKey(key)
@@ -286,17 +309,23 @@ extension VimState {
             return
         }
         if mode == .replace {
-            if cursor < chars.count {
-                chars[cursor] = c
-            } else {
-                chars.append(c)
+            let replacing = cursor < chars.count
+            withTextEditEdit(start: cursor, oldLen: replacing ? 1 : 0, newLen: 1) {
+                if cursor < chars.count {
+                    chars[cursor] = c
+                } else {
+                    chars.append(c)
+                }
             }
             bumpTextVersion()
             cursor += 1
             noteInsertKey(key)
             return
         }
-        chars.insert(c, at: min(cursor, chars.count))
+        let at = min(cursor, chars.count)
+        withTextEditEdit(start: at, oldLen: 0, newLen: 1) {
+            chars.insert(c, at: at)
+        }
         bumpTextVersion()
         cursor += 1
         noteInsertKey(key)
@@ -344,7 +373,9 @@ extension VimState {
                 let copies = min(session.times - 1, 4_000_000 / max(1, seg.utf8.count))
                 let extra = String(repeating: seg, count: copies)
                 let extraChars = toChars(extra)
-                chars.insert(contentsOf: extraChars, at: cursor)
+                withTextEditEdit(start: cursor, oldLen: 0, newLen: extraChars.count) {
+                    chars.insert(contentsOf: extraChars, at: cursor)
+                }
                 if !extra.isEmpty { bumpTextVersion() }
                 cursor += extraChars.count
             }
@@ -373,13 +404,18 @@ extension VimState {
             let le = min(lineEndContent(chars, ls), leRaw)
             var at = min(ls + block.column, le)
             if block.column > le - ls {
-                let pad = String(repeating: " ", count: block.column - (le - ls))
-                chars.insert(contentsOf: toChars(pad), at: le)
+                let pad = toChars(String(repeating: " ", count: block.column - (le - ls)))
+                withTextEditEdit(start: le, oldLen: 0, newLen: pad.count) {
+                    chars.insert(contentsOf: pad, at: le)
+                }
                 bumpTextVersion()
                 at = ls + block.column
             }
             let insert = toChars(block.typed)
-            chars.insert(contentsOf: insert, at: min(at, chars.count))
+            let at2 = min(at, chars.count)
+            withTextEditEdit(start: at2, oldLen: 0, newLen: insert.count) {
+                chars.insert(contentsOf: insert, at: at2)
+            }
             if !insert.isEmpty { bumpTextVersion() }
         }
     }
@@ -506,7 +542,11 @@ extension VimState {
         if pendingVisualSurround {
             pendingVisualSurround = false
             if case .char(let c) = key {
-                doVisualSurround(c)
+                if c == "t" {
+                    pendingSurround = .visualTag(buf: "")
+                } else {
+                    doVisualSurround(c)
+                }
             }
             return
         }
@@ -933,11 +973,12 @@ extension VimState {
         let sel = v.selection(chars, cursor)
         noteLastVisual(v)
         let pre = (chars, cursor, undoSeq)
+        var working = chars
         var changed = false
         for range in sel.ranges {
             for i in range.lowerBound..<min(range.upperBound, chars.count) {
-                if chars[i] != "\n" && chars[i] != "\r" && chars[i] != c {
-                    chars[i] = c
+                if working[i] != "\n" && working[i] != "\r" && working[i] != c {
+                    working[i] = c
                     changed = true
                 }
             }
@@ -945,6 +986,7 @@ extension VimState {
         visual = nil
         mode = .normal
         if changed {
+            assignText(working)
             bumpTextVersion()
             modified = true
             pushUndoSnapshotTaken(pre)
