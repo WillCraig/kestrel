@@ -20,7 +20,12 @@
 // minus `Editor.gutterWidth`, using the active frame's advance) so
 // `displayRowCount`/wrap maps stay consistent with the last rendered frame.
 // Shell layout insets/padding affect caret/selection/hit-test coordinates,
-// not the wrap segmentation.
+// not the wrap segmentation. The additive overlay frame builder
+// (`EditorFrameOverlay.swift`) uses this same wrap-width formula for both
+// `.shell` and `.frame` options. Note that `activeLayoutContext.gutterWidth`
+// and `.textWidth` describe the last rendered frame's actual primitive
+// gutter/text area (shell padded/inset values after shell overlay frames);
+// `Editor.gutterWidth` remains the frame-style wrap gauge.
 //
 // Allocations: `Buffer.line(_:)` returns a String, so any operation that
 // touches a logical line (hit-testing, caret/selection geometry, content size,
@@ -95,9 +100,15 @@ public struct EditorLayoutContext: Equatable, Sendable {
     /// Sanitized viewport width/row count of the last frame.
     public var viewportWidth: Float
     public var viewportRowCount: Int
-    /// Frame primitive gutter width `(digits + 2) * charAdvance` (or 0).
+    /// Gutter width of the last rendered frame: frame-style
+    /// `(digits + 2) * charAdvance` (or 0) for legacy/default requests, or
+    /// the overlay request's style (for example shell padded gutter) after
+    /// `Editor.frame(EditorFrameRequest)`.
     public var gutterWidth: Float
-    /// Frame text width `max(0, viewportWidth - gutterWidth)`.
+    /// Text-area width of the last rendered frame:
+    /// `max(0, viewportWidth - gutterWidth)` for legacy/default requests,
+    /// or `max(0, viewportWidth - contentInsetLeft - gutterWidth)` for
+    /// overlay requests with left insets.
     public var textWidth: Float
 
     public init(

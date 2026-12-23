@@ -114,12 +114,12 @@ private struct HighlightSweep {
     }
 }
 
-private struct FoldRowInfo: Equatable {
+struct FoldRowInfo: Equatable {
     var hiddenLines: Int
     var level: UInt32
 }
 
-private struct VisibleRow {
+struct VisibleRow {
     var row: Int
     var logicalLine: Int
     var segment: Segment?
@@ -151,17 +151,31 @@ private struct VisibleRow {
     }
 }
 
-private func stripTerminator(_ line: String) -> String {
+func stripTerminator(_ line: String) -> String {
     if line.hasSuffix("\r\n") { return String(line.dropLast(2)) }
     if line.hasSuffix("\n") || line.hasSuffix("\r") { return String(line.dropLast()) }
     return line
 }
 
-private func sanitizeWidth(_ w: Float) -> Float {
+/// Scalar-correct terminator stripping for the additive overlay path
+/// (Swift grapheme `dropLast(2)` would also drop the preceding character
+/// for CRLF, since CRLF is one grapheme cluster). The legacy `stripTerminator`
+/// above stays byte-identical for the old frame path.
+func stripTerminatorScalars(_ line: String) -> String {
+    if line.hasSuffix("\r\n") {
+        return String(line.unicodeScalars.dropLast(2))
+    }
+    if line.hasSuffix("\n") || line.hasSuffix("\r") {
+        return String(line.unicodeScalars.dropLast(1))
+    }
+    return line
+}
+
+func sanitizeWidth(_ w: Float) -> Float {
     w.isFinite && w > 0 ? w : 0
 }
 
-private func shapePrefixChars(_ textWidth: Float, _ advance: Float) -> Int {
+func shapePrefixChars(_ textWidth: Float, _ advance: Float) -> Int {
     if !advance.isFinite || advance <= 0 || !textWidth.isFinite || textWidth < 0 { return Int.max }
     let cols = Int(ceil(textWidth / advance))
     let raw = cols <= Int.max / 8 ? cols * 8 : Int.max
@@ -169,7 +183,7 @@ private func shapePrefixChars(_ textWidth: Float, _ advance: Float) -> Int {
     return max(1024, plus)
 }
 
-private func clipToPrefix(_ line: String, _ maxChars: Int) -> String {
+func clipToPrefix(_ line: String, _ maxChars: Int) -> String {
     if maxChars == Int.max { return line }
     let scalars = Array(line.unicodeScalars)
     if scalars.count <= maxChars { return line }
@@ -180,7 +194,7 @@ private func clipToPrefix(_ line: String, _ maxChars: Int) -> String {
 /// builder is generic over this closed pair, so the default scalar-id
 /// MonospaceShaper path and the direct CGGlyph CoreText path both dispatch
 /// statically with no `any Shaper` existential in the per-row loop.
-private protocol FrameLineSource {
+protocol FrameLineSource {
     var charAdvance: Float { get }
     var isCoreText: Bool { get }
     var fontKey: FontKey { get }
@@ -191,7 +205,7 @@ private protocol FrameLineSource {
     func layout(_ line: String) -> LaidOutLine
 }
 
-private struct MonospaceFrameSource: FrameLineSource {
+struct MonospaceFrameSource: FrameLineSource {
     let shaper: MonospaceShaper
     let cache: LayoutCache
     let font: FontKey
@@ -228,7 +242,7 @@ struct CoreTextFontCacheEntry {
     let fontSize: Float
 }
 
-private struct CoreTextFrameSource: FrameLineSource {
+struct CoreTextFrameSource: FrameLineSource {
     let shaper: CoreTextMonospaceShaper
     let font: CTFont
     let fontKey: FontKey
@@ -280,7 +294,7 @@ extension Editor {
         gutterWidth(charAdvance: activeLayoutContext.charAdvance)
     }
 
-    private func gutterWidth(charAdvance: Float) -> Float {
+    func gutterWidth(charAdvance: Float) -> Float {
         if !config.showGutter { return 0 }
         var digits = 1
         var n = buffer.lineCount
@@ -496,7 +510,7 @@ extension Editor {
         return sel.start < hiddenEnd && sel.end > hiddenStart
     }
 
-    private func buildFrameInfo(_ viewport: Viewport, _ rows: [VisibleRow]) -> FrameInfo {
+    func buildFrameInfo(_ viewport: Viewport, _ rows: [VisibleRow]) -> FrameInfo {
         let map = displayMap()
         let total = map.totalDisplayRows()
         let totalLogical = buffer.lineCount
@@ -531,10 +545,11 @@ extension Editor {
         return info
     }
 
-    private func visibleRows<S: FrameLineSource>(
+    func visibleRows<S: FrameLineSource>(
         _ viewport: Viewport,
         source: S,
-        prefixChars: Int
+        prefixChars: Int,
+        scalarCorrectTerminators: Bool = false
     ) -> [VisibleRow] {
         let first = viewport.firstRow
         let want = viewport.rowCount
@@ -604,7 +619,8 @@ extension Editor {
         rows.reserveCapacity(specs.count)
         for spec in specs {
             let raw = buffer.line(spec.line)
-            let stripped = stripTerminator(raw)
+            let stripped = scalarCorrectTerminators
+                ? stripTerminatorScalars(raw) : stripTerminator(raw)
             let shapeText: String
             if let seg = spec.segment {
                 let bytes = Array(stripped.utf8)
@@ -698,7 +714,7 @@ extension Editor {
         }
     }
 
-    private func gutterNumberText(_ line: Int, _ visibleIndex: Int, _ cursorVisibleIndex: Int?) -> String {
+    func gutterNumberText(_ line: Int, _ visibleIndex: Int, _ cursorVisibleIndex: Int?) -> String {
         if !config.relativeLineNumbers { return String(line + 1) }
         let cursorLine = primarySelection.map { buffer.lineOfChar(min($0.head, buffer.lenChars)) } ?? line
         if line == cursorLine {
@@ -755,7 +771,7 @@ extension Editor {
         return out
     }
 
-    private func currentCursorLine() -> Int? {
+    func currentCursorLine() -> Int? {
         guard let sel = selections.asSlice.last else { return nil }
         return buffer.lineOfChar(min(sel.head, buffer.lenChars))
     }
