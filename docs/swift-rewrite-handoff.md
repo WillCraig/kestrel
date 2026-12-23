@@ -194,6 +194,16 @@ Integration increments:
   streaming overflow early abort, mid-body cancellation; KestrelGit 345, full engine 2,123).
   Remaining S9: quarantine/dangling cleanup, deeper cancellation in pack collection/checkout,
   optional real-sshd integration, openat/crash-journal hardening and shell Source Control wiring.
+- [#167](https://github.com/WillCraig/kestrel/pull/167) added quarantine/dangling cleanup and
+  deeper S9 cancellation: pack ingestion stages resolved objects in a hidden per-writer quarantine
+  directory, publishes loose objects only after staging, and rolls back quarantine state plus
+  batch-published objects on publish failure/cancellation while preserving pre-existing objects and
+  refusing non-regular object paths; stale dead-pid quarantine directories are cleaned best-effort.
+  Cancellation now threads through push object/tree/tag collection, non-commit tip augmentation,
+  pack building, local fetch collection, and pull checkout mutation with rollback (plain checkout
+  cancels safely in preflight). Added quarantine rollback/stale-cleanup/cancellation and push/
+  checkout cancellation tests (KestrelGit 349, full engine 2,127). Remaining S9: optional real-sshd
+  integration, openat/crash-journal hardening and shell Source Control wiring.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
@@ -409,10 +419,11 @@ out of the C-ABI bridge file, and U4+ UIKit chrome/scene cutover.
   shared `FETCH_HEAD`/remote-HEAD/reflog parity across transports and decoder/SSH hardening (#165,
   bounded forced-fetch ancestry, credential redaction, temp staging outside `refs/`, post-commit
   reflog failure surfacing). #166 streams smart-HTTP responses with incremental `maxResponseBytes`
-  enforcement instead of buffering full bodies. Transports are opt-in; `Repository.open` defaults to
-  `UnavailableRemoteTransport`, and the shell does not yet wire the transport.
-- Complete remaining remote Git I/O polish: quarantine/dangling-object cleanup on failed push and
-  cancellation inside pack collection/checkout, optional real-sshd integration,
+  enforcement instead of buffering full bodies; #167 adds quarantine/dangling cleanup for pack
+  object writes and deeper cancellation through pack collection/checkout. Transports are opt-in;
+  `Repository.open` defaults to `UnavailableRemoteTransport`, and the shell does not yet wire the
+  transport.
+- Complete remaining remote Git I/O polish: optional real-sshd integration,
   openat/crash-journal hardening, and shell Source Control wiring. Port the remaining
   Rust `core/crates/git/src/transport.rs` behavior
   without spawning processes on iOS. Local transport documents non-bare refs-only push (no
@@ -438,9 +449,8 @@ out of the C-ABI bridge file, and U4+ UIKit chrome/scene cutover.
   advanced `:s`/`:g`/`:normal`/`:echo`, marks adjusted through edits, per-language smart indent,
   editor transaction/undo-tree bridge, `VimKeyPlanner` shell routing, remaining Rust
   integration/property tests. Vim search still uses Foundation regex instead of `KestrelRegex`.
-- `KestrelGit`: quarantine/dangling cleanup and deeper pack/checkout cancellation, optional
-  real-sshd integration, openat/crash-journal hardening, non-UTF-8 worktree paths/gitlinks,
-  histogram diff parity for ambiguous hunk attribution.
+- `KestrelGit`: optional real-sshd integration, openat/crash-journal hardening, non-UTF-8
+  worktree paths/gitlinks, histogram diff parity for ambiguous hunk attribution.
 - `KestrelProject` (37/79), `KestrelSearch` (65/93), `KestrelEditor` (107/240): remaining Rust
   corpus edge/property tests; port before Rust removal. `Buffer` keeps its chunk-directory COW
   rope; profile against Rust budgets and consider persistent B+ tree/arena optimization if needed.
