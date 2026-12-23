@@ -1,5 +1,5 @@
-import XCTest
 import KestrelGit
+import XCTest
 
 @testable import Kestrel
 
@@ -12,7 +12,8 @@ final class SourceControlCutoverTests: XCTestCase {
 
     override func setUpWithError() throws {
         tempRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("KestrelSourceControlCutover-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent(
+                "KestrelSourceControlCutover-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
     }
 
@@ -47,29 +48,29 @@ final class SourceControlCutoverTests: XCTestCase {
         }
         try write("ref: refs/heads/main\n", to: gitDir.appendingPathComponent("HEAD"))
         var config = """
-        [core]
-        \trepositoryformatversion = 0
-        \tfilemode = true
-        \tbare = \(bare ? "true" : "false")
-        [user]
-        \tname = Cutover Test
-        \temail = cutover@example.com
-
-        """
-        if let remoteURL {
-            config += """
-            [remote "origin"]
-            \turl = \(remoteURL)
-            \tfetch = +refs/heads/*:refs/remotes/origin/*
+            [core]
+            \trepositoryformatversion = 0
+            \tfilemode = true
+            \tbare = \(bare ? "true" : "false")
+            [user]
+            \tname = Cutover Test
+            \temail = cutover@example.com
 
             """
-            if trackOriginMain {
-                config += """
-                [branch "main"]
-                \tremote = origin
-                \tmerge = refs/heads/main
+        if let remoteURL {
+            config += """
+                [remote "origin"]
+                \turl = \(remoteURL)
+                \tfetch = +refs/heads/*:refs/remotes/origin/*
 
                 """
+            if trackOriginMain {
+                config += """
+                    [branch "main"]
+                    \tremote = origin
+                    \tmerge = refs/heads/main
+
+                    """
             }
         }
         try write(config, to: gitDir.appendingPathComponent("config"))
@@ -97,7 +98,8 @@ final class SourceControlCutoverTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         try initRepo(at: root)
         let repo = try open(root)
-        let oid = try commit(repo: repo, file: "a.txt", content: "one\n", message: "initial", in: root)
+        let oid = try commit(
+            repo: repo, file: "a.txt", content: "one\n", message: "initial", in: root)
         return (root, oid)
     }
 
@@ -107,22 +109,23 @@ final class SourceControlCutoverTests: XCTestCase {
     func testModelOperationsCoverStageHunkDiscardBranchLogAmend() async throws {
         let (root, _) = try makeLocalRepoWithCommit("ops")
         let code = """
-        one
-        two
-        three
-        four
-        five
-        six
-        seven
-        eight
-        nine
-        ten
+            one
+            two
+            three
+            four
+            five
+            six
+            seven
+            eight
+            nine
+            ten
 
-        """
+            """
         let repo = try open(root)
         _ = try commit(repo: repo, file: "code.txt", content: code, message: "add code", in: root)
 
-        let modified = code
+        let modified =
+            code
             .replacingOccurrences(of: "two\n", with: "TWO\n")
             .replacingOccurrences(of: "nine\n", with: "NINE\n")
         try write(modified, to: root.appendingPathComponent("code.txt"))
@@ -154,7 +157,8 @@ final class SourceControlCutoverTests: XCTestCase {
         XCTAssertEqual(afterUnstage.unstaged.count, 2)
         await model.discardHunk(path: "code.txt", hunk: afterUnstage.unstaged[1].core)
         XCTAssertNil(model.errorMessage)
-        let content = try String(contentsOf: root.appendingPathComponent("code.txt"), encoding: .utf8)
+        let content = try String(
+            contentsOf: root.appendingPathComponent("code.txt"), encoding: .utf8)
         XCTAssertTrue(content.contains("TWO\n"))
         XCTAssertTrue(content.contains("nine\n"))
         XCTAssertEqual(model.changeCount, 1)
@@ -275,8 +279,10 @@ final class SourceControlCutoverTests: XCTestCase {
         XCTAssertEqual(try repoA.resolveRef("refs/heads/main"), tipAfterB)
 
         // Diverged pull surfaces a fast-forward-only refusal honestly.
-        _ = try commit(repo: repoA, file: "a-local.txt", content: "local\n", message: "A-local", in: rootA)
-        _ = try commit(repo: repoB, file: "b-remote.txt", content: "remote\n", message: "B-remote", in: rootB)
+        _ = try commit(
+            repo: repoA, file: "a-local.txt", content: "local\n", message: "A-local", in: rootA)
+        _ = try commit(
+            repo: repoB, file: "b-remote.txt", content: "remote\n", message: "B-remote", in: rootB)
         await modelB.push()
         XCTAssertNil(modelB.errorMessage)
         await modelA.pull()
@@ -284,10 +290,12 @@ final class SourceControlCutoverTests: XCTestCase {
         XCTAssertTrue(message.contains("diverged"), "unexpected message: \(message)")
         XCTAssertTrue(message.contains("fast-forward"), "unexpected message: \(message)")
         // Local worktree and branch were not mutated by the refused pull.
-        XCTAssertTrue(FileManager.default.fileExists(
-            atPath: rootA.appendingPathComponent("a-local.txt").path))
-        XCTAssertFalse(FileManager.default.fileExists(
-            atPath: rootA.appendingPathComponent("b-remote.txt").path))
+        XCTAssertTrue(
+            FileManager.default.fileExists(
+                atPath: rootA.appendingPathComponent("a-local.txt").path))
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: rootA.appendingPathComponent("b-remote.txt").path))
     }
 
     // MARK: - Smart HTTP through URLProtocol stub
@@ -298,7 +306,9 @@ final class SourceControlCutoverTests: XCTestCase {
         return Array(hex.utf8) + payload
     }
 
-    private func advertisement(service: String, refs: [(oid: String, name: String, caps: String?)]) -> [UInt8] {
+    private func advertisement(service: String, refs: [(oid: String, name: String, caps: String?)])
+        -> [UInt8]
+    {
         var out = pktLine("# service=\(service)\n")
         out += [0x30, 0x30, 0x30, 0x30]
         for (index, ref) in refs.enumerated() {
@@ -338,32 +348,42 @@ final class SourceControlCutoverTests: XCTestCase {
             let url = try XCTUnwrap(request.url)
             let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
             lock.lock()
-            requests.append((
-                method: request.httpMethod ?? "",
-                path: components.path,
-                query: components.query,
-                authorization: request.value(forHTTPHeaderField: "Authorization")))
+            requests.append(
+                (
+                    method: request.httpMethod ?? "",
+                    path: components.path,
+                    query: components.query,
+                    authorization: request.value(forHTTPHeaderField: "Authorization")
+                ))
             lock.unlock()
-            if components.path == "/repo.git/info/refs", components.query == "service=git-upload-pack" {
+            if components.path == "/repo.git/info/refs",
+                components.query == "service=git-upload-pack"
+            {
                 return (
                     200,
                     ["Content-Type": "application/x-git-upload-pack-advertisement"],
-                    self.advertisement(service: "git-upload-pack", refs: [
-                        (
-                            oid: oidB, name: "refs/heads/main",
-                            caps: "side-band-64k ofs-delta symref=HEAD:refs/heads/main"
-                        ),
-                        (oid: oidB, name: "HEAD", caps: nil),
-                    ])
+                    self.advertisement(
+                        service: "git-upload-pack",
+                        refs: [
+                            (
+                                oid: oidB, name: "refs/heads/main",
+                                caps: "side-band-64k ofs-delta symref=HEAD:refs/heads/main"
+                            ),
+                            (oid: oidB, name: "HEAD", caps: nil),
+                        ])
                 )
             }
-            if components.path == "/repo.git/info/refs", components.query == "service=git-receive-pack" {
+            if components.path == "/repo.git/info/refs",
+                components.query == "service=git-receive-pack"
+            {
                 return (
                     200,
                     ["Content-Type": "application/x-git-receive-pack-advertisement"],
-                    self.advertisement(service: "git-receive-pack", refs: [
-                        (oid: oidB, name: "refs/heads/main", caps: "report-status"),
-                    ])
+                    self.advertisement(
+                        service: "git-receive-pack",
+                        refs: [
+                            (oid: oidB, name: "refs/heads/main", caps: "report-status")
+                        ])
                 )
             }
             if components.path == "/repo.git/git-receive-pack", request.httpMethod == "POST" {
@@ -381,12 +401,13 @@ final class SourceControlCutoverTests: XCTestCase {
 
         let httpTransport = SmartHTTPRemoteTransport(
             timeout: 5, urlProtocolClasses: [URLProtocolStub.self])
-        let model = SourceControlModel(remoteEnvironment: SourceControlRemoteEnvironment(
-            credentials: nil,
-            ssh: nil,
-            httpTransport: httpTransport,
-            sshTransport: nil,
-            localTransport: nil))
+        let model = SourceControlModel(
+            remoteEnvironment: SourceControlRemoteEnvironment(
+                credentials: nil,
+                ssh: nil,
+                httpTransport: httpTransport,
+                sshTransport: nil,
+                localTransport: nil))
         await model.load(root: root)
         XCTAssertNil(model.errorMessage)
         XCTAssertEqual(model.remoteName, "origin")
@@ -419,14 +440,17 @@ final class SourceControlCutoverTests: XCTestCase {
         lock.lock()
         let recorded = requests
         lock.unlock()
-        XCTAssertTrue(recorded.contains { $0.method == "GET" && $0.query == "service=git-upload-pack" })
-        XCTAssertTrue(recorded.contains {
-            $0.method == "GET" && $0.path == "/repo.git/info/refs"
-                && $0.query == "service=git-receive-pack"
-        })
-        XCTAssertTrue(recorded.contains {
-            $0.method == "POST" && $0.path == "/repo.git/git-receive-pack"
-        })
+        XCTAssertTrue(
+            recorded.contains { $0.method == "GET" && $0.query == "service=git-upload-pack" })
+        XCTAssertTrue(
+            recorded.contains {
+                $0.method == "GET" && $0.path == "/repo.git/info/refs"
+                    && $0.query == "service=git-receive-pack"
+            })
+        XCTAssertTrue(
+            recorded.contains {
+                $0.method == "POST" && $0.path == "/repo.git/git-receive-pack"
+            })
         // No credentials configured or leaked on the requests.
         XCTAssertTrue(recorded.allSatisfy { $0.authorization == nil })
     }
@@ -456,12 +480,13 @@ final class SourceControlCutoverTests: XCTestCase {
 
         let httpTransport = SmartHTTPRemoteTransport(
             timeout: 5, urlProtocolClasses: [URLProtocolStub.self])
-        let model = SourceControlModel(remoteEnvironment: SourceControlRemoteEnvironment(
-            credentials: nil,
-            ssh: nil,
-            httpTransport: httpTransport,
-            sshTransport: nil,
-            localTransport: nil))
+        let model = SourceControlModel(
+            remoteEnvironment: SourceControlRemoteEnvironment(
+                credentials: nil,
+                ssh: nil,
+                httpTransport: httpTransport,
+                sshTransport: nil,
+                localTransport: nil))
         await model.load(root: root)
         XCTAssertTrue(model.canSyncRemote)
         await model.fetch()
@@ -470,6 +495,110 @@ final class SourceControlCutoverTests: XCTestCase {
         XCTAssertTrue(message.contains("authentication"), "unexpected message: \(message)")
         XCTAssertFalse(message.contains("secret"))
         XCTAssertFalse(model.isWorking)
+    }
+
+    private final class InMemoryCredentialProvider: CredentialProvider, @unchecked Sendable {
+        let credential: Credential
+        private let lock = NSLock()
+        private var queries = 0
+        private var stored: [String: Credential] = [:]
+
+        init(credential: Credential) {
+            self.credential = credential
+        }
+
+        var queryCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return queries
+        }
+
+        var storedCredentials: [String: Credential] {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+
+        func getCredentials(_ request: CredentialRequest) -> Credential? {
+            lock.lock()
+            queries += 1
+            lock.unlock()
+            return credential
+        }
+
+        func storeCredentials(_ url: String, _ credential: Credential) {
+            lock.lock()
+            stored[url] = credential
+            lock.unlock()
+        }
+    }
+
+    @MainActor
+    func testHTTPSBasicCredentialProviderRetrySucceeds() async throws {
+        let root = tempRoot.appendingPathComponent("basicRepo", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try initRepo(at: root, remoteURL: "http://stub.example/private.git")
+        let repo = try open(root)
+        let oid = try commit(repo: repo, file: "a.txt", content: "a\n", message: "A", in: root)
+        let expectedAuth = "Basic " + Data("user:pass".utf8).base64EncodedString()
+        let lock = NSLock()
+        var sawAuthorizedRequest = false
+        URLProtocolStub.handler = { request in
+            let url = try XCTUnwrap(request.url)
+            let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+            if request.value(forHTTPHeaderField: "Authorization") == expectedAuth {
+                lock.lock()
+                sawAuthorizedRequest = true
+                lock.unlock()
+                if components.query == "service=git-upload-pack" {
+                    return (
+                        200,
+                        ["Content-Type": "application/x-git-upload-pack-advertisement"],
+                        self.advertisement(
+                            service: "git-upload-pack",
+                            refs: [
+                                (
+                                    oid: oid, name: "refs/heads/main",
+                                    caps: "symref=HEAD:refs/heads/main"
+                                )
+                            ])
+                    )
+                }
+            }
+            return (
+                401,
+                [
+                    "Content-Type": "text/plain",
+                    "WWW-Authenticate": "Basic realm=\"private\"",
+                ],
+                []
+            )
+        }
+        defer { URLProtocolStub.handler = nil }
+
+        let credentials = InMemoryCredentialProvider(
+            credential: Credential(username: "user", password: "pass"))
+        let httpTransport = SmartHTTPRemoteTransport(
+            timeout: 5, urlProtocolClasses: [URLProtocolStub.self])
+        let model = SourceControlModel(
+            remoteEnvironment: SourceControlRemoteEnvironment(
+                credentials: credentials,
+                ssh: nil,
+                httpTransport: httpTransport,
+                sshTransport: nil,
+                localTransport: nil))
+        await model.load(root: root)
+        XCTAssertTrue(model.canSyncRemote)
+        await model.fetch()
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(credentials.queryCount, 1)
+        lock.lock()
+        let sawAuthorized = sawAuthorizedRequest
+        lock.unlock()
+        XCTAssertTrue(sawAuthorized)
+        XCTAssertEqual(
+            credentials.storedCredentials["http://stub.example/private.git"]?.username, "user")
+        XCTAssertFalse((model.errorMessage ?? "").contains("pass"))
     }
 
     // MARK: - Credential provider normalization
@@ -512,8 +641,9 @@ final class SourceControlCutoverTests: XCTestCase {
 
         // No prompt handler: unknown key is rejected fail-closed.
         let noPrompt = SourceControlSSHAuthProvider(knownHosts: store)
-        XCTAssertFalse(noPrompt.checkHostKey(
-            host: "github.com", port: 22, fingerprintSha256B64: "unknown-fp"))
+        XCTAssertFalse(
+            noPrompt.checkHostKey(
+                host: "github.com", port: 22, fingerprintSha256B64: "unknown-fp"))
         XCTAssertNil(store.pin(host: "github.com", port: 22))
 
         // Trust prompt answers true; pin is recorded for host:port.
@@ -526,8 +656,9 @@ final class SourceControlCutoverTests: XCTestCase {
                 calls.value = current
                 return true
             })
-        XCTAssertTrue(trusting.checkHostKey(
-            host: "github.com", port: 2222, fingerprintSha256B64: "SHA256:abc123="))
+        XCTAssertTrue(
+            trusting.checkHostKey(
+                host: "github.com", port: 2222, fingerprintSha256B64: "SHA256:abc123="))
         XCTAssertEqual(store.pin(host: "github.com", port: 2222)?.fingerprint, "abc123")
         XCTAssertEqual(calls.value.count, 1)
         XCTAssertEqual(calls.value.first?.0, "github.com")
@@ -535,19 +666,22 @@ final class SourceControlCutoverTests: XCTestCase {
         XCTAssertEqual(calls.value.first?.2, "abc123")
 
         // Same host/port/fingerprint uses the pin; no second prompt.
-        XCTAssertTrue(trusting.checkHostKey(
-            host: "github.com", port: 2222, fingerprintSha256B64: "abc123"))
+        XCTAssertTrue(
+            trusting.checkHostKey(
+                host: "github.com", port: 2222, fingerprintSha256B64: "abc123"))
         XCTAssertEqual(calls.value.count, 1)
 
         // Changed key on the pinned endpoint is rejected and never re-pinned.
-        XCTAssertFalse(trusting.checkHostKey(
-            host: "github.com", port: 2222, fingerprintSha256B64: "different"))
+        XCTAssertFalse(
+            trusting.checkHostKey(
+                host: "github.com", port: 2222, fingerprintSha256B64: "different"))
         XCTAssertEqual(calls.value.count, 1)
         XCTAssertEqual(store.pin(host: "github.com", port: 2222)?.fingerprint, "abc123")
 
         // Different port is a different endpoint and prompts independently.
-        XCTAssertTrue(trusting.checkHostKey(
-            host: "github.com", port: 22, fingerprintSha256B64: "other"))
+        XCTAssertTrue(
+            trusting.checkHostKey(
+                host: "github.com", port: 22, fingerprintSha256B64: "other"))
         XCTAssertEqual(calls.value.count, 2)
         XCTAssertEqual(store.pin(host: "github.com", port: 22)?.fingerprint, "other")
     }
@@ -561,8 +695,9 @@ final class SourceControlCutoverTests: XCTestCase {
         let rejecting = SourceControlSSHAuthProvider(
             knownHosts: store,
             promptHandler: { _, _, _, _, _ in false })
-        XCTAssertFalse(rejecting.checkHostKey(
-            host: "example.com", port: 22, fingerprintSha256B64: "fp"))
+        XCTAssertFalse(
+            rejecting.checkHostKey(
+                host: "example.com", port: 22, fingerprintSha256B64: "fp"))
         XCTAssertNil(store.pin(host: "example.com", port: 22))
 
         let timingOut = SourceControlSSHAuthProvider(
@@ -572,8 +707,9 @@ final class SourceControlCutoverTests: XCTestCase {
                 return true
             },
             promptTimeout: 0.05)
-        XCTAssertFalse(timingOut.checkHostKey(
-            host: "slow.example.com", port: 22, fingerprintSha256B64: "fp"))
+        XCTAssertFalse(
+            timingOut.checkHostKey(
+                host: "slow.example.com", port: 22, fingerprintSha256B64: "fp"))
         XCTAssertNil(store.pin(host: "slow.example.com", port: 22))
     }
 
@@ -606,7 +742,8 @@ final class SourceControlCutoverTests: XCTestCase {
 
     func testSSHPrivateKeyComesFromInjectedPEMProvider() {
         let provider = SourceControlSSHAuthProvider(
-            knownHosts: RemoteKnownHostsStore(defaults: UserDefaults(suiteName: UUID().uuidString)!),
+            knownHosts: RemoteKnownHostsStore(
+                defaults: UserDefaults(suiteName: UUID().uuidString)!),
             pemProvider: { user, host in
                 user == "git" && host == "example.com" ? "PEM-DATA" : nil
             })
@@ -625,11 +762,13 @@ final class SourceControlCutoverTests: XCTestCase {
 
         var isAvailable: Bool { true }
         var started: Bool {
-            lock.lock(); defer { lock.unlock() }
+            lock.lock()
+            defer { lock.unlock() }
             return startedFlag
         }
         var observedCancellation: Bool {
-            lock.lock(); defer { lock.unlock() }
+            lock.lock()
+            defer { lock.unlock() }
             return cancelledSeen
         }
 
@@ -648,11 +787,15 @@ final class SourceControlCutoverTests: XCTestCase {
             }
         }
 
-        func fetch(repository: Repository, remote: RemoteRef, options: RemoteOptions) throws -> FetchOutcome {
+        func fetch(repository: Repository, remote: RemoteRef, options: RemoteOptions) throws
+            -> FetchOutcome
+        {
             try run(options)
         }
 
-        func pull(repository: Repository, remote: RemoteRef, options: RemoteOptions) throws -> PullOutcome {
+        func pull(repository: Repository, remote: RemoteRef, options: RemoteOptions) throws
+            -> PullOutcome
+        {
             try run(options)
         }
 
@@ -672,12 +815,13 @@ final class SourceControlCutoverTests: XCTestCase {
         _ = try commit(repo: repo, file: "a.txt", content: "a\n", message: "A", in: root)
 
         let transport = BlockingTransport()
-        let model = SourceControlModel(remoteEnvironment: SourceControlRemoteEnvironment(
-            credentials: nil,
-            ssh: nil,
-            httpTransport: transport,
-            sshTransport: nil,
-            localTransport: nil))
+        let model = SourceControlModel(
+            remoteEnvironment: SourceControlRemoteEnvironment(
+                credentials: nil,
+                ssh: nil,
+                httpTransport: transport,
+                sshTransport: nil,
+                localTransport: nil))
         await model.load(root: root)
         XCTAssertTrue(model.canSyncRemote)
 
@@ -710,11 +854,14 @@ private final class URLProtocolStub: URLProtocol {
 
     static var handler: Handler? {
         get {
-            lock.lock(); defer { lock.unlock() }
+            lock.lock()
+            defer { lock.unlock() }
             return storedHandler
         }
         set {
-            lock.lock(); storedHandler = newValue; lock.unlock()
+            lock.lock()
+            storedHandler = newValue
+            lock.unlock()
         }
     }
 
@@ -730,7 +877,7 @@ private final class URLProtocolStub: URLProtocol {
         do {
             let (status, headers, body) = try handler(request)
             guard let url = request.url,
-                  let response = HTTPURLResponse(
+                let response = HTTPURLResponse(
                     url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)
             else {
                 client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
