@@ -12,7 +12,8 @@ import KestrelTheme
 /// folds, syntax highlights and IME composition. This class owns exactly
 /// one such editor per document and exposes projections/wrappers over it;
 /// it never stores a second document string or a separate fold/undo
-/// authority. The SwiftUI view/model cutover to this type is U1b2/U1c.
+/// authority. U1b2 adopts it as the window model registry authority;
+/// the MetalEditorView input/view cutover to it remains U1c.
 ///
 /// Concurrency: the document facade is `@MainActor`-confined. All shell
 /// metadata, change callbacks and calls into the single engine authority
@@ -534,8 +535,10 @@ public final class NativeEditorDocument {
         selectionsAfter: SelectionSet? = nil
     ) throws -> HandleOutcome {
         guard newText != text else {
-            return HandleOutcome(
-                selections: engine.selections, transaction: nil, bufferChanged: false)
+            // Public no-op path: an empty replace returns the engine's
+            // HandleOutcome with bufferChanged false and no undo entry.
+            return try engine.applyReplaceRange(
+                0..<0, "", selectionsAfter: engine.selections, groupableTyping: false)
         }
         let after: SelectionSet
         if let selectionsAfter {

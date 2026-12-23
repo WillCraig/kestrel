@@ -301,6 +301,7 @@ final class EditorWindowModelDocumentTests: XCTestCase {
         XCTAssertNil(missingProjected.savedText)
         XCTAssertTrue(missingProjected.isDirty)
         XCTAssertEqual(model.selectedFileID, missingFile.path)
+        model.discardRecovery(forPath: missingFile.path)
     }
 
     func testRestorationCarriedTextArrivesDirtyWithAbsentNativeBaseline() {
