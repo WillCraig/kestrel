@@ -52,13 +52,20 @@ public struct HandleOutcome: Equatable {
 }
 
 public final class Editor {
-    public var buffer: Buffer
+    /// Live document text. Externally read-only: mutate through the
+    /// Editor command/edit APIs so undo, folds, wrap maps, and saved
+    /// baselines stay coherent. `Buffer` is a copy-on-write value type,
+    /// so reading `buffer` yields an independent snapshot of the text and
+    /// metadata at that point in time.
+    public private(set) var buffer: Buffer
     public private(set) var selections: SelectionSet
     private var undo: EditorUndoTree
     public var config: EditorConfig
     public var shaper: MonospaceShaper
     public var cache: LayoutCache
-    public var wrapMap: WrapMap?
+    /// Current wrap segmentation, externally read-only so callers cannot
+    /// desynchronize it from the buffer/fold/wrap generation caches.
+    public private(set) var wrapMap: WrapMap?
     /// Lazily created only when the additive CoreText frame path is used;
     /// the default MonospaceShaper path never touches these fields.
     var coreTextShaper: CoreTextMonospaceShaper?
@@ -100,7 +107,9 @@ public final class Editor {
     public private(set) var bufferEpoch: UInt64 = 0
     private var goalColumn: Int?
     private var movedSinceEdit = false
-    public var foldState: FoldState
+    /// Current fold presentation state, externally read-only so callers
+    /// cannot bypass fold actions, selection snapping, or version bumps.
+    public private(set) var foldState: FoldState
     var display = DisplayState()
     /// Last rendered frame's layout context (nil before any frame renders).
     /// `activeLayoutContext` falls back to default MonospaceShaper metrics
@@ -157,8 +166,11 @@ public final class Editor {
         snapSelections()
     }
 
+    /// Installs normalized syntax fold ranges. If the effective installed
+    /// folds are semantically unchanged from `foldState.ranges`, returns
+    /// without committing an active composition, snapping selections, or
+    /// bumping the fold version. Changed ranges keep commit-first behavior.
     public func setFoldRanges(_ ranges: [FoldRange]) {
-        commitMarkedCompositionIfNeeded()
         let normalized: [FoldRange] = ranges.map { r in
             let startChar = buffer.byteToChar(r.startByte)
             let endChar = buffer.byteToChar(r.endByte)
@@ -167,6 +179,12 @@ public final class Editor {
                              startRow: buffer.lineOfChar(startChar),
                              endRow: buffer.lineOfChar(endChar))
         }
+        // Syntax fold refreshes arrive during IME composition for the live
+        // preview text. If the effective installed folds are unchanged,
+        // this is a no-op: do not commit the composition, snap selections,
+        // or bump the fold version/caches.
+        if FoldState.installedFolds(from: normalized) == foldState.ranges { return }
+        commitMarkedCompositionIfNeeded()
         foldState.install(normalized)
         snapSelections()
     }
@@ -211,6 +229,8 @@ public final class Editor {
     @discardableResult
     public func flushUndoGroup() -> NodeId? { undo.flushPending() }
 
+    /// Returns an independent value snapshot of the current buffer.
+    /// `Buffer` is a value type, so later editor edits do not affect it.
     public func snapshot() -> Buffer { buffer.snapshot() }
 
     @discardableResult
@@ -261,13 +281,17 @@ public final class Editor {
     /// (issues #642/#723). An active IME composition is committed first
     /// (keeping its marked text), consistent with explicit non-IME
     /// commands, so serialized bytes cannot be reverted by a later
-    /// composition cancel. The shell writes the returned bytes and calls
-    /// `markSaved()` after the write completes; an edit interleaved
-    /// between capture and mark keeps the editor dirty instead of
-    /// adopting content the disk does not hold.
+    /// composition cancel. Any pending typing undo group is flushed so
+    /// later typing cannot coalesce across the save boundary. The shell
+    /// writes the returned bytes and calls `markSaved()` after the write
+    /// completes; an edit interleaved between capture and mark keeps the
+    /// editor dirty instead of adopting content the disk does not hold.
     @discardableResult
     public func captureSaveBytes() -> [UInt8] {
         commitMarkedCompositionIfNeeded()
+        // The captured bytes are a save boundary: close any pending
+        // typing group so later typing cannot coalesce across the save.
+        _ = undo.flushPending()
         pendingSaveFingerprint = currentFingerprint()
         return buffer.toBytes()
     }
@@ -285,13 +309,19 @@ public final class Editor {
 
     /// Marks the live content as saved. An active IME composition is
     /// committed first (keeping its marked text), consistent with
-    /// explicit non-IME commands. A pending `captureSaveBytes()` is
-    /// adopted only if the live buffer still matches it; a mismatch
-    /// (including a stale capture that a synchronous save path failed to
-    /// discard or refresh) keeps the editor dirty and leaves the capture
-    /// pending until a fresh capture or `discardPendingSave()`. Issue #642.
+    /// explicit non-IME commands, and any pending typing undo group is
+    /// flushed at this save boundary (including on a stale capture). A
+    /// pending `captureSaveBytes()` is adopted only if the live buffer
+    /// still matches it; a mismatch (including a stale capture that a
+    /// synchronous save path failed to discard or refresh) keeps the
+    /// editor dirty and leaves the capture pending until a fresh capture
+    /// or `discardPendingSave()`. Issue #642.
     public func markSaved() {
         commitMarkedCompositionIfNeeded()
+        // Marking saved is a save boundary even on a stale async capture;
+        // close the pending typing group without changing capture/dirty
+        // adoption semantics.
+        _ = undo.flushPending()
         if let pending = pendingSaveFingerprint {
             if !currentFingerprint().matchesContent(pending) { return }
             pendingSaveFingerprint = nil
@@ -995,8 +1025,9 @@ extension Editor {
 
     /// Cancels an active composition: removes the marked span, restores
     /// replaced text, the pre-composition selection, and the fold state
-    /// snapshot taken when composition began, and records no undo branch
-    /// or preview transaction. No-op when not composing.
+    /// snapshot taken when composition began while keeping the fold
+    /// version monotonic, and records no undo branch or preview
+    /// transaction. No-op when not composing.
     @discardableResult
     public func cancelMarkedComposition() -> HandleOutcome {
         guard let active = activeComposition else {
@@ -1012,9 +1043,10 @@ extension Editor {
         } catch {
             assertionFailure("composition cancel edit must stay in bounds: \(error)")
         }
-        // Preview edits may have revealed or remapped folds; a net-zero
-        // cancel restores the pre-composition fold snapshot atomically.
-        foldState = active.foldStateBefore
+        // Preview edits may have revealed or remapped folds; cancel
+        // restores the pre-composition fold snapshot semantically while
+        // keeping foldState.version monotonic for version-keyed caches.
+        foldState.restoreSnapshot(active.foldStateBefore)
         selections = clamped(active.selectionsBefore)
         return HandleOutcome(
             selections: selections, transaction: nil, bufferChanged: changed)
