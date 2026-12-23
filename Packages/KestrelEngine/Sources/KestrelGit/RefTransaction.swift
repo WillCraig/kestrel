@@ -1,3 +1,4 @@
+import Darwin
 // Multi-ref fetch updates with Git-style `.lock` files, old-OID CAS
 // verification and prepare/commit rollback semantics.
 //
@@ -13,7 +14,6 @@
 //   still interleave ordering. Reflog append failures after commit are
 //   aggregated and surfaced as GitError.refEdit (refs stay committed).
 import Foundation
-import Darwin
 
 struct RefUpdateRequest: Equatable, Sendable {
     var localRef: String
@@ -142,7 +142,8 @@ extension Repository {
                     try refuseSymlinkedParentPath(workDir: commonDir.path, rel: update.localRef)
                 } catch {
                     throw GitError.refEdit(
-                        "refusing ref \(update.localRef) through non-normal/symlinked path: \(error)")
+                        "refusing ref \(update.localRef) through non-normal/symlinked path: \(error)"
+                    )
                 }
                 let parent = (refPath as NSString).deletingLastPathComponent
                 do {
@@ -155,21 +156,24 @@ extension Repository {
                     try refuseSymlinkedParentPath(workDir: commonDir.path, rel: update.localRef)
                 } catch {
                     throw GitError.refEdit(
-                        "refusing ref \(update.localRef) through non-normal/symlinked path: \(error)")
+                        "refusing ref \(update.localRef) through non-normal/symlinked path: \(error)"
+                    )
                 }
                 if lstatIsSymlink(refPath) {
                     throw GitError.refEdit("refusing to update symlinked ref \(update.localRef)")
                 }
 
-                let fd = Darwin.open(lockPath, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o666))
-                guard fd >= 0 else {
-                    let code = errno
-                    if code == EEXIST {
-                        throw GitError.refEdit(
-                            "reference \(update.localRef) is locked (lock file exists)")
-                    }
+                let fd: Int32
+                switch openExclusiveLock(path: lockPath) {
+                case .success(let opened):
+                    fd = opened
+                case .failure(.exists):
                     throw GitError.refEdit(
-                        "cannot lock reference \(update.localRef): \(String(cString: strerror(code)))")
+                        "reference \(update.localRef) is locked (lock file exists)")
+                case .failure(.failed(let code)):
+                    throw GitError.refEdit(
+                        "cannot lock reference \(update.localRef): \(String(cString: strerror(code)))"
+                    )
                 }
                 acquiredLocks.append(lockPath)
                 var closed = false
@@ -190,12 +194,13 @@ extension Repository {
                     throw GitError.refEdit(
                         "cannot write ref lock for \(update.localRef): \(error)")
                 }
-                prepared.append(Prepared(
-                    update: update,
-                    refURL: refURL,
-                    lockURL: URL(fileURLWithPath: lockPath),
-                    priorOid: nil,
-                    priorLoose: false))
+                prepared.append(
+                    Prepared(
+                        update: update,
+                        refURL: refURL,
+                        lockURL: URL(fileURLWithPath: lockPath),
+                        priorOid: nil,
+                        priorLoose: false))
             }
 
             // Deletions must coordinate with pack-refs: hold packed-refs.lock
@@ -203,13 +208,20 @@ extension Repository {
             // prepare the rewritten contents before mutating any ref.
             if sorted.contains(where: { GitHash.isZeroId($0.newOid) }) {
                 let packedURL = commonDir.appendingPathComponent("packed-refs")
+                if lstatIsSymlink(packedURL.path) {
+                    throw GitError.refEdit("refusing to update symlinked packed-refs")
+                }
+                if let st = lstatPath(packedURL.path), !isModeType(st.mode, modeRegular) {
+                    throw GitError.refEdit("refusing to update non-regular packed-refs")
+                }
                 let lockPath = packedURL.path + ".lock"
-                let fd = Darwin.open(lockPath, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o666))
-                guard fd >= 0 else {
-                    let code = errno
-                    if code == EEXIST {
-                        throw GitError.refEdit("packed-refs is locked (lock file exists)")
-                    }
+                let fd: Int32
+                switch openExclusiveLock(path: lockPath) {
+                case .success(let opened):
+                    fd = opened
+                case .failure(.exists):
+                    throw GitError.refEdit("packed-refs is locked (lock file exists)")
+                case .failure(.failed(let code)):
                     throw GitError.refEdit(
                         "cannot lock packed-refs: \(String(cString: strerror(code)))")
                 }
@@ -233,22 +245,25 @@ extension Repository {
                 if !GitHash.isZeroId(update.newOid) {
                     guard objectStore.hasObject(update.newOid) else {
                         throw GitError.object(
-                            "ref update target object \(update.newOid) for \(update.localRef) is missing")
+                            "ref update target object \(update.newOid) for \(update.localRef) is missing"
+                        )
                     }
                 }
                 let current = try readRefValueForUpdate(update.localRef)
                 guard current == update.oldOid else {
                     throw GitError.refEdit(
-                        "reference \(update.localRef) changed concurrently (expected \(update.oldOid ?? "missing"), found \(current ?? "missing"))")
+                        "reference \(update.localRef) changed concurrently (expected \(update.oldOid ?? "missing"), found \(current ?? "missing"))"
+                    )
                 }
                 prepared[index].priorOid = current
                 prepared[index].priorLoose = lstatIsRegularFile(prepared[index].refURL.path)
             }
 
             if let packedLockPath {
-                let deletingNames = Set(prepared.compactMap { item -> String? in
-                    GitHash.isZeroId(item.update.newOid) ? item.update.localRef : nil
-                })
+                let deletingNames = Set(
+                    prepared.compactMap { item -> String? in
+                        GitHash.isZeroId(item.update.newOid) ? item.update.localRef : nil
+                    })
                 let packedNames = packedRefNames(in: packedOriginalData)
                 let removals = deletingNames.intersection(packedNames)
                 if !removals.isEmpty, let original = packedOriginalData {
@@ -297,23 +312,35 @@ extension Repository {
                     let parent = (item.refURL.path as NSString).deletingLastPathComponent
                     let components = item.update.localRef.split(separator: "/")
                     if components.count >= 2 {
-                        let namespaceRoot = commonDir
+                        let namespaceRoot =
+                            commonDir
                             .appendingPathComponent(String(components[0]))
                             .appendingPathComponent(String(components[1]))
                             .path
                         pruneEmptyParents(root: namespaceRoot, dir: parent)
                     }
-                } else if Darwin.rename(item.lockURL.path, item.refURL.path) != 0 {
-                    throw GitError.refEdit(
-                        "cannot commit ref \(item.update.localRef): \(errnoString())")
+                } else {
+                    if lstatIsSymlink(item.refURL.path) {
+                        throw GitError.refEdit(
+                            "refusing to replace symlinked ref \(item.update.localRef)")
+                    }
+                    if Darwin.rename(item.lockURL.path, item.refURL.path) != 0 {
+                        throw GitError.refEdit(
+                            "cannot commit ref \(item.update.localRef): \(errnoString())")
+                    }
+                    clearLockOwnerPid(item.refURL.path)
                 }
                 committed.append(index)
             }
             if packedNeedsCommit, let packedLockPath, let packedRefsPath {
+                if lstatIsSymlink(packedRefsPath) {
+                    throw GitError.refEdit("refusing to replace symlinked packed-refs")
+                }
                 if Darwin.rename(packedLockPath, packedRefsPath) != 0 {
                     throw GitError.refEdit(
                         "cannot commit packed-refs: \(errnoString())")
                 }
+                clearLockOwnerPid(packedRefsPath)
                 packedCommitted = true
             }
             // Release locks not consumed above (packed-refs.lock held for a
@@ -357,7 +384,8 @@ extension Repository {
                         try removeFileIfExists(item.refURL.path)
                         let components = item.update.localRef.split(separator: "/")
                         if components.count >= 2 {
-                            let namespaceRoot = commonDir
+                            let namespaceRoot =
+                                commonDir
                                 .appendingPathComponent(String(components[0]))
                                 .appendingPathComponent(String(components[1]))
                                 .path
@@ -379,7 +407,8 @@ extension Repository {
                     "ref transaction failed (\(error)); rolled back \(committed.count) ref(s)")
             }
             throw GitError.refEdit(
-                "ref transaction failed (\(error)); rollback/unlock issues: \(rollbackIssues.joined(separator: "; "))")
+                "ref transaction failed (\(error)); rollback/unlock issues: \(rollbackIssues.joined(separator: "; "))"
+            )
         }
 
         // Best-effort directory fsync after all renames.
@@ -422,7 +451,8 @@ extension Repository {
         }
         if !reflogFailures.isEmpty {
             throw GitError.refEdit(
-                "ref updates committed but reflog append failed: \(reflogFailures.joined(separator: "; "))")
+                "ref updates committed but reflog append failed: \(reflogFailures.joined(separator: "; "))"
+            )
         }
     }
 
@@ -433,7 +463,8 @@ extension Repository {
         for update in updates {
             let components = update.localRef.split(separator: "/")
             guard components.count >= 3 else { continue }
-            let namespaceRoot = commonDir
+            let namespaceRoot =
+                commonDir
                 .appendingPathComponent(String(components[0]))
                 .appendingPathComponent(String(components[1]))
                 .path

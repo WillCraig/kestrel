@@ -407,7 +407,7 @@ public func writeAtomicWithMode(_ path: String, bytes: [UInt8], modeOverride: UI
     var fd: Int32 = -1
     for _ in 0..<4096 {
         let candidate = parent + "/" + atomicTempName(fileName: fileName)
-        let opened = open(candidate, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o666))
+        let opened = open(candidate, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o666))
         if opened >= 0 {
             fd = opened
             createdPath = candidate
@@ -537,4 +537,98 @@ func writeBlobPathBytes(abs: [UInt8], data: [UInt8], modeBits: UInt32) throws {
         let adjusted = wantExec ? (mode | 0o111) : (mode & ~0o111)
         _ = chmodPathBytes(abs, adjusted)
     }
+}
+
+// MARK: - Lock ownership / stale-lock policy
+
+/// Extended attribute recording the PID that created a Kestrel lock file.
+/// Locks without this attribute are treated as foreign/unknown and are
+/// never deleted. Locks carrying it are reclaimed only when that PID is
+/// no longer alive (ESRCH). A lock owned by a live PID (including our own)
+/// is always preserved and surfaced as locked.
+let lockOwnerXattrName = "com.willcraig.kestrel.lock.pid"
+
+enum LockOpenFailure: Error, Equatable {
+    case exists
+    case failed(Int32)
+}
+
+func setLockOwnerPid(_ path: String, pid: Int32 = getpid()) {
+    let value = String(pid)
+    _ = path.withCString { cpath in
+        value.withCString { cvalue in
+            setxattr(cpath, lockOwnerXattrName, cvalue, strlen(cvalue), 0, 0)
+        }
+    }
+}
+
+func lockOwnerPid(_ path: String) -> Int32? {
+    let size = path.withCString { cpath in
+        getxattr(cpath, lockOwnerXattrName, nil, 0, 0, 0)
+    }
+    guard size > 0, size < 64 else { return nil }
+    var buffer = [CChar](repeating: 0, count: size + 1)
+    let read = path.withCString { cpath in
+        buffer.withUnsafeMutableBufferPointer { pointer in
+            getxattr(cpath, lockOwnerXattrName, pointer.baseAddress, size, 0, 0)
+        }
+    }
+    guard read == size else { return nil }
+    let text = String(cString: buffer).trimmingCharacters(in: .whitespacesAndNewlines)
+    return Int32(text)
+}
+
+func clearLockOwnerPid(_ path: String) {
+    _ = path.withCString { cpath in
+        removexattr(cpath, lockOwnerXattrName, 0)
+    }
+}
+
+func isProcessAlive(_ pid: Int32) -> Bool {
+    guard pid > 0 else { return false }
+    if kill(pid, 0) == 0 { return true }
+    return errno == EPERM
+}
+
+/// Reclaims `path` only when it is our lock file (regular file carrying
+/// the Kestrel owner xattr) whose recorded PID is dead. Returns true when
+/// the stale lock was removed. Never touches symlinks, directories,
+/// foreign lock files, or locks owned by a live process.
+func reclaimStaleLock(_ path: String) -> Bool {
+    guard let first = lstatPath(path), isModeType(first.mode, modeRegular) else {
+        return false
+    }
+    guard let pid = lockOwnerPid(path), pid > 0, !isProcessAlive(pid) else {
+        return false
+    }
+    // Re-check the inode before unlinking so a lock file that was already
+    // reclaimed and re-created by a live process is left alone.
+    guard let second = lstatPath(path), isModeType(second.mode, modeRegular),
+        second.ino == first.ino, second.dev == first.dev
+    else {
+        return false
+    }
+    if Darwin.unlink(path) == 0 { return true }
+    return errno == ENOENT
+}
+
+/// Opens `path` as an exclusive `.lock` file (`O_CREAT|O_EXCL|O_NOFOLLOW`),
+/// reclaims a proven-stale Kestrel lock once, and tags ownership with the
+/// current PID. Existing symlinks/foreign locks/live-PID locks fail with
+/// `.exists` and are left untouched.
+func openExclusiveLock(path: String, mode: mode_t = 0o666) -> Result<Int32, LockOpenFailure> {
+    for attempt in 0..<2 {
+        let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode)
+        if fd >= 0 {
+            setLockOwnerPid(path)
+            return .success(fd)
+        }
+        let code = errno
+        if code == EEXIST {
+            if attempt == 0, reclaimStaleLock(path) { continue }
+            return .failure(.exists)
+        }
+        return .failure(.failed(code))
+    }
+    return .failure(.exists)
 }

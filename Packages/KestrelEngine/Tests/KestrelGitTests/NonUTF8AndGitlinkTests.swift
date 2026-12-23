@@ -6,11 +6,15 @@ import XCTest
 
 /// Non-UTF-8 worktree paths (byte-exact through index/status/stage/
 /// commit/diff/discard/checkout) and gitlink (mode 160000) handling.
+/// On filesystems that reject non-UTF-8 names (Darwin APFS returns
+/// EILSEQ), the byte-path behavior is still exercised through synthetic
+/// index/tree/blob objects so U+FFFD collision corruption is ruled out.
 final class NonUTF8AndGitlinkTests: XCTestCase {
     private var roots: [String] = []
 
     override func tearDownWithError() throws {
         for root in roots {
+            try? removeDirectoryTreeBytes(Array(root.utf8))
             try? FileManager.default.removeItem(atPath: root)
         }
         roots = []
@@ -93,6 +97,20 @@ final class NonUTF8AndGitlinkTests: XCTestCase {
         [UInt8(ascii: "a"), middle] + Array(ext.utf8)
     }
 
+    /// Whether the host filesystem accepts raw non-UTF-8 bytes in names.
+    private func rawByteNamesSupported(_ root: String) -> Bool {
+        var abs = Array(root.utf8)
+        abs.append(UInt8(ascii: "/"))
+        abs.append(contentsOf: [UInt8(ascii: "p"), 0x80])
+        let fd = withByteCPath(abs) { open($0, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o644)) }
+        if fd >= 0 {
+            close(fd)
+            _ = withByteCPath(abs) { Darwin.unlink($0) }
+            return true
+        }
+        return errno != EILSEQ
+    }
+
     // MARK: - Non-UTF-8 paths
 
     func testNonUTF8PathsRoundTripWithoutReplacementCollision() throws {
@@ -110,7 +128,34 @@ final class NonUTF8AndGitlinkTests: XCTestCase {
         let dirB: [UInt8] = [UInt8(ascii: "d"), 0x81, UInt8(ascii: "r")]
         let nestedA = dirA + Array("/f.txt".utf8)
         let nestedB = dirB + Array("/f.txt".utf8)
+        let contents: [[UInt8]: [UInt8]] = [
+            nameA: Array("A\n".utf8),
+            nameB: Array("B\n".utf8),
+            nestedA: Array("FA\n".utf8),
+            nestedB: Array("FB\n".utf8),
+        ]
 
+        if rawByteNamesSupported(root) {
+            try exerciseWorktreeBytePaths(
+                root: root, repo: repo,
+                nameA: nameA, nameB: nameB, nestedA: nestedA, nestedB: nestedB)
+        } else {
+            try exerciseSyntheticBytePaths(
+                repo: repo, names: [nameA, nameB, nestedA, nestedB], contents: contents)
+        }
+    }
+
+    /// Full worktree round-trip when the filesystem accepts raw bytes.
+    private func exerciseWorktreeBytePaths(
+        root: String,
+        repo: Repository,
+        nameA: [UInt8],
+        nameB: [UInt8],
+        nestedA: [UInt8],
+        nestedB: [UInt8]
+    ) throws {
+        let dirA: [UInt8] = [UInt8(ascii: "d"), 0x80, UInt8(ascii: "r")]
+        let dirB: [UInt8] = [UInt8(ascii: "d"), 0x81, UInt8(ascii: "r")]
         try writeRaw(dir: root, rel: nameA, content: Array("A\n".utf8))
         try writeRaw(dir: root, rel: nameB, content: Array("B\n".utf8))
         try writeRaw(dir: root, rel: nestedA, content: Array("FA\n".utf8))
@@ -202,6 +247,73 @@ final class NonUTF8AndGitlinkTests: XCTestCase {
         XCTAssertEqual(try readRaw(dir: root, rel: nameA), Array("A3\n".utf8))
     }
 
+    /// Lossless byte-path coverage without worktree filenames (APFS
+    /// rejects non-UTF-8 names with EILSEQ): index entries, blobs, status
+    /// attribution, commit trees and diff reads all key by raw bytes.
+    private func exerciseSyntheticBytePaths(
+        repo: Repository,
+        names: [[UInt8]],
+        contents: [[UInt8]: [UInt8]]
+    ) throws {
+        var index = GitIndex()
+        for name in names {
+            let oid = try repo.writeBlob(contents[name]!)
+            var entry = GitIndexEntry(oidHex: oid, pathBytes: name, mode: 0o100644)
+            entry.zeroStat()
+            index.entries.append(entry)
+        }
+        index.sortEntries()
+        try repo.writeIndexState(index)
+
+        // Two distinct invalid-UTF-8 names share one lossy String, yet
+        // status keeps both byte-exact entries.
+        let listed = try repo.statusWithOptions(StatusOptions(untracked: .files))
+        XCTAssertEqual(Set(listed.map(\.pathBytes)), Set(names))
+        XCTAssertEqual(listed.count, names.count)
+        for entry in listed {
+            XCTAssertEqual(entry.indexStatus, .added)
+            XCTAssertEqual(entry.worktreeStatus, .deleted)
+            XCTAssertEqual(entry.indexMode, 0o100644)
+            XCTAssertFalse(entry.isGitlink)
+        }
+
+        let parsed = try GitIndex.parse(index.serialized())
+        XCTAssertEqual(Set(parsed.entries.map(\.pathBytes)), Set(names))
+        let flatIndex = Dictionary(
+            uniqueKeysWithValues: parsed.entries.map { ($0.pathBytes, $0.oidHex) })
+        for name in names {
+            XCTAssertEqual(flatIndex[name], GitHash.blobID(for: contents[name]!))
+        }
+
+        let commit = try repo.commit(CommitOptions(message: "synthetic raw paths"))
+        let treeOid = try repo.commitInfo(commit).treeOid
+        let flatTree = try repo.treeEntryMapBytes(treeOid)
+        XCTAssertEqual(Set(flatTree.keys), Set(names))
+        for name in names {
+            XCTAssertEqual(flatTree[name]?.mode, 0o100644)
+            XCTAssertEqual(flatTree[name]?.oid, GitHash.blobID(for: contents[name]!))
+        }
+
+        // Head/index/blob diff lookup uses raw bytes; the missing worktree
+        // side shows as an unstaged deletion, never a lossy collision.
+        let headEntries = try repo.status()
+        let nameA = names[0]
+        let entryA = try XCTUnwrap(headEntries.first(where: { $0.pathBytes == nameA }))
+        XCTAssertEqual(entryA.indexStatus, .unmodified)
+        XCTAssertEqual(entryA.worktreeStatus, .deleted)
+        let texts = try repo.fileDiffTexts(for: entryA)
+        XCTAssertFalse(texts.binary)
+        XCTAssertEqual(texts.headText, String(decoding: contents[nameA]!, as: UTF8.self))
+        XCTAssertEqual(texts.indexText, String(decoding: contents[nameA]!, as: UTF8.self))
+        XCTAssertEqual(texts.worktreeText, "")
+
+        // Unstage restores from the raw HEAD entry and keeps raw bytes.
+        try repo.unstageFile(pathBytes: nameA)
+        let afterUnstage = try repo.status()
+        XCTAssertEqual(
+            afterUnstage.first(where: { $0.pathBytes == nameA })?.indexStatus, .unmodified)
+    }
+
     // MARK: - Gitlinks (mode 160000)
 
     func testGitlinkReportedDistinctlyNotBlobNotRecursedCommitKeepsMode() throws {
@@ -217,6 +329,7 @@ final class NonUTF8AndGitlinkTests: XCTestCase {
 
         // Initial commit: only a.txt tracked; sub is an untracked nested repo.
         try writeRaw(dir: root, rel: Array("a.txt".utf8), content: Array("root\n".utf8))
+        try repo.stageFile("a.txt")
         let initial = try repo.commit(CommitOptions(message: "initial"))
         let initialStatus = try repo.statusWithOptions(StatusOptions(untracked: .files))
         let untrackedSub = try XCTUnwrap(

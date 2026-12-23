@@ -336,7 +336,9 @@ public final class Repository: @unchecked Sendable {
     /// Full ref name HEAD points at (`refs/heads/main`), or nil detached.
     func headSymbolicRefName() -> String? {
         let headURL = gitDir.appendingPathComponent("HEAD")
-        guard let text = try? String(contentsOf: headURL, encoding: .utf8) else { return nil }
+        guard lstatIsRegularFile(headURL.path),
+            let text = try? String(contentsOf: headURL, encoding: .utf8)
+        else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("ref:") {
             return String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespaces)
@@ -383,7 +385,9 @@ public final class Repository: @unchecked Sendable {
         for dir in [gitDir, commonDir] where !seen.contains(dir.path) {
             seen.insert(dir.path)
             let url = dir.appendingPathComponent(fullName)
-            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            guard lstatIsRegularFile(url.path),
+                let text = try? String(contentsOf: url, encoding: .utf8)
+            else { continue }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.hasPrefix("ref:") {
                 let target = String(trimmed.dropFirst(4)).trimmingCharacters(in: .whitespaces)
@@ -404,7 +408,9 @@ public final class Repository: @unchecked Sendable {
         for dir in [gitDir, commonDir] where !seen.contains(dir.path) {
             seen.insert(dir.path)
             let url = dir.appendingPathComponent(fullName)
-            if let text = try? String(contentsOf: url, encoding: .utf8) {
+            if lstatIsRegularFile(url.path),
+                let text = try? String(contentsOf: url, encoding: .utf8)
+            {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.hasPrefix("ref:") { return nil }
                 return trimmed.count == 40 && GitHash.isHexOid(trimmed) ? trimmed.lowercased() : nil
@@ -419,7 +425,9 @@ public final class Repository: @unchecked Sendable {
         for dir in [commonDir, gitDir] where !seen.contains(dir.path) {
             seen.insert(dir.path)
             let url = dir.appendingPathComponent("packed-refs")
-            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            guard lstatIsRegularFile(url.path),
+                let text = try? String(contentsOf: url, encoding: .utf8)
+            else { continue }
             for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
                 if line.hasPrefix("#") || line.hasPrefix("^") { continue }
                 let parts = line.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
@@ -457,7 +465,7 @@ public final class Repository: @unchecked Sendable {
             let fullName = prefix + "/" + name
             if lstatIsDirectory(fullPath.path) {
                 collectLooseRefs(directory: fullPath, prefix: fullName, into: &names)
-            } else if lstatExists(fullPath.path) {
+            } else if lstatIsRegularFile(fullPath.path) {
                 names.insert(fullName)
             }
         }
@@ -603,8 +611,11 @@ public final class Repository: @unchecked Sendable {
 
     func loadIndexState() throws -> GitIndex {
         let indexURL = gitDir.appendingPathComponent("index")
-        if !FileManager.default.fileExists(atPath: indexURL.path) {
+        guard let st = lstatPath(indexURL.path) else {
             return GitIndex()
+        }
+        guard isModeType(st.mode, modeRegular) else {
+            throw GitError.index("refusing to read symlinked or non-regular index")
         }
         do {
             let data = try Data(contentsOf: indexURL)
@@ -619,10 +630,21 @@ public final class Repository: @unchecked Sendable {
     func writeIndexState(_ index: GitIndex) throws {
         let bytes = [UInt8](index.serialized())
         let indexPath = gitDir.appendingPathComponent("index").path
+        if let st = lstatPath(indexPath) {
+            guard isModeType(st.mode, modeRegular) else {
+                throw GitError.indexWrite("refusing to replace symlinked or non-regular index")
+            }
+        }
         let lockPath = indexPath + ".lock"
-        let fd = Darwin.open(lockPath, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o666))
-        guard fd >= 0 else {
-            throw GitError.indexWrite("cannot lock index: \(errnoString())")
+        let fd: Int32
+        switch openExclusiveLock(path: lockPath) {
+        case .success(let opened):
+            fd = opened
+        case .failure(.exists):
+            throw GitError.indexWrite(
+                "cannot lock index: index.lock is held by another live or unknown owner")
+        case .failure(.failed(let code)):
+            throw GitError.indexWrite("cannot lock index: \(errnoString(code))")
         }
         do {
             try writeAll(fd: fd, bytes: bytes, path: lockPath)
@@ -633,6 +655,7 @@ public final class Repository: @unchecked Sendable {
             if rename(lockPath, indexPath) != 0 {
                 throw IOFailure("rename \(lockPath): \(errnoString())")
             }
+            clearLockOwnerPid(indexPath)
         } catch {
             _ = Darwin.unlink(lockPath)
             throw GitError.indexWrite("\(error)")
@@ -650,28 +673,49 @@ public final class Repository: @unchecked Sendable {
         guard Self.isValidRefFullName(fullName) else {
             throw GitError.invalidRefName("refusing to write invalid ref \"\(fullName)\"")
         }
-        let url = commonDir.appendingPathComponent(fullName)
-        let root = commonDir.standardizedFileURL.path
-        let rootPrefix = root.hasSuffix("/") ? root : root + "/"
-        guard url.standardizedFileURL.path.hasPrefix(rootPrefix) else {
-            throw GitError.invalidRefName(
-                "refusing to write ref \"\(fullName)\" outside the git directory")
-        }
+        let rootBytes = Array(commonDir.standardizedFileURL.path.utf8)
+        let relBytes = Array(fullName.utf8)
+        let refBytes = joinBytes(rootBytes, relBytes)
         do {
-            try refuseSymlinkedParentPath(workDir: commonDir.path, rel: fullName)
+            try refuseSymlinkedParentPathBytes(workDir: rootBytes, rel: relBytes)
         } catch {
             throw GitError.invalidRefName(
                 "refusing to write ref \(fullName) through non-normal/symlinked path: \(error)")
         }
-        if lstatIsSymlink(url.path) {
+        if lstatIsSymlinkBytes(refBytes) {
             throw GitError.invalidRefName("refusing to write symlinked ref \(fullName)")
         }
+        if let st = lstatBytes(refBytes), !isModeType(st.mode, modeRegular) {
+            throw GitError.invalidRefName("refusing to write non-regular ref \(fullName)")
+        }
         do {
-            let parent = url.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-            try writeAtomic(url.path, bytes: Array("\(hex)\n".utf8))
+            let parent = parentPathBytes(refBytes)
+            if !parent.isEmpty { try createDirectoryAllBytes(parent) }
+            try refuseSymlinkedParentPathBytes(workDir: rootBytes, rel: relBytes)
+            if lstatIsSymlinkBytes(refBytes) {
+                throw GitError.invalidRefName("refusing to write symlinked ref \(fullName)")
+            }
+            try writeAtomicBytes(refBytes, bytes: Array("\(hex)\n".utf8))
+        } catch let error as GitError {
+            throw error
         } catch {
             throw GitError.io("Couldn't update \(fullName): \(error)")
+        }
+    }
+
+    /// Atomically replaces `.git/HEAD`, refusing symlinked/non-regular HEAD.
+    func writeHeadFile(_ bytes: [UInt8]) throws {
+        let headBytes = Array(gitDir.appendingPathComponent("HEAD").path.utf8)
+        if lstatIsSymlinkBytes(headBytes) {
+            throw GitError.refEdit("refusing to write symlinked HEAD")
+        }
+        if let st = lstatBytes(headBytes), !isModeType(st.mode, modeRegular) {
+            throw GitError.refEdit("refusing to replace non-regular HEAD")
+        }
+        do {
+            try writeAtomicBytes(headBytes, bytes: bytes)
+        } catch {
+            throw GitError.refEdit("cannot write HEAD: \(error)")
         }
     }
 
@@ -686,8 +730,7 @@ public final class Repository: @unchecked Sendable {
         } else {
             let old = resolveRef("HEAD") ?? GitHash.zeroOid()
             do {
-                try writeAtomic(
-                    gitDir.appendingPathComponent("HEAD").path, bytes: Array("\(hex)\n".utf8))
+                try writeHeadFile(Array("\(hex)\n".utf8))
             } catch {
                 throw GitError.object("moving HEAD: \(error)")
             }

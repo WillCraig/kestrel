@@ -208,11 +208,17 @@ extension Repository {
         do {
             for dir in [gitDir, commonDir] {
                 let url = dir.appendingPathComponent(fullName)
-                if lstatExists(url.path) {
-                    try removeFileIfExists(url.path)
-                    pruneEmptyParents(
-                        root: dir.appendingPathComponent("refs/heads").path,
-                        dir: url.deletingLastPathComponent().path)
+                if let st = lstatPath(url.path) {
+                    let kind = st.mode & 0o170000
+                    if kind == 0o120000 {
+                        throw GitError.refEdit("refusing to delete symlinked ref \(fullName)")
+                    }
+                    if kind == 0o100000 {
+                        try removeFileIfExists(url.path)
+                        pruneEmptyParents(
+                            root: dir.appendingPathComponent("refs/heads").path,
+                            dir: url.deletingLastPathComponent().path)
+                    }
                 }
             }
             if packedRefs()[fullName] != nil {
@@ -230,6 +236,12 @@ extension Repository {
 
     func rewritePackedRefsRemoving(_ fullName: String) throws {
         let url = commonDir.appendingPathComponent("packed-refs")
+        if lstatIsSymlink(url.path) {
+            throw GitError.refEdit("refusing to rewrite symlinked packed-refs")
+        }
+        if let st = lstatPath(url.path), (st.mode & 0o170000) != 0o100000 {
+            throw GitError.refEdit("refusing to rewrite non-regular packed-refs")
+        }
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
         var lines = text.components(separatedBy: "\n")
         if lines.last == "" { lines.removeLast() }
@@ -254,7 +266,9 @@ extension Repository {
         }
         let content = out.isEmpty ? "" : out.joined(separator: "\n") + "\n"
         do {
-            try writeAtomic(url.path, bytes: Array(content.utf8))
+            try refuseSymlinkedParentPathBytes(
+                workDir: Array(commonDir.path.utf8), rel: Array("packed-refs".utf8))
+            try writeAtomicBytes(Array(url.path.utf8), bytes: Array(content.utf8))
         } catch {
             throw GitError.refEdit("\(error)")
         }
@@ -392,20 +406,21 @@ extension Repository {
             }
         }
 
-        // A pull fast-forward updates the branch ref as well as the
-        // worktree/index. Snapshot the index; affected worktree paths are
-        // restored from the old tree objects during rollback (which also
-        // handles file<->directory transitions without pre-mutation reads of
-        // paths whose ancestors are currently files).
+        // Checkout (and pull fast-forward) mutates worktree files, the
+        // index and possibly the branch ref. Snapshot the index; affected
+        // worktree paths are restored from the old tree objects during
+        // rollback (which also handles file<->directory transitions without
+        // pre-mutation reads of paths whose ancestors are currently files).
         var priorIndexData: Data?
-        if branchUpdate != nil {
-            let indexURL = gitDir.appendingPathComponent("index")
-            if FileManager.default.fileExists(atPath: indexURL.path) {
-                do {
-                    priorIndexData = try Data(contentsOf: indexURL)
-                } catch {
-                    throw GitError.io("cannot snapshot index before checkout: \(error)")
-                }
+        let indexURL = gitDir.appendingPathComponent("index")
+        if let st = lstatPath(indexURL.path) {
+            guard isModeType(st.mode, modeRegular) else {
+                throw GitError.io("cannot snapshot symlinked or non-regular index before checkout")
+            }
+            do {
+                priorIndexData = try Data(contentsOf: indexURL)
+            } catch {
+                throw GitError.io("cannot snapshot index before checkout: \(error)")
             }
         }
         var priorHeadOid = GitHash.zeroOid()
@@ -530,7 +545,7 @@ extension Repository {
                 headBytes = Array("\(id)\n".utf8)
             }
             do {
-                try writeAtomic(gitDir.appendingPathComponent("HEAD").path, bytes: headBytes)
+                try writeHeadFile(headBytes)
             } catch {
                 throw GitError.refEdit("\(error)")
             }
@@ -542,8 +557,8 @@ extension Repository {
                     message: "pull: fast-forward")
             }
         } catch {
+            var rollbackIssues: [String] = []
             if let branchUpdate {
-                var rollbackIssues: [String] = []
                 // applyRefUpdatesTransactionally can throw after committing the
                 // branch ref when its reflog append fails; detect that by ref
                 // value so the worktree/index rollback also reverts the ref.
@@ -586,32 +601,32 @@ extension Repository {
                             "restore reflog \(branchUpdate.fullName): \(error)")
                     }
                 }
-                for (path, snapshot) in snapshots {
-                    do {
-                        try snapshot.restoreBytes(joinBytes(workDirBytes, path))
-                    } catch {
-                        rollbackIssues.append("restore dirty \(displayPath(path)): \(error)")
-                    }
-                }
-                rollbackIssues.append(
-                    contentsOf: restoreAffectedWorktreeForRollback(
-                        workDirBytes: workDirBytes,
-                        oldEntries: oldEntries,
-                        affected: affected))
-                let indexPath = gitDir.appendingPathComponent("index").path
+            }
+            for (path, snapshot) in snapshots {
                 do {
-                    if let priorIndexData {
-                        try writeAtomic(indexPath, data: priorIndexData)
-                    } else {
-                        try removeFileIfExists(indexPath)
-                    }
+                    try snapshot.restoreBytes(joinBytes(workDirBytes, path))
                 } catch {
-                    rollbackIssues.append("restore index: \(error)")
+                    rollbackIssues.append("restore dirty \(displayPath(path)): \(error)")
                 }
-                if !rollbackIssues.isEmpty {
-                    throw GitError.refEdit(
-                        "\(error); rollback failed: \(rollbackIssues.joined(separator: "; "))")
+            }
+            rollbackIssues.append(
+                contentsOf: restoreAffectedWorktreeForRollback(
+                    workDirBytes: workDirBytes,
+                    oldEntries: oldEntries,
+                    affected: affected))
+            let indexPath = gitDir.appendingPathComponent("index").path
+            do {
+                if let priorIndexData {
+                    try writeAtomic(indexPath, data: priorIndexData)
+                } else {
+                    try removeFileIfExists(indexPath)
                 }
+            } catch {
+                rollbackIssues.append("restore index: \(error)")
+            }
+            if !rollbackIssues.isEmpty {
+                throw GitError.refEdit(
+                    "\(error); rollback failed: \(rollbackIssues.joined(separator: "; "))")
             }
             throw error
         }

@@ -1,10 +1,10 @@
+import Compression
+import Darwin
 // Loose + packed git object store with delta chains (read-only packs,
 // loose writes). Ported from the Shell GitObjectStore and the behavioral
 // contract used by core/crates/git (gix ODB semantics).
 import Foundation
-import Compression
 import zlib
-import Darwin
 
 public struct GitObject: Equatable, Sendable {
     public var type: String
@@ -121,27 +121,26 @@ public final class GitObjectStore: @unchecked Sendable {
     }
 
     /// Writes a loose object (no-op if it already exists) and returns its
-    /// hex id.
+    /// hex id. Refuses symlinked objects roots/shards and non-regular
+    /// destination files; temp files are O_NOFOLLOW and fsynced.
     @discardableResult
     public func writeObject(type: String, data: Data) throws -> String {
         let hex = GitHash.objectID(type: type, data: data)
-        let dir = objectsDir.appendingPathComponent(String(hex.prefix(2)), isDirectory: true)
-        let destination = dir.appendingPathComponent(String(hex.dropFirst(2)))
-        if FileManager.default.fileExists(atPath: destination.path) {
+        let existing = try looseDestinationBytes(for: hex, createShard: false)
+        if let st = lstatBytes(existing) {
+            guard isModeType(st.mode, modeRegular) else {
+                throw GitError.io("refusing non-regular object path \(hex)")
+            }
             return hex
         }
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        } catch {
-            throw GitError.io("Couldn't write the Git object database: \(error.localizedDescription)")
-        }
+        let destination = try looseDestinationBytes(for: hex, createShard: true)
         var framed = Data("\(type) \(data.count)\0".utf8)
         framed.append(data)
         let compressed = GitZlib.deflate(framed)
         do {
-            try writeAtomicWithMode(destination.path, bytes: [UInt8](compressed), modeOverride: 0o444)
+            try writeAtomicBytes(destination, bytes: [UInt8](compressed), modeOverride: 0o444)
         } catch {
-            if FileManager.default.fileExists(atPath: destination.path) {
+            if let st = lstatBytes(destination), isModeType(st.mode, modeRegular) {
                 return hex
             }
             throw GitError.io("Couldn't write the Git object database: \(error)")
@@ -152,6 +151,50 @@ public final class GitObjectStore: @unchecked Sendable {
     @discardableResult
     public func writeObject(type: String, bytes: [UInt8]) throws -> String {
         try writeObject(type: type, data: Data(bytes))
+    }
+
+    private func validatedObjectsDirBytes() throws -> [UInt8] {
+        let rootBytes = Array(objectsDir.path.utf8)
+        if lstatBytes(rootBytes) == nil {
+            do {
+                try createDirectoryAllBytes(rootBytes)
+            } catch {
+                throw GitError.io("Couldn't write the Git object database: \(error)")
+            }
+        }
+        guard let st = lstatBytes(rootBytes), isModeType(st.mode, modeDirectory) else {
+            throw GitError.io("refusing symlinked or non-directory Git objects directory")
+        }
+        return rootBytes
+    }
+
+    private func looseDestinationBytes(
+        for hex: String,
+        rootBytes: [UInt8],
+        createShard: Bool
+    ) throws -> [UInt8] {
+        let key = hex.lowercased()
+        let shard = joinBytes(rootBytes, Array(key.prefix(2).utf8))
+        if let st = lstatBytes(shard) {
+            guard isModeType(st.mode, modeDirectory) else {
+                throw GitError.io("refusing non-directory objects shard \(key.prefix(2))")
+            }
+        } else if createShard {
+            do {
+                try createDirectoryAllBytes(shard)
+            } catch {
+                throw GitError.io("Couldn't write the Git object database: \(error)")
+            }
+            guard let st = lstatBytes(shard), isModeType(st.mode, modeDirectory) else {
+                throw GitError.io("refusing non-directory objects shard \(key.prefix(2))")
+            }
+        }
+        return joinBytes(shard, Array(key.dropFirst(2).utf8))
+    }
+
+    private func looseDestinationBytes(for hex: String, createShard: Bool) throws -> [UInt8] {
+        let rootBytes = try validatedObjectsDirBytes()
+        return try looseDestinationBytes(for: hex, rootBytes: rootBytes, createShard: createShard)
     }
 
     /// Writes a batch of resolved pack objects as loose objects.
@@ -172,6 +215,7 @@ public final class GitObjectStore: @unchecked Sendable {
     ) throws -> [String] {
         try cancel?.check()
         guard !objects.isEmpty else { return [] }
+        let rootBytes = try validatedObjectsDirBytes()
 
         var oids: [String] = []
         oids.reserveCapacity(objects.count)
@@ -181,10 +225,10 @@ public final class GitObjectStore: @unchecked Sendable {
             let hex = GitHash.objectID(type: object.type, data: object.data)
             oids.append(hex)
             guard seen.insert(hex).inserted else { continue }
-            let destination = looseDestination(for: hex)
-            if let st = lstatPath(destination.path) {
-                let kind = st.mode & 0o170000
-                guard kind == 0o100000 else {
+            let destination = try looseDestinationBytes(
+                for: hex, rootBytes: rootBytes, createShard: false)
+            if let st = lstatBytes(destination) {
+                guard isModeType(st.mode, modeRegular) else {
                     throw GitError.io(
                         "refusing to replace non-regular object path \(hex)")
                 }
@@ -209,7 +253,7 @@ public final class GitObjectStore: @unchecked Sendable {
         }
         defer { try? FileManager.default.removeItem(at: quarantine) }
 
-        var staged: [(oid: String, tempURL: URL, destination: URL)] = []
+        var staged: [(oid: String, tempURL: URL, destinationBytes: [UInt8])] = []
         staged.reserveCapacity(pending.count)
         for item in pending {
             try cancel?.check()
@@ -224,40 +268,44 @@ public final class GitObjectStore: @unchecked Sendable {
                 throw GitError.io(
                     "Couldn't stage loose object \(item.oid): \(error)")
             }
-            staged.append((item.oid, tempURL, looseDestination(for: item.oid)))
+            let destination = try looseDestinationBytes(
+                for: item.oid, rootBytes: rootBytes, createShard: false)
+            staged.append((item.oid, tempURL, destination))
         }
         try cancel?.check()
 
-        var published: [URL] = []
+        var published: [[UInt8]] = []
         do {
             for item in staged {
                 try cancel?.check()
-                if let st = lstatPath(item.destination.path) {
-                    let kind = st.mode & 0o170000
-                    guard kind == 0o100000 else {
+                if let st = lstatBytes(item.destinationBytes) {
+                    guard isModeType(st.mode, modeRegular) else {
                         throw GitError.io(
                             "refusing to replace non-regular object path \(item.oid)")
                     }
                     // Another writer published this object concurrently.
                     continue
                 }
-                do {
-                    try FileManager.default.createDirectory(
-                        at: item.destination.deletingLastPathComponent(),
-                        withIntermediateDirectories: true)
-                } catch {
+                let destination = try looseDestinationBytes(
+                    for: item.oid, rootBytes: rootBytes, createShard: true)
+                if let st = lstatBytes(destination), !isModeType(st.mode, modeRegular) {
                     throw GitError.io(
-                        "Couldn't write the Git object database: \(error.localizedDescription)")
+                        "refusing to replace non-regular object path \(item.oid)")
                 }
-                if Darwin.rename(item.tempURL.path, item.destination.path) != 0 {
+                let renameResult = withByteCPath(Array(item.tempURL.path.utf8)) { src in
+                    withByteCPath(destination) { dst in
+                        Darwin.rename(src, dst)
+                    }
+                }
+                if renameResult != 0 {
                     throw GitError.io(
                         "Couldn't publish loose object \(item.oid): \(errnoString())")
                 }
-                published.append(item.destination)
+                published.append(destination)
             }
         } catch {
-            for url in published.reversed() {
-                _ = Darwin.unlink(url.path)
+            for path in published.reversed() {
+                _ = withByteCPath(path) { Darwin.unlink($0) }
             }
             throw error
         }
@@ -321,6 +369,9 @@ public final class GitObjectStore: @unchecked Sendable {
         path: URL,
         expectedHex: String
     ) throws -> (type: String, size: Int) {
+        guard let st = lstatPath(path.path), isModeType(st.mode, modeRegular) else {
+            throw GitError.object("loose object \(expectedHex) is not a regular file")
+        }
         let data: Data
         do {
             data = try Data(contentsOf: path, options: .mappedIfSafe)
@@ -371,9 +422,10 @@ public final class GitObjectStore: @unchecked Sendable {
         let type = String(parts[0])
         let sizeText = String(parts[1])
         guard ["blob", "tree", "commit", "tag"].contains(type),
-              !sizeText.isEmpty,
-              sizeText.allSatisfy({ $0.isASCII && $0.isNumber }),
-              let size = Int(sizeText), size >= 0 else {
+            !sizeText.isEmpty,
+            sizeText.allSatisfy({ $0.isASCII && $0.isNumber }),
+            let size = Int(sizeText), size >= 0
+        else {
             throw GitError.object("loose object \(expectedHex) has a malformed header")
         }
         return (type, size)
@@ -522,11 +574,14 @@ public final class GitObjectStore: @unchecked Sendable {
             }
             return Int(value)
         }
-        guard let _ = try readVarint() else { return nil }
+        guard (try readVarint()) != nil else { return nil }
         return try readVarint()
     }
 
     private func readLoose(path: URL, expectedHex: String) throws -> GitObject {
+        guard let st = lstatPath(path.path), isModeType(st.mode, modeRegular) else {
+            throw GitError.object("loose object \(expectedHex) is not a regular file")
+        }
         let raw: Data
         do {
             raw = try Data(contentsOf: path)
@@ -552,7 +607,8 @@ public final class GitObjectStore: @unchecked Sendable {
         }
         let parts = header.split(separator: " ")
         guard parts.count == 2, let size = Int(parts[1]),
-              size == framed.count - separator - 1 else {
+            size == framed.count - separator - 1
+        else {
             throw GitError.object("object \(hex) has a malformed header")
         }
         let type = String(parts[0])
@@ -572,8 +628,9 @@ public final class GitObjectStore: @unchecked Sendable {
             var space = position
             while space < bytes.count && bytes[space] != 0x20 { space += 1 }
             guard space < bytes.count,
-                  let modeText = String(bytes: bytes[position..<space], encoding: .ascii),
-                  let mode = UInt32(modeText, radix: 8) else {
+                let modeText = String(bytes: bytes[position..<space], encoding: .ascii),
+                let mode = UInt32(modeText, radix: 8)
+            else {
                 throw GitError.object("malformed tree entry")
             }
             var nul = space + 1
@@ -583,11 +640,12 @@ public final class GitObjectStore: @unchecked Sendable {
             }
             let nameBytes = Array(bytes[(space + 1)..<nul])
             let oidHex = GitHash.hexString(Data(bytes[(nul + 1)..<(nul + 21)]))
-            entries.append(GitTreeEntry(
-                mode: mode,
-                name: String(decoding: nameBytes, as: UTF8.self),
-                nameBytes: nameBytes,
-                oidHex: oidHex))
+            entries.append(
+                GitTreeEntry(
+                    mode: mode,
+                    name: String(decoding: nameBytes, as: UTF8.self),
+                    nameBytes: nameBytes,
+                    oidHex: oidHex))
             position = nul + 21
         }
         return entries
@@ -634,7 +692,8 @@ public final class GitObjectStore: @unchecked Sendable {
             let inflated = try inflatePackEntry(
                 pack: pack, dataStart: offset + UInt64(position), expectedSize: size)
             guard inflated.count == size else {
-                throw GitError.object("pack entry at \(offset) inflated to \(inflated.count), expected \(size)")
+                throw GitError.object(
+                    "pack entry at \(offset) inflated to \(inflated.count), expected \(size)")
             }
             return GitObject(type: type, data: inflated)
         case 6:
@@ -658,7 +717,8 @@ public final class GitObjectStore: @unchecked Sendable {
             let base = try readPacked(pack, offset: baseOffset, depth: depth + 1)
             let delta = try inflatePackEntry(
                 pack: pack, dataStart: offset + UInt64(position + 1), expectedSize: size)
-            return GitObject(type: base.type, data: try Self.applyDelta(base: base.data, delta: delta))
+            return GitObject(
+                type: base.type, data: try Self.applyDelta(base: base.data, delta: delta))
         case 7:
             guard position + 20 <= bytes.count else {
                 throw GitError.object("truncated ref-delta at \(offset)")
@@ -667,7 +727,8 @@ public final class GitObjectStore: @unchecked Sendable {
             let base = try readObject(baseHex)
             let delta = try inflatePackEntry(
                 pack: pack, dataStart: offset + UInt64(position + 20), expectedSize: size)
-            return GitObject(type: base.type, data: try Self.applyDelta(base: base.data, delta: delta))
+            return GitObject(
+                type: base.type, data: try Self.applyDelta(base: base.data, delta: delta))
         default:
             throw GitError.object("pack entry at \(offset) has unknown type \(typeCode)")
         }
@@ -675,13 +736,16 @@ public final class GitObjectStore: @unchecked Sendable {
 
     private static let typeNames = [0: "", 1: "commit", 2: "tree", 3: "blob", 4: "tag"]
 
-    private func inflatePackEntry(pack: PackIndex, dataStart: UInt64, expectedSize: Int) throws -> Data {
+    private func inflatePackEntry(pack: PackIndex, dataStart: UInt64, expectedSize: Int) throws
+        -> Data
+    {
         if expectedSize == 0 { return Data() }
         let available = pack.count > dataStart ? Int(pack.count - dataStart) : 0
         guard available > 0 else { throw GitError.object("truncated pack entry at \(dataStart)") }
         let bytes = try pack.readBytes(at: dataStart, count: available)
         if let inflated = GitZlib.inflate(Data(bytes), expectedSize: expectedSize),
-           inflated.count == expectedSize {
+            inflated.count == expectedSize
+        {
             return inflated
         }
         // Retry with growing capacities for larger outputs / trailing bytes.
@@ -706,7 +770,8 @@ public final class GitObjectStore: @unchecked Sendable {
             }
             capacity *= 2
         }
-        throw GitError.object("pack entry at \(dataStart) does not inflate to \(expectedSize) bytes")
+        throw GitError.object(
+            "pack entry at \(dataStart) does not inflate to \(expectedSize) bytes")
     }
 
     /// Applies a git delta (copy/insert program) to `base`.
@@ -768,14 +833,16 @@ public final class GitObjectStore: @unchecked Sendable {
                 }
                 guard targetSize <= maxTargetSize else {
                     throw GitError.object(
-                        "delta target size \(targetSize) exceeds the supported limit of \(maxTargetSize) bytes")
+                        "delta target size \(targetSize) exceeds the supported limit of \(maxTargetSize) bytes"
+                    )
                 }
                 let expansionFactor = UInt64(max(maxExpansion, 1))
                 let unit = UInt64(baseCount) &+ UInt64(deltaCount)
                 let (budget, overflow) = unit.multipliedReportingOverflow(by: expansionFactor)
                 if overflow || UInt64(targetSize) > budget {
                     throw GitError.object(
-                        "delta target size \(targetSize) exceeds the allowed expansion limit (\(maxExpansion)x of base plus delta bytes)")
+                        "delta target size \(targetSize) exceeds the allowed expansion limit (\(maxExpansion)x of base plus delta bytes)"
+                    )
                 }
                 out.reserveCapacity(targetSize)
                 while position < deltaCount {
@@ -801,24 +868,28 @@ public final class GitObjectStore: @unchecked Sendable {
                         }
                         if copySize == 0 { copySize = 0x10000 }
                         guard copyOffset >= 0, copySize >= 0,
-                              copyOffset <= baseCount,
-                              copySize <= baseCount - copyOffset else {
+                            copyOffset <= baseCount,
+                            copySize <= baseCount - copyOffset
+                        else {
                             throw GitError.object("delta copy out of bounds")
                         }
                         guard out.count <= targetSize, copySize <= targetSize - out.count else {
                             throw GitError.object(
-                                "delta copy exceeds declared target size \(targetSize) at output \(out.count)")
+                                "delta copy exceeds declared target size \(targetSize) at output \(out.count)"
+                            )
                         }
                         out.append(contentsOf: basePtr[copyOffset..<(copyOffset + copySize)])
                     } else if command != 0 {
                         let count = Int(command)
                         guard position <= deltaCount,
-                              count <= deltaCount - position else {
+                            count <= deltaCount - position
+                        else {
                             throw GitError.object("truncated delta insert")
                         }
                         guard out.count <= targetSize, count <= targetSize - out.count else {
                             throw GitError.object(
-                                "delta insert exceeds declared target size \(targetSize) at output \(out.count)")
+                                "delta insert exceeds declared target size \(targetSize) at output \(out.count)"
+                            )
                         }
                         out.append(contentsOf: deltaPtr[position..<(position + count)])
                         position += count
@@ -827,7 +898,8 @@ public final class GitObjectStore: @unchecked Sendable {
                     }
                 }
                 guard out.count == targetSize else {
-                    throw GitError.object("delta produced \(out.count) bytes, expected \(targetSize)")
+                    throw GitError.object(
+                        "delta produced \(out.count) bytes, expected \(targetSize)")
                 }
             }
         }
@@ -835,8 +907,8 @@ public final class GitObjectStore: @unchecked Sendable {
     }
 }
 
-private extension GitError {
-    static func objectNotFoundLike(_ hex: String) -> GitError {
+extension GitError {
+    fileprivate static func objectNotFoundLike(_ hex: String) -> GitError {
         .object("object not found: \(hex)")
     }
 }
@@ -858,7 +930,9 @@ private final class PackIndex {
                 | (Int(data[offset + 2]) << 8) | Int(data[offset + 3])
         }
         var map: [String: UInt64] = [:]
-        if data.count >= 8 && data[0] == 0xFF && data[1] == 0x74 && data[2] == 0x4F && data[3] == 0x63 {
+        if data.count >= 8 && data[0] == 0xFF && data[1] == 0x74 && data[2] == 0x4F
+            && data[3] == 0x63
+        {
             let version = be32(4)
             guard version == 2 else {
                 throw GitError.object("pack index version \(version) is unsupported")
@@ -873,7 +947,8 @@ private final class PackIndex {
             }
             map.reserveCapacity(count)
             for i in 0..<count {
-                let hex = GitHash.hexString(Data(data[(shaStart + i * 20)..<(shaStart + i * 20 + 20)]))
+                let hex = GitHash.hexString(
+                    Data(data[(shaStart + i * 20)..<(shaStart + i * 20 + 20)]))
                 var offset = UInt64(be32(offsetStart + i * 4))
                 if offset & 0x8000_0000 != 0 {
                     let largeIndex = Int(offset & 0x7FFF_FFFF)

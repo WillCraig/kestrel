@@ -1,3 +1,4 @@
+import Darwin
 // Shared fetch side effects for all transports: FETCH_HEAD, remote-HEAD
 // symbolic tracking ref, and transactional ref reflogs.
 //
@@ -28,7 +29,6 @@
 //   authority credentials (`scheme://user:pass@host/...` -> `scheme://host/...`)
 //   while preserving scp-like `user@host:path` remotes, matching Git.
 import Foundation
-import Darwin
 
 struct FetchFinalizationContext {
     var remote: RemoteRef
@@ -51,9 +51,10 @@ struct FetchFinalizationContext {
 func redactAuthorityCredentials(_ raw: String) -> String {
     guard let schemeRange = raw.range(of: "://") else { return raw }
     let authorityStart = schemeRange.upperBound
-    let authorityEnd = raw[authorityStart...].firstIndex(where: {
-        $0 == "/" || $0 == "?" || $0 == "#"
-    }) ?? raw.endIndex
+    let authorityEnd =
+        raw[authorityStart...].firstIndex(where: {
+            $0 == "/" || $0 == "?" || $0 == "#"
+        }) ?? raw.endIndex
     let authority = raw[authorityStart..<authorityEnd]
     guard let at = authority.lastIndex(of: "@") else { return raw }
     return String(raw[..<authorityStart])
@@ -94,13 +95,13 @@ func cleanupStaleFetchTempFiles(in directoryPath: String, removeAll: Bool) {
     }
 }
 
-fileprivate enum StagedPriorState {
+private enum StagedPriorState {
     case unchecked
     case missing
     case content(Data)
 }
 
-fileprivate final class StagedAtomicFile {
+private final class StagedAtomicFile {
     let label: String
     let rootPath: String
     let relPath: String
@@ -158,7 +159,7 @@ fileprivate final class StagedAtomicFile {
             let candidate = (tempDirectoryPath as NSString)
                 .appendingPathComponent(Self.tempName(for: finalPath))
             let opened = Darwin.open(
-                candidate, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o666))
+                candidate, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o666))
             if opened >= 0 {
                 fd = opened
                 created = candidate
@@ -242,8 +243,8 @@ fileprivate final class StagedAtomicFile {
                 throw GitError.refEdit("refusing to replace symlinked \(label)")
             }
             guard lstatIsRegularFile(finalPath),
-                  let current = try? Data(contentsOf: URL(fileURLWithPath: finalPath)),
-                  current == expected
+                let current = try? Data(contentsOf: URL(fileURLWithPath: finalPath)),
+                current == expected
             else {
                 abortAndPrune()
                 throw GitError.refEdit("\(label) changed concurrently")
@@ -330,8 +331,8 @@ private func resolveRemoteTrackingHeadTarget(
         // refs/remotes/<remote>/ that the fetch did not write.
         for spec in refspecs {
             if let mapped = mapFetchRefspec(spec, remoteRef: remoteRef),
-               mapped.hasPrefix("refs/remotes/"),
-               Repository.isValidRefFullName(mapped)
+                mapped.hasPrefix("refs/remotes/"),
+                Repository.isValidRefFullName(mapped)
             {
                 return mapped
             }
@@ -342,9 +343,9 @@ private func resolveRemoteTrackingHeadTarget(
     // Prefer the advertised HEAD symref, but only when its target is itself
     // an advertised branch (avoids creating a remote HEAD pointing nowhere).
     if let symref = advertisement.symrefs["HEAD"],
-       symref.hasPrefix("refs/heads/"),
-       let oid = advertisement.refs[symref],
-       let localRef = trackingRef(for: symref)
+        symref.hasPrefix("refs/heads/"),
+        let oid = advertisement.refs[symref],
+        let localRef = trackingRef(for: symref)
     {
         return RemoteTrackingHeadTarget(remoteRef: symref, localRef: localRef, oid: oid)
     }
@@ -372,12 +373,13 @@ func buildFetchHeadData(
     let displayURL = displayRemoteURL(resolvedURL)
     var currentMergeRef: String?
     if let headRef = repository.headSymbolicRefName(),
-       headRef.hasPrefix("refs/heads/")
+        headRef.hasPrefix("refs/heads/")
     {
         let branch = String(headRef.dropFirst("refs/heads/".count))
         let configured = repository.configValues()["branch.\(branch).merge"]
         if let configured, !configured.isEmpty {
-            currentMergeRef = configured.hasPrefix("refs/")
+            currentMergeRef =
+                configured.hasPrefix("refs/")
                 ? configured
                 : "refs/heads/\(configured)"
         } else {
@@ -394,11 +396,14 @@ func buildFetchHeadData(
     var seen = Set<String>()
     for remoteRef in advertisement.refs.keys.sorted() {
         guard let oid = advertisement.refs[remoteRef] else { continue }
-        guard refspecs.contains(where: {
-            mapFetchRefspec($0, remoteRef: remoteRef) != nil
-        }) else { continue }
+        guard
+            refspecs.contains(where: {
+                mapFetchRefspec($0, remoteRef: remoteRef) != nil
+            })
+        else { continue }
         guard seen.insert(remoteRef).inserted else { continue }
-        let merge = remoteRef.hasPrefix("refs/heads/")
+        let merge =
+            remoteRef.hasPrefix("refs/heads/")
             && currentMergeRef == remoteRef
         entries.append(Entry(remoteRef: remoteRef, oid: oid, merge: merge))
     }
@@ -446,12 +451,13 @@ func prepareFetchSideEffects(
             advertisement: context.advertisement,
             resolvedURL: context.resolvedURL,
             refspecs: context.refspecs)
-        files.append(try StagedAtomicFile(
-            rootPath: repository.gitDir.path,
-            relPath: "FETCH_HEAD",
-            tempDirectoryPath: repository.gitDir.path,
-            bytes: [UInt8](fetchHead),
-            label: "FETCH_HEAD"))
+        files.append(
+            try StagedAtomicFile(
+                rootPath: repository.gitDir.path,
+                relPath: "FETCH_HEAD",
+                tempDirectoryPath: repository.gitDir.path,
+                bytes: [UInt8](fetchHead),
+                label: "FETCH_HEAD"))
 
         if case .named(let remoteName) = context.remote {
             let remoteHeadRef = "refs/remotes/\(remoteName)/HEAD"
@@ -462,10 +468,10 @@ func prepareFetchSideEffects(
             // location is stale; clean it opportunistically.
             cleanupStaleFetchTempFiles(in: remoteHeadParent, removeAll: true)
             if Repository.isValidRefFullName(remoteHeadRef),
-               let target = resolveRemoteTrackingHeadTarget(
-                   repository: repository,
-                   advertisement: context.advertisement,
-                   refspecs: context.refspecs)
+                let target = resolveRemoteTrackingHeadTarget(
+                    repository: repository,
+                    advertisement: context.advertisement,
+                    refspecs: context.refspecs)
             {
                 let existing = repository.readSymbolicRefTarget(remoteHeadRef)
                 if existing != target.localRef {
@@ -489,14 +495,15 @@ func prepareFetchSideEffects(
                     let content = Array("ref: \(target.localRef)\n".utf8)
                     let pruneRoot = repository.commonDir
                         .appendingPathComponent("refs/remotes").path
-                    files.append(try StagedAtomicFile(
-                        rootPath: repository.commonDir.path,
-                        relPath: remoteHeadRef,
-                        tempDirectoryPath: repository.commonDir.path,
-                        bytes: content,
-                        label: remoteHeadRef,
-                        priorState: prior,
-                        pruneEmptyParentRoot: pruneRoot))
+                    files.append(
+                        try StagedAtomicFile(
+                            rootPath: repository.commonDir.path,
+                            relPath: remoteHeadRef,
+                            tempDirectoryPath: repository.commonDir.path,
+                            bytes: content,
+                            label: remoteHeadRef,
+                            priorState: prior,
+                            pruneEmptyParentRoot: pruneRoot))
                     let oldOid = repository.resolveRef(remoteHeadRef) ?? GitHash.zeroOid()
                     remoteHeadReflog = (
                         remoteHeadRef,

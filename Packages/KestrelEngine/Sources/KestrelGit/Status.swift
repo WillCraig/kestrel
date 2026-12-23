@@ -85,6 +85,15 @@ extension Repository {
             if conflictedPaths.contains(entry.pathBytes) { continue }
             try cancel.check()
             let check = worktreeCheck(for: entry, workDirBytes: workDirBytes)
+            if entries[entry.pathBytes] == nil {
+                entries[entry.pathBytes] = FileStatusEntry(
+                    pathBytes: entry.pathBytes,
+                    indexStatus: .unmodified,
+                    worktreeStatus: .unmodified,
+                    renameFromBytes: nil,
+                    indexMode: entry.mode,
+                    worktreeMode: nil)
+            }
             setWorktreeStatus(
                 &entries, pathBytes: entry.pathBytes,
                 status: check.status, mode: check.mode)
