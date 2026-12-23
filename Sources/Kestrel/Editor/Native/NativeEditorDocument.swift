@@ -17,9 +17,11 @@ import KestrelTheme
 /// Concurrency: the document facade is `@MainActor`-confined. All shell
 /// metadata, change callbacks and calls into the single engine authority
 /// happen on the main actor; `KestrelEditor.Editor` itself remains
-/// unannotated and is not changed here. Deliberate low-frequency background
-/// work may consume the independent value snapshots returned by `snapshot()`
-/// / `bufferBytes()`.
+/// unannotated and is not changed here. `snapshot()` and `bufferBytes()`
+/// are main-actor calls too: `Buffer` is a non-Sendable value type whose
+/// copy-on-write snapshots share `RopeStorage`, so keep `Buffer` snapshots
+/// on the main actor or copy out a Sendable value (for example `text` or
+/// `[UInt8]`) before handing work to a background actor.
 ///
 /// `text` is computed from the live engine buffer and every mutation
 /// must go through this wrapper (or the exposed engine for transitional
@@ -81,10 +83,21 @@ public final class NativeEditorDocument {
     }
 
     /// Compact coalescible change projection for host/chrome. It carries
-    /// versions, dirty state, primary scalar selection and 1-based caret
-    /// line/column only — never document text.
+    /// identity/path, buffer epoch + version, fold version, dirty state,
+    /// primary scalar selection and 1-based caret line/column only — never
+    /// document text.
+    ///
+    /// `bufferEpoch` is the reload-safe half of the buffer identity:
+    /// `bufferVersion` comes from `engine.buffer.version`, which restarts at
+    /// 0 for a fresh reseeded `Buffer`, while `engine.bufferEpoch` advances
+    /// on every `reloadFromBuffer`. Caches keyed on `Change` must treat
+    /// `(bufferEpoch, bufferVersion)` as the buffer identity (or simply
+    /// compare `Change` values); keying on `bufferVersion` alone misses an
+    /// untouched-document reload whose fresh buffer starts at version 0.
     public struct Change: Equatable {
         public var id: String
+        public var path: String
+        public var bufferEpoch: UInt64
         public var bufferVersion: UInt64
         public var foldVersion: UInt64
         public var isDirty: Bool
@@ -94,6 +107,8 @@ public final class NativeEditorDocument {
 
         public init(
             id: String,
+            path: String,
+            bufferEpoch: UInt64,
             bufferVersion: UInt64,
             foldVersion: UInt64,
             isDirty: Bool,
@@ -102,6 +117,8 @@ public final class NativeEditorDocument {
             caretColumn: Int
         ) {
             self.id = id
+            self.path = path
+            self.bufferEpoch = bufferEpoch
             self.bufferVersion = bufferVersion
             self.foldVersion = foldVersion
             self.isDirty = isDirty
@@ -144,9 +161,13 @@ public final class NativeEditorDocument {
     public var isRemote: Bool { origin.isRemote }
 
     /// Compact change emitter. Invoked synchronously after mutating,
-    /// selection, fold, save and baseline operations that can alter the
-    /// projected `Change`; hosts coalesce callbacks to display-link cadence.
-    /// No full text payload is ever passed on the per-keystroke path.
+    /// selection, fold, save, baseline and reload operations that can alter
+    /// the projected `Change`; hosts coalesce callbacks to display-link
+    /// cadence. No full text payload is ever passed on the per-keystroke
+    /// path. Emission is strictly Change-field-only: operations that mutate
+    /// only unprojected state (pending save capture, undo grouping, syntax
+    /// highlights, or a refused stale `markSaved`) do not emit because no
+    /// `Change` field changed.
     public var onChange: ((Change) -> Void)?
 
     private let engine: KestrelEditor.Editor
@@ -231,7 +252,8 @@ public final class NativeEditorDocument {
     // MARK: - Identity and metadata updates
 
     /// Re-points this document at a renamed path. `id` stays stable, and
-    /// dirty/baseline state and shell metadata are preserved.
+    /// dirty/baseline state and shell metadata are preserved. Emits a
+    /// `Change` carrying the new `path`.
     public func rename(to newPath: String) {
         guard newPath != path else { return }
         path = newPath
@@ -247,21 +269,36 @@ public final class NativeEditorDocument {
     /// - `.savedText(diskText)`: readable disk text is adopted as baseline
     ///   (recovered dirty payload against disk).
     ///
+    /// Returns false only when `.savedText` baseline adoption fails; in that
+    /// case the baseline is explicitly cleared (so the document stays dirty)
+    /// and metadata is still applied. `.currentText` and `.absent` return
+    /// true once their policy is applied. `engine.reseed`'s Bool is a
+    /// text-changed signal, not success/failure; reseed itself is total.
+    ///
     /// Pending async-save captures survive reseed per the engine #723
     /// contract; callers use `discardPendingSave()` on synchronous save
     /// paths. Identity, path and pending capture are not otherwise altered.
-    public func reloadFromBuffer(_ buffer: Buffer, metadata: DocumentMetadata) {
+    @discardableResult
+    public func reloadFromBuffer(_ buffer: Buffer, metadata: DocumentMetadata) -> Bool {
         _ = engine.reseed(buffer)
         applyShellMetadata(metadata)
+        let baselineApplied: Bool
         switch metadata.baseline {
         case .currentText:
-            break
+            baselineApplied = engine.savedBaselinePresent
         case .absent:
             engine.clearSavedBaseline()
+            baselineApplied = !engine.savedBaselinePresent
         case .savedText(let saved):
-            _ = engine.adoptSavedBaseline(text: saved)
+            if engine.adoptSavedBaseline(text: saved) {
+                baselineApplied = true
+            } else {
+                engine.clearSavedBaseline()
+                baselineApplied = false
+            }
         }
         notifyChange()
+        return baselineApplied
     }
 
     private func applyShellMetadata(_ metadata: DocumentMetadata) {
@@ -280,6 +317,8 @@ public final class NativeEditorDocument {
         let position = caretLineAndColumn(forCharIndex: head)
         return Change(
             id: id,
+            path: path,
+            bufferEpoch: engine.bufferEpoch,
             bufferVersion: engine.buffer.version,
             foldVersion: engine.foldState.version,
             isDirty: isDirty,
@@ -290,14 +329,29 @@ public final class NativeEditorDocument {
 
     /// 1-based logical line and unexpanded scalar column for the status
     /// projection. Scalar offsets on a CRLF terminator clamp to the line's
-    /// content end rather than counting the terminator as columns.
+    /// content end rather than counting the terminator as columns. Computes
+    /// the content bound from the line's scalar range and at most the last
+    /// two terminator scalars; never materializes the full line String.
     private func caretLineAndColumn(forCharIndex charIndex: Int) -> (line: Int, column: Int) {
         let buffer = engine.buffer
         let clamped = max(0, min(charIndex, buffer.lenChars))
         let lineIndex = buffer.lineOfChar(clamped)
-        let lineStart = buffer.lineStartChar(lineIndex)
-        let contentScalars = engine.lineText(at: lineIndex)?.unicodeScalars.count ?? 0
-        let column = max(0, min(clamped - lineStart, contentScalars))
+        let lineRange = buffer.lineRangeChar(lineIndex)
+        var contentEnd = lineRange.upperBound
+        if contentEnd > lineRange.lowerBound {
+            let last = buffer.slice((contentEnd - 1)..<contentEnd)
+            if last == "\n" {
+                contentEnd -= 1
+                if contentEnd > lineRange.lowerBound,
+                   buffer.slice((contentEnd - 1)..<contentEnd) == "\r" {
+                    contentEnd -= 1
+                }
+            } else if last == "\r" {
+                contentEnd -= 1
+            }
+        }
+        let contentScalars = max(0, contentEnd - lineRange.lowerBound)
+        let column = max(0, min(clamped - lineRange.lowerBound, contentScalars))
         return (lineIndex + 1, column + 1)
     }
 
@@ -317,10 +371,13 @@ public final class NativeEditorDocument {
     public var utf16Count: Int { engine.buffer.lenUTF16 }
     public var lineCount: Int { engine.buffer.lineCount }
 
-    /// Independent value snapshot of the engine buffer.
+    /// Independent value snapshot of the engine buffer. Main-actor-isolated
+    /// and non-Sendable (copy-on-write `RopeStorage`): keep consumption on
+    /// the main actor or copy out a Sendable value before crossing actors.
     public func snapshot() -> Buffer { engine.snapshot() }
 
-    /// Serialized buffer bytes in the buffer's loaded encoding/BOM.
+    /// Serialized buffer bytes in the buffer's loaded encoding/BOM, copied
+    /// out on the main actor.
     public func bufferBytes() -> [UInt8] { engine.buffer.toBytes() }
 
     // MARK: - Selection and UTF-16 mapping
@@ -504,7 +561,10 @@ public final class NativeEditorDocument {
     /// `fileBytes` from its size) only when the engine actually adopted the
     /// live buffer. A stale async-save capture (#642/#723) leaves the engine
     /// dirty and the pending capture intact; in that case this returns false
-    /// without touching metadata.
+    /// without touching metadata. The engine may still have committed an
+    /// active composition or flushed a typing group, but none of the
+    /// projected `Change` fields change, so `onChange` does not fire on a
+    /// refused stale mark (emission is strictly Change-field-only).
     @discardableResult
     public func markSaved(diskFingerprint: DiskFingerprint?) -> Bool {
         let pendingBefore = engine.hasPendingSaveCapture

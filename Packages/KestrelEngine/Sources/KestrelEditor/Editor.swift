@@ -301,10 +301,13 @@ public final class Editor {
     /// same BOM/encoding/line-ending handling as
     /// `checkExternalChange(diskBytes:)` (UTF-8/UTF-16/UTF-32 detection,
     /// BOM stripping, lossy UTF-8 replacement), so baseline fingerprints
-    /// are comparable across disk and restored-text paths. `Buffer.load`
-    /// is total/infallible today, so this currently returns true for every
-    /// byte array; the Bool result is retained for API compatibility and
-    /// future loader rejection.
+    /// are comparable across disk and restored-text paths. `Buffer.load` is
+    /// total/infallible in the current implementation (its `throws` signature
+    /// has no error path, and `SavedFingerprint.fromDiskBytes` relies on that
+    /// with `try!`), so this always returns true for every byte array today.
+    /// The Bool result is retained for API compatibility; if the loader ever
+    /// gains a real rejection path, revisit both this method and
+    /// `SavedFingerprint.fromDiskBytes` together.
     @discardableResult
     public func adoptSavedBaseline(bytes: [UInt8]) -> Bool {
         guard let decoded = try? Buffer.load(bytes: bytes) else { return false }

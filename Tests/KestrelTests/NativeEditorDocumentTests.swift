@@ -226,6 +226,8 @@ final class NativeEditorDocumentTests: XCTestCase {
         XCTAssertEqual(changes.count, 1)
         let selectionChange = changes[0]
         XCTAssertEqual(selectionChange.id, "/tmp/change")
+        XCTAssertEqual(selectionChange.path, "/tmp/change")
+        XCTAssertEqual(selectionChange.bufferEpoch, 0)
         XCTAssertEqual(selectionChange.bufferVersion, 0)
         XCTAssertEqual(selectionChange.foldVersion, 0)
         XCTAssertFalse(selectionChange.isDirty)
@@ -238,6 +240,8 @@ final class NativeEditorDocumentTests: XCTestCase {
         XCTAssertEqual(changes.count, 1)
         let editChange = changes[0]
         XCTAssertEqual(editChange.id, document.id)
+        XCTAssertEqual(editChange.path, "/tmp/change")
+        XCTAssertEqual(editChange.bufferEpoch, 0)
         XCTAssertEqual(editChange.bufferVersion, document.editor.buffer.version)
         XCTAssertGreaterThan(editChange.bufferVersion, 0)
         XCTAssertEqual(editChange.foldVersion, 0)
@@ -305,6 +309,64 @@ final class NativeEditorDocumentTests: XCTestCase {
         document.rename(to: "/tmp/change-renamed")
         XCTAssertEqual(changes.count, 1)
         XCTAssertEqual(changes[0].id, document.id, "rename emits with stable id")
+        XCTAssertEqual(changes[0].path, "/tmp/change-renamed")
+        XCTAssertNotEqual(changes[0].path, editChange.path,
+                          "rename Change carries the new path and differs")
+    }
+
+    func testCleanUntouchedReloadChangeIsDistinguishable() throws {
+        let document = NativeEditorDocument(path: "/tmp/reload-change", text: "before")
+        var changes: [NativeEditorDocument.Change] = []
+        document.onChange = { changes.append($0) }
+        try cursor(document, 0)
+        let preReload = try XCTUnwrap(changes.last)
+        XCTAssertEqual(preReload.id, "/tmp/reload-change")
+        XCTAssertEqual(preReload.path, "/tmp/reload-change")
+        XCTAssertEqual(preReload.bufferEpoch, 0)
+        XCTAssertEqual(preReload.bufferVersion, 0)
+        XCTAssertFalse(preReload.isDirty)
+
+        // Clean untouched reload: the fresh Buffer restarts at version 0,
+        // but reseed bumps bufferEpoch, so the Change must differ.
+        changes.removeAll()
+        let fingerprint = DiskFingerprint(
+            modificationDate: Date(timeIntervalSince1970: 5), sizeBytes: 5)
+        XCTAssertTrue(document.reloadFromBuffer(
+            Buffer.fromText("after"),
+            metadata: NativeEditorDocument.DocumentMetadata(
+                fileBytes: 5, diskFingerprint: fingerprint, baseline: .currentText)))
+        XCTAssertEqual(changes.count, 1)
+        let postReload = changes[0]
+        XCTAssertEqual(document.text, "after")
+        XCTAssertEqual(postReload.id, preReload.id)
+        XCTAssertEqual(postReload.path, preReload.path)
+        XCTAssertEqual(postReload.bufferVersion, document.editor.buffer.version)
+        XCTAssertEqual(postReload.bufferVersion, preReload.bufferVersion,
+                       "fresh Buffer.fromText restarts at version 0")
+        XCTAssertEqual(postReload.bufferEpoch, document.editor.bufferEpoch)
+        XCTAssertEqual(postReload.bufferEpoch, preReload.bufferEpoch + 1)
+        XCTAssertNotEqual(postReload, preReload,
+                          "reload Change must be distinguishable from pre-reload")
+        XCTAssertNotEqual(postReload.bufferEpoch, preReload.bufferEpoch)
+        XCTAssertFalse(postReload.isDirty)
+
+        // Editing after reload advances bufferVersion within the new epoch.
+        changes.removeAll()
+        _ = try document.insertText("!")
+        let edited = try XCTUnwrap(changes.last)
+        XCTAssertEqual(edited.bufferEpoch, postReload.bufferEpoch)
+        XCTAssertGreaterThan(edited.bufferVersion, postReload.bufferVersion)
+        XCTAssertNotEqual(edited, postReload)
+
+        // A second reload bumps epoch again and is distinguishable from both.
+        changes.removeAll()
+        XCTAssertTrue(document.reloadFromBuffer(
+            Buffer.fromText("third"),
+            metadata: NativeEditorDocument.DocumentMetadata(baseline: .currentText)))
+        let secondReload = try XCTUnwrap(changes.last)
+        XCTAssertEqual(secondReload.bufferEpoch, postReload.bufferEpoch + 1)
+        XCTAssertNotEqual(secondReload, edited)
+        XCTAssertNotEqual(secondReload, postReload)
     }
 
     func testReloadFromBufferReseedRulesMetadataAndPendingCapture() throws {
@@ -320,6 +382,7 @@ final class NativeEditorDocumentTests: XCTestCase {
         document.setSyntaxHighlights(
             [KestrelSyntax.HighlightSpan(startByte: 0, endByte: 3, scope: .keyword)],
             theme: Theme.kestrelNight())
+        XCTAssertEqual(document.editor.highlights.count, 1)
         XCTAssertGreaterThan(document.undoTree.transactionCount, 0)
 
         let hostID = UUID()
@@ -342,12 +405,15 @@ final class NativeEditorDocumentTests: XCTestCase {
             holdsFullText: true,
             diskFingerprint: fingerprint,
             baseline: .currentText)
-        document.reloadFromBuffer(Buffer.fromText("new\ndisk\n"), metadata: cleanMetadata)
+        XCTAssertTrue(document.reloadFromBuffer(
+            Buffer.fromText("new\ndisk\n"), metadata: cleanMetadata))
         XCTAssertEqual(document.text, "new\ndisk\n")
         XCTAssertEqual(document.undoTree.transactionCount, 0)
         XCTAssertFalse(document.canUndo)
         XCTAssertTrue(document.foldRanges.isEmpty)
         XCTAssertTrue(document.foldState.hiddenLines.isEmpty)
+        XCTAssertTrue(document.editor.highlights.isEmpty,
+                      "reseed clears syntax highlights")
         XCTAssertTrue(document.hasSavedBaseline)
         XCTAssertFalse(document.isDirty)
         XCTAssertEqual(
@@ -369,12 +435,12 @@ final class NativeEditorDocumentTests: XCTestCase {
         // Carried-text dirty reload: reseed then clear baseline after reseed
         // so the document stays dirty and uses the no-baseline truth table.
         changes.removeAll()
-        document.reloadFromBuffer(
+        XCTAssertTrue(document.reloadFromBuffer(
             Buffer.fromText("carried"),
             metadata: NativeEditorDocument.DocumentMetadata(
                 origin: .local, fileBytes: 0, degradation: .none,
                 largeFileAssessment: nil, holdsFullText: true,
-                diskFingerprint: nil, baseline: .absent))
+                diskFingerprint: nil, baseline: .absent)))
         XCTAssertEqual(document.text, "carried")
         XCTAssertFalse(document.hasSavedBaseline)
         XCTAssertTrue(document.isDirty)
@@ -391,14 +457,16 @@ final class NativeEditorDocumentTests: XCTestCase {
         // Recovery with readable disk: recovered payload stays dirty against
         // the readable disk text baseline.
         changes.removeAll()
-        document.reloadFromBuffer(
+        XCTAssertTrue(document.reloadFromBuffer(
             Buffer.fromText("recovered"),
             metadata: NativeEditorDocument.DocumentMetadata(
                 fileBytes: 9, diskFingerprint: fingerprint,
-                baseline: .savedText("on disk\n")))
+                baseline: .savedText("on disk\n"))))
         XCTAssertEqual(document.text, "recovered")
         XCTAssertTrue(document.hasSavedBaseline)
         XCTAssertTrue(document.isDirty)
+        XCTAssertEqual(document.fileBytes, 9)
+        XCTAssertEqual(document.diskFingerprint, fingerprint)
         XCTAssertEqual(
             document.checkExternalChange(diskBytes: Array("on disk\n".utf8)), .localOnly)
         XCTAssertEqual(
@@ -408,9 +476,9 @@ final class NativeEditorDocumentTests: XCTestCase {
         XCTAssertEqual(document.checkExternalChange(diskBytes: nil), .deleted)
 
         // Recovery with missing/unreadable disk: baseline cleared after reseed.
-        document.reloadFromBuffer(
+        XCTAssertTrue(document.reloadFromBuffer(
             Buffer.fromText("recovered"),
-            metadata: NativeEditorDocument.DocumentMetadata(baseline: .absent))
+            metadata: NativeEditorDocument.DocumentMetadata(baseline: .absent)))
         XCTAssertFalse(document.hasSavedBaseline)
         XCTAssertTrue(document.isDirty)
         XCTAssertEqual(
@@ -421,9 +489,9 @@ final class NativeEditorDocumentTests: XCTestCase {
         // mark after reseed+edit; fresh capture adopts the live buffer.
         let captureDocument = NativeEditorDocument(path: "/tmp/reload-capture", text: "abc")
         XCTAssertEqual(captureDocument.captureSaveBytes(), Array("abc".utf8))
-        captureDocument.reloadFromBuffer(
+        XCTAssertTrue(captureDocument.reloadFromBuffer(
             Buffer.fromText("xyz"),
-            metadata: NativeEditorDocument.DocumentMetadata())
+            metadata: NativeEditorDocument.DocumentMetadata()))
         XCTAssertTrue(captureDocument.hasPendingSaveCapture)
         XCTAssertFalse(captureDocument.isDirty)
         try cursor(captureDocument, 3)
@@ -436,6 +504,72 @@ final class NativeEditorDocumentTests: XCTestCase {
         XCTAssertTrue(captureDocument.markSaved(diskFingerprint: nil))
         XCTAssertFalse(captureDocument.hasPendingSaveCapture)
         XCTAssertFalse(captureDocument.isDirty)
+    }
+
+    func testLargeFileReloadBaselineKeepsVersionOnlyDirtyRules() throws {
+        // Tiny buffer flagged large via LoadOptions so the version-only dirty
+        // rule is exercised without an 8 MiB allocation.
+        let largeMode = KestrelBuffer.LargeFileMode(thresholdBytes: 1)
+        let largeBuffer = try Buffer.load(
+            bytes: Array("large".utf8),
+            options: LoadOptions(largeFileMode: largeMode))
+        XCTAssertTrue(largeBuffer.isLargeFile)
+        let document = NativeEditorDocument(path: "/tmp/large-reload", text: "small")
+        XCTAssertTrue(document.reloadFromBuffer(
+            largeBuffer,
+            metadata: NativeEditorDocument.DocumentMetadata(
+                fileBytes: 5, baseline: .currentText)))
+        XCTAssertTrue(document.editor.buffer.isLargeFile)
+        XCTAssertTrue(document.hasSavedBaseline)
+        XCTAssertFalse(document.isDirty)
+
+        try cursor(document, 5)
+        _ = try document.insertText("!")
+        XCTAssertEqual(document.text, "large!")
+        XCTAssertTrue(document.isDirty)
+        _ = try document.undo()
+        XCTAssertEqual(document.text, "large")
+        XCTAssertTrue(document.isDirty,
+                      "large files stay dirty by version after undo")
+
+        // Reload with absent baseline stays dirty and uses the no-baseline
+        // truth table.
+        let absentBuffer = try Buffer.load(
+            bytes: Array("large".utf8),
+            options: LoadOptions(largeFileMode: largeMode))
+        XCTAssertTrue(document.reloadFromBuffer(
+            absentBuffer,
+            metadata: NativeEditorDocument.DocumentMetadata(
+                fileBytes: 5, baseline: .absent)))
+        XCTAssertTrue(document.editor.buffer.isLargeFile)
+        XCTAssertFalse(document.hasSavedBaseline)
+        XCTAssertTrue(document.isDirty)
+        XCTAssertEqual(
+            document.checkExternalChange(diskBytes: Array("large".utf8)), .unchanged)
+        XCTAssertEqual(
+            document.checkExternalChange(diskBytes: Array("other".utf8)), .conflict)
+
+        // Explicit save re-establishes a clean version-only baseline.
+        document.markSaved()
+        XCTAssertTrue(document.hasSavedBaseline)
+        XCTAssertFalse(document.isDirty)
+
+        // Recovery-readable-disk baseline on a large buffer stays dirty
+        // against disk and classifies localOnly/unchanged.
+        let recoveredBuffer = try Buffer.load(
+            bytes: Array("recovered".utf8),
+            options: LoadOptions(largeFileMode: largeMode))
+        XCTAssertTrue(document.reloadFromBuffer(
+            recoveredBuffer,
+            metadata: NativeEditorDocument.DocumentMetadata(
+                fileBytes: 9, baseline: .savedText("on disk"))))
+        XCTAssertTrue(document.editor.buffer.isLargeFile)
+        XCTAssertTrue(document.hasSavedBaseline)
+        XCTAssertTrue(document.isDirty)
+        XCTAssertEqual(
+            document.checkExternalChange(diskBytes: Array("on disk".utf8)), .localOnly)
+        XCTAssertEqual(
+            document.checkExternalChange(diskBytes: Array("recovered".utf8)), .unchanged)
     }
 
     func testNoBaselineExternalChangeMatchesShellStrictUTF8TruthTable() {
@@ -511,6 +645,33 @@ final class NativeEditorDocumentTests: XCTestCase {
             XCTAssertEqual(
                 CoreExternalClassifier.classify(
                     savedText: "carried", bufferText: "carried", diskBytes: diskBytes),
+                expected)
+        }
+
+        // Dirty saved-baseline parity: valid baseline/live/other, BOM'd
+        // baseline bytes, and lossy invalid bytes all match the engine path.
+        let dirty = NativeEditorDocument(
+            path: "/tmp/saved-dirty", text: "mine", savedText: "saved")
+        XCTAssertTrue(dirty.hasSavedBaseline)
+        XCTAssertTrue(dirty.isDirty)
+        let utf8BOMSaved: [UInt8] = [0xEF, 0xBB, 0xBF] + Array("saved".utf8)
+        let utf16SavedBytes: [UInt8] = [0xFF, 0xFE]
+            + Array("saved".utf16.flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] })
+        let invalidSavedBytes: [UInt8] = Array("saved".utf8) + [0xFF]
+        let dirtyCases: [([UInt8]?, ExternalChangeVerdict)] = [
+            (Array("saved".utf8), .localOnly),
+            (Array("mine".utf8), .unchanged),
+            (Array("other".utf8), .conflict),
+            (utf8BOMSaved, .localOnly),
+            (utf16SavedBytes, .localOnly),
+            (invalidSavedBytes, .conflict),
+            (nil, .deleted),
+        ]
+        for (diskBytes, expected) in dirtyCases {
+            XCTAssertEqual(dirty.checkExternalChange(diskBytes: diskBytes), expected)
+            XCTAssertEqual(
+                CoreExternalClassifier.classify(
+                    savedText: "saved", bufferText: "mine", diskBytes: diskBytes),
                 expected)
         }
     }
@@ -860,7 +1021,10 @@ final class NativeEditorDocumentTests: XCTestCase {
             document.checkExternalChange(diskBytes: Array("saved".utf8)), .localOnly)
 
         // Stale capture still blocks markSaved from adopting the live buffer;
-        // shell metadata must not change on a refused mark.
+        // shell metadata must not change on a refused mark. Because no
+        // projected Change field changes, onChange stays silent.
+        var changes: [NativeEditorDocument.Change] = []
+        document.onChange = { changes.append($0) }
         let staleFingerprint = DiskFingerprint(
             modificationDate: Date(timeIntervalSince1970: 1), sizeBytes: 1)
         XCTAssertFalse(document.markSaved(diskFingerprint: staleFingerprint))
@@ -868,6 +1032,8 @@ final class NativeEditorDocumentTests: XCTestCase {
         XCTAssertTrue(document.isDirty)
         XCTAssertTrue(document.hasPendingSaveCapture)
         XCTAssertEqual(document.fileBytes, 0)
+        XCTAssertTrue(changes.isEmpty,
+                      "refused stale mark emits no Change (fields unchanged)")
 
         // A fresh capture adopts the live buffer and updates metadata.
         XCTAssertEqual(document.captureSaveBytes(), Array("abc!".utf8))
@@ -876,6 +1042,8 @@ final class NativeEditorDocumentTests: XCTestCase {
         XCTAssertTrue(document.markSaved(diskFingerprint: freshFingerprint))
         XCTAssertFalse(document.hasPendingSaveCapture)
         XCTAssertFalse(document.isDirty)
+        XCTAssertEqual(changes.count, 1)
+        XCTAssertFalse(changes[0].isDirty)
         XCTAssertEqual(document.diskFingerprint, freshFingerprint)
         XCTAssertEqual(document.fileBytes, 4)
         XCTAssertEqual(
