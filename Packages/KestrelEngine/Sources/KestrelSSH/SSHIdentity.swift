@@ -1,10 +1,10 @@
+import CryptoKit
 // Public keys, host keys, and OpenSSH private-key identities.
 //
 // D2: pure Swift over CryptoKit/Security — Ed25519 (Curve25519.Signing),
 // ECDSA P-256/P-384/P-521, and RSA host-key verification via Security
 // SecKey. Private key material is never printed or logged.
 import Foundation
-import CryptoKit
 import Security
 
 /// Supported NIST ECDSA curves for SSH keys.
@@ -58,7 +58,10 @@ public struct SSHHostKey: Equatable, Hashable, Sendable {
             }
             parsed = .ed25519(publicKey: key)
         case "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521":
-            guard let curve = SSHECDSACurve(rawValue: String(algorithm.dropFirst("ecdsa-sha2-".count))) else {
+            guard
+                let curve = SSHECDSACurve(
+                    rawValue: String(algorithm.dropFirst("ecdsa-sha2-".count)))
+            else {
                 throw SSHError.unsupportedAlgorithm(algorithm)
             }
             let curveName = try reader.readStringUTF8()
@@ -400,6 +403,7 @@ public struct Identity: @unchecked Sendable, Equatable, CustomStringConvertible,
         case ecdsaP256(P256.Signing.PrivateKey)
         case ecdsaP384(P384.Signing.PrivateKey)
         case ecdsaP521(P521.Signing.PrivateKey)
+        case rsa(SecKey)
     }
 
     private let material: Material
@@ -454,6 +458,28 @@ public struct Identity: @unchecked Sendable, Equatable, CustomStringConvertible,
             return SSHECDSACurve.nistp384.algorithmName
         case .ecdsaP521:
             return SSHECDSACurve.nistp521.algorithmName
+        case .rsa:
+            // Prefer SHA-512, fall back to SHA-256; never SHA-1 ssh-rsa.
+            if serverSignatureAlgorithms.contains("rsa-sha2-512") { return "rsa-sha2-512" }
+            if serverSignatureAlgorithms.contains("rsa-sha2-256") { return "rsa-sha2-256" }
+            return "rsa-sha2-512"
+        }
+    }
+
+    /// Resolves the authentication signature algorithm for this identity,
+    /// enforcing RFC 8332 SHA-2-only RSA when the server advertises
+    /// `server-sig-algs`.
+    public func resolveAuthAlgorithm(serverSignatureAlgorithms: [String]) throws -> String {
+        switch material {
+        case .rsa:
+            if serverSignatureAlgorithms.isEmpty { return "rsa-sha2-512" }
+            if serverSignatureAlgorithms.contains("rsa-sha2-512") { return "rsa-sha2-512" }
+            if serverSignatureAlgorithms.contains("rsa-sha2-256") { return "rsa-sha2-256" }
+            throw SSHError.unsupportedAlgorithm(
+                "RSA user authentication requires rsa-sha2-256 or rsa-sha2-512; server offered \(serverSignatureAlgorithms.joined(separator: ","))"
+            )
+        default:
+            return authAlgorithm(serverSignatureAlgorithms: serverSignatureAlgorithms)
         }
     }
 
@@ -463,6 +489,26 @@ public struct Identity: @unchecked Sendable, Equatable, CustomStringConvertible,
     /// Encrypted keys fail with a typed passphrase error; wrong/garbage input
     /// fails with a typed identity error.
     public init(opensshPEM pem: String, passphrase: String? = nil) throws {
+        if pem.range(of: "-----BEGIN RSA PRIVATE KEY-----") != nil {
+            let loaded = try SSHRSA.loadPKCS1PEM(
+                pem, begin: "-----BEGIN RSA PRIVATE KEY-----",
+                end: "-----END RSA PRIVATE KEY-----")
+            self.init(
+                material: .rsa(loaded.seckey), kind: .rsa,
+                publicKeyBlob: loaded.publicKeyBlob)
+            return
+        }
+        if pem.range(of: "-----BEGIN PRIVATE KEY-----") != nil {
+            let loaded = try SSHRSA.loadPKCS8PEM(pem)
+            self.init(
+                material: .rsa(loaded.seckey), kind: .rsa,
+                publicKeyBlob: loaded.publicKeyBlob)
+            return
+        }
+        if pem.range(of: "-----BEGIN ENCRYPTED PRIVATE KEY-----") != nil {
+            throw SSHIdentityError.encryptedKeyUnsupported(
+                cipher: "pkcs8-encrypted", kdf: "pkcs8")
+        }
         let blob = try Self.decodeOpenSSHPEM(pem)
         var reader = SSHReader(blob)
         let magic: [UInt8] = Array("openssh-key-v1".utf8) + [0]
@@ -472,7 +518,7 @@ public struct Identity: @unchecked Sendable, Equatable, CustomStringConvertible,
         }
         let cipher = try reader.readStringUTF8()
         let kdf = try reader.readStringUTF8()
-        _ = try reader.readString()  // kdfoptions
+        let kdfOptions = try reader.readString()
         let keyCount = try reader.readUInt32()
         guard keyCount >= 1, keyCount <= 64 else {
             throw SSHIdentityError.malformed("invalid key count \(keyCount)")
@@ -481,17 +527,83 @@ public struct Identity: @unchecked Sendable, Equatable, CustomStringConvertible,
         for _ in 0..<keyCount {
             publicBlobs.append(try reader.readString())
         }
-        let privateSection = try reader.readString()
+        let encryptedSection = try reader.readString()
         guard reader.isAtEnd else {
             throw SSHIdentityError.malformed("trailing bytes after private key section")
         }
-        guard cipher == "none" && kdf == "none" else {
-            if passphrase == nil {
+        let isEncrypted: Bool
+        let privateSection: [UInt8]
+        if cipher == "none" && kdf == "none" {
+            isEncrypted = false
+            privateSection = encryptedSection
+        } else {
+            isEncrypted = true
+            guard passphrase != nil else {
                 throw SSHIdentityError.passphraseRequired(
                     cipher: cipher.isEmpty ? "unknown" : cipher)
             }
-            throw SSHIdentityError.encryptedKeyUnsupported(
-                cipher: cipher.isEmpty ? "unknown" : cipher, kdf: kdf.isEmpty ? "unknown" : kdf)
+            guard let cipherSuite = SSHOpenSSHKeyCipher(rawValue: cipher) else {
+                throw SSHIdentityError.encryptedKeyUnsupported(
+                    cipher: cipher.isEmpty ? "unknown" : cipher, kdf: kdf.isEmpty ? "unknown" : kdf)
+            }
+            guard kdf == "bcrypt" else {
+                throw SSHIdentityError.encryptedKeyUnsupported(
+                    cipher: cipher.isEmpty ? "unknown" : cipher, kdf: kdf.isEmpty ? "unknown" : kdf)
+            }
+            var optionsReader = SSHReader(kdfOptions)
+            let salt = try optionsReader.readString()
+            let rounds = try optionsReader.readUInt32()
+            guard optionsReader.isAtEnd else {
+                throw SSHIdentityError.malformed("trailing bytes in bcrypt KDF options")
+            }
+            guard !salt.isEmpty, rounds >= 1, rounds <= 100_000 else {
+                throw SSHIdentityError.malformed("invalid bcrypt KDF parameters")
+            }
+            let passphraseText = passphrase ?? ""
+            // Passphrases are byte sequences, but text entry on macOS may
+            // present NFC or NFD; try equivalent normalizations only when the
+            // text is non-ASCII (where they differ).
+            var candidatePasswords: [[UInt8]] = [Array(passphraseText.utf8)]
+            let nfc = Array(passphraseText.precomposedStringWithCanonicalMapping.utf8)
+            let nfd = Array(passphraseText.decomposedStringWithCanonicalMapping.utf8)
+            for candidate in [nfc, nfd] where !candidatePasswords.contains(candidate) {
+                candidatePasswords.append(candidate)
+            }
+            var decrypted: [UInt8]?
+            for passwordBytes in candidatePasswords {
+                guard
+                    let derived = SSHBCryptPBKDF.derive(
+                        password: passwordBytes, salt: salt,
+                        keyLen: cipherSuite.keyLength + cipherSuite.ivLength,
+                        rounds: Int(rounds))
+                else {
+                    throw SSHIdentityError.incorrectPassphrase
+                }
+                let key = Array(derived[0..<cipherSuite.keyLength])
+                let iv = Array(derived[cipherSuite.keyLength...])
+                guard
+                    let plaintext = SSHOpenSSHAES.decrypt(
+                        cipher: cipherSuite, key: key, iv: iv, data: encryptedSection)
+                else {
+                    throw SSHIdentityError.malformed("AES decryption of private key failed")
+                }
+                if plaintext.count >= 8 {
+                    let check1 =
+                        UInt32(plaintext[0]) << 24 | UInt32(plaintext[1]) << 16
+                        | UInt32(plaintext[2]) << 8 | UInt32(plaintext[3])
+                    let check2 =
+                        UInt32(plaintext[4]) << 24 | UInt32(plaintext[5]) << 16
+                        | UInt32(plaintext[6]) << 8 | UInt32(plaintext[7])
+                    if check1 == check2 {
+                        decrypted = plaintext
+                        break
+                    }
+                }
+            }
+            guard let decrypted else {
+                throw SSHIdentityError.incorrectPassphrase
+            }
+            privateSection = decrypted
         }
         guard keyCount == 1 else {
             throw SSHIdentityError.malformed("multiple keys in one file are not supported")
@@ -502,6 +614,9 @@ public struct Identity: @unchecked Sendable, Equatable, CustomStringConvertible,
         let check1 = try privateReader.readUInt32()
         let check2 = try privateReader.readUInt32()
         guard check1 == check2 else {
+            if isEncrypted {
+                throw SSHIdentityError.incorrectPassphrase
+            }
             throw SSHIdentityError.malformed("private key check integers differ")
         }
         let keyType = try privateReader.readStringUTF8()
@@ -534,8 +649,9 @@ public struct Identity: @unchecked Sendable, Equatable, CustomStringConvertible,
             _ = try privateReader.readString()  // comment
             try Self.validatePadding(&privateReader)
         case "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521":
-            guard let curve = SSHECDSACurve(
-                rawValue: String(keyType.dropFirst("ecdsa-sha2-".count)))
+            guard
+                let curve = SSHECDSACurve(
+                    rawValue: String(keyType.dropFirst("ecdsa-sha2-".count)))
             else {
                 throw SSHIdentityError.unsupportedKeyType(keyType)
             }
@@ -556,7 +672,17 @@ public struct Identity: @unchecked Sendable, Equatable, CustomStringConvertible,
             _ = try privateReader.readString()  // comment
             try Self.validatePadding(&privateReader)
         case "ssh-rsa":
-            throw SSHIdentityError.unsupportedKeyType("ssh-rsa")
+            let n = try privateReader.readMPInt()
+            let e = try privateReader.readMPInt()
+            let d = try privateReader.readMPInt()
+            let iqmp = try privateReader.readMPInt()
+            let p = try privateReader.readMPInt()
+            let q = try privateReader.readMPInt()
+            let loaded = try SSHRSA.loadOpenSSHFields(
+                n: n, e: e, d: d, iqmp: iqmp, p: p, q: q)
+            built = (.rsa(loaded.seckey), .rsa, loaded.publicKeyBlob)
+            _ = try privateReader.readString()  // comment
+            try Self.validatePadding(&privateReader)
         default:
             throw SSHIdentityError.unsupportedKeyType(keyType)
         }
@@ -706,6 +832,16 @@ public struct Identity: @unchecked Sendable, Equatable, CustomStringConvertible,
                 scalar: Array(key.rawRepresentation),
                 point: Array(key.publicKey.x963Representation),
                 comment: comment, into: &privateSection)
+        case .rsa(let key):
+            let fields = try SSHRSA.exportOpenSSHFields(key)
+            privateSection.writeString("ssh-rsa")
+            privateSection.writeMPInt(fields.n)
+            privateSection.writeMPInt(fields.e)
+            privateSection.writeMPInt(fields.d)
+            privateSection.writeMPInt(fields.iqmp)
+            privateSection.writeMPInt(fields.p)
+            privateSection.writeMPInt(fields.q)
+            privateSection.writeString(comment)
         }
         var pad: UInt8 = 1
         while privateSection.bytes.count % 8 != 0 {
@@ -747,30 +883,61 @@ public struct Identity: @unchecked Sendable, Equatable, CustomStringConvertible,
 
     /// Returns the SSH signature blob (string algorithm + string signature)
     /// over `signedData` for public-key authentication.
-    func signatureBlob(signedData: [UInt8], algorithm: String) throws -> [UInt8] {
-        let signatureAlgorithm = authAlgorithm()
-        guard algorithm == signatureAlgorithm else {
-            throw SSHError.invalidArgument(
-                "identity cannot sign with algorithm \(algorithm) (expected \(signatureAlgorithm))")
-        }
+    public func signatureBlob(signedData: [UInt8], algorithm: String? = nil) throws -> [UInt8] {
+        let algorithm = try algorithm ?? resolveAuthAlgorithm(serverSignatureAlgorithms: [])
         var writer = SSHWriter()
-        writer.writeString(signatureAlgorithm)
+        writer.writeString(algorithm)
         switch material {
         case .ed25519(let key):
+            guard algorithm == "ssh-ed25519" else {
+                throw SSHError.invalidArgument(
+                    "Ed25519 identity cannot sign with algorithm \(algorithm)")
+            }
             let signature = try key.signature(for: Data(signedData))
             writer.writeString(Array(signature))
         case .ecdsaP256(let key):
+            guard algorithm == SSHECDSACurve.nistp256.algorithmName else {
+                throw SSHError.invalidArgument("ECDSA P-256 algorithm mismatch")
+            }
             let raw = try key.signature(for: Data(signedData)).rawRepresentation
             try Self.writeECDSASignature(
                 raw: Array(raw), coordinateSize: 32, into: &writer)
         case .ecdsaP384(let key):
+            guard algorithm == SSHECDSACurve.nistp384.algorithmName else {
+                throw SSHError.invalidArgument("ECDSA P-384 algorithm mismatch")
+            }
             let raw = try key.signature(for: Data(signedData)).rawRepresentation
             try Self.writeECDSASignature(
                 raw: Array(raw), coordinateSize: 48, into: &writer)
         case .ecdsaP521(let key):
+            guard algorithm == SSHECDSACurve.nistp521.algorithmName else {
+                throw SSHError.invalidArgument("ECDSA P-521 algorithm mismatch")
+            }
             let raw = try key.signature(for: Data(signedData)).rawRepresentation
             try Self.writeECDSASignature(
                 raw: Array(raw), coordinateSize: 66, into: &writer)
+        case .rsa(let key):
+            let securityAlgorithm: SecKeyAlgorithm
+            switch algorithm {
+            case "rsa-sha2-256":
+                securityAlgorithm = .rsaSignatureMessagePKCS1v15SHA256
+            case "rsa-sha2-512":
+                securityAlgorithm = .rsaSignatureMessagePKCS1v15SHA512
+            default:
+                throw SSHError.unsupportedAlgorithm(
+                    "RSA identity will not sign with \(algorithm)")
+            }
+            var error: Unmanaged<CFError>?
+            guard
+                let signature = SecKeyCreateSignature(
+                    key, securityAlgorithm, Data(signedData) as CFData, &error) as Data?
+            else {
+                let message =
+                    error?.takeRetainedValue().localizedDescription
+                    ?? "RSA signing failed"
+                throw SSHError.cryptoError(message)
+            }
+            writer.writeString(Array(signature))
         }
         return writer.bytes
     }

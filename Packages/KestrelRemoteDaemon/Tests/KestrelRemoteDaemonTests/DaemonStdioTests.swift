@@ -1,12 +1,12 @@
+import Darwin
+import Foundation
+import KestrelRemoteProto
 // Behaviour tests for the real kestrel-remote --stdio binary over pipes:
 // CLI/startup errors, token gate, Hello negotiation, capability/protocol
 // gates, stateful Exec/Fs/Search/Watch/PTY/LSP sessions, Cancel, root
 // confinement, v2 mutations and EOF shutdown. Ported from
 // core/crates/remote/tests/daemon_stdio*.rs.
 import XCTest
-import Foundation
-import Darwin
-import KestrelRemoteProto
 
 private func binaryPath() -> String {
     let packageRoot = URL(fileURLWithPath: #filePath)
@@ -168,7 +168,28 @@ private final class DaemonHarness: @unchecked Sendable {
     }
 
     deinit {
-        if process.isRunning { process.terminate() }
+        forceStop()
+    }
+
+    /// Always reap the daemon process on test failure/teardown so no orphan
+    /// or spawned child process survives the test run.
+    func forceStop() {
+        try? stdinPipe.fileHandleForWriting.close()
+        let gracefulDeadline = Date(timeIntervalSinceNow: 1.0)
+        while process.isRunning && Date() < gracefulDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        if process.isRunning {
+            process.terminate()
+            let killDeadline = Date(timeIntervalSinceNow: 1.0)
+            while process.isRunning && Date() < killDeadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+        }
+        if process.isRunning {
+            _ = kill(process.processIdentifier, SIGKILL)
+            process.waitUntilExit()
+        }
     }
 
     var stderrText: String {
@@ -431,7 +452,8 @@ final class DaemonStdioSessionTests: XCTestCase {
         XCTAssertTrue(sawCancelled)
 
         // Fs atomic write/read + v2 mutations.
-        try daemon.send(.fsWrite(id: 10, path: "src/main.rs", data: "fn main() {}\r\n", atomic: true))
+        try daemon.send(
+            .fsWrite(id: 10, path: "src/main.rs", data: "fn main() {}\r\n", atomic: true))
         XCTAssertEqual(daemon.frames.collect(id: 10, timeout: 5).last, .ack(id: 10))
         try daemon.send(.fsRead(id: 11, path: "src/main.rs", offset: nil, maxBytes: nil))
         XCTAssertEqual(
@@ -488,7 +510,8 @@ final class DaemonStdioSessionTests: XCTestCase {
         XCTAssertNotNil(created)
         try daemon.send(.cancel(id: 22, target: 21))
         let watchTerminal = daemon.frames.collect(id: 21, timeout: 3)
-        XCTAssertEqual(watchTerminal.last, .error(id: 21, code: .cancelled, message: "watch cancelled"))
+        XCTAssertEqual(
+            watchTerminal.last, .error(id: 21, code: .cancelled, message: "watch cancelled"))
         XCTAssertEqual(daemon.frames.collect(id: 22, timeout: 3).last, .ack(id: 22))
 
         // PTY: input echo, resize, close -> Exit.
@@ -634,6 +657,327 @@ final class DaemonStdioSessionTests: XCTestCase {
         try daemon.send(
             .exec(
                 id: 9, program: "sleep", args: ["30"], cwd: nil, env: [], stdin: nil,
+                timeoutMs: nil))
+        Thread.sleep(forTimeInterval: 0.1)
+        let started = Date()
+        daemon.closeInput()
+        XCTAssertEqual(daemon.waitForExit(timeout: 5), 0)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5.0)
+    }
+}
+
+// End-to-end wire coverage against the real kestrel-remote binary spawned
+// with --stdio --root <tempRoot> --require-token (token via env per CLI).
+final class DaemonStdioWireE2ETests: XCTestCase {
+    private let token = "0123456789abcdef0123456789abcdef"
+
+    func testBadAndMissingTokenRejectedCleanly() throws {
+        let root = TempDir(label: "e2e-token")
+        let bad = try DaemonHarness(
+            args: ["--stdio", "--root", root.path, "--require-token"],
+            env: ["KESTREL_REMOTE_TOKEN": token])
+        defer { bad.forceStop() }
+        try bad.send(hello(id: 1, token: "wrong-token-0123456789abcdef"))
+        let refused = bad.frames.collect(id: 1, timeout: 5)
+        guard case .error(let id, let code, _) = refused.last else {
+            return XCTFail("expected Forbidden, got \(refused)")
+        }
+        XCTAssertEqual(id, 1)
+        XCTAssertEqual(code, .forbidden)
+        XCTAssertEqual(bad.waitForExit(timeout: 5), 0)
+
+        let missing = try DaemonHarness(
+            args: ["--stdio", "--root", root.path, "--require-token"],
+            env: ["KESTREL_REMOTE_TOKEN": token])
+        defer { missing.forceStop() }
+        try missing.send(hello(id: 2, token: nil))
+        let missingFrames = missing.frames.collect(id: 2, timeout: 5)
+        guard case .error(_, let missingCode, _) = missingFrames.last else {
+            return XCTFail("expected Forbidden, got \(missingFrames)")
+        }
+        XCTAssertEqual(missingCode, .forbidden)
+        XCTAssertEqual(missing.waitForExit(timeout: 5), 0)
+    }
+
+    func testFullDaemonWireJourney() throws {
+        let base = TempDir(label: "e2e-root")
+        let root = base.full("proj")
+        let outside = base.full("outside")
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: outside, withIntermediateDirectories: true)
+        base.write("outside/secret.txt", "outside secret\n")
+        let outsideFile = base.full("outside/secret.txt")
+        let daemon = try DaemonHarness(
+            args: ["--stdio", "--root", root, "--require-token"],
+            env: ["KESTREL_REMOTE_TOKEN": token])
+        defer { daemon.forceStop() }
+
+        // Token-gated Hello -> Pong (protocol 2 + all capabilities).
+        try daemon.send(hello(id: 1, protocolMajor: 2, caps: .all(), token: token))
+        let pong = daemon.frames.collect(id: 1, timeout: 5)
+        guard case .pong(_, let negotiated, _, let caps) = pong.first else {
+            return XCTFail("expected Pong, got \(pong)")
+        }
+        XCTAssertEqual(negotiated, 2)
+        XCTAssertTrue(
+            caps.exec && caps.pty && caps.fsRead && caps.fsWrite && caps.fsWatch && caps.search
+                && caps.fsMutate)
+
+        // Root containment: '../' escapes and symlinks pointing outside are refused.
+        try daemon.send(.fsRead(id: 2, path: "../outside/secret.txt", offset: nil, maxBytes: nil))
+        if case .error(_, let code, _) = daemon.frames.collect(id: 2, timeout: 5).last {
+            XCTAssertEqual(code, .forbidden)
+        } else {
+            XCTFail("expected forbidden relative escape")
+        }
+        try daemon.send(
+            .fsRead(id: 3, path: root + "/../outside/secret.txt", offset: nil, maxBytes: nil))
+        if case .error(_, let code, _) = daemon.frames.collect(id: 3, timeout: 5).last {
+            XCTAssertEqual(code, .forbidden)
+        } else {
+            XCTFail("expected forbidden absolute escape")
+        }
+        let escapeLink = root + "/escape-link"
+        try FileManager.default.createSymbolicLink(atPath: escapeLink, withDestinationPath: outside)
+        try daemon.send(.fsList(id: 4, path: escapeLink, includeHidden: false))
+        if case .error(_, let code, _) = daemon.frames.collect(id: 4, timeout: 5).last {
+            XCTAssertEqual(code, .forbidden)
+        } else {
+            XCTFail("expected forbidden symlink escape")
+        }
+        try daemon.send(
+            .fsRead(id: 5, path: escapeLink + "/secret.txt", offset: nil, maxBytes: nil))
+        if case .error(_, let code, _) = daemon.frames.collect(id: 5, timeout: 5).last {
+            XCTAssertEqual(code, .forbidden)
+        } else {
+            XCTFail("expected forbidden symlink read")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root + "/secret.txt"))
+
+        // Exec run: stdout/stderr + exit code.
+        try daemon.send(
+            .exec(
+                id: 10, program: "sh", args: ["-c", "echo exec-out; echo exec-err >&2; exit 3"],
+                cwd: nil, env: [], stdin: nil, timeoutMs: nil))
+        let execFrames = daemon.frames.collect(id: 10, timeout: 5)
+        var stdout = ""
+        var stderr = ""
+        for frame in execFrames {
+            if case .output(_, let stream, let data) = frame {
+                if stream == .stdout { stdout += data } else { stderr += data }
+            }
+        }
+        XCTAssertEqual(stdout, "exec-out\n")
+        XCTAssertEqual(stderr, "exec-err\n")
+        XCTAssertEqual(execFrames.last, .exit(id: 10, code: 3))
+
+        // Exec timeout -> typed timeout terminal within a bounded deadline.
+        let timeoutStarted = Date()
+        try daemon.send(
+            .exec(
+                id: 11, program: "sh", args: ["-c", "sleep 10"], cwd: nil, env: [],
+                stdin: nil, timeoutMs: 150))
+        let timeoutFrames = daemon.frames.collect(id: 11, timeout: 4)
+        if case .error(let id, let code, let message) = timeoutFrames.last {
+            XCTAssertEqual(id, 11)
+            XCTAssertEqual(code, .timeout)
+            XCTAssertTrue(message.contains("150"), message)
+        } else {
+            XCTFail("expected timeout error, got \(timeoutFrames)")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(timeoutStarted), 4.0)
+
+        // Exec cancel: Ack for Cancel id, Cancelled terminal for target id.
+        try daemon.send(
+            .exec(
+                id: 12, program: "sleep", args: ["30"], cwd: nil, env: [], stdin: nil,
+                timeoutMs: nil))
+        Thread.sleep(forTimeInterval: 0.1)
+        try daemon.send(.cancel(id: 13, target: 12))
+        var sawAck = false
+        var sawCancelled = false
+        let cancelDeadline = Date(timeIntervalSinceNow: 5)
+        while !(sawAck && sawCancelled) && Date() < cancelDeadline {
+            guard let frame = daemon.frames.next(timeout: 0.5) else { continue }
+            if case .ack(let id) = frame, id == 13 { sawAck = true }
+            if case .error(let id, let code, _) = frame, id == 12, code == .cancelled {
+                sawCancelled = true
+            }
+        }
+        XCTAssertTrue(sawAck)
+        XCTAssertTrue(sawCancelled)
+    }
+
+    func testFsPtyWatchSearchAndEOFFullJourney() throws {
+        let root = TempDir(label: "e2e-fs")
+        let daemon = try DaemonHarness(
+            args: ["--stdio", "--root", root.path, "--require-token"],
+            env: ["KESTREL_REMOTE_TOKEN": token])
+        defer { daemon.forceStop() }
+        try daemon.send(hello(id: 100, protocolMajor: 2, caps: .all(), token: token))
+        _ = daemon.frames.collect(id: 100, timeout: 5)
+
+        // Fs write/read/list/stat.
+        try daemon.send(.fsCreateDir(id: 99, path: "dir", all: true))
+        XCTAssertEqual(daemon.frames.collect(id: 99, timeout: 5).last, .ack(id: 99))
+        try daemon.send(.fsWrite(id: 101, path: "dir/a.txt", data: "alpha needle\n", atomic: true))
+        XCTAssertEqual(daemon.frames.collect(id: 101, timeout: 5).last, .ack(id: 101))
+        try daemon.send(.fsWrite(id: 102, path: "b.txt", data: "beta needle\n", atomic: false))
+        XCTAssertEqual(daemon.frames.collect(id: 102, timeout: 5).last, .ack(id: 102))
+        try daemon.send(.fsRead(id: 103, path: "dir/a.txt", offset: nil, maxBytes: nil))
+        XCTAssertEqual(
+            daemon.frames.collect(id: 103, timeout: 5).last,
+            .fsReadResult(id: 103, path: "dir/a.txt", data: "alpha needle\n", eof: true))
+        try daemon.send(.fsList(id: 104, path: root.path, includeHidden: false))
+        let listFrames = daemon.frames.collect(id: 104, timeout: 5)
+        guard case .fsListResult(_, _, let entries) = listFrames.last else {
+            return XCTFail("expected fsListResult, got \(listFrames)")
+        }
+        let names = Set(entries.map(\.name))
+        XCTAssertTrue(names.contains("dir"))
+        XCTAssertTrue(names.contains("b.txt"))
+        let dirEntry = entries.first { $0.name == "dir" }
+        XCTAssertEqual(dirEntry?.kind, .directory)
+        try daemon.send(.fsStat(id: 105, path: "dir/a.txt"))
+        let statFrames = daemon.frames.collect(id: 105, timeout: 5)
+        guard case .fsStatResult(_, let stat) = statFrames.last else {
+            return XCTFail("expected fsStatResult, got \(statFrames)")
+        }
+        XCTAssertEqual(stat.kind, .file)
+        XCTAssertEqual(stat.size, UInt64("alpha needle\n".utf8.count))
+        XCTAssertFalse(stat.readonly)
+
+        // v2 copy/rename/mkdir/remove.
+        try daemon.send(
+            .fsCopy(id: 110, path: root.full("b.txt"), to: root.full("copy.txt"), overwrite: false))
+        XCTAssertEqual(daemon.frames.collect(id: 110, timeout: 5).last, .ack(id: 110))
+        try daemon.send(
+            .fsRename(
+                id: 111, path: root.full("copy.txt"), to: root.full("moved.txt"),
+                overwrite: false))
+        XCTAssertEqual(daemon.frames.collect(id: 111, timeout: 5).last, .ack(id: 111))
+        try daemon.send(.fsCreateDir(id: 112, path: root.full("newdir/sub"), all: true))
+        XCTAssertEqual(daemon.frames.collect(id: 112, timeout: 5).last, .ack(id: 112))
+        try daemon.send(.fsRemove(id: 113, path: root.full("moved.txt")))
+        XCTAssertEqual(daemon.frames.collect(id: 113, timeout: 5).last, .ack(id: 113))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.full("newdir/sub")))
+
+        // Symlink and read-only guards fail closed.
+        let link = root.full("dangling")
+        try FileManager.default.createSymbolicLink(
+            atPath: link, withDestinationPath: root.full("missing-target"))
+        try daemon.send(.fsRead(id: 120, path: link, offset: nil, maxBytes: nil))
+        if case .error(_, let code, _) = daemon.frames.collect(id: 120, timeout: 5).last {
+            XCTAssertEqual(code, .notFound)
+        } else {
+            XCTFail("expected dangling symlink refusal")
+        }
+        let readonlyPath = root.full("readonly.txt")
+        try "locked\n".write(toFile: readonlyPath, atomically: true, encoding: .utf8)
+        _ = chmod(readonlyPath, 0o444)
+        try daemon.send(.fsWrite(id: 121, path: readonlyPath, data: "overwrite\n", atomic: false))
+        if case .error(_, let code, let message) = daemon.frames.collect(id: 121, timeout: 5).last {
+            XCTAssertEqual(code, .forbidden)
+            XCTAssertTrue(message.contains("read-only"), message)
+        } else {
+            XCTFail("expected read-only refusal")
+        }
+        try daemon.send(.fsWrite(id: 122, path: readonlyPath, data: "overwrite\n", atomic: true))
+        if case .error(_, let code, _) = daemon.frames.collect(id: 122, timeout: 5).last {
+            XCTAssertEqual(code, .forbidden)
+        } else {
+            XCTFail("expected read-only refusal for atomic write")
+        }
+        XCTAssertEqual(try String(contentsOfFile: readonlyPath, encoding: .utf8), "locked\n")
+
+        // Watch subscribes, real file writes on disk produce event frames.
+        try daemon.send(.fsWatch(id: 130, path: root.path, recursive: true))
+        Thread.sleep(forTimeInterval: 0.15)
+        let watched = root.write("watch-live.txt", "one\n")
+        let created = daemon.frames.waitFor(timeout: 5) { response in
+            if case .fsWatchEvent(let id, .created(let path)) = response,
+                id == 130, path == watched
+            {
+                return true
+            }
+            return false
+        }
+        XCTAssertNotNil(created, "no watch create event for \(watched)")
+        root.write("watch-live.txt", "one two three\n")
+        let modified = daemon.frames.waitFor(timeout: 5) { response in
+            if case .fsWatchEvent(let id, .modified(let path)) = response,
+                id == 130, path == watched
+            {
+                return true
+            }
+            return false
+        }
+        XCTAssertNotNil(modified, "no watch modify event for \(watched)")
+        try daemon.send(.cancel(id: 131, target: 130))
+        let watchTerminal = daemon.frames.collect(id: 130, timeout: 5)
+        XCTAssertEqual(
+            watchTerminal.last, .error(id: 130, code: .cancelled, message: "watch cancelled"))
+        XCTAssertEqual(daemon.frames.collect(id: 131, timeout: 5).last, .ack(id: 131))
+
+        // Search request produces matching hit + Exit 0.
+        try daemon.send(
+            .search(
+                id: 140, root: root.path, pattern: "needle", regex: false, caseSensitive: true,
+                glob: "*.txt", maxResults: nil))
+        let searchFrames = daemon.frames.collect(id: 140, timeout: 5)
+        XCTAssertEqual(searchFrames.last, .exit(id: 140, code: 0))
+        let matched = searchFrames.contains { frame in
+            if case .searchResult(_, let hit) = frame, hit.path.hasSuffix("b.txt"),
+                hit.line == 1, hit.text.contains("needle")
+            {
+                return true
+            }
+            return false
+        }
+        XCTAssertTrue(matched, "expected b.txt search hit, got \(searchFrames)")
+
+        // PTY spawn -> write/read -> resize -> close.
+        try daemon.send(
+            .ptyOpen(
+                id: 150, command: "/bin/sh", args: [], cwd: nil, env: [], cols: 80, rows: 24))
+        let opened = daemon.frames.waitFor(timeout: 3) { response in
+            if case .ptyOpened(let id) = response { return id == 150 }
+            return false
+        }
+        XCTAssertNotNil(opened)
+        try daemon.send(.ptyInput(id: 150, data: "echo pty-wire-e2e\r\n"))
+        var ptyText = ""
+        let sawEcho = daemon.frames.waitFor(timeout: 3) { response in
+            if case .ptyOutput(let id, let data) = response, id == 150 {
+                ptyText += data
+                if ptyText.components(separatedBy: "pty-wire-e2e").count - 1 >= 2 { return true }
+            }
+            return false
+        }
+        XCTAssertNotNil(sawEcho, ptyText)
+        try daemon.send(.ptyResize(id: 150, cols: 100, rows: 30))
+        try daemon.send(.ptyInput(id: 150, data: "stty size\r\n"))
+        var resizeText = ""
+        let sawResize = daemon.frames.waitFor(timeout: 3) { response in
+            if case .ptyOutput(let id, let data) = response, id == 150 {
+                resizeText += data
+                return resizeText.contains("30 100")
+            }
+            return false
+        }
+        XCTAssertNotNil(sawResize, resizeText)
+        try daemon.send(.ptyClose(id: 150))
+        let ptyTerminal = daemon.frames.collect(id: 150, timeout: 5)
+        if case .exit(let id, _) = ptyTerminal.last {
+            XCTAssertEqual(id, 150)
+        } else {
+            XCTFail("expected PTY Exit, got \(ptyTerminal)")
+        }
+
+        // stdin EOF -> bounded shutdown that kills running children and exits.
+        try daemon.send(
+            .exec(
+                id: 160, program: "sleep", args: ["30"], cwd: nil, env: [], stdin: nil,
                 timeoutMs: nil))
         Thread.sleep(forTimeInterval: 0.1)
         let started = Date()

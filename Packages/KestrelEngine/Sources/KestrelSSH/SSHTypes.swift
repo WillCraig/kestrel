@@ -20,8 +20,10 @@ public enum SSHDefaults {
     public static let channelWindow: UInt32 = 2 * 1024 * 1024
     /// Default maximum channel packet payload.
     public static let channelMaxPacket: UInt32 = 32 * 1024
-    /// Largest accepted SSH binary packet payload (defensive bound).
-    public static let maxPacketLength = 16 * 1024 * 1024
+    /// Largest accepted SSH binary packet payload (defensive bound). SSH
+    /// channel packets are bounded by `channelMaxPacket` (32 KiB); 1 MiB
+    /// leaves generous headroom while capping hostile length advertisements.
+    public static let maxPacketLength = 1 * 1024 * 1024
     /// Client identification string (without CRLF).
     public static let clientVersion = "SSH-2.0-KestrelSSH_1.0"
 }
@@ -79,7 +81,8 @@ public enum SSHError: Error, Equatable, Sendable, CustomStringConvertible {
         case .hostKeyRejected(let fingerprint):
             return "unknown host key rejected (SHA256:\(fingerprint))"
         case .hostKeyChanged(let fingerprint, let line):
-            return "host key changed (known_hosts line \(line), SHA256:\(fingerprint)); refusing to connect"
+            return
+                "host key changed (known_hosts line \(line), SHA256:\(fingerprint)); refusing to connect"
         case .knownHosts(let message):
             return "known_hosts error: \(message)"
         case .timeout:
@@ -87,7 +90,8 @@ public enum SSHError: Error, Equatable, Sendable, CustomStringConvertible {
         case .deadlineExceeded(let operation, let timeout):
             return "\(operation) timed out after \(timeout)"
         case .outputTooLarge(let command, let stream, let limit):
-            return "remote command `\(command)` produced more than \(limit) bytes of \(stream) output"
+            return
+                "remote command `\(command)` produced more than \(limit) bytes of \(stream) output"
         case .invalidArgument(let message):
             return "invalid argument: \(message)"
         case .closed:
@@ -126,6 +130,9 @@ public enum SSHIdentityError: Error, Equatable, Sendable, CustomStringConvertibl
     case passphraseRequired(cipher: String)
     /// The key is encrypted with a cipher/KDF not supported by this build.
     case encryptedKeyUnsupported(cipher: String, kdf: String)
+    /// The supplied passphrase failed to decrypt the private key (the
+    /// decrypted check integers do not match).
+    case incorrectPassphrase
     /// The public and private halves (or the embedded public key) disagree.
     case publicKeyMismatch
 
@@ -140,7 +147,9 @@ public enum SSHIdentityError: Error, Equatable, Sendable, CustomStringConvertibl
         case .passphraseRequired(let cipher):
             return "private key is encrypted (\(cipher)); a passphrase is required"
         case .encryptedKeyUnsupported(let cipher, let kdf):
-            return "encrypted private keys (\(cipher)/\(kdf)) are not supported; import an unencrypted key"
+            return "encrypted private keys (\(cipher)/\(kdf)) are not supported by this build"
+        case .incorrectPassphrase:
+            return "incorrect passphrase for encrypted private key"
         case .publicKeyMismatch:
             return "public and private halves of the key do not match"
         }
@@ -167,6 +176,18 @@ public struct ConnectionConfig: @unchecked Sendable {
     public var connectTimeout: Duration
     /// Bound on an unknown-host prompt. `.zero` disables the bound.
     public var hostKeyPromptTimeout: Duration
+    /// Idle interval between `keepalive@openssh.com` global requests.
+    /// `.zero` disables keepalives.
+    public var keepaliveInterval: Duration
+    /// Number of unanswered keepalives tolerated before closing with a
+    /// typed timeout error.
+    public var keepaliveCountMax: Int
+    /// Client-initiated rekey byte threshold (payload bytes sent since the
+    /// last key exchange). `0` disables byte-triggered rekeying.
+    public var rekeyBytesLimit: Int
+    /// Client-initiated rekey time threshold. `.zero` disables
+    /// time-triggered rekeying.
+    public var rekeyTimeLimit: Duration
 
     public init(
         host: String,
@@ -181,6 +202,10 @@ public struct ConnectionConfig: @unchecked Sendable {
         self.verifier = verifier
         self.connectTimeout = SSHDefaults.connectTimeout
         self.hostKeyPromptTimeout = SSHDefaults.hostKeyPromptTimeout
+        self.keepaliveInterval = .zero
+        self.keepaliveCountMax = 3
+        self.rekeyBytesLimit = 1 << 30
+        self.rekeyTimeLimit = .seconds(3600)
     }
 
     /// Builder-style port override.
@@ -201,6 +226,23 @@ public struct ConnectionConfig: @unchecked Sendable {
     public func withHostKeyPromptTimeout(_ timeout: Duration) -> ConnectionConfig {
         var copy = self
         copy.hostKeyPromptTimeout = timeout
+        return copy
+    }
+
+    /// Builder-style keepalive configuration (`interval == .zero` disables).
+    public func withKeepalive(interval: Duration, countMax: Int = 3) -> ConnectionConfig {
+        var copy = self
+        copy.keepaliveInterval = interval
+        copy.keepaliveCountMax = countMax
+        return copy
+    }
+
+    /// Builder-style client-initiated rekey thresholds (`bytes == 0` or
+    /// `time == .zero` disables that trigger).
+    public func withRekeyLimits(bytes: Int, time: Duration) -> ConnectionConfig {
+        var copy = self
+        copy.rekeyBytesLimit = bytes
+        copy.rekeyTimeLimit = time
         return copy
     }
 }
