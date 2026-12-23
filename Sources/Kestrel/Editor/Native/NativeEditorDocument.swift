@@ -902,6 +902,185 @@ public final class NativeEditorDocument {
         engine.displayRowForLogicalLine(line, widthPoints: widthPoints)
     }
 
+    // MARK: - Engine layout / geometry facade (Stage U3)
+
+    /// Last rendered frame's engine layout context (font metrics, advance,
+    /// tab width, viewport/gutter geometry). Shared by live direct frames
+    /// and view interaction geometry.
+    public var activeLayoutContext: EditorLayoutContext { engine.activeLayoutContext }
+
+    public func layoutGeometry(
+        widthPoints: Float? = nil,
+        options: EditorLayoutOptions = .init()
+    ) -> EditorLayoutGeometry {
+        engine.layoutGeometry(widthPoints: widthPoints, options: options)
+    }
+
+    public func layoutGutterWidth(
+        lineCount: Int? = nil,
+        showGutter: Bool? = nil,
+        options: EditorLayoutOptions = .init()
+    ) -> Float {
+        engine.layoutGutterWidth(
+            lineCount: lineCount, showGutter: showGutter, options: options)
+    }
+
+    public func textLeftInset(options: EditorLayoutOptions = .init()) -> Float {
+        engine.textLeftInset(options: options)
+    }
+
+    public func line(at index: Int) -> EditorTextLine? {
+        engine.line(at: index)
+    }
+
+    public func splitLines() -> [EditorTextLine] {
+        engine.splitLines()
+    }
+
+    public func splitLines(in range: Range<Int>) -> [EditorTextLine] {
+        engine.splitLines(in: range)
+    }
+
+    public func expandedLine(_ line: String) -> String {
+        engine.expandedLine(line)
+    }
+
+    public func expandedLine(atLogicalLine line: Int) -> String? {
+        engine.expandedLine(atLogicalLine: line)
+    }
+
+    public func displayColumnCount(of line: String) -> Int {
+        engine.displayColumnCount(of: line)
+    }
+
+    public func lineAndDisplayColumn(forCharIndex charIndex: Int) -> (line: Int, column: Int) {
+        engine.lineAndDisplayColumn(forCharIndex: charIndex)
+    }
+
+    public func lineAndCharacterColumn(forCharIndex charIndex: Int) -> (line: Int, column: Int) {
+        engine.lineAndCharacterColumn(forCharIndex: charIndex)
+    }
+
+    public func charIndex(forLine displayLine: Int, displayColumn: Double) -> Int {
+        engine.charIndex(forLine: displayLine, displayColumn: displayColumn)
+    }
+
+    public func charIndex(forLine displayLine: Int, characterColumn: Int) -> Int {
+        engine.charIndex(forLine: displayLine, characterColumn: characterColumn)
+    }
+
+    public func charIndex(
+        forDisplayRow displayRow: Int,
+        displayColumn: Double,
+        widthPoints: Float? = nil
+    ) -> Int {
+        engine.charIndex(
+            forDisplayRow: displayRow, displayColumn: displayColumn,
+            widthPoints: widthPoints)
+    }
+
+    public func caretRect(
+        forCharIndex charIndex: Int,
+        scrollOffset: CGPoint = .zero,
+        widthPoints: Float? = nil,
+        options: EditorLayoutOptions = .init()
+    ) -> CGRect {
+        engine.caretRect(
+            forCharIndex: charIndex, scrollOffset: scrollOffset,
+            widthPoints: widthPoints, options: options)
+    }
+
+    public func selectionRects(
+        forCharRange range: Range<Int>,
+        scrollOffset: CGPoint = .zero,
+        widthPoints: Float? = nil,
+        options: EditorLayoutOptions = .init()
+    ) -> [KestrelEditor.EditorSelectionRect] {
+        engine.selectionRects(
+            forCharRange: range, scrollOffset: scrollOffset,
+            widthPoints: widthPoints, options: options)
+    }
+
+    public func firstRect(
+        forCharRange range: Range<Int>,
+        scrollOffset: CGPoint = .zero,
+        widthPoints: Float? = nil,
+        options: EditorLayoutOptions = .init()
+    ) -> CGRect {
+        engine.firstRect(
+            forCharRange: range, scrollOffset: scrollOffset,
+            widthPoints: widthPoints, options: options)
+    }
+
+    public func contentSize(
+        widthPoints: Float? = nil,
+        options: EditorLayoutOptions = .init()
+    ) -> CGSize {
+        engine.contentSize(widthPoints: widthPoints, options: options)
+    }
+
+    public func visibleDisplayRows(
+        scrollOffsetY: Float,
+        viewportHeight: Float,
+        widthPoints: Float? = nil,
+        options: EditorLayoutOptions = .init()
+    ) -> Range<Int> {
+        engine.visibleDisplayRows(
+            scrollOffsetY: scrollOffsetY, viewportHeight: viewportHeight,
+            widthPoints: widthPoints, options: options)
+    }
+
+    public func visibleLogicalLines(
+        scrollOffsetY: Float,
+        viewportHeight: Float,
+        widthPoints: Float? = nil,
+        options: EditorLayoutOptions = .init()
+    ) -> Range<Int> {
+        engine.visibleLogicalLines(
+            scrollOffsetY: scrollOffsetY, viewportHeight: viewportHeight,
+            widthPoints: widthPoints, options: options)
+    }
+
+    public func logicalLines(
+        inDisplayRows range: Range<Int>,
+        widthPoints: Float? = nil
+    ) -> [Int] {
+        engine.logicalLines(inDisplayRows: range, widthPoints: widthPoints)
+    }
+
+    public func hitTest(
+        _ point: CGPoint,
+        scrollOffset: CGPoint = .zero,
+        widthPoints: Float? = nil,
+        options: EditorLayoutOptions = .init()
+    ) -> EditorHitTest {
+        engine.hitTest(
+            point, scrollOffset: scrollOffset,
+            widthPoints: widthPoints, options: options)
+    }
+
+    public func charIndex(
+        forPoint point: CGPoint,
+        scrollOffset: CGPoint = .zero,
+        widthPoints: Float? = nil,
+        options: EditorLayoutOptions = .init()
+    ) -> Int {
+        engine.charIndex(
+            forPoint: point, scrollOffset: scrollOffset,
+            widthPoints: widthPoints, options: options)
+    }
+
+    public func lineAndDisplayColumn(
+        forPoint point: CGPoint,
+        scrollOffset: CGPoint = .zero,
+        widthPoints: Float? = nil,
+        options: EditorLayoutOptions = .init()
+    ) -> (line: Int, column: Int) {
+        engine.lineAndDisplayColumn(
+            forPoint: point, scrollOffset: scrollOffset,
+            widthPoints: widthPoints, options: options)
+    }
+
     // MARK: - Live frame source (U1c2)
 
     /// Builds one direct CoreText frame for the attached single Editor

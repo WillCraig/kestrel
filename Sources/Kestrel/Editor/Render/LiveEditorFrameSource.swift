@@ -23,8 +23,9 @@ struct LiveEditorFrameResult {
 ///
 /// Coordinate contract:
 /// - The view's Character-indexed overlays/caret/syntax ranges are mapped
-///   through the cached `UTF16OffsetMap` + document UTF-16→scalar bridge
-///   so the engine receives scalar offsets.
+///   through the shared `EditorGraphemeMap` (or, for standalone/tests that
+///   only provide one, the `UTF16OffsetMap` + document UTF-16→scalar
+///   bridge) so the engine receives scalar offsets.
 /// - The engine frame is viewport-row-local (`y = insetTop + slot *
 ///   lineHeight` using the engine's active CoreText metrics); the adapter
 ///   translates it into viewport coordinates
@@ -35,22 +36,26 @@ struct LiveEditorFrameResult {
 ///   engine receives `contentWidth = viewportWidth + scrollOffset.x` so
 ///   clipping/shaping canvases the scrolled content without widening the
 ///   wrap segmentation (which stays viewport-width based).
-/// - Folds, wrap state, per-face CoreText glyphs, theme/overlay colours,
-///   caret shape/colour, and damage come from the single `Editor`
-///   authority. `EditorFrameBuilder` remains only for app geometry/
-///   accessibility until U3.
+/// - Folds, per-face CoreText glyphs, theme/overlay colours, caret
+///   shape/colour, and damage come from the single `Editor` authority.
+///   Stage U3 moved live view geometry/accessibility/touch/pointer onto
+///   the engine layout facade (`EditorGeometryAdapter`), sharing this
+///   request's synchronized CoreText layout context; `EditorFrameBuilder`
+///   remains only for the legacy KDL1 fallback/parity path and tests.
 ///
-/// U3 guard: do not enable `EditorConfig.wrapEnabled` on a document
-/// attached to `MetalEditorView` until view geometry/content-size/hit-test
-/// move off `EditorFrameBuilder`. The adapter renders engine wrap rows
-/// correctly, but the view's fold map / content size / hit-testing still
-/// assume unwrapped logical rows; wrap is exercised only by adapter tests.
+/// Wrap gap: live direct frames render engine wrap rows correctly, but
+/// the attached view's unwrapped fold display map and interaction
+/// geometry still assume one display row per visible logical line.
+/// `MetalEditorView`/`EditorGeometryAdapter` defensively disable
+/// `EditorConfig.wrapEnabled` on attach; wrap rendering is exercised only
+/// through `LiveEditorFrameSource` tests until the view fold/wrap map is
+/// migrated.
 ///
-/// Scalar snapping note: primary engine selections snap Unicode scalar
-/// clusters while view geometry/hit-testing still use Character/grapheme
-/// cluster indices in `EditorFrameBuilder`; overlay conversion is pinned
-/// for non-ASCII/CRLF spans, full snapping parity moves with the U3 layout
-/// facade adoption.
+/// Scalar snapping: view public indices stay Character-based for shell
+/// compatibility, converting at the boundary through `EditorGraphemeMap`
+/// to engine scalar offsets; engine layout clusters own hit-testing/caret
+/// placement snapping (flags, combining marks, emoji ZWJ, Devanagari,
+/// CRLF as one line break).
 struct LiveEditorFrameRequest {
     var document: NativeEditorDocument?
     var viewportSize: CGSize
@@ -59,9 +64,13 @@ struct LiveEditorFrameRequest {
     var theme: EditorFrameBuilder.Theme
     var contentInsetTop: CGFloat = 10
     var contentInsetLeft: CGFloat = 14
-    /// Cached Character-index ↔ UTF-16 map of the current text (the
-    /// view's `utf16Map`; tests build one with the same text).
+    /// Cached Character-index ↔ UTF-16 map fallback for standalone
+    /// callers/tests that do not supply `graphemeMap`.
     var characterMap: UTF16OffsetMap = UTF16OffsetMap("")
+    /// Shared Character↔scalar/UTF-16 map from `EditorGeometryAdapter`
+    /// (preferred; avoids the UTF-16 intermediate and matches engine line
+    /// breaks/grapheme clusters exactly).
+    var graphemeMap: EditorGraphemeMap?
     /// Extra selection ranges (column/Vim/yank/find) in Character indices.
     var additionalSelectionRanges: [Range<Int>] = []
     /// False while a rectangular/column selection owns the visible selection
@@ -150,21 +159,13 @@ enum LiveEditorFrameSource {
         // frame (or after a font/size/viewport change) so fold/wrap-aware
         // row queries below use the exact font about to be rendered without
         // touching lastFrameInfo/fold-anchor state.
-        let active = editor.activeLayoutContext
-        let contextMatchesFont: Bool
-        if let activeFont = editor.activeLayoutFont,
-           CFEqual(activeFont, request.font),
-           active.isCoreText,
-           active.viewportWidth == viewportWidth
-        {
-            contextMatchesFont = true
-        } else {
-            contextMatchesFont = false
-        }
-        if !contextMatchesFont {
-            editor.primeCoreTextLayout(
-                font: request.font, widthPoints: viewportWidth, options: frameOptions)
-        }
+        let configuration = EditorGeometrySupport.Configuration(
+            contentInsetTop: insetTop,
+            contentInsetLeft: insetLeft,
+            showGutter: request.theme.showLineNumbers)
+        EditorGeometrySupport.synchronize(
+            editor: editor, font: request.font,
+            viewportWidth: viewportWidth, configuration: configuration)
 
         let rows = editor.visibleDisplayRows(
             scrollOffsetY: Float(request.scrollOffset.y),
@@ -178,11 +179,18 @@ enum LiveEditorFrameSource {
             options: layoutOptions)
 
         let characterMap = request.characterMap
+        let graphemeMap = request.graphemeMap
         func scalarIndex(_ charIndex: Int) -> Int {
+            if let graphemeMap {
+                return graphemeMap.scalarIndex(forCharacter: charIndex)
+            }
             let utf16 = characterMap.utf16Offset(forCharIndex: charIndex)
             return document.charIndex(forUTF16Offset: utf16)
         }
         func scalarRange(_ range: Range<Int>) -> Range<Int> {
+            if let graphemeMap {
+                return graphemeMap.scalarRange(forCharacterRange: range)
+            }
             let lower = scalarIndex(range.lowerBound)
             let upper = scalarIndex(range.upperBound)
             return min(lower, upper)..<max(lower, upper)

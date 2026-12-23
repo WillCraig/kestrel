@@ -244,13 +244,13 @@ extension MetalEditorView {
     func selectWord(atCharIndex charIndex: Int) {
         let interval = touchSignposter.beginInterval("SelectWordAt")
         defer { touchSignposter.endInterval("SelectWordAt", interval) }
-        let range = TouchSelectionPlanner.wordRange(at: charIndex, in: text)
+        let range = TouchSelectionPlanner.wordRange(at: charIndex, geometry: geometry)
         applySelectionRange(range)
     }
 
     func selectLine(at point: CGPoint) {
         let range = TouchSelectionPlanner.lineRange(
-            at: charIndex(forPoint: point), in: text, builder: builder)
+            at: charIndex(forPoint: point), geometry: geometry)
         applySelectionRange(range)
     }
 
@@ -313,13 +313,12 @@ extension MetalEditorView {
         }
         let interval = touchSignposter.beginInterval("LoupeUpdate")
         defer { touchSignposter.endInterval("LoupeUpdate", interval) }
+        let geometry = self.geometry
         let snippet = TouchSelectionPlanner.loupeSnippet(
-            in: text, caretCharIndex: caretCharIndex, builder: builder)
+            in: geometry, caretCharIndex: caretCharIndex)
         touchLoupeView.show(snippet: snippet.text, caretOffset: snippet.caretOffset)
-        let caretRect = builder.caretRect(
-            text: text, caretCharIndex: caretCharIndex,
-            scrollOffset: scrollOffset, metrics: currentFontMetrics, theme: theme,
-            foldMap: foldMap)
+        let caretRect = geometry.caretRect(
+            forCharacterIndex: caretCharIndex, scrollOffset: scrollOffset)
         let loupeSize = touchLoupeView.frame.size
         var originX = caretRect.midX - loupeSize.width / 2
         var originY = caretRect.minY - loupeSize.height - 10
@@ -361,14 +360,11 @@ extension MetalEditorView {
 
     private func positionSelectionHandles() {
         let range = selectedRange
-        let startRect = builder.caretRect(
-            text: text, caretCharIndex: range.lowerBound,
-            scrollOffset: scrollOffset, metrics: currentFontMetrics, theme: theme,
-            foldMap: foldMap)
-        let endRect = builder.caretRect(
-            text: text, caretCharIndex: range.upperBound,
-            scrollOffset: scrollOffset, metrics: currentFontMetrics, theme: theme,
-            foldMap: foldMap)
+        let geometry = self.geometry
+        let startRect = geometry.caretRect(
+            forCharacterIndex: range.lowerBound, scrollOffset: scrollOffset)
+        let endRect = geometry.caretRect(
+            forCharacterIndex: range.upperBound, scrollOffset: scrollOffset)
         // Start handle hangs below its line with its tail tip at
         // the line's bottom edge; end handle floats above its
         // line with its tail tip at the line's top edge. Tips
@@ -402,7 +398,7 @@ extension MetalEditorView {
             selection: selectedRange,
             anchorCharIndex: selectionAnchor,
             caretCharIndex: caretCharIndex,
-            textCount: text.count)
+            textCount: geometry.characterCount)
         applyCaretSelection(
             index: result.caretCharIndex, anchor: result.anchorCharIndex)
     }
@@ -425,13 +421,12 @@ extension MetalEditorView {
             pencilHoverPreviewView.hide()
             return
         }
+        let geometry = self.geometry
         let candidate = charIndex(forPoint: point)
         let index = TouchSelectionPlanner.hoverPreviewCharIndex(
-            candidate: candidate, textCount: text.count)
-        let rect = builder.caretRect(
-            text: text, caretCharIndex: index,
-            scrollOffset: scrollOffset, metrics: currentFontMetrics, theme: theme,
-            foldMap: foldMap)
+            candidate: candidate, textCount: geometry.characterCount)
+        let rect = geometry.caretRect(
+            forCharacterIndex: index, scrollOffset: scrollOffset)
         pencilHoverPreviewView.show(at: rect)
     }
 

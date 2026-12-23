@@ -1,3 +1,4 @@
+import KestrelEditor
 import UIKit
 import os
 
@@ -114,16 +115,8 @@ extension MetalEditorView {
     /// Document lines, cached per buffer identity for the
     /// ReadingContent queries VoiceOver makes during touch
     /// exploration.
-    func accessibilityLines() -> [EditorFrameBuilder.TextLine] {
-        let key = documentBufferKey()
-        if let cachedAccessibilityLinesKey, cachedAccessibilityLinesKey == key,
-           let cached = cachedAccessibilityLines {
-            return cached
-        }
-        let lines = builder.splitLines(text)
-        cachedAccessibilityLines = lines
-        cachedAccessibilityLinesKey = key
-        return lines
+    func accessibilityLines() -> [EditorTextLine] {
+        geometry.lines()
     }
 
     // MARK: - Jumps (rotor targets, custom actions, keys)
@@ -135,14 +128,13 @@ extension MetalEditorView {
         let lower = max(0, min(charRange.lowerBound, count))
         let upper = max(lower, min(charRange.upperBound, count))
         if foldMap.hasFolds {
+            let geometry = self.geometry
             if lower < count {
-                let (line, _) = builder.lineAndCharacterColumn(
-                    forCharIndex: lower, in: text)
+                let line = geometry.logicalLine(forCharacterIndex: lower)
                 _ = revealFoldForLine(line)
             }
             if upper > lower {
-                let (line, _) = builder.lineAndCharacterColumn(
-                    forCharIndex: upper - 1, in: text)
+                let line = geometry.logicalLine(forCharacterIndex: upper - 1)
                 _ = revealFoldForLine(line)
             }
         }
@@ -158,7 +150,7 @@ extension MetalEditorView {
     func jumpToDiagnostic(_ diagnostic: EditorDiagnostic) {
         _ = jump(toCharRange: diagnostic.charRange)
         accessibilityAnnouncer.announce(
-            diagnostic.spokenDescription(in: text),
+            geometry.spokenDescription(for: diagnostic),
             priority: diagnostic.severity == .error ? .high : .normal)
     }
 
@@ -166,7 +158,7 @@ extension MetalEditorView {
     func jumpToSymbol(_ symbol: EditorSymbol) {
         _ = jump(toCharRange: symbol.charRange)
         accessibilityAnnouncer.announce(
-            symbol.spokenDescription(in: text), priority: .normal)
+            geometry.spokenDescription(for: symbol), priority: .normal)
     }
 
     /// Next diagnostic from the caret (wrapping), announced; with
@@ -358,72 +350,132 @@ private let accessibilitySignposter = OSSignposter(
 
 // MARK: - UIAccessibilityReadingContent
 
-/// Line-by-line VoiceOver reading (issue #5). Line numbers are
-/// 0-based **display rows** (visible lines under the core fold map),
+/// Line-by-line VoiceOver reading (issue #5 / Stage U3). Line numbers are
+/// 0-based **display rows** (visible rows under the engine fold map),
 /// consistent across all four methods — the number
 /// `accessibilityLineNumber(for:)` returns is the display row the
 /// other methods then map to its visible logical line and paint at that
-/// display row's frame (issue #741 shell slice S). Frames are converted
-/// to screen coordinates, as the protocol requires.
+/// display row's frame. Frames are converted to screen coordinates, as
+/// the protocol requires. All line/frame/content queries use the shared
+/// cached engine geometry adapter (no full-text split per VoiceOver ask).
 extension MetalEditorView: UIAccessibilityReadingContent {
     public func accessibilityLineNumber(for point: CGPoint) -> Int {
-        let metrics = currentFontMetrics
-        let rowCount = foldMap.displayRowCount
-        guard metrics.lineHeight > 0, rowCount > 0 else { return 0 }
-        let raw = Int(floor(
-            (point.y + scrollOffset.y - builder.contentInsetTop) / metrics.lineHeight))
-        return max(0, min(raw, rowCount - 1))
+        geometry.displayRow(forPoint: point, scrollOffset: scrollOffset)
     }
 
     public func accessibilityContent(forLineNumber lineNumber: Int) -> String? {
-        let map = foldMap
-        guard lineNumber >= 0, lineNumber < map.displayRowCount,
-              let logicalLine = map.logicalLine(forDisplayRow: lineNumber)
+        let geometry = self.geometry
+        let lines = geometry.lines()
+        guard lineNumber >= 0, lineNumber < geometry.displayRowCount,
+              let logicalLine = geometry.logicalLine(forDisplayRow: lineNumber)
         else { return nil }
-        return EditorAccessibilityPlanner.lineContent(
-            forLine: logicalLine, in: text, diagnostics: diagnostics)
+        return geometry.lineContent(
+            forLogicalLine: logicalLine, lines: lines, diagnostics: diagnostics)
     }
 
     public func accessibilityFrame(forLineNumber lineNumber: Int) -> CGRect {
-        let metrics = currentFontMetrics
-        let lines = accessibilityLines()
-        let map = foldMap
-        guard lineNumber >= 0, lineNumber < map.displayRowCount,
-              let logicalLine = map.logicalLine(forDisplayRow: lineNumber),
+        let geometry = self.geometry
+        let lines = geometry.lines()
+        guard lineNumber >= 0, lineNumber < geometry.displayRowCount,
+              let logicalLine = geometry.logicalLine(forDisplayRow: lineNumber),
               logicalLine >= 0, logicalLine < lines.count,
-              metrics.lineHeight > 0
+              geometry.lineHeight > 0
         else { return .zero }
         let line = lines[logicalLine]
-        var columns = builder.expandedLine(line.text).count
-        if let foldRow = map.row(at: lineNumber), foldRow.isClosedHeader {
+        var columns = geometry.displayColumnCount(of: line.text)
+        if let foldRow = foldMap.row(at: lineNumber), foldRow.isClosedHeader {
             columns += foldRow.placeholderText.count
         }
         let width = max(
-            metrics.charAdvance,
-            CGFloat(columns) * metrics.charAdvance)
+            geometry.charAdvance,
+            CGFloat(columns) * geometry.charAdvance)
         let bounds = CGRect(
-            x: builder.textLeftInset(
-                lineCount: lines.count, metrics: metrics, theme: theme) - scrollOffset.x,
-            y: builder.contentInsetTop + CGFloat(lineNumber) * metrics.lineHeight - scrollOffset.y,
+            x: geometry.textLeftInset - scrollOffset.x,
+            y: geometry.contentInsetTop
+                + CGFloat(lineNumber) * geometry.lineHeight - scrollOffset.y,
             width: width,
-            height: metrics.lineHeight)
+            height: geometry.lineHeight)
         return UIAccessibility.convertToScreenCoordinates(bounds, in: self)
     }
 
     public func accessibilityPageContent() -> String? {
-        let metrics = currentFontMetrics
-        let lines = accessibilityLines()
-        let map = foldMap
-        let visible = builder.visibleLineRange(
-            scrollOffsetY: scrollOffset.y,
-            viewportHeight: bounds.height,
-            lineCount: map.displayRowCount,
-            metrics: metrics)
-        let logicalLines = map.logicalLines(inDisplayRows: visible)
-        guard !logicalLines.isEmpty else { return "" }
-        return logicalLines.map { lineNumber in
+        let geometry = self.geometry
+        let lines = geometry.lines()
+        let visible = geometry.visibleLogicalLineSequence(
+            scrollOffsetY: scrollOffset.y, viewportHeight: bounds.height)
+        guard !visible.isEmpty else { return "" }
+        return visible.map { lineNumber in
             guard lineNumber >= 0, lineNumber < lines.count else { return "" }
             return lines[lineNumber].text
         }.joined(separator: "\n")
+    }
+}
+
+// MARK: - Cached accessibility line/diagnostic helpers (Stage U3)
+
+extension EditorGeometryAdapter {
+    func clampedDiagnosticCharacterRange(
+        _ diagnostic: EditorDiagnostic
+    ) -> Range<Int> {
+        let count = characterCount
+        let lower = max(0, min(diagnostic.charRange.lowerBound, count))
+        let upper = max(lower, min(diagnostic.charRange.upperBound, count))
+        return lower..<upper
+    }
+
+    func diagnosticLine(_ diagnostic: EditorDiagnostic) -> Int {
+        let range = clampedDiagnosticCharacterRange(diagnostic)
+        return logicalLine(forCharacterIndex: range.lowerBound)
+    }
+
+    func diagnosticIndices(
+        onLogicalLine line: Int,
+        diagnostics: [EditorDiagnostic]
+    ) -> [EditorDiagnostic] {
+        diagnostics.filter { diagnosticLine($0) == line }
+    }
+
+    /// VoiceOver line content: engine logical line text (terminator
+    /// excluded), "Blank line" for empty lines, diagnostics on the line
+    /// appended in range order. Uses the caller's cached line snapshot.
+    func lineContent(
+        forLogicalLine lineIndex: Int,
+        lines: [EditorTextLine],
+        diagnostics: [EditorDiagnostic]
+    ) -> String? {
+        guard lineIndex >= 0, lineIndex < lines.count else { return nil }
+        let line = lines[lineIndex]
+        var content = line.text.isEmpty ? "Blank line" : line.text
+        let onLine = diagnosticIndices(onLogicalLine: lineIndex, diagnostics: diagnostics)
+            .sorted { lhs, rhs in
+                lhs.charRange.lowerBound != rhs.charRange.lowerBound
+                    ? lhs.charRange.lowerBound < rhs.charRange.lowerBound
+                    : lhs.charRange.upperBound < rhs.charRange.upperBound
+            }
+        if !onLine.isEmpty {
+            let suffix = onLine
+                .map { "\($0.severity.spokenName): \($0.message)" }
+                .joined(separator: ". ")
+            content += ". " + suffix
+        }
+        return content
+    }
+
+    func spokenDescription(for diagnostic: EditorDiagnostic) -> String {
+        let range = clampedDiagnosticCharacterRange(diagnostic)
+        let (line, column) = lineAndCharacterColumn(forCharacterIndex: range.lowerBound)
+        var description =
+            "\(diagnostic.severity.spokenName) on line \(line + 1), column \(column + 1): \(diagnostic.message)"
+        if let source = diagnostic.source, !source.isEmpty {
+            description += " (\(source))"
+        }
+        return description
+    }
+
+    func spokenDescription(for symbol: EditorSymbol) -> String {
+        let count = characterCount
+        let lower = max(0, min(symbol.charRange.lowerBound, count))
+        let line = logicalLine(forCharacterIndex: lower)
+        return "\(symbol.kind.spokenName) \(symbol.name), line \(line + 1)"
     }
 }
