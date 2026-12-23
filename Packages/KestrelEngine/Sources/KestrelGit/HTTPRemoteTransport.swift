@@ -1,12 +1,14 @@
-// Smart HTTP(S) fetch transport for KestrelGit using Foundation's
-// URLSession (no processes, no libgit2, no new dependencies).
+// Smart HTTP(S) transport for KestrelGit using Foundation's URLSession
+// (no processes, no libgit2, no new dependencies).
 //
-// This slice implements the real smart-HTTP v0/v1 fetch path: discovery
-// (info/refs?service=git-upload-pack), ref advertisement/capabilities,
-// upload-pack want/have/done request, sideband pack receipt, delta-aware
-// pack ingestion and remote-tracking ref updates. Pull and push remain
-// explicitly unavailable here; the default Repository transport is still
-// UnavailableRemoteTransport until the full S9 transport lands.
+// Implements bounded smart-HTTP v0/v1 fetch, push and pull: discovery
+// (info/refs), ref advertisement/capabilities, upload-pack want/have/done
+// requests with sideband pack receipt, receive-pack push uploads with
+// fail-closed report-status, delta-aware pack ingestion and transactional
+// ref updates. Responses are streamed through URLSessionDataDelegate so the
+// configured byte cap is enforced incrementally rather than after buffering
+// the entire body; the default Repository transport is still
+// UnavailableRemoteTransport unless a transport is opted in.
 import Foundation
 
 // MARK: - Fetch refspecs
@@ -233,19 +235,28 @@ private func isBasicAuthChallenge(_ value: String?) -> Bool {
     return false
 }
 
-private final class SameOriginRedirectPolicy: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+private final class SmartHTTPSessionDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate, @unchecked Sendable {
     private let origin: HTTPOrigin?
     private let authorization: String?
     private let challengeBox: HTTPAuthChallengeBox
+    private let maxResponseBytes: Int
+    private let lock = NSLock()
+    private let completionSemaphore = DispatchSemaphore(value: 0)
+    private var response: HTTPURLResponse?
+    private var data = Data()
+    private var taskError: Error?
+    private var limitError: GitError?
 
     init(
         originURL: URL,
         authorization: String? = nil,
-        challengeBox: HTTPAuthChallengeBox = HTTPAuthChallengeBox()
+        challengeBox: HTTPAuthChallengeBox,
+        maxResponseBytes: Int
     ) {
         self.origin = HTTPOrigin(url: originURL)
         self.authorization = authorization
         self.challengeBox = challengeBox
+        self.maxResponseBytes = maxResponseBytes
     }
 
     func urlSession(
@@ -306,30 +317,79 @@ private final class SameOriginRedirectPolicy: NSObject, URLSessionTaskDelegate, 
         safeRequest.setValue(authorization, forHTTPHeaderField: "Authorization")
         completionHandler(safeRequest)
     }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        let http = response as? HTTPURLResponse
+        var overflow = false
+        lock.lock()
+        self.response = http
+        let expected = response.expectedContentLength
+        if let http, !(300..<400).contains(http.statusCode),
+           expected >= 0, expected > Int64(maxResponseBytes)
+        {
+            if limitError == nil {
+                limitError = GitError.object(
+                    "HTTP response size \(expected) exceeds the supported limit of \(maxResponseBytes) bytes")
+            }
+            overflow = true
+        }
+        lock.unlock()
+        completionHandler(overflow ? .cancel : .allow)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive data: Data
+    ) {
+        var overflow = false
+        lock.lock()
+        if limitError == nil {
+            if data.count > maxResponseBytes - self.data.count {
+                let total = Int64(self.data.count) + Int64(data.count)
+                limitError = GitError.object(
+                    "HTTP response size \(total) exceeds the supported limit of \(maxResponseBytes) bytes")
+                overflow = true
+            } else {
+                self.data.append(data)
+            }
+        } else {
+            overflow = true
+        }
+        lock.unlock()
+        if overflow {
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        lock.lock()
+        taskError = error
+        lock.unlock()
+        completionSemaphore.signal()
+    }
+
+    func waitForCompletion(timeout: DispatchTime) -> Bool {
+        completionSemaphore.wait(timeout: timeout) == .success
+    }
+
+    func snapshot() -> (data: Data, response: HTTPURLResponse?, error: Error?, limitError: GitError?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (data, response, taskError, limitError)
+    }
 }
 
 // MARK: - HTTP request helper
-
-private final class HTTPResultBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var data: Data?
-    private var response: HTTPURLResponse?
-    private var error: Error?
-
-    func set(data: Data?, response: HTTPURLResponse?, error: Error?) {
-        lock.lock()
-        self.data = data
-        self.response = response
-        self.error = error
-        lock.unlock()
-    }
-
-    func get() -> (Data?, HTTPURLResponse?, Error?) {
-        lock.lock()
-        defer { lock.unlock() }
-        return (data, response, error)
-    }
-}
 
 private struct SmartHTTPEndpoint {
     let url: URL
@@ -339,19 +399,26 @@ private struct SmartHTTPEndpoint {
     let redactedBase: String
 }
 
-// NOTE: Foundation's `URLSession.dataTask` completion API buffers the entire
-// HTTP response body before the advertisement/pack parsers and object-size
-// caps run. Response limits are enforced after receipt, not as streaming
-// backpressure; incremental size-limited streaming remains a follow-up.
+// The URLSession data delegate streams each response chunk into a bounded
+// buffer. Declared Content-Length and delivered chunks are both checked
+// against `maxResponseBytes`; an overflowing response is cancelled before it
+// can be fully buffered, while request cancellation polls the shared token
+// and aborts in-flight uploads/downloads promptly.
 private final class SmartHTTPClient {
     let timeout: TimeInterval
+    let maxResponseBytes: Int
     private let credentials: CredentialProvider?
     private let authLock = NSLock()
     private var cachedCredentials: [HTTPOrigin: Credential] = [:]
 
-    init(timeout: TimeInterval, credentials: CredentialProvider? = nil) {
+    init(
+        timeout: TimeInterval,
+        credentials: CredentialProvider? = nil,
+        maxResponseBytes: Int = packMaxResponseBytes
+    ) {
         self.timeout = timeout
         self.credentials = credentials
+        self.maxResponseBytes = max(1, maxResponseBytes)
     }
 
     private func cachedCredential(for origin: HTTPOrigin) -> Credential? {
@@ -447,33 +514,32 @@ private final class SmartHTTPClient {
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.urlCache = nil
         let challengeBox = HTTPAuthChallengeBox()
-        let redirectPolicy = SameOriginRedirectPolicy(
+        let delegate = SmartHTTPSessionDelegate(
             originURL: request.url ?? URL(string: "http://invalid")!,
             authorization: request.value(forHTTPHeaderField: "Authorization"),
-            challengeBox: challengeBox)
+            challengeBox: challengeBox,
+            maxResponseBytes: maxResponseBytes)
         let session = URLSession(
             configuration: configuration,
-            delegate: redirectPolicy,
+            delegate: delegate,
             delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 
-        let box = HTTPResultBox()
-        let semaphore = DispatchSemaphore(value: 0)
-        let task = session.dataTask(with: request) { data, response, error in
-            box.set(data: data, response: response as? HTTPURLResponse, error: error)
-            semaphore.signal()
-        }
+        let task = session.dataTask(with: request)
         task.resume()
         while true {
             if cancel.isCancelled {
                 task.cancel()
                 throw GitError.cancelled
             }
-            if semaphore.wait(timeout: .now() + 0.05) == .success { break }
+            if delegate.waitForCompletion(timeout: .now() + 0.05) { break }
         }
         try cancel.check()
-        let (data, response, error) = box.get()
-        if let error {
+        let result = delegate.snapshot()
+        if let limitError = result.limitError, challengeBox.challengedScheme == nil {
+            throw limitError
+        }
+        if let error = result.error {
             if let challengedScheme = challengeBox.challengedScheme,
                let url = request.url
             {
@@ -516,10 +582,13 @@ private final class SmartHTTPClient {
             throw GitError.object(
                 "HTTP request to \(safeURL) failed: \(detail)")
         }
-        guard let response else {
+        if let limitError = result.limitError {
+            throw limitError
+        }
+        guard let response = result.response else {
             throw GitError.object("HTTP request returned no response")
         }
-        return (data ?? Data(), response)
+        return (result.data, response)
     }
 
     private func performHTTP(
@@ -621,9 +690,9 @@ private final class SmartHTTPClient {
                 "unexpected content type \"\(contentType)\" for \(safeURL) (expected \(expectedContentType))")
         }
         try cancel.check()
-        guard data.count <= packMaxResponseBytes else {
+        guard data.count <= maxResponseBytes else {
             throw GitError.object(
-                "HTTP response size \(data.count) exceeds the supported limit of \(packMaxResponseBytes) bytes")
+                "HTTP response size \(data.count) exceeds the supported limit of \(maxResponseBytes) bytes")
         }
         return [UInt8](data)
     }
@@ -953,10 +1022,16 @@ func applyFetchUpdates(
 // MARK: - Smart HTTP transport
 
 public final class SmartHTTPRemoteTransport: GitRemoteTransport, @unchecked Sendable {
+    public static let defaultMaxResponseBytes: Int = packMaxResponseBytes
     public let timeout: TimeInterval
+    public let maxResponseBytes: Int
 
-    public init(timeout: TimeInterval = 60) {
+    public init(
+        timeout: TimeInterval = 60,
+        maxResponseBytes: Int = SmartHTTPRemoteTransport.defaultMaxResponseBytes
+    ) {
         self.timeout = timeout
+        self.maxResponseBytes = max(1, maxResponseBytes)
     }
 
     public var isAvailable: Bool { true }
@@ -980,7 +1055,10 @@ public final class SmartHTTPRemoteTransport: GitRemoteTransport, @unchecked Send
         }
         let baseURL = try validateSmartHTTPBaseURL(resolved.url)
         let refspecs = try parseFetchRefspecs(resolved.refspecStrings)
-        let client = SmartHTTPClient(timeout: timeout, credentials: options.credentials)
+        let client = SmartHTTPClient(
+            timeout: timeout,
+            credentials: options.credentials,
+            maxResponseBytes: maxResponseBytes)
 
         options.emit("handshake")
         try options.cancel.check()
@@ -1075,7 +1153,10 @@ public final class SmartHTTPRemoteTransport: GitRemoteTransport, @unchecked Send
                     "push destination \"\(spec.dst)\" is not a valid ref name")
             }
         }
-        let client = SmartHTTPClient(timeout: timeout, credentials: options.credentials)
+        let client = SmartHTTPClient(
+            timeout: timeout,
+            credentials: options.credentials,
+            maxResponseBytes: maxResponseBytes)
         let zero = GitHash.zeroOid()
 
         options.emit("handshake")

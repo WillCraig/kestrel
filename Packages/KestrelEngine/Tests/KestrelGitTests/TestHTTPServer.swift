@@ -15,11 +15,23 @@ final class TestHTTPServer {
         var status: Int
         var headers: [String: String]
         var body: [UInt8]
+        typealias ChunkEmitter = ([UInt8]) -> Bool
+        /// Optional chunked streaming body. The closure receives an emitter
+        /// returning false once the peer has closed the connection; TestHTTPServer
+        /// wraps each emitted chunk in HTTP/1.1 chunked framing and closes the
+        /// stream with a terminating zero chunk.
+        var streamingBody: ((ChunkEmitter) -> Void)?
 
-        init(status: Int, headers: [String: String] = [:], body: [UInt8] = []) {
+        init(
+            status: Int,
+            headers: [String: String] = [:],
+            body: [UInt8] = [],
+            streamingBody: ((ChunkEmitter) -> Void)? = nil
+        ) {
             self.status = status
             self.headers = headers
             self.body = body
+            self.streamingBody = streamingBody
         }
     }
 
@@ -225,17 +237,42 @@ final class TestHTTPServer {
         for (key, value) in response.headers.sorted(by: { $0.key < $1.key }) {
             head += "\(key): \(value)\r\n"
         }
+        if let streamingBody = response.streamingBody {
+            let hasTransferEncoding = response.headers.keys.contains {
+                $0.lowercased() == "transfer-encoding"
+            }
+            if !hasTransferEncoding {
+                head += "Transfer-Encoding: chunked\r\n"
+            }
+            head += "Connection: close\r\n\r\n"
+            guard Self.sendAll(client, Array(head.utf8)) else { return }
+            let emit: ([UInt8]) -> Bool = { chunk in
+                guard !chunk.isEmpty else { return true }
+                var framed = Array("\(String(chunk.count, radix: 16))\r\n".utf8)
+                framed.append(contentsOf: chunk)
+                framed.append(contentsOf: [0x0d, 0x0a])
+                return Self.sendAll(client, framed)
+            }
+            streamingBody(emit)
+            _ = Self.sendAll(client, Array("0\r\n\r\n".utf8))
+            return
+        }
         head += "Content-Length: \(response.body.count)\r\n"
         head += "Connection: close\r\n\r\n"
         var bytes = Array(head.utf8)
         bytes.append(contentsOf: response.body)
+        _ = Self.sendAll(client, bytes)
+    }
+
+    private static func sendAll(_ client: Int32, _ bytes: [UInt8]) -> Bool {
         var sent = 0
-        bytes.withUnsafeBufferPointer { pointer in
+        return bytes.withUnsafeBufferPointer { pointer in
             while sent < pointer.count {
                 let written = send(client, pointer.baseAddress! + sent, pointer.count - sent, 0)
-                if written <= 0 { break }
+                if written <= 0 { return false }
                 sent += written
             }
+            return true
         }
     }
 }
