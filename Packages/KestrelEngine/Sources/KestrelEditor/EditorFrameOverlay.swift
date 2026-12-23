@@ -483,6 +483,26 @@ public struct EditorFrameOptions: Equatable, Sendable {
     /// and per-glyph `EncodedGlyph.faceIdentity`; glyphs whose identity is
     /// carried are not reported as unsupported.
     public var perFaceGlyphs: Bool
+    /// Suppress every live `selections.asSlice` range (default keeps
+    /// them). Shell column/rectangular selection hosts set this false
+    /// while publishing their column ranges through the overlay; carets
+    /// and all overlay selections/find/easymotion/diagnostics still
+    /// paint. This is not a per-selection multi-cursor mask: it withholds
+    /// the whole live selection list.
+    public var showPrimarySelection: Bool
+    /// Optional content-canvas render width in points when the host
+    /// horizontally scrolls (default nil = `viewport.widthPoints`).
+    /// Extends glyph shaping/clipping and selection/easymotion clipping
+    /// without changing wrap segmentation, which still uses the viewport
+    /// width. Hosts translate content primitives by `-scrollOffset.x`
+    /// after building.
+    public var contentWidth: Float?
+    /// When true, a selection intersecting a closed fold's hidden rows
+    /// paints the header row across the full viewport width (including
+    /// gutter/content inset), matching the legacy shell `EditorFrameBuilder`.
+    /// Default false keeps the engine text-area clipping used by `.frame`
+    /// defaults and existing parity tests.
+    public var fullViewportHiddenFoldSelection: Bool
 
     public init(
         showGutter: Bool? = nil,
@@ -492,7 +512,10 @@ public struct EditorFrameOptions: Equatable, Sendable {
         showCurrentLine: Bool = true,
         showFoldBackground: Bool = true,
         showFoldPlaceholder: Bool = true,
-        perFaceGlyphs: Bool = false
+        perFaceGlyphs: Bool = false,
+        showPrimarySelection: Bool = true,
+        contentWidth: Float? = nil,
+        fullViewportHiddenFoldSelection: Bool = false
     ) {
         self.showGutter = showGutter
         self.gutterStyle = gutterStyle
@@ -502,6 +525,10 @@ public struct EditorFrameOptions: Equatable, Sendable {
         self.showFoldBackground = showFoldBackground
         self.showFoldPlaceholder = showFoldPlaceholder
         self.perFaceGlyphs = perFaceGlyphs
+        self.showPrimarySelection = showPrimarySelection
+        self.contentWidth = contentWidth
+        self.fullViewportHiddenFoldSelection =
+            fullViewportHiddenFoldSelection
     }
 
     public static let frame = EditorFrameOptions()
@@ -578,6 +605,60 @@ extension Editor {
         fontKey: FontKey = .monospace()
     ) -> EncodedFrame {
         frameWithCoreTextResult(request, font: font, fontKey: fontKey).frame
+    }
+
+    /// Primes the active CoreText layout context (font metrics, advance,
+    /// gutter/text width, and wrap map) for `font` at `widthPoints`
+    /// without building a frame or touching `lastFrameInfo` / fold-anchor
+    /// state. Hosts use this before the first live frame so
+    /// `visibleDisplayRows` / `visibleLogicalLines` agree with the
+    /// CoreText metrics about to be rendered. The subsequent frame with the
+    /// same font and options records the identical context.
+    ///
+    /// `viewportRowCount` is intentionally 0 after priming because no
+    /// frame has rendered yet; the next real frame records its sanitized
+    /// row count. `options.showGutter` follows the frame-request override
+    /// contract, but priming has no theme parameter: when nil it falls
+    /// back to `config.showGutter` only, so shell hosts must pass their
+    /// resolved `theme.showLineNumbers` explicitly to match a shell frame.
+    public func primeCoreTextLayout(
+        font: CTFont,
+        widthPoints: Float,
+        options: EditorFrameOptions = .shell
+    ) {
+        let shaper = ensureCoreTextShaper()
+        let fontInfo = coreTextFontEntry(for: font, shaper: shaper)
+        let metrics = fontInfo.fontMetrics
+        let advance = fontInfo.advance
+        let width = sanitizeWidth(widthPoints)
+        let insetLeft = options.contentInsetLeft.isFinite
+            ? max(0, options.contentInsetLeft) : 0
+        let showGutter = options.showGutter ?? config.showGutter
+        let gutterW = editorFrameGutterWidth(
+            showGutter: showGutter,
+            lineCount: buffer.lineCount,
+            advance: advance,
+            style: options.gutterStyle)
+        let textLeft = insetLeft + gutterW
+        let textWidth = max(0, width - textLeft)
+        let wrapGutter = gutterWidth(charAdvance: advance)
+        let wrapWidth = max(0, width - wrapGutter)
+        ensureWrapMap(textWidth: wrapWidth, charAdvance: advance)
+        lastFrameLayoutContextStorage = EditorLayoutContext(
+            isCoreText: true,
+            fontKey: .monospace(),
+            fontIdentity: CoreTextMonospaceShaper.fontIdentity(for: font),
+            fontSize: fontInfo.fontSize,
+            charAdvance: advance,
+            tabWidth: max(1, config.tabWidth),
+            ascent: metrics.ascent,
+            descent: metrics.descent,
+            lineHeight: metrics.lineHeight,
+            viewportWidth: width,
+            viewportRowCount: 0,
+            gutterWidth: gutterW,
+            textWidth: textWidth)
+        activeLayoutFontStorage = font
     }
 
     public func frameWithCoreTextResult(
@@ -798,6 +879,10 @@ extension Editor {
             style: options.gutterStyle)
         let textLeft = insetLeft + gutterW
         let textWidth = max(0, width - textLeft)
+        let contentWidth = options.contentWidth.map {
+            sanitizeWidth($0)
+        } ?? width
+        let contentTextWidth = max(0, contentWidth - textLeft)
         let frameHeight = max(
             0, Float(sanitized.rowCount) * lineHeight + insetTop)
         // Shared wrap-width contract with the layout/hit-test facade:
@@ -810,7 +895,8 @@ extension Editor {
         let wrapWidth = max(0, width - wrapGutter)
 
         ensureWrapMap(textWidth: wrapWidth, charAdvance: advance)
-        let prefixChars = shapePrefixChars(max(textWidth, wrapWidth), advance)
+        let prefixChars = shapePrefixChars(
+            max(contentTextWidth, wrapWidth), advance)
         refreshDisplayCache()
         var rows = visibleRows(
             sanitized, source: source, prefixChars: prefixChars,
@@ -917,21 +1003,32 @@ extension Editor {
                     && range.upperBound == contentEnd + terminatorLength
                     && range.lowerBound <= contentEnd
                 let y = insetTop + Float(slot) * lineHeight
+                if coversHidden && options.fullViewportHiddenFoldSelection,
+                   width > 0
+                {
+                    // Legacy shell behavior: a selection intersecting a
+                    // closed fold covers the whole viewport-width header
+                    // row (gutter + content inset included).
+                    primitives.append(
+                        .rect(x: 0, y: y, w: width, h: lineHeight, rgba: rgba))
+                    continue
+                }
                 if lo >= hi {
-                    if coversHidden && textWidth > 0 {
+                    if coversHidden && contentTextWidth > 0 {
                         primitives.append(
                             .rect(
-                                x: textLeft, y: y, w: textWidth, h: lineHeight,
-                                rgba: rgba))
-                    } else if coversTerminator && textWidth > 0 {
+                                x: textLeft, y: y, w: contentTextWidth,
+                                h: lineHeight, rgba: rgba))
+                    } else if coversTerminator && contentTextWidth > 0 {
                         // Newline-only / empty-line selection paints the
                         // line-end cell like shell selectionRects.
                         let endX =
                             row.indentX()
                             + (row.laid.xForColumn(row.lineCharCount)
                                 - row.segmentOriginX())
-                        let vx = max(0, min(endX, textWidth))
-                        let cellWidth = min(advance, max(0, textWidth - vx))
+                        let vx = max(0, min(endX, contentTextWidth))
+                        let cellWidth = min(
+                            advance, max(0, contentTextWidth - vx))
                         if cellWidth > 0 {
                             primitives.append(
                                 .rect(
@@ -947,8 +1044,10 @@ extension Editor {
                 let x2 =
                     row.indentX()
                     + (row.laid.xForColumn(hi - lineStart) - row.segmentOriginX())
-                let vx1 = max(0, min(x1, textWidth))
-                let vx2 = coversHidden ? textWidth : max(0, min(x2, textWidth))
+                let vx1 = max(0, min(x1, contentTextWidth))
+                let vx2 = coversHidden
+                    ? contentTextWidth
+                    : max(0, min(x2, contentTextWidth))
                 if vx2 > vx1 {
                     primitives.append(
                         .rect(
@@ -957,8 +1056,10 @@ extension Editor {
                 }
             }
         }
-        for sel in selections.asSlice where sel.start < sel.end {
-            appendSelection(sel.start..<sel.end, rgba: theme.selection)
+        if options.showPrimarySelection {
+            for sel in selections.asSlice where sel.start < sel.end {
+                appendSelection(sel.start..<sel.end, rgba: theme.selection)
+            }
         }
         for rawRange in overlay.additionalSelectionRanges {
             let lo = max(0, min(rawRange.lowerBound, len))
@@ -983,11 +1084,13 @@ extension Editor {
         }
 
         // MARK: Easymotion cells
-        if textWidth > 0 {
+        if contentTextWidth > 0 {
             let easymotionColor = theme.resolvedEasymotionBackground
             for placement in easymotionPlacements {
                 let start = max(textLeft, placement.x)
-                let end = min(textLeft + textWidth, placement.x + placement.width)
+                let end = min(
+                    textLeft + contentTextWidth,
+                    placement.x + placement.width)
                 guard end > start else { continue }
                 primitives.append(
                     .rect(
@@ -1103,7 +1206,7 @@ extension Editor {
         }
         var sweep = OverlayHighlightSweep(
             spans: combinedSpans, frameStart: frameStart, frameEnd: frameEnd)
-        let clipX = textWidth + advance
+        let clipX = contentTextWidth + advance
         let gutterCursorLine = primaryLine
         let cursorVisibleIndex = gutterCursorLine.map { visibleLogicalIndex($0) }
         let gutterNumberPad = editorFrameGutterPadding(
@@ -1131,7 +1234,7 @@ extension Editor {
                     row: row,
                     foldSuffixColor: foldSuffixColor,
                     textLeft: textLeft,
-                    textWidth: textWidth,
+                    textWidth: contentTextWidth,
                     clipX: clipX,
                     baselineY: baseline,
                     source: source,
