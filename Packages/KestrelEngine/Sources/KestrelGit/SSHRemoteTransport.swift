@@ -464,7 +464,12 @@ public final class SSHRemoteTransport: GitRemoteTransport, @unchecked Sendable {
         let sessionTimeout = timeout > 0 ? sshDuration(timeout) : .zero
         do {
             let session = try sessionFactory(config, target, sessionTimeout)
-            _ = try deadline.remaining()
+            do {
+                _ = try deadline.remaining()
+            } catch {
+                session.disconnect(timeout: .milliseconds(250))
+                throw error
+            }
             return session
         } catch {
             throw sshMapConnectError(error, target: target)
@@ -505,7 +510,9 @@ public final class SSHRemoteTransport: GitRemoteTransport, @unchecked Sendable {
                 do {
                     try channel.send(chunk, timeout: sendTimeout)
                 } catch {
-                    throw sshMapChannelError(error, activity: "send", target: target)
+                    throw sshAttachStderr(
+                        sshMapChannelError(error, activity: "send", target: target),
+                        stderr: channel.stderrTailText)
                 }
                 offset = end
             }
@@ -515,7 +522,9 @@ public final class SSHRemoteTransport: GitRemoteTransport, @unchecked Sendable {
         do {
             try channel.sendEOF(timeout: eofTimeout)
         } catch {
-            throw sshMapChannelError(error, activity: "send EOF", target: target)
+            throw sshAttachStderr(
+                sshMapChannelError(error, activity: "send EOF", target: target),
+                stderr: channel.stderrTailText)
         }
     }
 
