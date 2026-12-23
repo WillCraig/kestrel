@@ -339,18 +339,27 @@ extension Editor {
         _ viewport: Viewport,
         font: CTFont,
         theme: FrameTheme = .default,
-        fontKey: FontKey = .monospace()
+        fontKey: FontKey = .monospace(),
+        perFaceGlyphs: Bool = false
     ) -> EncodedFrame {
         frameWithCoreTextResult(
-            viewport, font: font, theme: theme, fontKey: fontKey
+            viewport, font: font, theme: theme, fontKey: fontKey,
+            perFaceGlyphs: perFaceGlyphs
         ).frame
     }
 
+    /// Direct CoreText frame result. With `perFaceGlyphs == false` (the
+    /// default/legacy behavior) fallback-face glyphs are withheld and
+    /// reported in `unsupportedFallbackSpans`. With `perFaceGlyphs == true`
+    /// fallback glyphs are emitted with their real CGGlyph ids, positions,
+    /// and per-glyph `EncodedGlyph.faceIdentity`; no unsupported span is
+    /// reported for a glyph whose face identity is carried.
     public func frameWithCoreTextResult(
         _ viewport: Viewport,
         font: CTFont,
         theme: FrameTheme = .default,
-        fontKey: FontKey = .monospace()
+        fontKey: FontKey = .monospace(),
+        perFaceGlyphs: Bool = false
     ) -> CoreTextFrameResult {
         let shaper = ensureCoreTextShaper()
         let fontInfo = coreTextFontEntry(for: font, shaper: shaper)
@@ -363,7 +372,9 @@ extension Editor {
             charAdvance: fontInfo.advance,
             metricsValue: fontInfo.fontMetrics,
             cache: cache)
-        let built = buildFrame(viewport, theme: theme, source: source)
+        let built = buildFrame(
+            viewport, theme: theme, source: source,
+            perFaceGlyphs: perFaceGlyphs)
         return CoreTextFrameResult(
             frame: built.frame, unsupportedFallbackSpans: built.fallbackSpans)
     }
@@ -373,11 +384,14 @@ extension Editor {
     public func frameWithCoreText(
         _ viewport: Viewport,
         fontKey: FontKey,
-        theme: FrameTheme = .default
+        theme: FrameTheme = .default,
+        perFaceGlyphs: Bool = false
     ) -> EncodedFrame {
         let shaper = ensureCoreTextShaper()
         let font = shaper.resolvedFont(fontKey, size: fontSize)
-        return frameWithCoreText(viewport, font: font, theme: theme, fontKey: fontKey)
+        return frameWithCoreText(
+            viewport, font: font, theme: theme, fontKey: fontKey,
+            perFaceGlyphs: perFaceGlyphs)
     }
 
     /// Production cutover follow-up: this still allocates row/primitive
@@ -386,7 +400,8 @@ extension Editor {
     private func buildFrame<S: FrameLineSource>(
         _ viewport: Viewport,
         theme: FrameTheme,
-        source: S
+        source: S,
+        perFaceGlyphs: Bool = false
     ) -> (frame: EncodedFrame, fallbackSpans: [FrameFallbackSpan]) {
         let sanitized = Viewport(
             firstRow: max(0, viewport.firstRow),
@@ -478,16 +493,17 @@ extension Editor {
             let y = Float(slot) * lineHeight
             pushTextRuns(&primitives, row: row, sweep: &sweep,
                          gutterW: gutterW, clipX: clipX, baselineY: y + metrics.ascent,
-                         fallbackSpans: &fallbackSpans, theme: theme)
+                         fallbackSpans: &fallbackSpans, theme: theme,
+                         perFaceGlyphs: perFaceGlyphs)
             if row.fold != nil && row.isLineEnd {
                 pushFoldSuffix(&primitives, row: row, gutterW: gutterW, textWidth: textWidth,
                                clipX: clipX, baselineY: y + metrics.ascent, source: source,
-                               theme: theme)
+                               theme: theme, perFaceGlyphs: perFaceGlyphs)
             }
             if gutterW > 0 && row.isLineStart {
                 pushLineNumber(&primitives, row: row, cursorVisibleIndex: cursorVisibleIndex,
                                gutterW: gutterW, baselineY: y + metrics.ascent, source: source,
-                               theme: theme)
+                               theme: theme, perFaceGlyphs: perFaceGlyphs)
             }
         }
         primitives.append(contentsOf: caretPrimitives(rows, gutterW: gutterW, lineHeight: lineHeight, rgba: theme.caret))
@@ -646,7 +662,8 @@ extension Editor {
         clipX: Float,
         baselineY: Float,
         fallbackSpans: inout [FrameFallbackSpan],
-        theme: FrameTheme
+        theme: FrameTheme,
+        perFaceGlyphs: Bool
     ) {
         let segChars = row.charRange()
         let originX = row.segmentOriginX()
@@ -661,25 +678,40 @@ extension Editor {
             if cluster.charRange.upperBound <= segChars.lowerBound || cluster.charRange.lowerBound >= segChars.upperBound {
                 continue
             }
+            let carriedIdentity: GlyphFaceIdentity?
             if glyph.face != .primary {
-                let globalRange = (row.lineStartChar + cluster.charRange.lowerBound)..<(row.lineStartChar + cluster.charRange.upperBound)
-                if var last = fallbackSpans.last, last.range == globalRange {
-                    last.glyphIDs.append(glyph.glyphId)
-                    fallbackSpans[fallbackSpans.count - 1] = last
+                if perFaceGlyphs, let identity = glyph.faceIdentity {
+                    carriedIdentity = identity
                 } else {
-                    fallbackSpans.append(
-                        FrameFallbackSpan(range: globalRange, glyphIDs: [glyph.glyphId]))
+                    let globalRange = (row.lineStartChar + cluster.charRange.lowerBound)..<(row.lineStartChar + cluster.charRange.upperBound)
+                    if var last = fallbackSpans.last, last.range == globalRange {
+                        last.glyphIDs.append(glyph.glyphId)
+                        fallbackSpans[fallbackSpans.count - 1] = last
+                    } else {
+                        fallbackSpans.append(
+                            FrameFallbackSpan(range: globalRange, glyphIDs: [glyph.glyphId]))
+                    }
+                    continue
                 }
-                continue
+            } else {
+                carriedIdentity = nil
             }
             if glyph.glyphId == 0 || glyph.glyphId == 0xFFFF { continue }
             let global = row.lineStartChar + cluster.charRange.lowerBound
             let rgba = sweep.colorAt(global) ?? theme.foreground
             if var last = runs.last, last.rgba == rgba {
-                last.glyphs.append(EncodedGlyph(glyphID: glyph.glyphId, dx: dxAbs - last.origin, dy: 0))
+                last.glyphs.append(
+                    EncodedGlyph(
+                        glyphID: glyph.glyphId, dx: dxAbs - last.origin, dy: 0,
+                        faceIdentity: carriedIdentity))
                 runs[runs.count - 1] = last
             } else {
-                runs.append((rgba, dxAbs, [EncodedGlyph(glyphID: glyph.glyphId, dx: 0, dy: 0)]))
+                runs.append(
+                    (rgba, dxAbs, [
+                        EncodedGlyph(
+                            glyphID: glyph.glyphId, dx: 0, dy: 0,
+                            faceIdentity: carriedIdentity)
+                    ]))
             }
         }
         for run in runs where !run.glyphs.isEmpty {
@@ -696,7 +728,8 @@ extension Editor {
         clipX: Float,
         baselineY: Float,
         source: S,
-        theme: FrameTheme
+        theme: FrameTheme,
+        perFaceGlyphs: Bool
     ) {
         guard let fold = row.fold else { return }
         if textWidth <= 0 && clipX <= 0 { return }
@@ -704,9 +737,9 @@ extension Editor {
         let laid = source.layout(suffix)
         let textEndX = row.indentX() + (row.laid.width - row.segmentOriginX())
         let glyphs = laid.glyphs.prefix { textEndX + $0.x < clipX }
-            .filter { $0.face == .primary && $0.glyphId != 0 && $0.glyphId != 0xFFFF }
-            .map {
-                EncodedGlyph(glyphID: $0.glyphId, dx: $0.x, dy: 0)
+            .compactMap { glyph -> EncodedGlyph? in
+                frameEncodedGlyph(
+                    glyph, dx: glyph.x, dy: 0, perFaceGlyphs: perFaceGlyphs)
             }
         if !glyphs.isEmpty {
             primitives.append(.glyphRun(x: gutterW + textEndX, y: baselineY,
@@ -731,15 +764,17 @@ extension Editor {
         gutterW: Float,
         baselineY: Float,
         source: S,
-        theme: FrameTheme
+        theme: FrameTheme,
+        perFaceGlyphs: Bool
     ) {
         let number = gutterNumberText(row.logicalLine, row.visibleIndex, cursorVisibleIndex)
         let laid = source.layout(number)
         let pad = source.charAdvance * 0.5
         let x = max(0, gutterW - pad - laid.width)
-        let glyphs = laid.glyphs
-            .filter { $0.face == .primary && $0.glyphId != 0 && $0.glyphId != 0xFFFF }
-            .map { EncodedGlyph(glyphID: $0.glyphId, dx: $0.x, dy: 0) }
+        let glyphs = laid.glyphs.compactMap { glyph -> EncodedGlyph? in
+            frameEncodedGlyph(
+                glyph, dx: glyph.x, dy: 0, perFaceGlyphs: perFaceGlyphs)
+        }
         if !glyphs.isEmpty {
             primitives.append(.glyphRun(x: x, y: baselineY, rgba: theme.gutterForeground, glyphs: glyphs))
         }
@@ -780,4 +815,25 @@ extension Editor {
 private func wrapRowStartLocal(_ map: WrapMap, _ line: Int, _ lineCount: Int) -> Int {
     if line >= lineCount { return map.rowCount }
     return map.rowRangeForLine(line)?.lowerBound ?? map.rowCount
+}
+
+/// Converts a shaped glyph to a frame glyph for auxiliary text (gutter
+/// numbers, fold suffix/indicator). Legacy/primary-only mode emits only
+/// primary glyphs; opt-in per-face mode also carries fallback glyphs whose
+/// resolved face identity is available.
+func frameEncodedGlyph(
+    _ glyph: Glyph,
+    dx: Float,
+    dy: Float,
+    perFaceGlyphs: Bool
+) -> EncodedGlyph? {
+    if glyph.glyphId == 0 || glyph.glyphId == 0xFFFF { return nil }
+    if glyph.face != .primary {
+        guard perFaceGlyphs, let identity = glyph.faceIdentity else {
+            return nil
+        }
+        return EncodedGlyph(
+            glyphID: glyph.glyphId, dx: dx, dy: dy, faceIdentity: identity)
+    }
+    return EncodedGlyph(glyphID: glyph.glyphId, dx: dx, dy: dy)
 }
