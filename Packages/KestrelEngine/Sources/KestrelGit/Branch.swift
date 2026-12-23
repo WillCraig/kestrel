@@ -162,7 +162,7 @@ extension Repository {
         } catch {
             throw GitError.refEdit("\(error)")
         }
-        appendReflogIfExists(
+        _ = try appendReflogChecked(
             ref: fullName, old: GitHash.zeroOid(), new: tip, message: message)
         return BranchInfo(
             name: name,
@@ -212,7 +212,7 @@ extension Repository {
         } catch {
             throw GitError.refEdit("\(error)")
         }
-        appendReflog(
+        _ = try appendReflogChecked(
             ref: fullName,
             old: previousTip,
             new: GitHash.zeroOid(),
@@ -393,9 +393,19 @@ extension Repository {
         var priorBranchReflogExisted = false
         if let branchUpdate {
             let logURL = reflogURL(for: branchUpdate.fullName)
-            if lstatExists(logURL.path) {
+            if let st = lstatPath(logURL.path) {
+                let kind = st.mode & 0o170000
+                if kind == 0o120000 || kind != 0o100000 {
+                    throw GitError.io(
+                        "refusing to snapshot non-regular reflog for \(branchUpdate.fullName)")
+                }
                 priorBranchReflogExisted = true
-                priorBranchReflogData = try? Data(contentsOf: logURL)
+                do {
+                    priorBranchReflogData = try Data(contentsOf: logURL)
+                } catch {
+                    throw GitError.io(
+                        "cannot snapshot reflog for \(branchUpdate.fullName): \(error)")
+                }
             }
         }
 
@@ -493,7 +503,7 @@ extension Repository {
                 throw GitError.refEdit("\(error)")
             }
             if branchUpdate != nil {
-                appendReflog(
+                _ = try appendReflogChecked(
                     ref: "HEAD",
                     old: priorHeadOid,
                     new: tip,
@@ -502,7 +512,12 @@ extension Repository {
         } catch {
             if let branchUpdate {
                 var rollbackIssues: [String] = []
-                if branchCommitted {
+                // applyRefUpdatesTransactionally can throw after committing the
+                // branch ref when its reflog append fails; detect that by ref
+                // value so the worktree/index rollback also reverts the ref.
+                let branchRefMoved = branchCommitted
+                    || (resolveRef(branchUpdate.fullName) == tip)
+                if branchRefMoved {
                     do {
                         if let old = branchUpdate.expectedOldOid {
                             try applyRefUpdatesTransactionally([
@@ -523,9 +538,12 @@ extension Repository {
                     }
                     let logURL = reflogURL(for: branchUpdate.fullName)
                     do {
-                        if priorBranchReflogExisted, let data = priorBranchReflogData {
+                        if priorBranchReflogExisted {
+                            guard let data = priorBranchReflogData else {
+                                throw GitError.io("missing prior reflog snapshot")
+                            }
                             try writeAtomic(logURL.path, data: data)
-                        } else if !priorBranchReflogExisted {
+                        } else {
                             try removeFileIfExists(logURL.path)
                         }
                     } catch {

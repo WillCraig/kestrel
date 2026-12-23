@@ -634,6 +634,172 @@ final class FetchParityTests: XCTestCase {
             XCTAssertNotEqual(fixture.first, zero)
         }
     }
+
+    func testFetchDisplayRedactsCredentialsInFETCHHEADAndReflogLabel() throws {
+        let fixture = try FetchParityFixture(label: "parity-redact-url")
+        let repo = try Repository.open(fixture.local.dir, remoteTransport: LocalRemoteTransport())
+        let refspecs = try parseFetchRefspecs(defaultFetchRefspecStrings)
+        let advertisement = RefAdvertisement(
+            refs: ["refs/heads/main": fixture.second],
+            headOid: fixture.second)
+        let resolved = "https://user:secret-token@example.com/org/repo.git"
+        let data = buildFetchHeadData(
+            repository: repo,
+            advertisement: advertisement,
+            resolvedURL: resolved,
+            refspecs: refspecs)
+        let text = String(decoding: data, as: UTF8.self)
+        XCTAssertFalse(text.contains("secret-token"), text)
+        XCTAssertFalse(text.contains("user:"), text)
+        XCTAssertTrue(text.contains("branch 'main' of https://example.com/org/repo"), text)
+        let context = FetchFinalizationContext(
+            remote: .url(resolved),
+            resolvedURL: resolved,
+            advertisement: advertisement,
+            refspecs: refspecs)
+        XCTAssertEqual(context.reflogLabel, "https://example.com/org/repo")
+        XCTAssertEqual(
+            displayRemoteURL("git@example.com:org/repo.git"),
+            "git@example.com:org/repo")
+        XCTAssertEqual(
+            displayRemoteURL("ssh://git@example.com/org/repo.git"),
+            "ssh://example.com/org/repo")
+    }
+
+    func testRemoteHeadNotCreatedWhenHeadBranchUnmapped() throws {
+        let fixture = try FetchParityFixture(label: "parity-remote-head-unmapped")
+        let remoteHeadPath = fixture.local.dir + "/.git/refs/remotes/origin/HEAD"
+        try? FileManager.default.removeItem(atPath: remoteHeadPath)
+        fixture.local.gitOk([
+            "config", "remote.origin.fetch",
+            "+refs/heads/feat:refs/remotes/origin/feat",
+        ])
+        fixture.local.gitOk(["update-ref", "-d", "refs/remotes/origin/feat"])
+        fixture.local.gitOk(["update-ref", "-d", "refs/remotes/origin/main"])
+        let repo = try Repository.open(fixture.local.dir, remoteTransport: LocalRemoteTransport())
+        let outcome = try repo.fetch(
+            remote: .named("origin"), options: RemoteOptions(cancel: CancelToken()))
+        XCTAssertEqual(repo.resolveRef("refs/remotes/origin/feat"), fixture.featTip)
+        XCTAssertNil(repo.resolveRef("refs/remotes/origin/main"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: remoteHeadPath))
+        XCTAssertTrue(
+            outcome.refs.allSatisfy { $0.localRef == "refs/remotes/origin/feat" },
+            "\(outcome.refs)")
+        let fetchHead = fixture.fetchHead()
+        XCTAssertTrue(fetchHead.contains("branch 'feat'"), fetchHead)
+        XCTAssertFalse(fetchHead.contains("branch 'main'"), fetchHead)
+    }
+
+    func testRefTransactionSurfacesPostCommitReflogFailuresAndKeepsRefs() throws {
+        let repo = TestRepo(label: "parity-postcommit-reflog")
+        repo.write("a.txt", "one\n")
+        repo.commitAll("first")
+        let first = repo.gitOut(["rev-parse", "HEAD"])
+        repo.write("a.txt", "two\n")
+        repo.commitAll("second")
+        let second = repo.gitOut(["rev-parse", "HEAD"])
+        let handle = try repo.open()
+        try handle.writeRefFile("refs/remotes/origin/main", hex: first)
+
+        let logsDir = repo.dir + "/.git/logs/refs/remotes/origin"
+        try FileManager.default.createDirectory(atPath: logsDir, withIntermediateDirectories: true)
+        let victim = repo.dir + "/reflog-victim.txt"
+        try Data("VICTIM\n".utf8).write(to: URL(fileURLWithPath: victim))
+        let logPath = logsDir + "/main"
+        try FileManager.default.createSymbolicLink(
+            atPath: logPath, withDestinationPath: victim)
+
+        XCTAssertThrowsError(
+            try handle.applyRefUpdatesTransactionally([
+                RefUpdateRequest(
+                    localRef: "refs/remotes/origin/main",
+                    oldOid: first,
+                    newOid: second,
+                    reflogMessage: "should fail")
+            ])
+        ) { error in
+            guard case GitError.refEdit(let message) = error else {
+                return XCTFail("expected refEdit, got \(error)")
+            }
+            XCTAssertTrue(
+                message.contains("ref updates committed but reflog append failed"), message)
+            XCTAssertTrue(message.contains("refs/remotes/origin/main"), message)
+        }
+        // Refs remain committed after the post-commit log failure; the
+        // symlinked reflog victim is untouched.
+        XCTAssertEqual(handle.resolveRef("refs/remotes/origin/main"), second)
+        XCTAssertEqual(try String(contentsOfFile: victim, encoding: .utf8), "VICTIM\n")
+    }
+
+    func testPullRollsBackBranchWhenBranchReflogCannotBeAppended() throws {
+        let fixture = try FetchParityFixture(label: "parity-pull-branch-reflog-fail")
+        try? FileManager.default.removeItem(atPath: fixture.local.dir + "/.git/logs")
+        let logsRefs = fixture.local.dir + "/.git/logs/refs"
+        try FileManager.default.createDirectory(atPath: logsRefs, withIntermediateDirectories: true)
+        let victimDir = fixture.local.dir + "/logs-victim"
+        try FileManager.default.createDirectory(atPath: victimDir, withIntermediateDirectories: true)
+        let headsLink = logsRefs + "/heads"
+        try FileManager.default.createSymbolicLink(
+            atPath: headsLink, withDestinationPath: victimDir)
+
+        let repo = try Repository.open(fixture.local.dir, remoteTransport: LocalRemoteTransport())
+        XCTAssertThrowsError(
+            try repo.pull(
+                remote: .named("origin"), options: RemoteOptions(cancel: CancelToken()))
+        ) { error in
+            guard case GitError.refEdit(let message) = error else {
+                return XCTFail("expected refEdit, got \(error)")
+            }
+            XCTAssertTrue(message.contains("reflog"), message)
+        }
+        // Ref transaction committed the branch before the reflog failure; the
+        // pull rollback must still revert the branch and worktree/index.
+        XCTAssertEqual(repo.headOid, fixture.first)
+        XCTAssertEqual(repo.resolveRef("refs/heads/main"), fixture.first)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.local.dir + "/b.txt"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: victimDir + "/main"))
+    }
+
+    func testFetchEmptyRemoteWritesEmptyFETCHHEADAndNoRemoteHead() throws {
+        let fixture = try FetchParityFixture(label: "parity-empty-remote")
+        let empty = TestRepo(label: "parity-empty-remote-bare", bare: true)
+        fixture.local.gitOk(["config", "remote.empty.url", empty.dir])
+        fixture.local.gitOk([
+            "config", "remote.empty.fetch", "+refs/heads/*:refs/remotes/empty/*",
+        ])
+        let repo = try Repository.open(fixture.local.dir, remoteTransport: LocalRemoteTransport())
+        let outcome = try repo.fetch(
+            remote: .named("empty"), options: RemoteOptions(cancel: CancelToken()))
+        XCTAssertTrue(outcome.refs.isEmpty)
+        XCTAssertFalse(outcome.receivedPack)
+        let fetchHeadPath = fixture.local.dir + "/.git/FETCH_HEAD"
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fetchHeadPath))
+        XCTAssertEqual(fixture.fetchHead(), "")
+        let remoteDir = fixture.local.dir + "/.git/refs/remotes/empty"
+        XCTAssertFalse(FileManager.default.fileExists(atPath: remoteDir + "/HEAD"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: remoteDir))
+        XCTAssertFalse(
+            repo.allRefNames(prefix: "refs/remotes").contains { $0.hasPrefix("refs/remotes/empty/") })
+    }
+
+    func testFetchIgnoresAndCleansStaleTempEntriesInRefsNamespace() throws {
+        let fixture = try FetchParityFixture(label: "parity-ref-temp")
+        let refsDir = fixture.local.dir + "/.git/refs/remotes/origin"
+        try FileManager.default.createDirectory(atPath: refsDir, withIntermediateDirectories: true)
+        let stale = refsDir + "/.kestrel-git-fetch-tmp-999999-0-main"
+        try Data("stale\n".utf8).write(to: URL(fileURLWithPath: stale))
+        let repo = try Repository.open(fixture.local.dir, remoteTransport: LocalRemoteTransport())
+        _ = try repo.fetch(
+            remote: .named("origin"), options: RemoteOptions(cancel: CancelToken()))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stale))
+        XCTAssertFalse(
+            repo.allRefNames(prefix: "refs/remotes").contains {
+                $0.contains(".kestrel-git-fetch-tmp-")
+            })
+        let rootEntries = try FileManager.default.contentsOfDirectory(
+            atPath: fixture.local.dir + "/.git")
+        XCTAssertFalse(rootEntries.contains { $0.hasPrefix(".kestrel-git-fetch-tmp-") })
+    }
 }
 
 private func parityGitOK(_ dir: String, _ args: [String]) throws {

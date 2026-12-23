@@ -8,6 +8,10 @@
 //   loss mid-commit is not journaled and can leave partial refs/lock files.
 // - Non-cooperating writers that ignore Git `.lock` files can still race
 //   after CAS verification (normal Git lock protocol is cooperative).
+// - Reflog entries are appended (and fsynced) immediately after refs commit;
+//   Git's per-ref lock is consumed by the rename, so an external writer can
+//   still interleave ordering. Reflog append failures after commit are
+//   aggregated and surfaced as GitError.refEdit (refs stay committed).
 import Foundation
 import Darwin
 
@@ -275,6 +279,7 @@ extension Repository {
             for path in acquiredLocks {
                 _ = Darwin.unlink(path)
             }
+            pruneEmptyRefParents(for: sorted)
             throw error
         }
 
@@ -368,6 +373,7 @@ extension Repository {
                     rollbackIssues.append("unlock \(path): \(errnoString())")
                 }
             }
+            pruneEmptyRefParents(for: sorted)
             if rollbackIssues.isEmpty {
                 throw GitError.refEdit(
                     "ref transaction failed (\(error)); rolled back \(committed.count) ref(s)")
@@ -395,15 +401,45 @@ extension Repository {
         // Reflog entries are written only after every ref rename/delete and
         // packed-refs commit has succeeded. A failed prepare/CAS/late-rename
         // transaction therefore rolls back refs without appending any reflog
-        // entries, keeping reflogs aligned with committed ref state.
+        // entries, keeping reflogs aligned with committed ref state. Append
+        // failures are aggregated and surfaced after refs have committed.
         let zero = GitHash.zeroOid()
+        var reflogFailures: [String] = []
         for item in prepared {
             let message = item.update.reflogMessage ?? defaultReflogMessage
             guard let message else { continue }
             let oldOid = item.priorOid ?? zero
             let newOid = GitHash.isZeroId(item.update.newOid) ? zero : item.update.newOid
-            _ = self.appendReflog(
-                ref: item.update.localRef, old: oldOid, new: newOid, message: message)
+            do {
+                _ = try self.appendReflogChecked(
+                    ref: item.update.localRef,
+                    old: oldOid,
+                    new: newOid,
+                    message: message)
+            } catch {
+                reflogFailures.append("\(item.update.localRef): \(error)")
+            }
+        }
+        if !reflogFailures.isEmpty {
+            throw GitError.refEdit(
+                "ref updates committed but reflog append failed: \(reflogFailures.joined(separator: "; "))")
+        }
+    }
+
+    /// Best-effort cleanup of empty ref namespace directories created while
+    /// acquiring locks for a failed transaction (keeps failed fetches from
+    /// leaving empty refs/remotes/<remote> directories behind).
+    private func pruneEmptyRefParents(for updates: [RefUpdateRequest]) {
+        for update in updates {
+            let components = update.localRef.split(separator: "/")
+            guard components.count >= 3 else { continue }
+            let namespaceRoot = commonDir
+                .appendingPathComponent(String(components[0]))
+                .appendingPathComponent(String(components[1]))
+                .path
+            let parent = (commonDir.appendingPathComponent(update.localRef).path as NSString)
+                .deletingLastPathComponent
+            pruneEmptyParents(root: namespaceRoot, dir: parent)
         }
     }
 
