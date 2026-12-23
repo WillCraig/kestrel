@@ -21,16 +21,16 @@ public protocol LspByteWriter {
     func flushChunk() async throws
 }
 
-public extension LspByteWriter {
-    func flushChunk() async throws {}
+extension LspByteWriter {
+    public func flushChunk() async throws {}
 }
 
 public protocol LspByteStream: LspByteReader, LspByteWriter {
     func shutdownStream() async
 }
 
-public extension LspByteStream {
-    func shutdownStream() async {}
+extension LspByteStream {
+    public func shutdownStream() async {}
 }
 
 /// A stream-level failure surfaced through the byte seams.
@@ -58,12 +58,13 @@ public func encodeBytes(_ body: [UInt8]) -> [UInt8] {
 
 /// Builds a JSON-RPC request body.
 public func request(id: UInt64, method: String, params: LspJSON) -> String {
-    serializeLSPJSON(lspObject([
-        ("jsonrpc", .string("2.0")),
-        ("id", .uint(id)),
-        ("method", .string(method)),
-        ("params", params),
-    ]))
+    serializeLSPJSON(
+        lspObject([
+            ("jsonrpc", .string("2.0")),
+            ("id", .uint(id)),
+            ("method", .string(method)),
+            ("params", params),
+        ]))
 }
 
 /// Why a frame could not be decoded.
@@ -121,7 +122,8 @@ private func parseHeader(_ buf: [UInt8]) throws -> (bodyLength: Int, headerLengt
             throw FrameError.invalidHeader
         }
         let key = line[..<colon].trimmingCharacters(in: .whitespacesAndNewlines)
-        let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = line[line.index(after: colon)...].trimmingCharacters(
+            in: .whitespacesAndNewlines)
         if key.lowercased() == "content-length" {
             if length != nil {
                 throw FrameError.duplicateContentLength
@@ -129,7 +131,8 @@ private func parseHeader(_ buf: [UInt8]) throws -> (bodyLength: Int, headerLengt
             var digits = value
             if digits.hasPrefix("+") { digits.removeFirst() }
             guard !digits.isEmpty, digits.allSatisfy({ $0 >= "0" && $0 <= "9" }),
-                  let parsed = UInt64(digits) else {
+                let parsed = UInt64(digits)
+            else {
                 throw FrameError.invalidContentLength
             }
             if parsed > UInt64(MAX_BODY_BYTES) {

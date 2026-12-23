@@ -1,8 +1,8 @@
 // Ported from core/crates/lsp/src/client.rs
 // Async LSP client: lifecycle, request routing and document sync.
 import Foundation
-import KestrelRemoteProto
 import KestrelBuffer
+import KestrelRemoteProto
 
 /// Default timeout for `initialize` when the caller does not pick one.
 public let DEFAULT_INITIALIZE_TIMEOUT: Duration = .seconds(30)
@@ -41,7 +41,8 @@ public enum RequestKey: Hashable, Sendable, CustomStringConvertible {
             self = .number(converted)
         case .double(let number):
             guard number.isFinite, number.rounded() == number,
-                  number >= Double(Int64.min), number <= Double(Int64.max) else {
+                number >= Double(Int64.min), number <= Double(Int64.max)
+            else {
                 return nil
             }
             self = .number(Int64(number))
@@ -111,16 +112,16 @@ public protocol LspHandler: AnyObject {
     func onClose(_ error: LspError?)
 }
 
-public extension LspHandler {
-    func onNotification(_ notification: Notification) {
+extension LspHandler {
+    public func onNotification(_ notification: Notification) {
         _ = notification
     }
 
-    func onServerRequest(_ request: ServerRequest) -> Result<LspJSON?, LspError> {
+    public func onServerRequest(_ request: ServerRequest) -> Result<LspJSON?, LspError> {
         .failure(rpcMethodNotFound(method: request.method))
     }
 
-    func onClose(_ error: LspError?) {
+    public func onClose(_ error: LspError?) {
         _ = error
     }
 }
@@ -259,10 +260,11 @@ func classify(_ value: LspJSON) -> Result<Inbound, LSPModelError> {
         let code = error["code"].asInt64 ?? -32700
         let message = error["message"].asString ?? "unknown error"
         let data = error.value(forKey: "data")
-        return .success(.response(
-            id: key,
-            result: .failure(.rpc(code: code, message: message, data: data))
-        ))
+        return .success(
+            .response(
+                id: key,
+                result: .failure(.rpc(code: code, message: message, data: data))
+            ))
     }
     return .failure(.message("response has neither result nor error"))
 }
@@ -383,7 +385,8 @@ private final class PendingRequest {
     }
 
     func wait() async -> Result<LspJSON, LspError> {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Result<LspJSON, LspError>, Never>) in
+        await withCheckedContinuation {
+            (continuation: CheckedContinuation<Result<LspJSON, LspError>, Never>) in
             lock.lock()
             if let result {
                 lock.unlock()
@@ -449,7 +452,8 @@ private final class OneShot {
             try? await Task.sleep(for: timeout)
             self?.timeout()
         }
-        let result = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+        let result = await withCheckedContinuation {
+            (continuation: CheckedContinuation<Bool, Never>) in
             lock.lock()
             if finished {
                 lock.unlock()
@@ -560,8 +564,10 @@ public final class LspClient: @unchecked Sendable {
         if let initializeError { throw initializeError }
 
         var offered: [String] = []
-        if let encodingsValue = params.capabilities.raw["general"].value(forKey: "positionEncodings"),
-           let items = encodingsValue.asArray {
+        if let encodingsValue = params.capabilities.raw["general"].value(
+            forKey: "positionEncodings"),
+            let items = encodingsValue.asArray
+        {
             offered = items.compactMap { $0.asString }
         }
         let resultValue: LspJSON
@@ -599,11 +605,12 @@ public final class LspClient: @unchecked Sendable {
 
     private func failInitialize() async {
         setState(.exited)
-        _ = sendRaw(lspObject([
-            ("jsonrpc", .string("2.0")),
-            ("method", .string("exit")),
-            ("params", .null),
-        ]))
+        _ = sendRaw(
+            lspObject([
+                ("jsonrpc", .string("2.0")),
+                ("method", .string("exit")),
+                ("params", .null),
+            ]))
     }
 
     public func request(
@@ -744,7 +751,8 @@ public final class LspClient: @unchecked Sendable {
 
         let result: Result<LspJSON, LspError>
         do {
-            result = .success(try await callInner(method: "shutdown", params: .null, timeout: timeout))
+            result = .success(
+                try await callInner(method: "shutdown", params: .null, timeout: timeout))
         } catch let error as LspError {
             result = .failure(error)
         } catch {
@@ -873,21 +881,27 @@ public final class LspClient: @unchecked Sendable {
                         reply = lspObject([
                             ("jsonrpc", .string("2.0")),
                             ("id", request.id.jsonValue),
-                            ("error", lspObject([
-                                ("code", .int(code)),
-                                ("message", .string(message)),
-                                ("data", data ?? .null),
-                            ])),
+                            (
+                                "error",
+                                lspObject([
+                                    ("code", .int(code)),
+                                    ("message", .string(message)),
+                                    ("data", data ?? .null),
+                                ])
+                            ),
                         ])
                     } else {
                         reply = lspObject([
                             ("jsonrpc", .string("2.0")),
                             ("id", request.id.jsonValue),
-                            ("error", lspObject([
-                                ("code", .int(-32603)),
-                                ("message", .string(error.description)),
-                                ("data", .null),
-                            ])),
+                            (
+                                "error",
+                                lspObject([
+                                    ("code", .int(-32603)),
+                                    ("message", .string(error.description)),
+                                    ("data", .null),
+                                ])
+                            ),
                         ])
                     }
                 }
@@ -936,12 +950,15 @@ public final class LspClient: @unchecked Sendable {
             try notifyUnchecked(
                 method: "textDocument/didOpen",
                 params: lspObject([
-                    ("textDocument", lspObject([
-                        ("uri", .string(uri)),
-                        ("languageId", .string(languageId)),
-                        ("version", .int(Int64(version))),
-                        ("text", .string(text)),
-                    ])),
+                    (
+                        "textDocument",
+                        lspObject([
+                            ("uri", .string(uri)),
+                            ("languageId", .string(languageId)),
+                            ("version", .int(Int64(version))),
+                            ("text", .string(text)),
+                        ])
+                    )
                 ])
             )
         }
@@ -988,10 +1005,13 @@ public final class LspClient: @unchecked Sendable {
         try notifyUnchecked(
             method: "textDocument/didChange",
             params: lspObject([
-                ("textDocument", lspObject([
-                    ("uri", .string(uri)),
-                    ("version", .int(Int64(next))),
-                ])),
+                (
+                    "textDocument",
+                    lspObject([
+                        ("uri", .string(uri)),
+                        ("version", .int(Int64(next))),
+                    ])
+                ),
                 ("contentChanges", .array(wireChanges.map { $0.toJSON() })),
             ])
         )
@@ -1013,7 +1033,7 @@ public final class LspClient: @unchecked Sendable {
         let include = negotiated()?.saveIncludeText ?? false
         _ = try parseURI(uri)
         var members: [JSONMember] = [
-            JSONMember(key: "textDocument", value: lspObject([("uri", .string(uri))])),
+            JSONMember(key: "textDocument", value: lspObject([("uri", .string(uri))]))
         ]
         if include, let includeText {
             members.append(JSONMember(key: "text", value: .string(includeText)))
@@ -1032,7 +1052,7 @@ public final class LspClient: @unchecked Sendable {
             try notifyUnchecked(
                 method: "textDocument/didClose",
                 params: lspObject([
-                    ("textDocument", lspObject([("uri", .string(parsed))])),
+                    ("textDocument", lspObject([("uri", .string(parsed))]))
                 ])
             )
         }
@@ -1083,88 +1103,154 @@ public func defaultClientCapabilities() -> ClientCapabilities {
     ])
     let valueKindSet: [LspJSON] = (1...25).map { .int(Int64($0)) }
     let raw = lspObject([
-        ("workspace", lspObject([
-            ("configuration", .bool(true)),
-            ("workspaceEdit", lspObject([
-                ("documentChanges", .bool(true)),
-                ("resourceOperations", .array([
-                    .string("create"), .string("rename"), .string("delete"),
-                ])),
-                ("changeAnnotationSupport", lspObject([
-                    ("groupsOnLabel", .bool(true)),
-                ])),
-            ])),
-            ("symbol", lspObject([
-                ("dynamicRegistration", .bool(false)),
-            ])),
-        ])),
-        ("textDocument", lspObject([
-            ("synchronization", lspObject([
-                ("dynamicRegistration", .bool(false)),
-                ("willSave", .bool(false)),
-                ("willSaveWaitUntil", .bool(false)),
-                ("didSave", .bool(true)),
-            ])),
-            ("hover", lspObject([
-                ("dynamicRegistration", .bool(false)),
-                ("contentFormat", markup),
-            ])),
-            ("signatureHelp", lspObject([
-                ("dynamicRegistration", .bool(false)),
-                ("contextSupport", .bool(true)),
-                ("signatureInformation", lspObject([
-                    ("documentationFormat", markup),
-                    ("parameterInformation", lspObject([
-                        ("labelOffsetSupport", .bool(true)),
-                    ])),
-                    ("activeParameterSupport", .bool(true)),
-                ])),
-            ])),
-            ("references", lspObject([
-                ("dynamicRegistration", .bool(false)),
-            ])),
-            ("documentSymbol", lspObject([
-                ("dynamicRegistration", .bool(false)),
-                ("hierarchicalDocumentSymbolSupport", .bool(true)),
-            ])),
-            ("declaration", goto),
-            ("definition", goto),
-            ("typeDefinition", goto),
-            ("implementation", goto),
-            ("rename", lspObject([
-                ("dynamicRegistration", .bool(false)),
-                ("prepareSupport", .bool(true)),
-                ("prepareSupportDefaultBehavior", .int(1)),
-                ("honorsChangeAnnotations", .bool(true)),
-            ])),
-            ("publishDiagnostics", lspObject([
-                ("relatedInformation", .bool(true)),
-            ])),
-            ("completion", lspObject([
-                ("contextSupport", .bool(true)),
-                ("completionItem", lspObject([
-                    ("snippetSupport", .bool(true)),
-                    ("commitCharactersSupport", .bool(true)),
-                    ("documentationFormat", markup),
-                    ("deprecatedSupport", .bool(true)),
-                    ("preselectSupport", .bool(true)),
-                    ("insertReplaceSupport", .bool(true)),
-                    ("labelDetailsSupport", .bool(true)),
-                    ("resolveSupport", lspObject([
-                        ("properties", .array([.string("documentation"), .string("detail")])),
-                    ])),
-                ])),
-                ("completionItemKind", lspObject([
-                    ("valueSet", .array(valueKindSet)),
-                ])),
-            ])),
-        ])),
-        ("window", lspObject([
-            ("workDoneProgress", .bool(true)),
-        ])),
-        ("general", lspObject([
-            ("positionEncodings", .array([.string("utf-16")])),
-        ])),
+        (
+            "workspace",
+            lspObject([
+                ("configuration", .bool(true)),
+                (
+                    "workspaceEdit",
+                    lspObject([
+                        ("documentChanges", .bool(true)),
+                        (
+                            "resourceOperations",
+                            .array([
+                                .string("create"), .string("rename"), .string("delete"),
+                            ])
+                        ),
+                        (
+                            "changeAnnotationSupport",
+                            lspObject([
+                                ("groupsOnLabel", .bool(true))
+                            ])
+                        ),
+                    ])
+                ),
+                (
+                    "symbol",
+                    lspObject([
+                        ("dynamicRegistration", .bool(false))
+                    ])
+                ),
+            ])
+        ),
+        (
+            "textDocument",
+            lspObject([
+                (
+                    "synchronization",
+                    lspObject([
+                        ("dynamicRegistration", .bool(false)),
+                        ("willSave", .bool(false)),
+                        ("willSaveWaitUntil", .bool(false)),
+                        ("didSave", .bool(true)),
+                    ])
+                ),
+                (
+                    "hover",
+                    lspObject([
+                        ("dynamicRegistration", .bool(false)),
+                        ("contentFormat", markup),
+                    ])
+                ),
+                (
+                    "signatureHelp",
+                    lspObject([
+                        ("dynamicRegistration", .bool(false)),
+                        ("contextSupport", .bool(true)),
+                        (
+                            "signatureInformation",
+                            lspObject([
+                                ("documentationFormat", markup),
+                                (
+                                    "parameterInformation",
+                                    lspObject([
+                                        ("labelOffsetSupport", .bool(true))
+                                    ])
+                                ),
+                                ("activeParameterSupport", .bool(true)),
+                            ])
+                        ),
+                    ])
+                ),
+                (
+                    "references",
+                    lspObject([
+                        ("dynamicRegistration", .bool(false))
+                    ])
+                ),
+                (
+                    "documentSymbol",
+                    lspObject([
+                        ("dynamicRegistration", .bool(false)),
+                        ("hierarchicalDocumentSymbolSupport", .bool(true)),
+                    ])
+                ),
+                ("declaration", goto),
+                ("definition", goto),
+                ("typeDefinition", goto),
+                ("implementation", goto),
+                (
+                    "rename",
+                    lspObject([
+                        ("dynamicRegistration", .bool(false)),
+                        ("prepareSupport", .bool(true)),
+                        ("prepareSupportDefaultBehavior", .int(1)),
+                        ("honorsChangeAnnotations", .bool(true)),
+                    ])
+                ),
+                (
+                    "publishDiagnostics",
+                    lspObject([
+                        ("relatedInformation", .bool(true))
+                    ])
+                ),
+                (
+                    "completion",
+                    lspObject([
+                        ("contextSupport", .bool(true)),
+                        (
+                            "completionItem",
+                            lspObject([
+                                ("snippetSupport", .bool(true)),
+                                ("commitCharactersSupport", .bool(true)),
+                                ("documentationFormat", markup),
+                                ("deprecatedSupport", .bool(true)),
+                                ("preselectSupport", .bool(true)),
+                                ("insertReplaceSupport", .bool(true)),
+                                ("labelDetailsSupport", .bool(true)),
+                                (
+                                    "resolveSupport",
+                                    lspObject([
+                                        (
+                                            "properties",
+                                            .array([.string("documentation"), .string("detail")])
+                                        )
+                                    ])
+                                ),
+                            ])
+                        ),
+                        (
+                            "completionItemKind",
+                            lspObject([
+                                ("valueSet", .array(valueKindSet))
+                            ])
+                        ),
+                    ])
+                ),
+            ])
+        ),
+        (
+            "window",
+            lspObject([
+                ("workDoneProgress", .bool(true))
+            ])
+        ),
+        (
+            "general",
+            lspObject([
+                ("positionEncodings", .array([.string("utf-16")]))
+            ])
+        ),
     ])
     return ClientCapabilities(raw: raw)
 }

@@ -1,8 +1,9 @@
+import Foundation
+import KestrelTestSupport
 // Ported from core/crates/lsp/src/remote.rs
 import XCTest
-import Foundation
+
 @testable import KestrelLsp
-import KestrelTestSupport
 
 private final class FakeChannel: RemoteLspChannel, @unchecked Sendable {
     let requestContinuation: AsyncStream<Request>.Continuation
@@ -83,10 +84,11 @@ private func runFakeDaemon(
                         ("result", result),
                     ])
                     let framed = encodeBytes(Array(serializeLSPJSON(responseObject).utf8))
-                    responses.yield(.lspData(
-                        id: id,
-                        data: String(decoding: framed, as: UTF8.self)
-                    ))
+                    responses.yield(
+                        .lspData(
+                            id: id,
+                            data: String(decoding: framed, as: UTF8.self)
+                        ))
                 }
                 switch method {
                 case "initialize":
@@ -97,51 +99,77 @@ private func runFakeDaemon(
                     } else {
                         rootUri = params["rootUri"]
                     }
-                    reply(lspObject([
-                        ("capabilities", lspObject([
-                            ("textDocumentSync", lspObject([
-                                ("openClose", .bool(true)),
-                                ("change", .int(2)),
-                                ("save", lspObject([("includeText", .bool(true))])),
-                            ])),
-                            ("hoverProvider", .bool(true)),
-                        ])),
-                        ("serverInfo", lspObject([("name", .string("fake-lsp"))])),
-                    ]))
+                    reply(
+                        lspObject([
+                            (
+                                "capabilities",
+                                lspObject([
+                                    (
+                                        "textDocumentSync",
+                                        lspObject([
+                                            ("openClose", .bool(true)),
+                                            ("change", .int(2)),
+                                            ("save", lspObject([("includeText", .bool(true))])),
+                                        ])
+                                    ),
+                                    ("hoverProvider", .bool(true)),
+                                ])
+                            ),
+                            ("serverInfo", lspObject([("name", .string("fake-lsp"))])),
+                        ]))
                 case "textDocument/didOpen":
                     openUri = value["params"]["textDocument"]["uri"]
                     let notification = lspObject([
                         ("jsonrpc", .string("2.0")),
                         ("method", .string("textDocument/publishDiagnostics")),
-                        ("params", lspObject([
-                            ("uri", openUri),
-                            ("diagnostics", .array([
-                                lspObject([
-                                    ("range", lspObject([
-                                        ("start", lspObject([
-                                            ("line", .int(0)), ("character", .int(0)),
-                                        ])),
-                                        ("end", lspObject([
-                                            ("line", .int(0)), ("character", .int(1)),
-                                        ])),
-                                    ])),
-                                    ("severity", .int(1)),
-                                    ("message", .string("remote diag")),
-                                ]),
-                            ])),
-                        ])),
+                        (
+                            "params",
+                            lspObject([
+                                ("uri", openUri),
+                                (
+                                    "diagnostics",
+                                    .array([
+                                        lspObject([
+                                            (
+                                                "range",
+                                                lspObject([
+                                                    (
+                                                        "start",
+                                                        lspObject([
+                                                            ("line", .int(0)),
+                                                            ("character", .int(0)),
+                                                        ])
+                                                    ),
+                                                    (
+                                                        "end",
+                                                        lspObject([
+                                                            ("line", .int(0)),
+                                                            ("character", .int(1)),
+                                                        ])
+                                                    ),
+                                                ])
+                                            ),
+                                            ("severity", .int(1)),
+                                            ("message", .string("remote diag")),
+                                        ])
+                                    ])
+                                ),
+                            ])
+                        ),
                     ])
                     let framed = encodeBytes(Array(serializeLSPJSON(notification).utf8))
-                    responses.yield(.lspData(
-                        id: id,
-                        data: String(decoding: framed, as: UTF8.self)
-                    ))
+                    responses.yield(
+                        .lspData(
+                            id: id,
+                            data: String(decoding: framed, as: UTF8.self)
+                        ))
                 case "textDocument/hover":
-                    reply(lspObject([
-                        ("uri", value["params"]["textDocument"]["uri"]),
-                        ("openUri", openUri),
-                        ("rootUri", rootUri),
-                    ]))
+                    reply(
+                        lspObject([
+                            ("uri", value["params"]["textDocument"]["uri"]),
+                            ("openUri", openUri),
+                            ("rootUri", rootUri),
+                        ]))
                 case "shutdown":
                     reply(.null)
                 default:
@@ -167,7 +195,8 @@ final class RemoteTests: XCTestCase {
         let found = await waitUntil {
             log.with { lines in lines.contains { $0.contains(needle) } }
         }
-        XCTAssertTrue(found, "log never gained \(needle): \(log.with { $0 })", file: file, line: line)
+        XCTAssertTrue(
+            found, "log never gained \(needle): \(log.with { $0 })", file: file, line: line)
     }
 
     // core/crates/lsp/src/remote.rs::uri_mapping_rewrites_under_root_only
@@ -176,7 +205,8 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(mapping.clientRootUri, "file:///client/ws")
         XCTAssertEqual(mapping.remoteRootUri, "file:///remote/ws")
         XCTAssertEqual(mapping.toRemoteUri("file:///client/ws"), "file:///remote/ws")
-        XCTAssertEqual(mapping.toRemoteUri("file:///client/ws/src/a.rs"), "file:///remote/ws/src/a.rs")
+        XCTAssertEqual(
+            mapping.toRemoteUri("file:///client/ws/src/a.rs"), "file:///remote/ws/src/a.rs")
         XCTAssertEqual(mapping.toRemoteUri("file:///client/ws2/a.rs"), "file:///client/ws2/a.rs")
         XCTAssertEqual(mapping.toRemoteUri("file:///elsewhere/a.rs"), "file:///elsewhere/a.rs")
         XCTAssertEqual(mapping.toRemoteUri("untitled:Untitled-1"), "untitled:Untitled-1")
@@ -188,17 +218,18 @@ final class RemoteTests: XCTestCase {
     // core/crates/lsp/src/remote.rs::uri_mapping_json_rewrites_nested_uris_and_root_path
     func testURIMappingJSONRewritesNestedURIsAndRootPath() {
         let mapping = UriMapping(clientRoot: "file:///client/ws", remoteRoot: "/remote/ws")
-        let outbound = parseLSPJSON("""
-        {
-          "rootUri": "file:///client/ws",
-          "rootPath": "/client/ws",
-          "workspaceFolders": [{"uri": "file:///client/ws", "name": "ws"}],
-          "textDocument": {"uri": "file:///client/ws/src/a.rs"},
-          "locations": [{"uri": "file:///remote/ws/already.rs"}],
-          "text": "mention file:///client/ws inside prose stays a plain string value",
-          "count": 3
-        }
-        """)!
+        let outbound = parseLSPJSON(
+            """
+            {
+              "rootUri": "file:///client/ws",
+              "rootPath": "/client/ws",
+              "workspaceFolders": [{"uri": "file:///client/ws", "name": "ws"}],
+              "textDocument": {"uri": "file:///client/ws/src/a.rs"},
+              "locations": [{"uri": "file:///remote/ws/already.rs"}],
+              "text": "mention file:///client/ws inside prose stays a plain string value",
+              "count": 3
+            }
+            """)!
         let mapped = mapping.mapClientToRemoteJson(outbound)
         XCTAssertEqual(mapped["rootUri"].asString, "file:///remote/ws")
         XCTAssertEqual(mapped["rootPath"].asString, "/remote/ws")
@@ -211,9 +242,10 @@ final class RemoteTests: XCTestCase {
         )
         XCTAssertEqual(mapped["count"].asInt, 3)
 
-        let inbound = parseLSPJSON("""
-        {"uri": "file:///remote/ws/src/a.rs", "diagnostics": [{"message": "file:///remote/ws prose"}]}
-        """)!
+        let inbound = parseLSPJSON(
+            """
+            {"uri": "file:///remote/ws/src/a.rs", "diagnostics": [{"message": "file:///remote/ws prose"}]}
+            """)!
         let back = mapping.mapRemoteToClientJson(inbound)
         XCTAssertEqual(back["uri"].asString, "file:///client/ws/src/a.rs")
         XCTAssertEqual(back["diagnostics"][0]["message"].asString, "file:///remote/ws prose")
@@ -399,7 +431,8 @@ final class RemoteTests: XCTestCase {
                 .uriMapping(mapping)
         )
         await waitForLog(log, "spawn fake-lsp")
-        XCTAssertTrue(log.with { lines in lines.contains { $0.contains("cwd=Some(\"/remote/ws\")") } })
+        XCTAssertTrue(
+            log.with { lines in lines.contains { $0.contains("cwd=Some(\"/remote/ws\")") } })
         let handler = RecordingHandler()
         let client = LspClient(reader: transport, writer: transport, handler: handler)
         let result = try await client.initialize(
@@ -413,13 +446,16 @@ final class RemoteTests: XCTestCase {
         await waitForLog(log, "file:///remote/ws")
 
         let clientUri = "file:///client/ws/src/main.rs"
-        try await client.didOpen(uri: clientUri, languageId: "rust", version: 1, text: "fn main() {}\n")
+        try await client.didOpen(
+            uri: clientUri, languageId: "rust", version: 1, text: "fn main() {}\n")
         await waitForLog(log, "file:///remote/ws/src/main.rs")
         let gotDiagnostics = await waitUntil {
             handler.notifications.contains { $0.method == "textDocument/publishDiagnostics" }
         }
         XCTAssertTrue(gotDiagnostics, "no diagnostics notification")
-        if let diagnostic = handler.notifications.first(where: { $0.method == "textDocument/publishDiagnostics" }) {
+        if let diagnostic = handler.notifications.first(where: {
+            $0.method == "textDocument/publishDiagnostics"
+        }) {
             XCTAssertEqual(diagnostic.params["uri"].asString, clientUri)
             XCTAssertEqual(diagnostic.params["diagnostics"][0]["message"].asString, "remote diag")
         }
@@ -491,7 +527,8 @@ final class RemoteTests: XCTestCase {
             ),
             timeout: .seconds(5)
         )
-        try await client.didOpen(uri: "file:///remote/ws/a.rs", languageId: "rust", version: 1, text: "x")
+        try await client.didOpen(
+            uri: "file:///remote/ws/a.rs", languageId: "rust", version: 1, text: "x")
         await waitForLog(log, "\"file:///remote/ws/a.rs\"")
         _ = try await client.shutdown(timeout: .seconds(5))
         await client.close()

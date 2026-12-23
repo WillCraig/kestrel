@@ -1,7 +1,8 @@
+import KestrelTestSupport
 // Ported from core/crates/lsp/src/completion.rs
 import XCTest
+
 @testable import KestrelLsp
-import KestrelTestSupport
 
 final class CompletionTests: XCTestCase {
     private func item(_ label: String) -> CompletionItem {
@@ -215,7 +216,9 @@ final class CompletionTests: XCTestCase {
     }
 
     private func snippetish(_ rng: inout SplitMix64) -> String {
-        let alphabet: [Unicode.Scalar] = ["$", "{", "}", ":", ",", "|", "\\", "1", "a", "_", "/", "é"]
+        let alphabet: [Unicode.Scalar] = [
+            "$", "{", "}", ":", ",", "|", "\\", "1", "a", "_", "/", "é",
+        ]
         let length = rng.nextInt(upperBound: 49)
         var view = String.UnicodeScalarView()
         for _ in 0..<length {
@@ -293,12 +296,16 @@ final class CompletionTests: XCTestCase {
         XCTAssertEqual(policy.triggerForCharacter("."), .triggerCharacter("."))
         XCTAssertNil(policy.triggerForCharacter("x"))
 
-        let caps = ServerCapabilities(raw: lspObject([
-            ("completionProvider", lspObject([
-                ("resolveProvider", .bool(true)),
-                ("triggerCharacters", .array([.string("."), .string("::"), .string("#")])),
-            ])),
-        ]))
+        let caps = ServerCapabilities(
+            raw: lspObject([
+                (
+                    "completionProvider",
+                    lspObject([
+                        ("resolveProvider", .bool(true)),
+                        ("triggerCharacters", .array([.string("."), .string("::"), .string("#")])),
+                    ])
+                )
+            ]))
         let fromCaps = TriggerPolicy.fromCapabilities(caps)
         XCTAssertEqual(fromCaps?.triggerCharacters, [".", "::", "#"])
         XCTAssertNil(TriggerPolicy.fromCapabilities(ServerCapabilities()))
@@ -371,10 +378,11 @@ final class CompletionTests: XCTestCase {
         XCTAssertGreaterThan(g2, g1)
         XCTAssertFalse(session.applyResponse(g1, .array([item("old")])))
         XCTAssertTrue(session.isEmpty)
-        XCTAssertTrue(session.applyResponse(
-            g2,
-            .list(CompletionList(isIncomplete: true, items: [item("new")]))
-        ))
+        XCTAssertTrue(
+            session.applyResponse(
+                g2,
+                .list(CompletionList(isIncomplete: true, items: [item("new")]))
+            ))
         XCTAssertTrue(session.isActive)
         XCTAssertTrue(session.isIncomplete)
         XCTAssertEqual(session.items[0].label, "new")
@@ -406,11 +414,12 @@ final class CompletionTests: XCTestCase {
         XCTAssertEqual(insertion.tabstops.map { $0.end }, [4, 6])
 
         var replaced = item("hello")
-        replaced.textEdit = .insertAndReplace(InsertReplaceEdit(
-            newText: "replaced",
-            insert: range(0, 0, 0, 2),
-            replace: range(0, 0, 0, 5)
-        ))
+        replaced.textEdit = .insertAndReplace(
+            InsertReplaceEdit(
+                newText: "replaced",
+                insert: range(0, 0, 0, 2),
+                replace: range(0, 0, 0, 5)
+            ))
         XCTAssertEqual(expandItem(replaced).text, "replaced")
     }
 
@@ -422,11 +431,12 @@ final class CompletionTests: XCTestCase {
     ) async throws {
         let req = try await serverNext(server)
         XCTAssertEqual(req["method"], .string("initialize"))
-        try await server.send(lspObject([
-            ("jsonrpc", .string("2.0")),
-            ("id", req["id"]),
-            ("result", lspObject([("capabilities", capabilities)])),
-        ]))
+        try await server.send(
+            lspObject([
+                ("jsonrpc", .string("2.0")),
+                ("id", req["id"]),
+                ("result", lspObject([("capabilities", capabilities)])),
+            ]))
         let initialized = try await serverNext(server)
         XCTAssertEqual(initialized["method"], .string("initialized"))
     }
@@ -436,7 +446,8 @@ final class CompletionTests: XCTestCase {
         handler: any LspHandler = NullHandler()
     ) async throws -> (LspClient, LspTransport<InMemoryEndpoint, InMemoryEndpoint>) {
         let (client, server) = makeClientPair(handler: handler)
-        let handshake = Task { () async throws -> LspTransport<InMemoryEndpoint, InMemoryEndpoint> in
+        let handshake = Task {
+            () async throws -> LspTransport<InMemoryEndpoint, InMemoryEndpoint> in
             try await serverInitialize(server, capabilities: capabilities)
             return server
         }
@@ -452,10 +463,13 @@ final class CompletionTests: XCTestCase {
         lspObject([
             ("positionEncoding", .string("utf-16")),
             ("textDocumentSync", .int(2)),
-            ("completionProvider", lspObject([
-                ("resolveProvider", .bool(resolve)),
-                ("triggerCharacters", .array([.string("."), .string(":")])),
-            ])),
+            (
+                "completionProvider",
+                lspObject([
+                    ("resolveProvider", .bool(resolve)),
+                    ("triggerCharacters", .array([.string("."), .string(":")])),
+                ])
+            ),
         ])
     }
 
@@ -466,15 +480,19 @@ final class CompletionTests: XCTestCase {
         let serverTask = Task {
             let req = try await serverNext(server)
             seen.with { $0.append(req) }
-            try await server.send(lspObject([
-                ("jsonrpc", .string("2.0")),
-                ("id", req["id"]),
-                ("result", .array([
-                    lspObject([("label", .string("mother"))]),
-                    lspObject([("label", .string("main_function"))]),
-                    lspObject([("label", .string("domain"))]),
-                ])),
-            ]))
+            try await server.send(
+                lspObject([
+                    ("jsonrpc", .string("2.0")),
+                    ("id", req["id"]),
+                    (
+                        "result",
+                        .array([
+                            lspObject([("label", .string("mother"))]),
+                            lspObject([("label", .string("main_function"))]),
+                            lspObject([("label", .string("domain"))]),
+                        ])
+                    ),
+                ]))
             return server
         }
 
@@ -529,14 +547,18 @@ final class CompletionTests: XCTestCase {
         let serverTask = Task {
             let req = try await serverNext(server)
             captured.with { $0 = req }
-            try await server.send(lspObject([
-                ("jsonrpc", .string("2.0")),
-                ("id", req["id"]),
-                ("result", lspObject([
-                    ("isIncomplete", .bool(false)),
-                    ("items", .array([lspObject([("label", .string("field"))])])),
-                ])),
-            ]))
+            try await server.send(
+                lspObject([
+                    ("jsonrpc", .string("2.0")),
+                    ("id", req["id"]),
+                    (
+                        "result",
+                        lspObject([
+                            ("isIncomplete", .bool(false)),
+                            ("items", .array([lspObject([("label", .string("field"))])])),
+                        ])
+                    ),
+                ]))
         }
         let negotiated = try XCTUnwrap(client.negotiated())
         let policy = try XCTUnwrap(TriggerPolicy.fromProvider(negotiated))
@@ -565,31 +587,45 @@ final class CompletionTests: XCTestCase {
         let serverTask = Task {
             let first = try await serverNext(server)
             requests.with { $0.append(first["params"]["context"]) }
-            try await server.send(lspObject([
-                ("jsonrpc", .string("2.0")),
-                ("id", first["id"]),
-                ("result", lspObject([
-                    ("isIncomplete", .bool(true)),
-                    ("items", .array([
-                        lspObject([("label", .string("alpha"))]),
-                        lspObject([("label", .string("alpine"))]),
-                    ])),
-                ])),
-            ]))
+            try await server.send(
+                lspObject([
+                    ("jsonrpc", .string("2.0")),
+                    ("id", first["id"]),
+                    (
+                        "result",
+                        lspObject([
+                            ("isIncomplete", .bool(true)),
+                            (
+                                "items",
+                                .array([
+                                    lspObject([("label", .string("alpha"))]),
+                                    lspObject([("label", .string("alpine"))]),
+                                ])
+                            ),
+                        ])
+                    ),
+                ]))
             let second = try await serverNext(server)
             requests.with { $0.append(second["params"]["context"]) }
-            try await server.send(lspObject([
-                ("jsonrpc", .string("2.0")),
-                ("id", second["id"]),
-                ("result", lspObject([
-                    ("isIncomplete", .bool(false)),
-                    ("items", .array([
-                        lspObject([("label", .string("alpine"))]),
-                        lspObject([("label", .string("alpha"))]),
-                        lspObject([("label", .string("alps"))]),
-                    ])),
-                ])),
-            ]))
+            try await server.send(
+                lspObject([
+                    ("jsonrpc", .string("2.0")),
+                    ("id", second["id"]),
+                    (
+                        "result",
+                        lspObject([
+                            ("isIncomplete", .bool(false)),
+                            (
+                                "items",
+                                .array([
+                                    lspObject([("label", .string("alpine"))]),
+                                    lspObject([("label", .string("alpha"))]),
+                                    lspObject([("label", .string("alps"))]),
+                                ])
+                            ),
+                        ])
+                    ),
+                ]))
         }
         let negotiated = try XCTUnwrap(client.negotiated())
         let policy = try XCTUnwrap(TriggerPolicy.fromProvider(negotiated))
@@ -642,31 +678,42 @@ final class CompletionTests: XCTestCase {
         let serverTask = Task {
             let completion = try await serverNext(server)
             XCTAssertEqual(completion["method"], .string("textDocument/completion"))
-            try await server.send(lspObject([
-                ("jsonrpc", .string("2.0")),
-                ("id", completion["id"]),
-                ("result", .array([
-                    lspObject([
-                        ("label", .string("println")),
-                        ("data", lspObject([("index", .int(0))])),
-                    ]),
-                ])),
-            ]))
+            try await server.send(
+                lspObject([
+                    ("jsonrpc", .string("2.0")),
+                    ("id", completion["id"]),
+                    (
+                        "result",
+                        .array([
+                            lspObject([
+                                ("label", .string("println")),
+                                ("data", lspObject([("index", .int(0))])),
+                            ])
+                        ])
+                    ),
+                ]))
             let resolveReq = try await serverNext(server)
             XCTAssertEqual(resolveReq["method"], .string("completionItem/resolve"))
             XCTAssertEqual(resolveReq["params"]["label"].asString, "println")
             XCTAssertEqual(resolveReq["params"]["data"]["index"].asInt, 0)
-            try await server.send(lspObject([
-                ("jsonrpc", .string("2.0")),
-                ("id", resolveReq["id"]),
-                ("result", lspObject([
-                    ("label", .string("println")),
-                    ("documentation", lspObject([
-                        ("kind", .string("markdown")),
-                        ("value", .string("Prints to stdout.")),
-                    ])),
-                ])),
-            ]))
+            try await server.send(
+                lspObject([
+                    ("jsonrpc", .string("2.0")),
+                    ("id", resolveReq["id"]),
+                    (
+                        "result",
+                        lspObject([
+                            ("label", .string("println")),
+                            (
+                                "documentation",
+                                lspObject([
+                                    ("kind", .string("markdown")),
+                                    ("value", .string("Prints to stdout.")),
+                                ])
+                            ),
+                        ])
+                    ),
+                ]))
         }
         let negotiated = try XCTUnwrap(client.negotiated())
         let policy = try XCTUnwrap(TriggerPolicy.fromProvider(negotiated))
@@ -679,7 +726,8 @@ final class CompletionTests: XCTestCase {
             timeout: .seconds(5)
         )
         XCTAssertNil(session.items[0].documentation)
-        let resolved = try await session.resolveIndex(client: client, index: 0, timeout: .seconds(5))
+        let resolved = try await session.resolveIndex(
+            client: client, index: 0, timeout: .seconds(5))
         if case .markupContent(let content)? = resolved.documentation {
             XCTAssertEqual(content.value, "Prints to stdout.")
         } else {
@@ -698,7 +746,8 @@ final class CompletionTests: XCTestCase {
     // core/crates/lsp/src/completion.rs::resolve_is_skipped_without_resolve_provider
     func testResolveIsSkippedWithoutResolveProvider() async throws {
         let (clientEndpoint, serverEndpoint) = InMemoryEndpoint.makePair()
-        let client = LspClient(reader: clientEndpoint, writer: clientEndpoint, handler: NullHandler())
+        let client = LspClient(
+            reader: clientEndpoint, writer: clientEndpoint, handler: NullHandler())
         let server = LspTransport(reader: serverEndpoint, writer: serverEndpoint)
         let handshake = Task {
             try await serverInitialize(server, capabilities: completionCaps(false))
@@ -712,11 +761,12 @@ final class CompletionTests: XCTestCase {
         let sawResolve = LockedValue<Bool>(false)
         let serverTask = Task {
             let req = try await serverNext(readyServer)
-            try await readyServer.send(lspObject([
-                ("jsonrpc", .string("2.0")),
-                ("id", req["id"]),
-                ("result", .array([lspObject([("label", .string("thing"))])])),
-            ]))
+            try await readyServer.send(
+                lspObject([
+                    ("jsonrpc", .string("2.0")),
+                    ("id", req["id"]),
+                    ("result", .array([lspObject([("label", .string("thing"))])])),
+                ]))
             try? await Task.sleep(for: .milliseconds(300))
             if serverEndpoint.bufferedCount > 0 {
                 sawResolve.with { $0 = true }
@@ -733,7 +783,8 @@ final class CompletionTests: XCTestCase {
             trigger: .manual,
             timeout: .seconds(5)
         )
-        let resolved = try await session.resolveIndex(client: client, index: 0, timeout: .seconds(5))
+        let resolved = try await session.resolveIndex(
+            client: client, index: 0, timeout: .seconds(5))
         XCTAssertEqual(resolved.label, "thing")
         try await serverTask.value
         XCTAssertFalse(sawResolve.with { $0 }, "must not call resolve without a provider")
@@ -744,20 +795,25 @@ final class CompletionTests: XCTestCase {
         let (client, server) = try await initializedClient(capabilities: completionCaps(true))
         let serverTask = Task {
             let first = try await serverNext(server)
-            try await server.send(lspObject([
-                ("jsonrpc", .string("2.0")),
-                ("id", first["id"]),
-                ("result", .null),
-            ]))
+            try await server.send(
+                lspObject([
+                    ("jsonrpc", .string("2.0")),
+                    ("id", first["id"]),
+                    ("result", .null),
+                ]))
             let second = try await serverNext(server)
-            try await server.send(lspObject([
-                ("jsonrpc", .string("2.0")),
-                ("id", second["id"]),
-                ("error", lspObject([
-                    ("code", .int(-32603)),
-                    ("message", .string("no completions today")),
-                ])),
-            ]))
+            try await server.send(
+                lspObject([
+                    ("jsonrpc", .string("2.0")),
+                    ("id", second["id"]),
+                    (
+                        "error",
+                        lspObject([
+                            ("code", .int(-32603)),
+                            ("message", .string("no completions today")),
+                        ])
+                    ),
+                ]))
         }
         let negotiated = try XCTUnwrap(client.negotiated())
         let policy = try XCTUnwrap(TriggerPolicy.fromProvider(negotiated))

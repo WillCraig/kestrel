@@ -1,8 +1,9 @@
 // Shared test helpers for the KestrelLsp test target.
 import Foundation
-import XCTest
-@testable import KestrelLsp
 import KestrelTestSupport
+import XCTest
+
+@testable import KestrelLsp
 
 /// In-memory byte duplex implementing the LspByteStream seam.
 final class InMemoryEndpoint: LspByteStream, @unchecked Sendable {

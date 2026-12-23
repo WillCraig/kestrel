@@ -163,14 +163,17 @@ public struct ServerDefinition: Equatable {
             return nil
         }
         if let ext = pathExtension(path), ext.lowercased() == "tsx",
-           languageIds.contains("typescriptreact") {
+            languageIds.contains("typescriptreact")
+        {
             return "typescriptreact"
         }
         return languageIds.first
     }
 
     public func detectRoot(startDir: String, exists: (String) -> Bool) -> String {
-        if let root = nearestWithMarker(startDir: startDir, markers: strongRootMarkers, exists: exists) {
+        if let root = nearestWithMarker(
+            startDir: startDir, markers: strongRootMarkers, exists: exists)
+        {
             return root
         }
         return findRoot(startDir: startDir, markers: rootMarkers, exists: exists)
@@ -322,7 +325,8 @@ public struct ServerDefinition: Equatable {
             args = effective?.lspArgs ?? []
         } else {
             if let available {
-                guard let candidate = commandCandidates.first(where: { available.contains($0) }) else {
+                guard let candidate = commandCandidates.first(where: { available.contains($0) })
+                else {
                     return nil
                 }
                 command = candidate
@@ -418,7 +422,9 @@ public struct LaunchPlan: Equatable {
             let uriString = pathToFileUri(root)
             if isValidLspUri(uriString) {
                 rootUri = uriString
-                let trimmed = root == "/" ? root : root.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let trimmed =
+                    root == "/"
+                    ? root : root.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                 var name = "workspace"
                 if root != "/", let last = trimmed.split(separator: "/").last {
                     name = String(last)
@@ -643,7 +649,8 @@ public struct ServerRegistry: Equatable {
     public func rootForFile(_ file: String) -> String {
         let start = lspPathParent(file) ?? ""
         guard let definition = forPath(file) else { return start }
-        return definition.detectRoot(startDir: start, exists: { FileManager.default.fileExists(atPath: $0) })
+        return definition.detectRoot(
+            startDir: start, exists: { FileManager.default.fileExists(atPath: $0) })
     }
 
     public func launchForPath(

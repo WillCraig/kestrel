@@ -1,7 +1,8 @@
+import KestrelTestSupport
 // Ported from core/crates/lsp/src/client.rs
 import XCTest
+
 @testable import KestrelLsp
-import KestrelTestSupport
 
 final class RecordingHandler: LspHandler {
     private let lock = NSLock()
@@ -32,7 +33,8 @@ final class RecordingHandler: LspHandler {
         switch request.method {
         case "workspace/configuration" where answerConfig:
             do {
-                return .success(try workspaceConfigurationResponse(params: request.params, config: config))
+                return .success(
+                    try workspaceConfigurationResponse(params: request.params, config: config))
             } catch let error as LspError {
                 return .failure(error)
             } catch {
@@ -50,11 +52,14 @@ final class ClientTests: XCTestCase {
     private func incrementalCapabilities() -> LspJSON {
         lspObject([
             ("positionEncoding", .string("utf-16")),
-            ("textDocumentSync", lspObject([
-                ("openClose", .bool(true)),
-                ("change", .int(2)),
-                ("save", lspObject([("includeText", .bool(true))])),
-            ])),
+            (
+                "textDocumentSync",
+                lspObject([
+                    ("openClose", .bool(true)),
+                    ("change", .int(2)),
+                    ("save", lspObject([("includeText", .bool(true))])),
+                ])
+            ),
             ("hoverProvider", .bool(true)),
         ])
     }
@@ -65,17 +70,24 @@ final class ClientTests: XCTestCase {
     ) async throws -> LspJSON {
         let req = try await serverNext(server)
         XCTAssertEqual(req["method"], .string("initialize"))
-        try await server.send(lspObject([
-            ("jsonrpc", .string("2.0")),
-            ("id", req["id"]),
-            ("result", lspObject([
-                ("capabilities", capabilities),
-                ("serverInfo", lspObject([
-                    ("name", .string("fake-lsp")),
-                    ("version", .string("1.2.3")),
-                ])),
-            ])),
-        ]))
+        try await server.send(
+            lspObject([
+                ("jsonrpc", .string("2.0")),
+                ("id", req["id"]),
+                (
+                    "result",
+                    lspObject([
+                        ("capabilities", capabilities),
+                        (
+                            "serverInfo",
+                            lspObject([
+                                ("name", .string("fake-lsp")),
+                                ("version", .string("1.2.3")),
+                            ])
+                        ),
+                    ])
+                ),
+            ]))
         let initialized = try await serverNext(server)
         XCTAssertEqual(initialized["method"], .string("initialized"))
         return req
@@ -93,7 +105,8 @@ final class ClientTests: XCTestCase {
         let (clientEndpoint, serverEndpoint) = InMemoryEndpoint.makePair()
         let client = LspClient(reader: clientEndpoint, writer: clientEndpoint, handler: handler)
         let server = LspTransport(reader: serverEndpoint, writer: serverEndpoint)
-        let handshake = Task { () async throws -> LspTransport<InMemoryEndpoint, InMemoryEndpoint> in
+        let handshake = Task {
+            () async throws -> LspTransport<InMemoryEndpoint, InMemoryEndpoint> in
             _ = try await serverInitialize(server, capabilities: capabilities)
             return server
         }
@@ -111,7 +124,8 @@ final class ClientTests: XCTestCase {
 
     // core/crates/lsp/src/client.rs::lifecycle_negotiates_and_shuts_down_in_order
     func testLifecycleNegotiatesAndShutsDownInOrder() async throws {
-        let (client, _, server, _) = try await initializedClient(capabilities: incrementalCapabilities())
+        let (client, _, server, _) = try await initializedClient(
+            capabilities: incrementalCapabilities())
         let negotiated = try XCTUnwrap(client.negotiated())
         XCTAssertEqual(negotiated.syncKind, .incremental)
         XCTAssertTrue(negotiated.openClose)
@@ -124,11 +138,12 @@ final class ClientTests: XCTestCase {
             let shutdown = try await serverNext(server)
             XCTAssertEqual(shutdown["method"], .string("shutdown"))
             log.with { $0.append("shutdown") }
-            try await server.send(lspObject([
-                ("jsonrpc", .string("2.0")),
-                ("id", shutdown["id"]),
-                ("result", .null),
-            ]))
+            try await server.send(
+                lspObject([
+                    ("jsonrpc", .string("2.0")),
+                    ("id", shutdown["id"]),
+                    ("result", .null),
+                ]))
             let exit = try await serverNext(server)
             XCTAssertEqual(exit["method"], .string("exit"))
             log.with { $0.append("exit") }
@@ -138,7 +153,8 @@ final class ClientTests: XCTestCase {
         try await serverTask.value
         XCTAssertEqual(log.with { $0 }, ["shutdown", "exit"])
         do {
-            _ = try await client.request(method: "textDocument/hover", params: lspObject([]), timeout: .seconds(1))
+            _ = try await client.request(
+                method: "textDocument/hover", params: lspObject([]), timeout: .seconds(1))
             XCTFail("expected Closed")
         } catch let error as LspError {
             XCTAssertEqual(error, .closed)
@@ -147,35 +163,45 @@ final class ClientTests: XCTestCase {
 
     // core/crates/lsp/src/client.rs::requests_correlate_out_of_order_with_interleaved_notification
     func testRequestsCorrelateOutOfOrderWithInterleavedNotification() async throws {
-        let (client, handler, server, _) = try await initializedClient(capabilities: incrementalCapabilities())
+        let (client, handler, server, _) = try await initializedClient(
+            capabilities: incrementalCapabilities())
         let serverTask = Task {
             var reqs: [LspJSON] = []
             for _ in 0..<3 {
                 reqs.append(try await serverNext(server))
             }
-            try await server.send(lspObject([
-                ("jsonrpc", .string("2.0")),
-                ("method", .string("textDocument/publishDiagnostics")),
-                ("params", lspObject([
-                    ("uri", .string("file:///ws/a.rs")),
-                    ("diagnostics", .array([])),
-                ])),
-            ]))
-            for (index, req) in reqs.enumerated().reversed() {
-                try await server.send(lspObject([
+            try await server.send(
+                lspObject([
                     ("jsonrpc", .string("2.0")),
-                    ("id", req["id"]),
-                    ("result", lspObject([
-                        ("echo", req["method"]),
-                        ("n", .int(Int64(index))),
-                    ])),
+                    ("method", .string("textDocument/publishDiagnostics")),
+                    (
+                        "params",
+                        lspObject([
+                            ("uri", .string("file:///ws/a.rs")),
+                            ("diagnostics", .array([])),
+                        ])
+                    ),
                 ]))
+            for (index, req) in reqs.enumerated().reversed() {
+                try await server.send(
+                    lspObject([
+                        ("jsonrpc", .string("2.0")),
+                        ("id", req["id"]),
+                        (
+                            "result",
+                            lspObject([
+                                ("echo", req["method"]),
+                                ("n", .int(Int64(index))),
+                            ])
+                        ),
+                    ]))
             }
         }
         let methods = ["textDocument/hover", "textDocument/completion", "textDocument/definition"]
         let tasks = methods.map { method in
             Task { () async throws -> LspJSON in
-                try await client.request(method: method, params: lspObject([]), timeout: .seconds(5))
+                try await client.request(
+                    method: method, params: lspObject([]), timeout: .seconds(5))
             }
         }
         var results: [LspJSON] = []
@@ -194,21 +220,27 @@ final class ClientTests: XCTestCase {
 
     // core/crates/lsp/src/client.rs::error_response_surfaces_rpc_error
     func testErrorResponseSurfacesRpcError() async throws {
-        let (client, _, server, _) = try await initializedClient(capabilities: incrementalCapabilities())
+        let (client, _, server, _) = try await initializedClient(
+            capabilities: incrementalCapabilities())
         let serverTask = Task {
             let req = try await serverNext(server)
-            try await server.send(lspObject([
-                ("jsonrpc", .string("2.0")),
-                ("id", req["id"]),
-                ("error", lspObject([
-                    ("code", .int(-32603)),
-                    ("message", .string("boom")),
-                    ("data", lspObject([("x", .int(1))])),
-                ])),
-            ]))
+            try await server.send(
+                lspObject([
+                    ("jsonrpc", .string("2.0")),
+                    ("id", req["id"]),
+                    (
+                        "error",
+                        lspObject([
+                            ("code", .int(-32603)),
+                            ("message", .string("boom")),
+                            ("data", lspObject([("x", .int(1))])),
+                        ])
+                    ),
+                ]))
         }
         do {
-            _ = try await client.request(method: "textDocument/hover", params: lspObject([]), timeout: .seconds(2))
+            _ = try await client.request(
+                method: "textDocument/hover", params: lspObject([]), timeout: .seconds(2))
             XCTFail("expected Rpc error")
         } catch let error as LspError {
             XCTAssertEqual(
@@ -225,7 +257,8 @@ final class ClientTests: XCTestCase {
 
     // core/crates/lsp/src/client.rs::timeout_sends_cancel_request
     func testTimeoutSendsCancelRequest() async throws {
-        let (client, _, server, _) = try await initializedClient(capabilities: incrementalCapabilities())
+        let (client, _, server, _) = try await initializedClient(
+            capabilities: incrementalCapabilities())
         let seen = LockedValue<(LspJSON?, LspJSON?)>((nil, nil))
         let serverTask = Task {
             let req = try await serverNext(server)
@@ -233,7 +266,8 @@ final class ClientTests: XCTestCase {
             seen.with { $0 = (req, cancel) }
         }
         do {
-            _ = try await client.request(method: "slow/method", params: lspObject([]), timeout: .milliseconds(80))
+            _ = try await client.request(
+                method: "slow/method", params: lspObject([]), timeout: .milliseconds(80))
             XCTFail("expected Timeout")
         } catch let error as LspError {
             if case .timeout(let method, _) = error {
@@ -250,14 +284,16 @@ final class ClientTests: XCTestCase {
 
     // core/crates/lsp/src/client.rs::manual_cancel_resolves_receiver_and_notifies_server
     func testManualCancelResolvesReceiverAndNotifiesServer() async throws {
-        let (client, _, server, _) = try await initializedClient(capabilities: incrementalCapabilities())
+        let (client, _, server, _) = try await initializedClient(
+            capabilities: incrementalCapabilities())
         let cancelMethod = LockedValue<String>("")
         let serverTask = Task {
             _ = try await serverNext(server)
             let cancel = try await serverNext(server)
             cancelMethod.with { $0 = cancel["method"].asString ?? "" }
         }
-        let (id, handle) = try await client.sendRequest(method: "slow/method", params: lspObject([]))
+        let (id, handle) = try await client.sendRequest(
+            method: "slow/method", params: lspObject([]))
         try await client.cancel(id)
         let result = await handle.result()
         guard case .failure(let error) = result else {
@@ -277,32 +313,44 @@ final class ClientTests: XCTestCase {
         let replies = LockedValue<[LspJSON]>([])
         let serverTask = Task {
             let initReq = try await serverNext(server)
-            try await server.send(lspObject([
-                ("jsonrpc", .string("2.0")),
-                ("id", initReq["id"]),
-                ("result", lspObject([
-                    ("capabilities", lspObject([("textDocumentSync", .int(2))])),
-                ])),
-            ]))
+            try await server.send(
+                lspObject([
+                    ("jsonrpc", .string("2.0")),
+                    ("id", initReq["id"]),
+                    (
+                        "result",
+                        lspObject([
+                            ("capabilities", lspObject([("textDocumentSync", .int(2))]))
+                        ])
+                    ),
+                ]))
             _ = try await serverNext(server)
-            try await server.send(lspObject([
-                ("jsonrpc", .string("2.0")),
-                ("id", .string("srv-1")),
-                ("method", .string("workspace/configuration")),
-                ("params", lspObject([
-                    ("items", .array([
-                        lspObject([("section", .string("editor.fontSize"))]),
-                        lspObject([("section", .string("missing.path"))]),
-                    ])),
-                ])),
-            ]))
+            try await server.send(
+                lspObject([
+                    ("jsonrpc", .string("2.0")),
+                    ("id", .string("srv-1")),
+                    ("method", .string("workspace/configuration")),
+                    (
+                        "params",
+                        lspObject([
+                            (
+                                "items",
+                                .array([
+                                    lspObject([("section", .string("editor.fontSize"))]),
+                                    lspObject([("section", .string("missing.path"))]),
+                                ])
+                            )
+                        ])
+                    ),
+                ]))
             let configReply = try await serverNext(server)
-            try await server.send(lspObject([
-                ("jsonrpc", .string("2.0")),
-                ("id", .int(99)),
-                ("method", .string("client/registerCapability")),
-                ("params", lspObject([("registrations", .array([]))])),
-            ]))
+            try await server.send(
+                lspObject([
+                    ("jsonrpc", .string("2.0")),
+                    ("id", .int(99)),
+                    ("method", .string("client/registerCapability")),
+                    ("params", lspObject([("registrations", .array([]))])),
+                ]))
             let unknownReply = try await serverNext(server)
             replies.with { $0 = [configReply, unknownReply] }
         }
@@ -324,7 +372,8 @@ final class ClientTests: XCTestCase {
 
     // core/crates/lsp/src/client.rs::document_sync_incremental_tracks_versions
     func testDocumentSyncIncrementalTracksVersions() async throws {
-        let (client, _, server, _) = try await initializedClient(capabilities: incrementalCapabilities())
+        let (client, _, server, _) = try await initializedClient(
+            capabilities: incrementalCapabilities())
         let seen = LockedValue<[LspJSON]>([])
         let serverTask = Task {
             var messages: [LspJSON] = []
@@ -341,9 +390,11 @@ final class ClientTests: XCTestCase {
         } catch let error as LspError {
             XCTAssertEqual(error, .documentAlreadyOpen(uri))
         }
-        try await client.didChange(uri: uri, changes: [
-            TextDocumentContentChangeEvent(range: range(0, 0, 0, 2), text: "fn"),
-        ])
+        try await client.didChange(
+            uri: uri,
+            changes: [
+                TextDocumentContentChangeEvent(range: range(0, 0, 0, 2), text: "fn")
+            ])
         try await client.didChangeFull(uri: uri, text: "fn main() { println!(); }\n")
         XCTAssertEqual(client.documentVersion(uri), 3)
         try await client.didSave(uri: uri, includeText: "fn main() { println!(); }\n")
@@ -390,12 +441,17 @@ final class ClientTests: XCTestCase {
             try await client.didChange(uri: uri, changes: [ranged])
             XCTFail("expected InvalidChange")
         } catch let error as LspError {
-            if case .invalidChange = error {} else { XCTFail("expected InvalidChange, got \(error)") }
+            if case .invalidChange = error {
+            } else {
+                XCTFail("expected InvalidChange, got \(error)")
+            }
         }
-        try await client.didChange(uri: uri, changes: [
-            ranged,
-            TextDocumentContentChangeEvent(range: nil, text: "x = 2\n"),
-        ])
+        try await client.didChange(
+            uri: uri,
+            changes: [
+                ranged,
+                TextDocumentContentChangeEvent(range: nil, text: "x = 2\n"),
+            ])
         try await serverTask.value
         let messages = seen.with { $0 }
         let changes = messages[1]["params"]["contentChanges"].asArray
@@ -409,13 +465,15 @@ final class ClientTests: XCTestCase {
         let handler = RecordingHandler()
         let (client, server) = makeClientPair(handler: handler)
         do {
-            _ = try await client.request(method: "textDocument/hover", params: lspObject([]), timeout: .seconds(1))
+            _ = try await client.request(
+                method: "textDocument/hover", params: lspObject([]), timeout: .seconds(1))
             XCTFail("expected NotReady")
         } catch let error as LspError {
             XCTAssertEqual(error, .notReady(state: .uninitialized))
         }
         do {
-            try await client.notify(method: "workspace/didChangeConfiguration", params: lspObject([]))
+            try await client.notify(
+                method: "workspace/didChangeConfiguration", params: lspObject([]))
             XCTFail("expected NotReady")
         } catch let error as LspError {
             if case .notReady = error {} else { XCTFail("expected NotReady, got \(error)") }
@@ -449,10 +507,12 @@ final class ClientTests: XCTestCase {
             serverEndpoint.close()
         }
         do {
-            _ = try await client.request(method: "textDocument/hover", params: lspObject([]), timeout: .seconds(5))
+            _ = try await client.request(
+                method: "textDocument/hover", params: lspObject([]), timeout: .seconds(5))
             XCTFail("expected ConnectionClosed")
         } catch let error as LspError {
-            if case .connectionClosed = error {} else {
+            if case .connectionClosed = error {
+            } else {
                 XCTFail("expected ConnectionClosed, got \(error)")
             }
         }
@@ -462,7 +522,8 @@ final class ClientTests: XCTestCase {
 
     // core/crates/lsp/src/client.rs::shutdown_timeout_still_sends_exit
     func testShutdownTimeoutStillSendsExit() async throws {
-        let (client, _, server, _) = try await initializedClient(capabilities: incrementalCapabilities())
+        let (client, _, server, _) = try await initializedClient(
+            capabilities: incrementalCapabilities())
         let exitMethod = LockedValue<String>("")
         let serverTask = Task {
             let shutdown = try await serverNext(server)
@@ -500,22 +561,24 @@ final class ClientTests: XCTestCase {
         XCTAssertEqual(negotiatePositionEncoding(offered: offered, serverPick: nil), "utf-16")
         XCTAssertEqual(negotiatePositionEncoding(offered: offered, serverPick: "utf-8"), "utf-16")
         let offeredUtf8 = ["utf-8", "utf-16"]
-        XCTAssertEqual(negotiatePositionEncoding(offered: offeredUtf8, serverPick: "utf-8"), "utf-8")
+        XCTAssertEqual(
+            negotiatePositionEncoding(offered: offeredUtf8, serverPick: "utf-8"), "utf-8")
     }
 
     // core/crates/lsp/src/client.rs::workspace_configuration_resolves_sections
     func testWorkspaceConfigurationResolvesSections() throws {
         let config = parseLSPJSON("{\"editor\":{\"fontSize\":13},\"null_section\":null}")!
-        let params = parseLSPJSON("""
-        {"items":[
-          {"section":"editor.fontSize"},
-          {"section":"editor"},
-          {"section":"nope"},
-          {},
-          {"section":""},
-          {"section":"null_section.deep"}
-        ]}
-        """)!
+        let params = parseLSPJSON(
+            """
+            {"items":[
+              {"section":"editor.fontSize"},
+              {"section":"editor"},
+              {"section":"nope"},
+              {},
+              {"section":""},
+              {"section":"null_section.deep"}
+            ]}
+            """)!
         let out = try workspaceConfigurationResponse(params: params, config: config)
         let items = try XCTUnwrap(out.asArray)
         XCTAssertEqual(items.count, 6)
@@ -548,7 +611,8 @@ final class ClientTests: XCTestCase {
             _ = classify(parseLSPJSON(sample)!)
         }
         let response = classify(parseLSPJSON("{\"id\":1,\"result\":null}")!)
-        if case .success(.response) = response {} else {
+        if case .success(.response) = response {
+        } else {
             XCTFail("expected Response")
         }
     }
@@ -569,9 +633,10 @@ final class ClientTests: XCTestCase {
         let configReq = ServerRequest(
             id: .number(7),
             method: "workspace/configuration",
-            params: parseLSPJSON("""
-            {"items":[{"section":"java.configuration"},{"section":"java.format"}]}
-            """)!
+            params: parseLSPJSON(
+                """
+                {"items":[{"section":"java.configuration"},{"section":"java.format"}]}
+                """)!
         )
         let result = try handler.onServerRequest(configReq).get()
         let items = try XCTUnwrap(result?.asArray)
@@ -598,22 +663,25 @@ final class ClientTests: XCTestCase {
             ServerRegistry.builtin().forLanguage(.java)?.buildLaunch(nil, root: "/ws/aoc")
         )
         let uri = "file:///ws/aoc/Day01.java"
-        let handler = SessionHandler(fromPlan: plan, buffers: { candidate in
-            candidate == uri ? Buffer(text: "class Day01 { int x }\n") : nil
-        })
-        let params = parseLSPJSON("""
-        {
-          "uri": "file:///ws/aoc/Day01.java",
-          "diagnostics": [{
-            "range": {
-              "start": {"line": 0, "character": 20},
-              "end": {"line": 0, "character": 21}
-            },
-            "severity": 1,
-            "message": "';' expected"
-          }]
-        }
-        """)!
+        let handler = SessionHandler(
+            fromPlan: plan,
+            buffers: { candidate in
+                candidate == uri ? Buffer(text: "class Day01 { int x }\n") : nil
+            })
+        let params = parseLSPJSON(
+            """
+            {
+              "uri": "file:///ws/aoc/Day01.java",
+              "diagnostics": [{
+                "range": {
+                  "start": {"line": 0, "character": 20},
+                  "end": {"line": 0, "character": 21}
+                },
+                "severity": 1,
+                "message": "';' expected"
+              }]
+            }
+            """)!
         XCTAssertTrue(handler.applyDiagnostics(params))
         let store = handler.diagnostics()
         let stored = store.stored(uri)
@@ -621,15 +689,19 @@ final class ClientTests: XCTestCase {
         XCTAssertEqual(stored[0].diagnostic.message, "';' expected")
         XCTAssertEqual(store.countsFor(uri).errors, 1)
 
-        XCTAssertFalse(handler.applyDiagnostics(parseLSPJSON("""
-        {"uri":"file:///ws/aoc/Other.java","diagnostics":[]}
-        """)!))
+        XCTAssertFalse(
+            handler.applyDiagnostics(
+                parseLSPJSON(
+                    """
+                    {"uri":"file:///ws/aoc/Other.java","diagnostics":[]}
+                    """)!))
         XCTAssertFalse(handler.applyDiagnostics(parseLSPJSON("{}")!))
 
-        handler.onNotification(KestrelLsp.Notification(
-            method: "textDocument/publishDiagnostics",
-            params: parseLSPJSON("{\"uri\":\"\(uri)\",\"diagnostics\":[]}")!
-        ))
+        handler.onNotification(
+            KestrelLsp.Notification(
+                method: "textDocument/publishDiagnostics",
+                params: parseLSPJSON("{\"uri\":\"\(uri)\",\"diagnostics\":[]}")!
+            ))
         XCTAssertTrue(handler.diagnostics().stored(uri).isEmpty)
     }
 
@@ -637,10 +709,11 @@ final class ClientTests: XCTestCase {
     func testSessionHandlerNotificationLogIsBounded() {
         let handler = SessionHandler(configuration: lspObject([]), buffers: { _ in nil })
         for i in 0..<(MAX_SESSION_NOTIFICATIONS + 44) {
-            handler.onNotification(KestrelLsp.Notification(
-                method: "window/logMessage",
-                params: lspObject([("n", .int(Int64(i)))])
-            ))
+            handler.onNotification(
+                KestrelLsp.Notification(
+                    method: "window/logMessage",
+                    params: lspObject([("n", .int(Int64(i)))])
+                ))
         }
         let log = handler.notifications()
         XCTAssertEqual(log.count, MAX_SESSION_NOTIFICATIONS)
@@ -653,11 +726,14 @@ final class ClientTests: XCTestCase {
         let caps = defaultClientCapabilities()
         let td = caps["textDocument"]
         let hover = td["hover"]
-        XCTAssertEqual(hover["contentFormat"].asArray?.compactMap { $0.asString }, ["markdown", "plaintext"])
+        XCTAssertEqual(
+            hover["contentFormat"].asArray?.compactMap { $0.asString }, ["markdown", "plaintext"])
         let sig = td["signatureHelp"]
         XCTAssertEqual(sig["contextSupport"].asBool, true)
         XCTAssertEqual(sig["signatureInformation"]["activeParameterSupport"].asBool, true)
-        for goto in [td["definition"], td["declaration"], td["typeDefinition"], td["implementation"]] {
+        for goto in [
+            td["definition"], td["declaration"], td["typeDefinition"], td["implementation"],
+        ] {
             XCTAssertEqual(goto["linkSupport"].asBool, true)
         }
         XCTAssertEqual(td["documentSymbol"]["hierarchicalDocumentSymbolSupport"].asBool, true)

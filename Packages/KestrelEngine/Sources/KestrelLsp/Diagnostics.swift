@@ -2,8 +2,8 @@
 // Diagnostics store: publishDiagnostics and pull reports mapped to buffer
 // anchors that survive edits.
 import Foundation
-import KestrelRemoteProto
 import KestrelBuffer
+import KestrelRemoteProto
 
 /// Maximum diagnostics retained for one document from a single
 /// publish/pull.
@@ -199,7 +199,9 @@ public struct SeverityCounts: Equatable, Sendable {
     public var informations: UInt32
     public var hints: UInt32
 
-    public init(errors: UInt32 = 0, warnings: UInt32 = 0, informations: UInt32 = 0, hints: UInt32 = 0) {
+    public init(
+        errors: UInt32 = 0, warnings: UInt32 = 0, informations: UInt32 = 0, hints: UInt32 = 0
+    ) {
         self.errors = errors
         self.warnings = warnings
         self.informations = informations
@@ -348,12 +350,14 @@ public enum DocumentDiagnosticReportKind: Equatable, Sendable {
         case "full":
             let resultId = try jsonOptionalString(json, "resultId", "FullDocumentDiagnosticReport")
             let rawItems = try jsonRequiredArray(json, "items", "FullDocumentDiagnosticReport")
-            self = .full(FullDocumentDiagnosticReport(
-                resultId: resultId,
-                items: try rawItems.map { try Diagnostic(json: $0) }
-            ))
+            self = .full(
+                FullDocumentDiagnosticReport(
+                    resultId: resultId,
+                    items: try rawItems.map { try Diagnostic(json: $0) }
+                ))
         case "unchanged":
-            let resultId = try jsonRequiredString(json, "resultId", "UnchangedDocumentDiagnosticReport")
+            let resultId = try jsonRequiredString(
+                json, "resultId", "UnchangedDocumentDiagnosticReport")
             self = .unchanged(UnchangedDocumentDiagnosticReport(resultId: resultId))
         default:
             throw LSPModelError.message("DocumentDiagnosticReport: unknown kind `\(kind)`")
@@ -478,7 +482,8 @@ public struct DiagnosticsStore {
         _ params: PublishDiagnosticsParams,
         buffer: Buffer
     ) -> ApplyOutcome {
-        publish(params.uri, version: params.version, diagnostics: params.diagnostics, buffer: buffer)
+        publish(
+            params.uri, version: params.version, diagnostics: params.diagnostics, buffer: buffer)
     }
 
     public mutating func applyPublishNotification(
@@ -538,7 +543,8 @@ public struct DiagnosticsStore {
             for (relatedUri, relatedKind) in related {
                 if relatedUri == uri { continue }
                 if let relatedBuffer = bufferFor(relatedUri) {
-                    _ = applyPullReport(relatedUri, report: relatedKind, version: nil, buffer: relatedBuffer)
+                    _ = applyPullReport(
+                        relatedUri, report: relatedKind, version: nil, buffer: relatedBuffer)
                 }
             }
         }
@@ -608,20 +614,23 @@ private func convertDiagnostics(_ diagnostics: [Diagnostic], buffer: Buffer) -> 
     var stored: [StoredDiagnostic] = []
     stored.reserveCapacity(min(diagnostics.count, MAX_DIAGNOSTICS_PER_DOCUMENT))
     for diagnostic in diagnostics.prefix(MAX_DIAGNOSTICS_PER_DOCUMENT) {
-        let rawStart = buffer.pointToChar(Point(
-            line: diagnostic.range.start.line,
-            col: diagnostic.range.start.character
-        ))
-        let rawEnd = buffer.pointToChar(Point(
-            line: diagnostic.range.end.line,
-            col: diagnostic.range.end.character
-        ))
+        let rawStart = buffer.pointToChar(
+            Point(
+                line: diagnostic.range.start.line,
+                col: diagnostic.range.start.character
+            ))
+        let rawEnd = buffer.pointToChar(
+            Point(
+                line: diagnostic.range.end.line,
+                col: diagnostic.range.end.character
+            ))
         let (start, end) = rawStart <= rawEnd ? (rawStart, rawEnd) : (rawEnd, rawStart)
-        stored.append(StoredDiagnostic(
-            diagnostic: diagnostic,
-            start: buffer.anchorAt(start, bias: .right),
-            end: buffer.anchorAt(end, bias: .left)
-        ))
+        stored.append(
+            StoredDiagnostic(
+                diagnostic: diagnostic,
+                start: buffer.anchorAt(start, bias: .right),
+                end: buffer.anchorAt(end, bias: .left)
+            ))
     }
     let indexed = stored.enumerated().map { (offset: $0.offset, element: $0.element) }
     let sorted = indexed.sorted { lhs, rhs in
@@ -630,7 +639,8 @@ private func convertDiagnostics(_ diagnostics: [Diagnostic], buffer: Buffer) -> 
         if a.start.offset != b.start.offset { return a.start.offset < b.start.offset }
         if a.end.offset != b.end.offset { return a.end.offset < b.end.offset }
         if a.diagnostic.message != b.diagnostic.message {
-            return a.diagnostic.message.utf8.lexicographicallyPrecedes(Array(b.diagnostic.message.utf8))
+            return a.diagnostic.message.utf8.lexicographicallyPrecedes(
+                Array(b.diagnostic.message.utf8))
         }
         return lhs.offset < rhs.offset
     }

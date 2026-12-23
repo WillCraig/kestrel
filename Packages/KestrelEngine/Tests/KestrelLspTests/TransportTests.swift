@@ -1,7 +1,8 @@
+import KestrelTestSupport
 // Ported from core/crates/lsp/src/transport.rs
 import XCTest
+
 @testable import KestrelLsp
-import KestrelTestSupport
 
 final class TransportTests: XCTestCase {
     // core/crates/lsp/src/transport.rs::frame_roundtrip_and_partial
@@ -120,18 +121,20 @@ final class TransportTests: XCTestCase {
         let (a, b) = InMemoryEndpoint.makePair()
         let client = LspTransport(reader: a, writer: a)
         let server = LspTransport(reader: b, writer: b)
-        try await client.send(lspObject([
-            ("jsonrpc", .string("2.0")),
-            ("id", .uint(1)),
-            ("method", .string("ping")),
-        ]))
+        try await client.send(
+            lspObject([
+                ("jsonrpc", .string("2.0")),
+                ("id", .uint(1)),
+                ("method", .string("ping")),
+            ]))
         let got = try await server.recv()
         XCTAssertEqual(got?["method"], .string("ping"))
-        try await server.send(lspObject([
-            ("jsonrpc", .string("2.0")),
-            ("id", .uint(1)),
-            ("result", .null),
-        ]))
+        try await server.send(
+            lspObject([
+                ("jsonrpc", .string("2.0")),
+                ("id", .uint(1)),
+                ("result", .null),
+            ]))
         let reply = try await client.recv()
         XCTAssertEqual(reply?["result"], .null)
         b.close()

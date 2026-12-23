@@ -18,7 +18,8 @@ extension LspClient: LspRequester {
     }
 }
 
-public enum NavigationFeature: CaseIterable, Equatable, Hashable, Sendable, CustomStringConvertible {
+public enum NavigationFeature: CaseIterable, Equatable, Hashable, Sendable, CustomStringConvertible
+{
     case definition
     case declaration
     case typeDefinition
@@ -96,7 +97,9 @@ private func boolOrOptions(_ value: LspJSON?) -> Bool {
 }
 
 /// Whether `capabilities` advertises `feature`.
-public func providerSupported(_ capabilities: ServerCapabilities, _ feature: NavigationFeature) -> Bool {
+public func providerSupported(_ capabilities: ServerCapabilities, _ feature: NavigationFeature)
+    -> Bool
+{
     let raw = capabilities.raw
     switch feature {
     case .hover:
@@ -437,7 +440,8 @@ public func activeParameter(_ help: SignatureHelp) -> ParameterInformation? {
 }
 
 /// The display text of a parameter label.
-public func parameterLabelText(_ parameter: ParameterInformation, signatureLabel: String) -> String {
+public func parameterLabelText(_ parameter: ParameterInformation, signatureLabel: String) -> String
+{
     switch parameter.label {
     case .simple(let text):
         return text
@@ -686,14 +690,15 @@ public enum WorkspaceSymbolResponse: Equatable, Sendable {
                 if let rangeValue = locationValue.value(forKey: "range"), !rangeValue.isNull {
                     range = try LspRange(json: rangeValue)
                 }
-                nested.append(WorkspaceSymbolInfo(
-                    name: name,
-                    kind: kind,
-                    tags: tags,
-                    containerName: containerName,
-                    uri: uri,
-                    range: range
-                ))
+                nested.append(
+                    WorkspaceSymbolInfo(
+                        name: name,
+                        kind: kind,
+                        tags: tags,
+                        containerName: containerName,
+                        uri: uri,
+                        range: range
+                    ))
             }
             self = .nested(nested)
         }
@@ -701,7 +706,8 @@ public enum WorkspaceSymbolResponse: Equatable, Sendable {
 }
 
 /// Normalizes either workspace-symbol wire shape, preserving order.
-public func normalizeWorkspaceSymbols(_ response: WorkspaceSymbolResponse) -> [WorkspaceSymbolInfo] {
+public func normalizeWorkspaceSymbols(_ response: WorkspaceSymbolResponse) -> [WorkspaceSymbolInfo]
+{
     switch response {
     case .flat(let infos):
         return infos.map { WorkspaceSymbolInfo.fromSymbolInformation($0) }
@@ -719,14 +725,17 @@ public enum PrepareRenameResponse: Equatable, Sendable {
         _ = try jsonRequireObject(json, "PrepareRenameResponse")
         if let behaviorValue = json.value(forKey: "defaultBehavior") {
             guard let flag = behaviorValue.asBool else {
-                throw LSPModelError.message("PrepareRenameResponse.defaultBehavior: expected boolean")
+                throw LSPModelError.message(
+                    "PrepareRenameResponse.defaultBehavior: expected boolean")
             }
             self = .defaultBehavior(flag)
             return
         }
         if let rangeValue = json.value(forKey: "range") {
             let range = try LspRange(json: rangeValue)
-            if let placeholder = try jsonOptionalString(json, "placeholder", "PrepareRenameResponse") {
+            if let placeholder = try jsonOptionalString(
+                json, "placeholder", "PrepareRenameResponse")
+            {
                 self = .rangeWithPlaceholder(range: range, placeholder: placeholder)
             } else {
                 self = .range(range)
@@ -806,7 +815,9 @@ public struct DocumentEditPlan: Equatable, Sendable {
 public enum PlannedOperation: Equatable, Sendable {
     case edit(DocumentEditPlan)
     case createFile(uri: String, overwrite: Bool, ignoreIfExists: Bool, annotationId: String?)
-    case renameFile(oldUri: String, newUri: String, overwrite: Bool, ignoreIfExists: Bool, annotationId: String?)
+    case renameFile(
+        oldUri: String, newUri: String, overwrite: Bool, ignoreIfExists: Bool, annotationId: String?
+    )
     case deleteFile(uri: String, recursive: Bool, ignoreIfNotExists: Bool, annotationId: String?)
 }
 
@@ -924,12 +935,14 @@ public struct WorkspaceEditPlan: Equatable, Sendable {
             throw NavigationError.invalidWorkspaceEdit("document change is not an object")
         }
         guard let kind = item.value(forKey: "kind")?.asString else {
-            throw NavigationError.invalidWorkspaceEdit("document change could not be read: missing kind")
+            throw NavigationError.invalidWorkspaceEdit(
+                "document change could not be read: missing kind")
         }
         switch kind {
         case "create":
             guard let uri = item.value(forKey: "uri")?.asString else {
-                throw NavigationError.invalidWorkspaceEdit("document change could not be read: create missing uri")
+                throw NavigationError.invalidWorkspaceEdit(
+                    "document change could not be read: create missing uri")
             }
             let annotationId = try optionalAnnotationId(item)
             try checkAnnotation(annotationId, annotations)
@@ -942,8 +955,10 @@ public struct WorkspaceEditPlan: Equatable, Sendable {
             )
         case "rename":
             guard let oldUri = item.value(forKey: "oldUri")?.asString,
-                  let newUri = item.value(forKey: "newUri")?.asString else {
-                throw NavigationError.invalidWorkspaceEdit("document change could not be read: rename uris")
+                let newUri = item.value(forKey: "newUri")?.asString
+            else {
+                throw NavigationError.invalidWorkspaceEdit(
+                    "document change could not be read: rename uris")
             }
             let annotationId = try optionalAnnotationId(item)
             try checkAnnotation(annotationId, annotations)
@@ -957,7 +972,8 @@ public struct WorkspaceEditPlan: Equatable, Sendable {
             )
         case "delete":
             guard let uri = item.value(forKey: "uri")?.asString else {
-                throw NavigationError.invalidWorkspaceEdit("document change could not be read: delete missing uri")
+                throw NavigationError.invalidWorkspaceEdit(
+                    "document change could not be read: delete missing uri")
             }
             let options = item.value(forKey: "options")
             return .deleteFile(
@@ -1015,11 +1031,13 @@ public struct WorkspaceEditPlan: Equatable, Sendable {
                     operations.append(try planResourceOperation(item, annotations: annotations))
                 } else {
                     guard let identifierValue = item.value(forKey: "textDocument") else {
-                        throw NavigationError.invalidWorkspaceEdit("document change missing textDocument")
+                        throw NavigationError.invalidWorkspaceEdit(
+                            "document change missing textDocument")
                     }
                     let identifier: OptionalVersionedTextDocumentIdentifier
                     do {
-                        identifier = try OptionalVersionedTextDocumentIdentifier(json: identifierValue)
+                        identifier = try OptionalVersionedTextDocumentIdentifier(
+                            json: identifierValue)
                     } catch {
                         throw NavigationError.invalidWorkspaceEdit(
                             "textDocument could not be read: \(error)"
@@ -1030,13 +1048,16 @@ public struct WorkspaceEditPlan: Equatable, Sendable {
                     }
                     var planned: [PlannedTextEdit] = []
                     for editValue in editValues {
-                        planned.append(try plannedEditFromValue(editValue, annotations: annotations))
+                        planned.append(
+                            try plannedEditFromValue(editValue, annotations: annotations))
                     }
-                    operations.append(.edit(try finalizeDocument(
-                        uri: identifier.uri,
-                        expectedVersion: identifier.version,
-                        edits: planned
-                    )))
+                    operations.append(
+                        .edit(
+                            try finalizeDocument(
+                                uri: identifier.uri,
+                                expectedVersion: identifier.version,
+                                edits: planned
+                            )))
                 }
             }
         } else if let changes = value.value(forKey: "changes") {
@@ -1053,11 +1074,13 @@ public struct WorkspaceEditPlan: Equatable, Sendable {
                 for editValue in editValues {
                     planned.append(try plannedEditFromValue(editValue, annotations: annotations))
                 }
-                operations.append(.edit(try finalizeDocument(
-                    uri: uri,
-                    expectedVersion: nil,
-                    edits: planned
-                )))
+                operations.append(
+                    .edit(
+                        try finalizeDocument(
+                            uri: uri,
+                            expectedVersion: nil,
+                            edits: planned
+                        )))
             }
         }
         return WorkspaceEditPlan(operations: operations, annotations: annotations)
@@ -1111,7 +1134,7 @@ public struct SignatureHelpContext: Equatable, Sendable {
 
     public func toJSON() -> LspJSON {
         var members: [JSONMember] = [
-            JSONMember(key: "triggerKind", value: .int(Int64(triggerKind))),
+            JSONMember(key: "triggerKind", value: .int(Int64(triggerKind)))
         ]
         if let triggerCharacter {
             members.append(JSONMember(key: "triggerCharacter", value: .string(triggerCharacter)))
@@ -1191,15 +1214,20 @@ public struct NavigationService<Transport: LspRequester> {
         try await goto(feature: .definition, uri: uri, position: position)
     }
 
-    public func declaration(_ uri: String, _ position: Position) async throws -> [NavigationTarget] {
+    public func declaration(_ uri: String, _ position: Position) async throws -> [NavigationTarget]
+    {
         try await goto(feature: .declaration, uri: uri, position: position)
     }
 
-    public func typeDefinition(_ uri: String, _ position: Position) async throws -> [NavigationTarget] {
+    public func typeDefinition(_ uri: String, _ position: Position) async throws
+        -> [NavigationTarget]
+    {
         try await goto(feature: .typeDefinition, uri: uri, position: position)
     }
 
-    public func implementation(_ uri: String, _ position: Position) async throws -> [NavigationTarget] {
+    public func implementation(_ uri: String, _ position: Position) async throws
+        -> [NavigationTarget]
+    {
         try await goto(feature: .implementation, uri: uri, position: position)
     }
 
@@ -1265,7 +1293,7 @@ public struct NavigationService<Transport: LspRequester> {
     public func documentSymbols(_ uri: String) async throws -> [DocumentSymbolNode] {
         let parsed = try parseNavUri(uri)
         let params = lspObject([
-            ("textDocument", lspObject([("uri", .string(parsed))])),
+            ("textDocument", lspObject([("uri", .string(parsed))]))
         ])
         let value = try await callRaw(feature: .documentSymbol, params: params)
         if value.isNull { return [] }
@@ -1287,7 +1315,8 @@ public struct NavigationService<Transport: LspRequester> {
         }
     }
 
-    public func prepareRename(_ uri: String, _ position: Position) async throws -> PrepareRenameInfo {
+    public func prepareRename(_ uri: String, _ position: Position) async throws -> PrepareRenameInfo
+    {
         let params = try textDocumentPositionJSON(uri: uri, position: position)
         let value = try await callRaw(feature: .prepareRename, params: params)
         if value.isNull { return .notAvailable }
@@ -1303,9 +1332,11 @@ public struct NavigationService<Transport: LspRequester> {
         _ position: Position,
         _ newName: String
     ) async throws -> WorkspaceEditPlan {
-        if newName.isEmpty || newName.unicodeScalars.contains(where: {
-            $0.properties.isWhitespace || $0.properties.generalCategory == .control
-        }) {
+        if newName.isEmpty
+            || newName.unicodeScalars.contains(where: {
+                $0.properties.isWhitespace || $0.properties.generalCategory == .control
+            })
+        {
             throw NavigationError.invalidName(newName)
         }
         var params = try textDocumentPositionJSON(uri: uri, position: position)
@@ -1328,7 +1359,9 @@ extension NavigationService where Transport == LspClient {
         NavigationService(transport: client, capabilities: nil)
     }
 
-    public static func fromInitializedClient(_ client: LspClient) async -> NavigationService<LspClient> {
+    public static func fromInitializedClient(_ client: LspClient) async -> NavigationService<
+        LspClient
+    > {
         let capabilities = client.negotiated()?.capabilities
         return NavigationService(transport: client, capabilities: capabilities)
     }

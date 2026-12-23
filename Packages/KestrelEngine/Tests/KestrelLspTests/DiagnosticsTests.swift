@@ -1,7 +1,8 @@
+import KestrelTestSupport
 // Ported from core/crates/lsp/src/diagnostics.rs
 import XCTest
+
 @testable import KestrelLsp
-import KestrelTestSupport
 
 final class DiagnosticsTests: XCTestCase {
     private func diag(
@@ -107,15 +108,18 @@ final class DiagnosticsTests: XCTestCase {
         let buffer = Buffer(text: "abcd")
         var store = DiagnosticsStore()
         let uri = "file:///a.txt"
-        var outcome = store.publish(uri, version: 5, diagnostics: [diag(0, 0, 0, 1, nil, "v5")], buffer: buffer)
+        var outcome = store.publish(
+            uri, version: 5, diagnostics: [diag(0, 0, 0, 1, nil, "v5")], buffer: buffer)
         XCTAssertEqual(outcome, .applied(count: 1))
         XCTAssertEqual(store.versionOf(uri), 5)
 
-        outcome = store.publish(uri, version: 3, diagnostics: [diag(0, 1, 0, 2, nil, "v3")], buffer: buffer)
+        outcome = store.publish(
+            uri, version: 3, diagnostics: [diag(0, 1, 0, 2, nil, "v3")], buffer: buffer)
         XCTAssertEqual(outcome, .stale(publishedVersion: 3, currentVersion: 5))
         XCTAssertEqual(messages(store.document(uri, buffer: buffer)), ["v5"])
 
-        outcome = store.publish(uri, version: 5, diagnostics: [diag(0, 2, 0, 3, nil, "v5b")], buffer: buffer)
+        outcome = store.publish(
+            uri, version: 5, diagnostics: [diag(0, 2, 0, 3, nil, "v5b")], buffer: buffer)
         XCTAssertEqual(outcome, .applied(count: 1))
         XCTAssertEqual(messages(store.document(uri, buffer: buffer)), ["v5b"])
 
@@ -124,17 +128,21 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertEqual(store.versionOf(uri), 6)
         XCTAssertTrue(store.document(uri, buffer: buffer).isEmpty)
 
-        outcome = store.publish(uri, version: nil, diagnostics: [diag(0, 0, 0, 1, nil, "unv")], buffer: buffer)
+        outcome = store.publish(
+            uri, version: nil, diagnostics: [diag(0, 0, 0, 1, nil, "unv")], buffer: buffer)
         XCTAssertEqual(outcome, .applied(count: 1))
         XCTAssertEqual(store.versionOf(uri), 6)
-        outcome = store.publish(uri, version: 4, diagnostics: [diag(0, 0, 0, 1, nil, "v4")], buffer: buffer)
+        outcome = store.publish(
+            uri, version: 4, diagnostics: [diag(0, 0, 0, 1, nil, "v4")], buffer: buffer)
         if case .stale = outcome {} else { XCTFail("expected stale, got \(outcome)") }
         XCTAssertEqual(messages(store.document(uri, buffer: buffer)), ["unv"])
 
         var freshStore = DiagnosticsStore()
-        _ = freshStore.publish(uri, version: nil, diagnostics: [diag(0, 0, 0, 1, nil, "u")], buffer: buffer)
+        _ = freshStore.publish(
+            uri, version: nil, diagnostics: [diag(0, 0, 0, 1, nil, "u")], buffer: buffer)
         XCTAssertNil(freshStore.versionOf(uri))
-        outcome = freshStore.publish(uri, version: 1, diagnostics: [diag(0, 0, 0, 1, nil, "v1")], buffer: buffer)
+        outcome = freshStore.publish(
+            uri, version: 1, diagnostics: [diag(0, 0, 0, 1, nil, "v1")], buffer: buffer)
         XCTAssertEqual(outcome, .applied(count: 1))
         XCTAssertEqual(freshStore.versionOf(uri), 1)
     }
@@ -209,7 +217,8 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertEqual(messages(store.inRange(uri, buffer: buffer, range: 0..<4)), [])
         XCTAssertEqual(messages(store.inRange(uri, buffer: buffer, range: 0..<5)), ["quick"])
         XCTAssertEqual(messages(store.inRange(uri, buffer: buffer, range: 9..<10)), [])
-        XCTAssertEqual(messages(store.inRange(uri, buffer: buffer, range: 8..<11)), ["quick", "brown"])
+        XCTAssertEqual(
+            messages(store.inRange(uri, buffer: buffer, range: 8..<11)), ["quick", "brown"])
         XCTAssertEqual(messages(store.inRange(uri, buffer: buffer, range: 19..<21)), ["point"])
         XCTAssertEqual(messages(store.inRange(uri, buffer: buffer, range: 20..<20)), ["point"])
         XCTAssertEqual(messages(store.inRange(uri, buffer: buffer, range: 21..<22)), [])
@@ -273,18 +282,19 @@ final class DiagnosticsTests: XCTestCase {
     func testPublishParamsAndNotificationGlue() throws {
         let buffer = Buffer(text: "abcd")
         var store = DiagnosticsStore()
-        let params = parseLSPJSON("""
-        {
-          "uri": "file:///a.txt",
-          "version": 7,
-          "diagnostics": [
-            { "range": { "start": { "line": 0, "character": 1 },
-                         "end": { "line": 0, "character": 3 } },
-              "severity": 2, "code": "W1", "source": "fake",
-              "message": "careful" }
-          ]
-        }
-        """)!
+        let params = parseLSPJSON(
+            """
+            {
+              "uri": "file:///a.txt",
+              "version": 7,
+              "diagnostics": [
+                { "range": { "start": { "line": 0, "character": 1 },
+                             "end": { "line": 0, "character": 3 } },
+                  "severity": 2, "code": "W1", "source": "fake",
+                  "message": "careful" }
+              ]
+            }
+            """)!
         let outcome = try store.applyPublishNotification(params, buffer: buffer)
         XCTAssertEqual(outcome, .applied(count: 1))
         XCTAssertEqual(store.versionOf("file:///a.txt"), 7)
@@ -293,11 +303,14 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertEqual(resolved[0].severity, .warning)
         XCTAssertEqual(resolved[0].diagnostic.code, .string("W1"))
 
-        XCTAssertThrowsError(try store.applyPublishNotification(
-            parseLSPJSON("{\"nope\":1}")!,
-            buffer: buffer
-        )) { error in
-            if case DiagnosticsError.invalidParams = error {} else {
+        XCTAssertThrowsError(
+            try store.applyPublishNotification(
+                parseLSPJSON("{\"nope\":1}")!,
+                buffer: buffer
+            )
+        ) { error in
+            if case DiagnosticsError.invalidParams = error {
+            } else {
                 XCTFail("expected invalidParams, got \(error)")
             }
         }
@@ -313,10 +326,11 @@ final class DiagnosticsTests: XCTestCase {
         let buffer = Buffer(text: "abcd")
         var store = DiagnosticsStore()
         let uri = "file:///a.txt"
-        let full = DocumentDiagnosticReportKind.full(FullDocumentDiagnosticReport(
-            resultId: "r1",
-            items: [diag(0, 0, 0, 2, .error, "pulled")]
-        ))
+        let full = DocumentDiagnosticReportKind.full(
+            FullDocumentDiagnosticReport(
+                resultId: "r1",
+                items: [diag(0, 0, 0, 2, .error, "pulled")]
+            ))
         var outcome = store.applyPullReport(uri, report: full, version: 2, buffer: buffer)
         XCTAssertEqual(outcome, .applied(count: 1))
         XCTAssertEqual(store.resultIdOf(uri), "r1")
@@ -334,11 +348,14 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertEqual(outcome, .stale(publishedVersion: 1, currentVersion: 2))
         XCTAssertEqual(store.resultIdOf(uri), "r2")
 
-        let emptyFull = DocumentDiagnosticReportKind.full(FullDocumentDiagnosticReport(
-            resultId: nil,
-            items: []
-        ))
-        XCTAssertEqual(store.applyPullReport(uri, report: emptyFull, version: nil, buffer: buffer), .applied(count: 0))
+        let emptyFull = DocumentDiagnosticReportKind.full(
+            FullDocumentDiagnosticReport(
+                resultId: nil,
+                items: []
+            ))
+        XCTAssertEqual(
+            store.applyPullReport(uri, report: emptyFull, version: nil, buffer: buffer),
+            .applied(count: 0))
         XCTAssertNil(store.resultIdOf(uri))
         XCTAssertEqual(store.versionOf(uri), 2)
     }
@@ -348,35 +365,36 @@ final class DiagnosticsTests: XCTestCase {
         let main = Buffer(text: "main")
         let other = Buffer(text: "other text")
         var store = DiagnosticsStore()
-        let reportJSON = parseLSPJSON("""
-        {
-          "kind": "full",
-          "resultId": "rm",
-          "items": [
-            { "range": { "start": { "line": 0, "character": 0 },
-                         "end": { "line": 0, "character": 4 } },
-              "message": "in-main" }
-          ],
-          "relatedDocuments": {
-            "file:///other.txt": {
-              "kind": "full", "resultId": "ro",
-              "items": [
-                { "range": { "start": { "line": 0, "character": 0 },
-                             "end": { "line": 0, "character": 5 } },
-                  "message": "in-other" }
-              ]
-            },
-            "file:///missing.txt": {
+        let reportJSON = parseLSPJSON(
+            """
+            {
               "kind": "full",
+              "resultId": "rm",
               "items": [
                 { "range": { "start": { "line": 0, "character": 0 },
-                             "end": { "line": 0, "character": 1 } },
-                  "message": "in-missing" }
-              ]
+                             "end": { "line": 0, "character": 4 } },
+                  "message": "in-main" }
+              ],
+              "relatedDocuments": {
+                "file:///other.txt": {
+                  "kind": "full", "resultId": "ro",
+                  "items": [
+                    { "range": { "start": { "line": 0, "character": 0 },
+                                 "end": { "line": 0, "character": 5 } },
+                      "message": "in-other" }
+                  ]
+                },
+                "file:///missing.txt": {
+                  "kind": "full",
+                  "items": [
+                    { "range": { "start": { "line": 0, "character": 0 },
+                                 "end": { "line": 0, "character": 1 } },
+                      "message": "in-missing" }
+                  ]
+                }
+              }
             }
-          }
-        }
-        """)!
+            """)!
         let report = try DocumentDiagnosticReport(json: reportJSON)
         let outcome = store.applyPullResponse(
             "file:///main.txt",
@@ -399,25 +417,28 @@ final class DiagnosticsTests: XCTestCase {
         let other = Buffer(text: "other text")
         var store = DiagnosticsStore()
         XCTAssertEqual(
-            store.publish("file:///other.txt", version: 10, diagnostics: [diag(0, 0, 0, 5, nil, "old")], buffer: other),
+            store.publish(
+                "file:///other.txt", version: 10, diagnostics: [diag(0, 0, 0, 5, nil, "old")],
+                buffer: other),
             .applied(count: 1)
         )
-        let reportJSON = parseLSPJSON("""
-        {
-          "kind": "full",
-          "items": [],
-          "relatedDocuments": {
-            "file:///other.txt": {
+        let reportJSON = parseLSPJSON(
+            """
+            {
               "kind": "full",
-              "items": [
-                { "range": { "start": { "line": 0, "character": 0 },
-                             "end": { "line": 0, "character": 5 } },
-                  "message": "new" }
-              ]
+              "items": [],
+              "relatedDocuments": {
+                "file:///other.txt": {
+                  "kind": "full",
+                  "items": [
+                    { "range": { "start": { "line": 0, "character": 0 },
+                                 "end": { "line": 0, "character": 5 } },
+                      "message": "new" }
+                  ]
+                }
+              }
             }
-          }
-        }
-        """)!
+            """)!
         let report = try DocumentDiagnosticReport(json: reportJSON)
         _ = store.applyPullResponse(
             "file:///main.txt",
@@ -437,7 +458,8 @@ final class DiagnosticsTests: XCTestCase {
         let many = (0..<(MAX_DIAGNOSTICS_PER_DOCUMENT + 5)).map { _ in
             diag(0, 0, 0, 1, nil, "x")
         }
-        let outcome = store.publish("file:///a.txt", version: nil, diagnostics: many, buffer: buffer)
+        let outcome = store.publish(
+            "file:///a.txt", version: nil, diagnostics: many, buffer: buffer)
         XCTAssertEqual(outcome, .applied(count: MAX_DIAGNOSTICS_PER_DOCUMENT))
         XCTAssertEqual(store.diagnosticCount("file:///a.txt"), MAX_DIAGNOSTICS_PER_DOCUMENT)
     }
@@ -561,7 +583,8 @@ final class DiagnosticsTests: XCTestCase {
                 return diag(0, index, 0, index + 1, severity, "m")
             }
             let expected = diagnostics.count
-            _ = store.publish("file:///a.txt", version: nil, diagnostics: diagnostics, buffer: buffer)
+            _ = store.publish(
+                "file:///a.txt", version: nil, diagnostics: diagnostics, buffer: buffer)
             XCTAssertEqual(store.diagnosticCount("file:///a.txt"), expected)
             XCTAssertEqual(Int(store.countsFor("file:///a.txt").total()), expected)
             XCTAssertEqual(Int(store.projectCounts().total()), expected)
