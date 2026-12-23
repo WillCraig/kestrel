@@ -126,13 +126,14 @@ final class HTTPPushTransportTests: XCTestCase {
         XCTAssertTrue(bareHandle.objectStore.hasObject(second))
 
         // Fast-forward main to an object already present remotely: commands
-        // are still sent and accepted with a zero-byte pack.
+        // still need a valid (empty) pack stream, which servers accept.
         let ffNoPack = try repo.push(
             remote: .url(url), refspecs: ["main:main"], options: options)
         XCTAssertTrue(ffNoPack.unpackOk)
-        XCTAssertEqual(ffNoPack.packBytes, 0)
+        XCTAssertGreaterThan(ffNoPack.packBytes, 0)
         XCTAssertTrue(ffNoPack.refs.first?.accepted ?? false)
         XCTAssertEqual(bareHandle.resolveRef("refs/heads/main"), second)
+        XCTAssertTrue(bareHandle.objectStore.hasObject(second))
 
         // New local commit fast-forwards main with a non-empty pack.
         local.write("c.txt", "three\n")
@@ -542,7 +543,8 @@ final class HTTPPushTransportTests: XCTestCase {
                     remote: .url(urlFor(server)), refspecs: ["main:main"], options: options),
                 label
             ) { error in
-                assertGitObjectErrorContains(error, needle)
+                let message = String(describing: error)
+                XCTAssertTrue(message.contains(needle), "\(label): \(message)")
             }
             XCTAssertEqual(server.requests.map(\.method), ["GET"], label)
         }

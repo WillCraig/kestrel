@@ -313,7 +313,8 @@ final class HTTPGitFixture {
         let bareDir = self.bareDir
         return { request in
             if let authorization {
-                let expected = "Basic " + authorization
+                let expected = "Basic "
+                    + Data(authorization.utf8).base64EncodedString()
                 guard request.headers["authorization"] == expected else {
                     return TestHTTPServer.Response(
                         status: 401,
@@ -369,7 +370,8 @@ final class HTTPGitFixture {
         let bareDir = self.bareDir
         return { request in
             if let authorization {
-                let expected = "Basic " + authorization
+                let expected = "Basic "
+                    + Data(authorization.utf8).base64EncodedString()
                 guard request.headers["authorization"] == expected else {
                     return TestHTTPServer.Response(
                         status: 401,

@@ -162,13 +162,58 @@ private struct HTTPOrigin: Equatable, Hashable, Sendable {
     }
 }
 
+private final class HTTPAuthChallengeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var challenged = false
+
+    func markChallenged() {
+        lock.lock()
+        challenged = true
+        lock.unlock()
+    }
+
+    var didChallenge: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return challenged
+    }
+}
+
 private final class SameOriginRedirectPolicy: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let origin: HTTPOrigin?
     private let authorization: String?
+    private let challengeBox: HTTPAuthChallengeBox
 
-    init(originURL: URL, authorization: String? = nil) {
+    init(
+        originURL: URL,
+        authorization: String? = nil,
+        challengeBox: HTTPAuthChallengeBox = HTTPAuthChallengeBox()
+    ) {
         self.origin = HTTPOrigin(url: originURL)
         self.authorization = authorization
+        self.challengeBox = challengeBox
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        let method = challenge.protectionSpace.authenticationMethod
+        if method == NSURLAuthenticationMethodHTTPBasic
+            || method == NSURLAuthenticationMethodHTTPDigest
+            || method == NSURLAuthenticationMethodNTLM
+            || method == NSURLAuthenticationMethodNegotiate
+        {
+            // The client performs its own bounded 401/Basic retry loop so it
+            // can control credential lookup, same-origin redirect protection
+            // and error redaction. Cancelling the URLSession-managed
+            // challenge avoids a duplicate unauthenticated retry request.
+            challengeBox.markChallenged()
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
     }
 
     func urlSession(
@@ -337,9 +382,11 @@ private final class SmartHTTPClient {
         configuration.timeoutIntervalForResource = timeout
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.urlCache = nil
+        let challengeBox = HTTPAuthChallengeBox()
         let redirectPolicy = SameOriginRedirectPolicy(
             originURL: request.url ?? URL(string: "http://invalid")!,
-            authorization: request.value(forHTTPHeaderField: "Authorization"))
+            authorization: request.value(forHTTPHeaderField: "Authorization"),
+            challengeBox: challengeBox)
         let session = URLSession(
             configuration: configuration,
             delegate: redirectPolicy,
@@ -363,6 +410,17 @@ private final class SmartHTTPClient {
         try cancel.check()
         let (data, response, error) = box.get()
         if let error {
+            if challengeBox.didChallenge, let url = request.url {
+                // URLSession cancelled the native basic-auth challenge while
+                // completing a single 401 exchange. Surface a synthetic 401
+                // so the caller's bounded credential retry/error path runs.
+                let synthetic = HTTPURLResponse(
+                    url: url,
+                    statusCode: 401,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["WWW-Authenticate": "Basic realm=\"kestrel\""])!
+                return (Data(), synthetic)
+            }
             let nsError = error as NSError
             if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled,
                cancel.isCancelled
@@ -401,7 +459,7 @@ private final class SmartHTTPClient {
     ) throws -> (Data, HTTPURLResponse) {
         try cancel.check()
         let cached = cachedCredential(for: endpoint.origin)
-        var activeCredential: Credential? = cached ?? endpoint.urlCredential
+        let activeCredential: Credential? = cached ?? endpoint.urlCredential
         var outgoing = request
         applyAuthorization(activeCredential, to: &outgoing)
         var (data, response) = try sendOnce(
@@ -905,12 +963,30 @@ public final class SmartHTTPRemoteTransport: GitRemoteTransport, @unchecked Send
                 packBytes: 0)
         }
 
-        let pack = try preparePushPack(
-            repository: repository,
-            updates: plan.commandUpdates,
-            advertisedValues: Array(advertisement.refs.values),
-            zero: zero,
-            options: options)
+        let pack: [UInt8]
+        if plan.commandUpdates.contains(where: { $0.new != nil }) {
+            var prepared = try preparePushPack(
+                repository: repository,
+                updates: plan.commandUpdates,
+                advertisedValues: Array(advertisement.refs.values),
+                zero: zero,
+                options: options)
+            if prepared.isEmpty {
+                // Any non-deletion receive-pack command requires a pack
+                // stream; when every needed object is already present on the
+                // remote, send a valid empty pack rather than EOF.
+                options.emit("building pack")
+                try options.cancel.check()
+                prepared = try buildPack(repo: repository, objects: [])
+            }
+            pack = prepared
+        } else {
+            // Deletion-only commands carry no pack bytes.
+            try options.cancel.check()
+            options.emit("counting objects")
+            try options.cancel.check()
+            pack = []
+        }
         try options.cancel.check()
         options.emit("sending pack")
         try options.cancel.check()
