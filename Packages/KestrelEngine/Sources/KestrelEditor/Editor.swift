@@ -100,6 +100,13 @@ public final class Editor {
     /// fresh `captureSaveBytes()`.
     private var pendingSaveFingerprint: SavedFingerprint?
     private var currentFingerprintCache: SavedFingerprint?
+    /// Whether `savedFingerprint.bufferVersion` identifies the saved
+    /// content at the live buffer's current version (true for baselines
+    /// captured from the live buffer, false after adopting an external
+    /// saved snapshot that differs from the live text). When false,
+    /// dirty checks fall back to content hashes instead of trusting a
+    /// version match.
+    private var savedBaselineTracksLiveVersion = true
     /// Active IME marked-text preview (nil when not composing). Preview
     /// edits mutate the buffer/version without recording undo; commit
     /// records one transaction for the whole composition.
@@ -277,6 +284,39 @@ public final class Editor {
         savedBaselinePresent ? savedFingerprint : nil
     }
 
+    /// Establishes a saved baseline from text without changing the live
+    /// buffer, undo history, selections, folds, wrap state, or pending
+    /// async-save capture. Fingerprints the decoded content so a
+    /// following `checkExternalChange(diskBytes:)` compares against the
+    /// same decoded text space as `Buffer.load`.
+    @discardableResult
+    public func adoptSavedBaseline(text: String) -> Bool {
+        adoptSavedBaseline(decodedContent: Buffer.fromText(text))
+    }
+
+    /// Establishes a saved baseline from serialized bytes without
+    /// changing the live buffer, undo history, selections, folds, wrap
+    /// state, or pending async-save capture. Bytes are decoded with the
+    /// same BOM/encoding/line-ending handling as
+    /// `checkExternalChange(diskBytes:)`, so baseline fingerprints are
+    /// comparable across disk and restored-text paths. Returns false if
+    /// the buffer loader rejects the bytes.
+    @discardableResult
+    public func adoptSavedBaseline(bytes: [UInt8]) -> Bool {
+        guard let decoded = try? Buffer.load(bytes: bytes) else { return false }
+        return adoptSavedBaseline(decodedContent: decoded)
+    }
+
+    private func adoptSavedBaseline(decodedContent: Buffer) -> Bool {
+        let (h, len) = fingerprintBuffer(decodedContent)
+        let baseline = SavedFingerprint(hash: h, byteLen: len, bufferVersion: buffer.version)
+        let matchesLive = currentFingerprint().matchesContent(baseline)
+        savedFingerprint = baseline
+        savedBaselinePresent = true
+        savedBaselineTracksLiveVersion = matchesLive
+        return true
+    }
+
     /// Serializes the live buffer and captures a pending save identity
     /// (issues #642/#723). An active IME composition is committed first
     /// (keeping its marked text), consistent with explicit non-IME
@@ -331,7 +371,8 @@ public final class Editor {
 
     public func currentFingerprint() -> SavedFingerprint {
         let v = buffer.version
-        if savedBaselinePresent, v == savedFingerprint.bufferVersion { return savedFingerprint }
+        if savedBaselinePresent, savedBaselineTracksLiveVersion,
+           v == savedFingerprint.bufferVersion { return savedFingerprint }
         if let cached = currentFingerprintCache, cached.bufferVersion == v { return cached }
         let (h, len) = fingerprintBuffer(buffer)
         let fp = SavedFingerprint(hash: h, byteLen: len, bufferVersion: v)
@@ -343,7 +384,8 @@ public final class Editor {
         // No saved baseline (imported/restored carried text) always reads
         // dirty until an explicit save establishes one.
         if !savedBaselinePresent { return true }
-        if buffer.version == savedFingerprint.bufferVersion { return false }
+        if savedBaselineTracksLiveVersion,
+           buffer.version == savedFingerprint.bufferVersion { return false }
         if buffer.isLargeFile { return true }
         return !currentFingerprint().matchesContent(savedFingerprint)
     }
@@ -372,6 +414,7 @@ public final class Editor {
         let (h, len) = fingerprintBuffer(buffer)
         savedFingerprint = SavedFingerprint(hash: h, byteLen: len, bufferVersion: buffer.version)
         savedBaselinePresent = true
+        savedBaselineTracksLiveVersion = true
         currentFingerprintCache = nil
     }
 
