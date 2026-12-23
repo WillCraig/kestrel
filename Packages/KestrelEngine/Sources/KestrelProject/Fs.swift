@@ -954,28 +954,8 @@ public final class LocalFs: Fs {
         var name = ".kestrel-tmp-\(getpid())-\(counter)-\(fileName)"
         if name.utf8.count > 200 {
             var bytes = Array(name.utf8.prefix(200))
-            while bytes.last.map({ $0 & 0xC0 == 0x80 }) == true { bytes.removeLast() }
-            // Drop an incomplete leading multi-byte scalar.
-            if let last = bytes.last, last & 0x80 != 0 {
-                let need: Int
-                if last & 0xE0 == 0xC0 {
-                    need = 2
-                } else if last & 0xF0 == 0xE0 {
-                    need = 3
-                } else if last & 0xF8 == 0xF0 {
-                    need = 4
-                } else {
-                    need = 0
-                }
-                if need > 0 {
-                    var count = 1
-                    var idx = bytes.count - 1
-                    while idx > 0, bytes[idx] & 0xC0 == 0x80 {
-                        idx -= 1
-                        count += 1
-                    }
-                    if count < need { bytes.removeLast(count) }
-                }
+            while !bytes.isEmpty && String(bytes: bytes, encoding: .utf8) == nil {
+                bytes.removeLast()
             }
             name = String(decoding: bytes, as: UTF8.self)
         }

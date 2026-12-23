@@ -63,18 +63,33 @@ final class ScanTests: XCTestCase {
         XCTAssertTrue(tree.containsPath(".gitignore"))
     }
 
-    // scan.rs::honours_nested_gitignores
+    // core/crates/project/src/scan.rs::honours_nested_gitignores
     func testNestedGitignore() throws {
         let root = try makeTree("nested")
         defer { try? FileManager.default.removeItem(atPath: root) }
-        try write(root, "a/.gitignore", "*.tmp\n")
-        try write(root, "a/x.tmp")
-        try write(root, "a/y.txt")
-        try write(root, "z.tmp")
+        try write(root, ".gitignore", "*.tmp\n")
+        try write(root, "top.tmp", "nope")
+        try write(root, "sub/.gitignore", "gen.rs\n!y.tmp\n")
+        try write(root, "sub/gen.rs", "nope")
+        try write(root, "sub/keep.rs", "ok")
+        try write(root, "sub/y.tmp", "negated by sub")
+        try write(root, "sub/z.tmp", "nope")
+        try write(root, "other/gen.rs", "ok elsewhere")
         let tree = try FileTree.scan(root: root)
-        XCTAssertFalse(tree.containsPath("a/x.tmp"))
-        XCTAssertTrue(tree.containsPath("a/y.txt"))
-        XCTAssertTrue(tree.containsPath("z.tmp"))
+        XCTAssertFalse(tree.containsPath("top.tmp"))
+        XCTAssertFalse(tree.containsPath("sub/gen.rs"))
+        XCTAssertFalse(tree.containsPath("sub/z.tmp"))
+        XCTAssertTrue(tree.containsPath("sub/keep.rs"))
+        XCTAssertTrue(
+            tree.containsPath("sub/y.tmp"), "nested negation overrides the root *.tmp rule")
+        XCTAssertTrue(tree.containsPath("other/gen.rs"))
+        // Scoping: the sub/.gitignore gen.rs rule must not leak to root-level
+        // or sibling directories.
+        try write(root, "gen.rs", "root gen")
+        let scoped = try FileTree.scan(root: root)
+        XCTAssertTrue(scoped.containsPath("gen.rs"))
+        XCTAssertFalse(scoped.containsPath("sub/gen.rs"))
+        XCTAssertTrue(scoped.containsPath("other/gen.rs"))
     }
 
     // scan.rs::default_ignored_dirs_are_pruned_and_configurable

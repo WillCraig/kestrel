@@ -166,7 +166,8 @@ final class FuzzyTests: XCTestCase {
             ("util", "util/file.rs"), ("Mé", "src/Mé.rs"), ("xyz", "src/main.rs"),
         ]
         for (q, c) in pairs {
-            XCTAssertEqual(fuzzyMatch(q, c)?.score, fuzzyMatch(q, c)?.score)
+            // The score-only path (bulk ranking) agrees with fuzzyMatch.
+            XCTAssertEqual(fuzzyBatchScores(q, [c])[0], fuzzyMatch(q, c)?.score, "\(q) vs \(c)")
             XCTAssertEqual(fuzzyScore(q, c), fuzzyMatch(q, c).map { UInt32(max(0, $0.score)) })
         }
         let long = String(repeating: "a", count: 64)
