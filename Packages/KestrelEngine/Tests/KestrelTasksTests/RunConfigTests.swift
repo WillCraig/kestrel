@@ -1,6 +1,5 @@
-import Foundation
 import XCTest
-
+import Foundation
 @testable import KestrelTasks
 
 final class RunConfigTests: XCTestCase {
@@ -71,39 +70,37 @@ final class RunConfigTests: XCTestCase {
             let template = javaDayTemplate(day: day)
             let source = dayPaths(root: "/w", day: day).source
             let stem = pathFileStem(source)!
-            XCTAssertTrue(
-                template.contains("public final class \(stem) {"), "day \(day):\n\(template)")
+            XCTAssertTrue(template.contains("public final class \(stem) {"), "day \(day):\n\(template)")
             let inputName = "day\(day < 10 ? "0\(day)" : "\(day)").txt"
             XCTAssertTrue(template.contains("\"inputs/\(inputName)\""), "day \(day):\n\(template)")
             XCTAssertTrue(template.contains("part1(data)"), "day \(day):\n\(template)")
             XCTAssertTrue(template.contains("part2(data)"), "day \(day):\n\(template)")
             XCTAssertTrue(template.hasSuffix("}\n"), "day \(day):\n\(template)")
         }
-        let expected =
-            [
-                "import java.io.IOException;",
-                "import java.nio.file.Files;",
-                "import java.nio.file.Path;",
-                "",
-                "public final class Day15 {",
-                "    public static void main(String[] args) throws IOException {",
-                "        Path input = args.length > 0 ? Path.of(args[0]) : Path.of(\"inputs/day15.txt\");",
-                "        String data = Files.readString(input);",
-                "        System.out.println(\"part 1: \" + part1(data));",
-                "        System.out.println(\"part 2: \" + part2(data));",
-                "    }",
-                "",
-                "    static long part1(String data) {",
-                "        // TODO: solve part 1.",
-                "        return 0;",
-                "    }",
-                "",
-                "    static long part2(String data) {",
-                "        // TODO: solve part 2.",
-                "        return 0;",
-                "    }",
-                "}",
-            ].joined(separator: "\n") + "\n"
+        let expected = [
+            "import java.io.IOException;",
+            "import java.nio.file.Files;",
+            "import java.nio.file.Path;",
+            "",
+            "public final class Day15 {",
+            "    public static void main(String[] args) throws IOException {",
+            "        Path input = args.length > 0 ? Path.of(args[0]) : Path.of(\"inputs/day15.txt\");",
+            "        String data = Files.readString(input);",
+            "        System.out.println(\"part 1: \" + part1(data));",
+            "        System.out.println(\"part 2: \" + part2(data));",
+            "    }",
+            "",
+            "    static long part1(String data) {",
+            "        // TODO: solve part 1.",
+            "        return 0;",
+            "    }",
+            "",
+            "    static long part2(String data) {",
+            "        // TODO: solve part 2.",
+            "        return 0;",
+            "    }",
+            "}",
+        ].joined(separator: "\n") + "\n"
         XCTAssertEqual(javaDayTemplate(day: 15), expected)
     }
 
@@ -248,8 +245,7 @@ final class RunConfigTests: XCTestCase {
         let plan = projectPlan(root: "/w", file: "/w/src/test/java/Day15Test.java", exists: exists)!
         XCTAssertEqual(plan.run.args, ["run", "-Pday=15"])
         let ctx = RunContext(root: "/w", file: "/w/src/test/java/Day15Test.java")
-        XCTAssertEqual(
-            resolveInput(root: ctx.root, file: ctx.file, exists: exists), "/w/inputs/day15.txt")
+        XCTAssertEqual(resolveInput(root: ctx.root, file: ctx.file, exists: exists), "/w/inputs/day15.txt")
     }
 
     // core/crates/tasks/src/run_config.rs::run_plan_falls_back_to_single_file

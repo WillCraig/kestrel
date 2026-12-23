@@ -1,11 +1,9 @@
-import KestrelRemoteProto
 import XCTest
-
+import KestrelRemoteProto
 @testable import KestrelTasks
 
 final class RunTests: XCTestCase {
-    private func out(_ id: UInt64, _ stream: KestrelRemoteProto.Stream, _ data: String) -> Response
-    {
+    private func out(_ id: UInt64, _ stream: KestrelRemoteProto.Stream, _ data: String) -> Response {
         .output(id: id, stream: stream, data: data)
     }
 
@@ -33,11 +31,9 @@ final class RunTests: XCTestCase {
         spec.group = .build
         let expanded = spec.expand(TaskContext(root: "/work/app"))
         let req = execRequestForTask(5, expanded, "/work/app")
-        guard
-            case .exec(
-                let id, let program, let args, let cwd, let env, let stdin, let timeoutMs
-            ) = req
-        else {
+        guard case .exec(
+            let id, let program, let args, let cwd, let env, let stdin, let timeoutMs
+        ) = req else {
             XCTFail("expected Exec, got \(req)")
             return
         }

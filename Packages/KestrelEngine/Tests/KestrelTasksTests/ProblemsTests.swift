@@ -1,309 +1,308 @@
-import KestrelTestSupport
 import XCTest
-
+import KestrelTestSupport
 @testable import KestrelTasks
 
 private let CARGO_RUSTC = """
-       Compiling demo v0.1.0 (/home/dev/demo)
-    warning: unused variable: `y`
-      --> src/main.rs:2:9
-       |
-     2 |     let y = 3;
-       |         ^
-       |
-       = note: `#[warn(unused_variables)]` on by default
+   Compiling demo v0.1.0 (/home/dev/demo)
+warning: unused variable: `y`
+  --> src/main.rs:2:9
+   |
+ 2 |     let y = 3;
+   |         ^
+   |
+   = note: `#[warn(unused_variables)]` on by default
 
-    error[E0308]: mismatched types
-      --> src/main.rs:4:13
-       |
-     4 |     let x: i32 = "hello";
-       |                ^^^^^^^ expected integer, found `&str`
-       |
-       = note: expected type `i32`
-                 found type `&str`
+error[E0308]: mismatched types
+  --> src/main.rs:4:13
+   |
+ 4 |     let x: i32 = "hello";
+   |                ^^^^^^^ expected integer, found `&str`
+   |
+   = note: expected type `i32`
+             found type `&str`
 
-    error: could not compile `demo` (bin "demo") due to 1 previous error
+error: could not compile `demo` (bin "demo") due to 1 previous error
 
-    """
+"""
 
 private let CARGO_TEST_PANIC = """
-    running 1 test
-    test tests::it_panics ... FAILED
+running 1 test
+test tests::it_panics ... FAILED
 
-    failures:
+failures:
 
-    ---- tests::it_panics stdout ----
+---- tests::it_panics stdout ----
 
-    thread 'tests::it_panics' panicked at src/main.rs:2:5:
-    explicit panic
+thread 'tests::it_panics' panicked at src/main.rs:2:5:
+explicit panic
 
-    failures:
-        tests::it_panics
+failures:
+    tests::it_panics
 
-    """
+"""
 
 private let SWIFT = """
-    /home/dev/app/Sources/App/main.swift:12:9: error: cannot find 'foo' in scope
-    /home/dev/app/Sources/App/main.swift:20:5: warning: immutable value 'x' was never used; consider replacing it with '_' or removing it
-    /home/dev/app/Sources/App/main.swift:25:13: note: did you mean 'bar'?
-    /home/dev/app/Sources/App/App.swift:3: error: expected ',' separator
-    error: link command failed with exit code 1 (use -v to see invocation)
+/home/dev/app/Sources/App/main.swift:12:9: error: cannot find 'foo' in scope
+/home/dev/app/Sources/App/main.swift:20:5: warning: immutable value 'x' was never used; consider replacing it with '_' or removing it
+/home/dev/app/Sources/App/main.swift:25:13: note: did you mean 'bar'?
+/home/dev/app/Sources/App/App.swift:3: error: expected ',' separator
+error: link command failed with exit code 1 (use -v to see invocation)
 
-    """
+"""
 
 private let CLANG = """
-    src/main.c:3:5: warning: unused variable 'y' [-Wunused-variable]
-    src/main.c:5:9: error: use of undeclared identifier 'z'
-    src/main.c:5:9: note: previous implicit declaration is here
-    src/helper.h:1:10: fatal error: 'missing.h' file not found
-    1 warning and 1 error generated.
+src/main.c:3:5: warning: unused variable 'y' [-Wunused-variable]
+src/main.c:5:9: error: use of undeclared identifier 'z'
+src/main.c:5:9: note: previous implicit declaration is here
+src/helper.h:1:10: fatal error: 'missing.h' file not found
+1 warning and 1 error generated.
 
-    """
+"""
 
 private let GCC = """
-    src/main.c: In function ‘main’:
-    src/main.c:7:13: error: ‘x’ undeclared (first use in this function)
-        7 |     return x;
-          |             ^
-    src/main.c:7:13: note: each undeclared identifier is reported only once for each function it appears in
+src/main.c: In function ‘main’:
+src/main.c:7:13: error: ‘x’ undeclared (first use in this function)
+    7 |     return x;
+      |             ^
+src/main.c:7:13: note: each undeclared identifier is reported only once for each function it appears in
 
-    """
+"""
 
 private let TSC_PAREN = """
-    src/main.ts(3,5): error TS2322: Type 'string' is not assignable to type 'number'.
-    src/lib.ts(10,1): error TS2304: Cannot find name 'foo'.
-    src/main.ts(5,9): warning TS6133: 'y' is declared but its value is never read.
+src/main.ts(3,5): error TS2322: Type 'string' is not assignable to type 'number'.
+src/lib.ts(10,1): error TS2304: Cannot find name 'foo'.
+src/main.ts(5,9): warning TS6133: 'y' is declared but its value is never read.
 
-    """
+"""
 
 private let TSC_PRETTY = """
-    src/main.ts:7:3 - error TS2552: Cannot find name 'foo'. Did you mean 'bar'?
+src/main.ts:7:3 - error TS2552: Cannot find name 'foo'. Did you mean 'bar'?
 
-    7 foo();
-      ~~~
-    src/main.ts:9:1
-    error TS2304: Cannot find name 'baz'.
+7 foo();
+  ~~~
+src/main.ts:9:1
+error TS2304: Cannot find name 'baz'.
 
-    """
+"""
 
 private let PYTHON_TRACEBACK = """
-    Traceback (most recent call last):
-      File "/home/dev/day01.py", line 9, in <module>
-        run()
-      File "/home/dev/day01.py", line 5, in run
-        total = solve(data)
-      File "/home/dev/solve.py", line 21, in solve
-        return sum(int(x) for x in values) / 0
-    ZeroDivisionError: division by zero
+Traceback (most recent call last):
+  File "/home/dev/day01.py", line 9, in <module>
+    run()
+  File "/home/dev/day01.py", line 5, in run
+    total = solve(data)
+  File "/home/dev/solve.py", line 21, in solve
+    return sum(int(x) for x in values) / 0
+ZeroDivisionError: division by zero
 
-    """
+"""
 
 private let PYTHON_SYNTAX = """
-    Traceback (most recent call last):
-      File "/home/dev/day01.py", line 3
-        def broken(:
-                   ^
-    SyntaxError: invalid syntax
+Traceback (most recent call last):
+  File "/home/dev/day01.py", line 3
+    def broken(:
+               ^
+SyntaxError: invalid syntax
 
-    """
+"""
 
 private let JAVAC = """
-    src/aoc/Day01.java:14: error: ';' expected
-            solve(data)
-                        ^
-    src/aoc/Day01.java:20: warning: [unchecked] unchecked call to add(E) as a member of the raw type List
-    Note: Some input files use unchecked or unsafe operations.
-    2 errors
-    1 warning
+src/aoc/Day01.java:14: error: ';' expected
+        solve(data)
+                    ^
+src/aoc/Day01.java:20: warning: [unchecked] unchecked call to add(E) as a member of the raw type List
+Note: Some input files use unchecked or unsafe operations.
+2 errors
+1 warning
 
-    """
+"""
 
 private let JAVA_TRACE = """
-    Exception in thread "main" java.lang.ArithmeticException: / by zero
-    \tat aoc.Day01.solve(Day01.java:21)
-    \tat aoc.Day01.run(Day01.java:9)
-    \tat aoc.Day01.main(Day01.java:5)
+Exception in thread "main" java.lang.ArithmeticException: / by zero
+\tat aoc.Day01.solve(Day01.java:21)
+\tat aoc.Day01.run(Day01.java:9)
+\tat aoc.Day01.main(Day01.java:5)
 
-    """
+"""
 
 private let GRADLE_COMPILE_FAILURE = """
-    > Task :compileJava FAILED
-    /home/dev/aoc/src/main/java/aoc/day01/Day01.java:19: error: ';' expected
-            return total
-                        ^
-    /home/dev/aoc/src/main/java/aoc/day01/Day01.java:15: warning: [unchecked] unchecked call to add(E) as a member of the raw type List
-    2 errors
-    1 warning
+> Task :compileJava FAILED
+/home/dev/aoc/src/main/java/aoc/day01/Day01.java:19: error: ';' expected
+        return total
+                    ^
+/home/dev/aoc/src/main/java/aoc/day01/Day01.java:15: warning: [unchecked] unchecked call to add(E) as a member of the raw type List
+2 errors
+1 warning
 
-    FAILURE: Build failed with an exception.
+FAILURE: Build failed with an exception.
 
-    * What went wrong:
-    Execution failed for task ':compileJava'.
-    > Compilation failed; see the compiler error output for details.
+* What went wrong:
+Execution failed for task ':compileJava'.
+> Compilation failed; see the compiler error output for details.
 
-    * Try:
-    > Run with --stacktrace option to get the stack trace.
-    > Run with --info or --debug option to get more log output.
+* Try:
+> Run with --stacktrace option to get the stack trace.
+> Run with --info or --debug option to get more log output.
 
-    BUILD FAILED in 1s
+BUILD FAILED in 1s
 
-    """
+"""
 
 private let GRADLE_JUNIT_FAILURE = """
-    > Task :test
-    Day01Test > part1() FAILED
-        org.opentest4j.AssertionFailedError: expected: <42> but was: <41>
-            at org.junit.jupiter.api.AssertionUtils.fail(AssertionUtils.java:55)
-            at org.junit.jupiter.api.Assertions.fail(Assertions.java:112)
-            at aoc.day01.Day01Test.part1(Day01Test.java:42)
+> Task :test
+Day01Test > part1() FAILED
+    org.opentest4j.AssertionFailedError: expected: <42> but was: <41>
+        at org.junit.jupiter.api.AssertionUtils.fail(AssertionUtils.java:55)
+        at org.junit.jupiter.api.Assertions.fail(Assertions.java:112)
+        at aoc.day01.Day01Test.part1(Day01Test.java:42)
 
-    1 test completed, 1 failed
+1 test completed, 1 failed
 
-    > Task :test FAILED
-    FAILURE: Build failed with an exception.
+> Task :test FAILED
+FAILURE: Build failed with an exception.
 
-    * What went wrong:
-    Execution failed for task ':test'.
-    > There were failing tests. See the report at: file:///home/dev/aoc/build/reports/tests/test/index.html
+* What went wrong:
+Execution failed for task ':test'.
+> There were failing tests. See the report at: file:///home/dev/aoc/build/reports/tests/test/index.html
 
-    * Try:
-    > Run with --stacktrace option to get the stack trace.
+* Try:
+> Run with --stacktrace option to get the stack trace.
 
-    BUILD FAILED in 2s
+BUILD FAILED in 2s
 
-    """
+"""
 
 private let GRADLE_JUNIT_SHORT_FAILURE = """
-    > Task :test FAILED
+> Task :test FAILED
 
-    Day02Test > npe() FAILED
-        java.lang.NullPointerException at Day02Test.java:15
+Day02Test > npe() FAILED
+    java.lang.NullPointerException at Day02Test.java:15
 
-    Day02Test > boom() FAILED
-        java.lang.IllegalStateException at Day02Test.java:9
+Day02Test > boom() FAILED
+    java.lang.IllegalStateException at Day02Test.java:9
 
-    Day01Test > part1() FAILED
-        org.opentest4j.AssertionFailedError at Day01Test.java:8
+Day01Test > part1() FAILED
+    org.opentest4j.AssertionFailedError at Day01Test.java:8
 
-    3 tests completed, 3 failed
+3 tests completed, 3 failed
 
-    FAILURE: Build failed with an exception.
+FAILURE: Build failed with an exception.
 
-    * What went wrong:
-    Execution failed for task ':test'.
-    > There were failing tests. See the report at: file:///home/dev/aoc/build/reports/tests/test/index.html
+* What went wrong:
+Execution failed for task ':test'.
+> There were failing tests. See the report at: file:///home/dev/aoc/build/reports/tests/test/index.html
 
-    * Try:
-    > Run with --stacktrace option to get the stack trace.
+* Try:
+> Run with --stacktrace option to get the stack trace.
 
-    BUILD FAILED in 8s
+BUILD FAILED in 8s
 
-    """
+"""
 
 private let GROOVY_SCRIPT_ERROR = """
-    FAILURE: Build failed with an exception.
+FAILURE: Build failed with an exception.
 
-    * Where:
-    Build file '/home/dev/aoc/build.gradle' line: 11
+* Where:
+Build file '/home/dev/aoc/build.gradle' line: 11
 
-    * What went wrong:
-    Could not compile build file '/home/dev/aoc/build.gradle'.
-    > startup failed:
-      build file '/home/dev/aoc/build.gradle': 11: Invalid octal number @ line 11, column 18 @ line 11, column 18.
-             mavenCentral(0999broken
-                          ^
-      
-      1 error
+* What went wrong:
+Could not compile build file '/home/dev/aoc/build.gradle'.
+> startup failed:
+  build file '/home/dev/aoc/build.gradle': 11: Invalid octal number @ line 11, column 18 @ line 11, column 18.
+         mavenCentral(0999broken
+                      ^
+  
+  1 error
 
 
-    * Try:
-    > Run with --stacktrace option to get the stack trace.
-    > Run with --info or --debug option to get more log output.
-    > Run with --scan to get full insights.
-    > Get more help at https://help.gradle.org.
+* Try:
+> Run with --stacktrace option to get the stack trace.
+> Run with --info or --debug option to get more log output.
+> Run with --scan to get full insights.
+> Get more help at https://help.gradle.org.
 
-    BUILD FAILED in 3s
+BUILD FAILED in 3s
 
-    """
+"""
 
 private let GROOVY_SETTINGS_ERROR = """
-    FAILURE: Build failed with an exception.
+FAILURE: Build failed with an exception.
 
-    * Where:
-    Settings file '/home/dev/aoc/settings.gradle' line: 3
+* Where:
+Settings file '/home/dev/aoc/settings.gradle' line: 3
 
-    * What went wrong:
-    Could not compile settings file '/home/dev/aoc/settings.gradle'.
-    > startup failed:
-      settings file '/home/dev/aoc/settings.gradle': 3: Unexpected input: 'thisIsNotGroovy(' @ line 3, column 1.
-      1 error
+* What went wrong:
+Could not compile settings file '/home/dev/aoc/settings.gradle'.
+> startup failed:
+  settings file '/home/dev/aoc/settings.gradle': 3: Unexpected input: 'thisIsNotGroovy(' @ line 3, column 1.
+  1 error
 
 
-    * Try:
-    > Run with --stacktrace option to get the stack trace.
+* Try:
+> Run with --stacktrace option to get the stack trace.
 
-    BUILD FAILED in 3s
+BUILD FAILED in 3s
 
-    """
+"""
 
 private let GROOVY_EVAL_ERROR = """
-    FAILURE: Build failed with an exception.
+FAILURE: Build failed with an exception.
 
-    * Where:
-    Build file '/home/dev/aoc/build.gradle' line: 18
+* Where:
+Build file '/home/dev/aoc/build.gradle' line: 18
 
-    * What went wrong:
-    A problem occurred evaluating root project 'aoc'.
-    > Could not find method frobnicate() for arguments [] on root project 'aoc' of type org.gradle.api.Project.
+* What went wrong:
+A problem occurred evaluating root project 'aoc'.
+> Could not find method frobnicate() for arguments [] on root project 'aoc' of type org.gradle.api.Project.
 
-    * Try:
-    > Run with --stacktrace option to get the stack trace.
+* Try:
+> Run with --stacktrace option to get the stack trace.
 
-    BUILD FAILED in 4s
+BUILD FAILED in 4s
 
-    """
+"""
 
 private let JUNIT_CONSOLE = """
-    JUnit Jupiter:Day01Test:part1()
-      MethodSource [className = 'aoc.day01.Day01Test', methodName = 'part1', methodParameterTypes = '']
-      => org.opentest4j.AssertionFailedError: expected: <42> but was: <41>
-         aoc.day01.Day01Test.part1(Day01Test.java:42)
+JUnit Jupiter:Day01Test:part1()
+  MethodSource [className = 'aoc.day01.Day01Test', methodName = 'part1', methodParameterTypes = '']
+  => org.opentest4j.AssertionFailedError: expected: <42> but was: <41>
+     aoc.day01.Day01Test.part1(Day01Test.java:42)
 
-    """
+"""
 
 private let KOTLIN_DSL = """
-    e: file:///Users/Will%20Craig/aoc/build.gradle.kts:12:5: Unresolved reference: repositories
-    w: /Users/Will Craig/aoc/src/main/kotlin/Main.kt:3:9: parameter 'x' is never used
+e: file:///Users/Will%20Craig/aoc/build.gradle.kts:12:5: Unresolved reference: repositories
+w: /Users/Will Craig/aoc/src/main/kotlin/Main.kt:3:9: parameter 'x' is never used
 
-    """
+"""
 
 private let KOTLIN_SCRIPT = """
-    FAILURE: Build failed with an exception.
+FAILURE: Build failed with an exception.
 
-    * What went wrong:
-    Script compilation errors:
+* What went wrong:
+Script compilation errors:
 
-      Line 12:     repositories {
-                        ^ Unresolved reference: repositories
+  Line 12:     repositories {
+                    ^ Unresolved reference: repositories
 
-    1 error
+1 error
 
-    * Try:
-    > Run with --stacktrace option to get the stack trace.
+* Try:
+> Run with --stacktrace option to get the stack trace.
 
-    BUILD FAILED in 1s
+BUILD FAILED in 1s
 
-    """
+"""
 
 private let GRADLE_SUCCESS = """
-    > Task :compileJava
-    > Task :test
-    Day01Test > part1() PASSED
+> Task :compileJava
+> Task :test
+Day01Test > part1() PASSED
 
-    BUILD SUCCESSFUL in 2s
-    5 actionable tasks: 5 executed
+BUILD SUCCESSFUL in 2s
+5 actionable tasks: 5 executed
 
-    """
+"""
 
 final class ProblemsTests: XCTestCase {
     // core/crates/tasks/src/problems.rs::cargo_rustc_block_with_snippet_and_summary_suppression
@@ -425,8 +424,7 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::pytest_colon_line_parses
     func testPytestColonLineParses() {
-        let problems = parseProblems(
-            "tests/test_day01.py:14: ZeroDivisionError: division by zero\n")
+        let problems = parseProblems("tests/test_day01.py:14: ZeroDivisionError: division by zero\n")
         XCTAssertEqual(problems.count, 1, "\(problems)")
         XCTAssertEqual(problems[0].file, "tests/test_day01.py")
         XCTAssertEqual(problems[0].line, 14)
@@ -451,8 +449,7 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::bare_print_stack_trace_header_anchors_wrapper_and_cause
     func testBarePrintStackTraceHeaderAnchorsWrapperAndCause() {
-        var text =
-            "java.lang.RuntimeException: wrapper\n"
+        var text = "java.lang.RuntimeException: wrapper\n"
             + "\tat aoc.Day01.run(Day01.java:9)\n"
             + "Caused by: java.io.IOException: disk\n"
             + "\tat aoc.Day01.solve(Day01.java:21)\n"
@@ -467,8 +464,7 @@ final class ProblemsTests: XCTestCase {
         XCTAssertEqual(problems[1].line, 21)
         XCTAssertEqual(problems[1].message, "java.io.IOException: disk")
 
-        text =
-            "aoc.Day01$BadInputException\n"
+        text = "aoc.Day01$BadInputException\n"
             + "\tat aoc.Day01.solve(Day01.java:33)\n"
             + "\tat aoc.Day01.main(Day01.java:5)\n"
         problems = parseProblems(text)
@@ -479,8 +475,7 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::caused_by_more_line_anchors_at_first_omitted_frame
     func testCausedByMoreLineAnchorsAtFirstOmittedFrame() {
-        var text =
-            "Exception in thread \"main\" java.lang.IllegalStateException: boom\n"
+        var text = "Exception in thread \"main\" java.lang.IllegalStateException: boom\n"
             + "\tat Day15R.main(Day15R.java:3)\n"
             + "Caused by: java.io.IOException: disk gone\n"
             + "\t... 1 more\n"
@@ -492,8 +487,7 @@ final class ProblemsTests: XCTestCase {
         XCTAssertEqual(problems[1].line, 3)
         XCTAssertEqual(problems[1].message, "java.io.IOException: disk gone")
 
-        text =
-            "java.lang.RuntimeException: wrapper\n"
+        text = "java.lang.RuntimeException: wrapper\n"
             + "\tat aoc.Day15.wrap(Day15.java:10)\n"
             + "\tat aoc.Day15.solve(Day15.java:20)\n"
             + "\tat aoc.Day15.main(Day15.java:30)\n"
@@ -504,8 +498,7 @@ final class ProblemsTests: XCTestCase {
         XCTAssertEqual(problems[1].file, "Day15.java")
         XCTAssertEqual(problems[1].line, 20)
 
-        text =
-            "java.lang.RuntimeException: wrapper\n"
+        text = "java.lang.RuntimeException: wrapper\n"
             + "\tat aoc.Day15.wrap(Day15.java:10)\n"
             + "\tat aoc.Day15.main(Day15.java:30)\n"
             + "Caused by: java.io.IOException: disk\n"
@@ -515,8 +508,7 @@ final class ProblemsTests: XCTestCase {
         XCTAssertEqual(problems.count, 2, "\(problems)")
         XCTAssertEqual(problems[1].line, 7)
 
-        text =
-            "java.lang.RuntimeException: outer\n"
+        text = "java.lang.RuntimeException: outer\n"
             + "\tat aoc.Day15.a(Day15.java:10)\n"
             + "\tat aoc.Day15.main(Day15.java:30)\n"
             + "Caused by: java.lang.IllegalStateException: middle\n"
@@ -529,8 +521,7 @@ final class ProblemsTests: XCTestCase {
         XCTAssertEqual(problems[1].line, 11, "middle anchors explicitly")
         XCTAssertEqual(problems[2].line, 11, "inner's first omitted = middle[0]")
 
-        text =
-            "java.lang.RuntimeException: wrapper\n"
+        text = "java.lang.RuntimeException: wrapper\n"
             + "\tat aoc.Day15.main(Day15.java:30)\n"
             + "Caused by: java.io.IOException: disk\n"
             + "\t... 99 more\n"
@@ -542,8 +533,7 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::unindented_junit_report_still_anchors_at_user_frame
     func testUnindentedJunitReportStillAnchorsAtUserFrame() {
-        let text =
-            "Day01Test > part1() FAILED\n"
+        let text = "Day01Test > part1() FAILED\n"
             + "org.opentest4j.AssertionFailedError: expected: <42> but was: <41>\n"
             + "at org.junit.jupiter.api.Assertions.fail(Assertions.java:112)\n"
             + "at aoc.day01.Day01Test.part1(Day01Test.java:10)\n"
@@ -555,8 +545,7 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::bare_exception_mentions_without_frames_stay_silent
     func testBareExceptionMentionsWithoutFramesStaySilent() {
-        var text =
-            "com.example.SomeExceptionalHandler helps parsing\n"
+        var text = "com.example.SomeExceptionalHandler helps parsing\n"
             + "BUILD SUCCESSFUL in 2s\n"
         XCTAssertTrue(parseProblems(text).isEmpty, "\(parseProblems(text))")
         text = "java.lang.IllegalStateException: never thrown\n"
@@ -652,8 +641,7 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::junit_short_format_keeps_an_optional_message
     func testJunitShortFormatKeepsAnOptionalMessage() {
-        let text =
-            "Day02Test > boom() FAILED\n    java.lang.IllegalStateException: boom goes here at Day02Test.java:9\n"
+        let text = "Day02Test > boom() FAILED\n    java.lang.IllegalStateException: boom goes here at Day02Test.java:9\n"
         let problems = parseProblems(text)
         XCTAssertEqual(problems.count, 1, "\(problems)")
         XCTAssertEqual(
@@ -678,8 +666,7 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::junit_failure_without_user_frame_still_emits
     func testJunitFailureWithoutUserFrameStillEmits() {
-        let text =
-            "Day01Test > part2() FAILED\n"
+        let text = "Day01Test > part2() FAILED\n"
             + "    org.opentest4j.AssertionFailedError: expected: <7> but was: <6>\n"
             + "        at org.junit.jupiter.api.Assertions.fail(Assertions.java:112)\n\n"
             + "BUILD FAILED in 1s\n"
@@ -736,8 +723,7 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::javac_cannot_find_symbol_multiline_detail
     func testJavacCannotFindSymbolMultilineDetail() {
-        let text =
-            "/home/dev/aoc/src/main/java/aoc/Day01.java:14: error: cannot find symbol\n"
+        let text = "/home/dev/aoc/src/main/java/aoc/Day01.java:14: error: cannot find symbol\n"
             + "        return total + missing;\n"
             + "                       ^\n"
             + "  symbol:   variable missing\n"
@@ -756,8 +742,7 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::javac_caret_line_derives_column_and_context
     func testJavacCaretLineDerivesColumnAndContext() {
-        let text =
-            "/home/dev/aoc/src/Day01.java:14: error: illegal start of expression\n"
+        let text = "/home/dev/aoc/src/Day01.java:14: error: illegal start of expression\n"
             + "        int x = ;\n"
             + "                ^\n"
             + "1 error\n"
@@ -767,8 +752,7 @@ final class ProblemsTests: XCTestCase {
         XCTAssertEqual(problems[0].line, 14)
         XCTAssertEqual(problems[0].severity, .error)
         XCTAssertEqual(problems[0].context[0], "        int x = ;", "\(problems)")
-        let warn =
-            "/home/dev/aoc/src/Day01.java:3: warning: [deprecation] old() has been deprecated\n"
+        let warn = "/home/dev/aoc/src/Day01.java:3: warning: [deprecation] old() has been deprecated\n"
             + "        old();\n"
             + "        ^\n"
         let warnProblems = parseProblems(warn)
@@ -780,8 +764,7 @@ final class ProblemsTests: XCTestCase {
     // core/crates/tasks/src/problems.rs::javac_caret_column_is_char_units_not_javac_utf16
     func testJavacCaretColumnIsCharUnitsNotJavacUTF16() {
         var snippet = "        Object o = \"\u{1F600}\u{1F600}x\" + totl;"
-        var text =
-            "/aoc/src/main/java/Day15.java:3: error: cannot find symbol\n\(snippet)\n"
+        var text = "/aoc/src/main/java/Day15.java:3: error: cannot find symbol\n\(snippet)\n"
             + String(repeating: " ", count: 29) + "^\n1 error\n"
         var problems = parseProblems(text)
         XCTAssertEqual(problems.count, 1, "\(problems)")
@@ -789,16 +772,14 @@ final class ProblemsTests: XCTestCase {
         XCTAssertEqual(problems[0].context[0], snippet)
 
         snippet = "        Object o = \"\u{4E2D}\u{6587}x\" + totl;"
-        text =
-            "/aoc/src/main/java/Day15.java:3: error: cannot find symbol\n\(snippet)\n"
+        text = "/aoc/src/main/java/Day15.java:3: error: cannot find symbol\n\(snippet)\n"
             + String(repeating: " ", count: 27) + "^\n1 error\n"
         problems = parseProblems(text)
         XCTAssertEqual(problems.count, 1, "\(problems)")
         XCTAssertEqual(problems[0].col, 28, "\(problems)")
 
         snippet = "\treturn tota1 + totl;"
-        text =
-            "/aoc/src/main/java/Day15.java:5: error: cannot find symbol\n\(snippet)\n\t"
+        text = "/aoc/src/main/java/Day15.java:5: error: cannot find symbol\n\(snippet)\n\t"
             + String(repeating: " ", count: 15) + "^\n1 error\n"
         problems = parseProblems(text)
         XCTAssertEqual(problems.count, 1, "\(problems)")
@@ -806,8 +787,7 @@ final class ProblemsTests: XCTestCase {
 
         snippet = "        long total = 0"
         XCTAssertEqual(snippet.count, 22)
-        text =
-            "/aoc/src/main/java/Day15.java:3: error: ';' expected\n\(snippet)\n"
+        text = "/aoc/src/main/java/Day15.java:3: error: ';' expected\n\(snippet)\n"
             + String(repeating: " ", count: 22) + "^\n1 error\n"
         problems = parseProblems(text)
         XCTAssertEqual(problems.count, 1, "\(problems)")
@@ -819,8 +799,7 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::javac_diagnostic_without_caret_line_keeps_no_column
     func testJavacDiagnosticWithoutCaretLineKeepsNoColumn() {
-        var text =
-            "/home/dev/aoc/src/Day01.java:10: error: annotation processor exploded\n"
+        var text = "/home/dev/aoc/src/Day01.java:10: error: annotation processor exploded\n"
             + "/home/dev/aoc/src/Day02.java:3: error: ';' expected\n"
         var problems = parseProblems(text)
         XCTAssertEqual(problems.count, 2, "\(problems)")
@@ -831,8 +810,7 @@ final class ProblemsTests: XCTestCase {
         problems = parseProblems(text)
         XCTAssertEqual(problems.count, 1, "\(problems)")
         XCTAssertNil(problems[0].col)
-        text =
-            "/home/dev/aoc/src/Day01.java:14: error: broken\n        int x = ;\n\n                ^\n"
+        text = "/home/dev/aoc/src/Day01.java:14: error: broken\n        int x = ;\n\n                ^\n"
         problems = parseProblems(text)
         XCTAssertEqual(problems.count, 1, "\(problems)")
         XCTAssertNil(problems[0].col)
@@ -840,16 +818,14 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::javac_caret_applies_only_to_java_files
     func testJavacCaretAppliesOnlyToJavaFiles() {
-        var text =
-            "/home/dev/aoc/src/main.swift:14: error: something broke\n"
+        var text = "/home/dev/aoc/src/main.swift:14: error: something broke\n"
             + "        int x = ;\n"
             + "                ^\n"
         var problems = parseProblems(text)
         XCTAssertEqual(problems.count, 1, "\(problems)")
         XCTAssertNil(problems[0].col)
         XCTAssertTrue(problems[0].context.isEmpty, "\(problems)")
-        text =
-            "/home/dev/aoc/src/Day01.java:14:5: error: The method foo() is undefined\n"
+        text = "/home/dev/aoc/src/Day01.java:14:5: error: The method foo() is undefined\n"
             + "        foo();\n"
             + "        ^^^\n"
         problems = parseProblems(text)
@@ -859,8 +835,7 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::javac_caret_survives_arbitrary_chunk_splits
     func testJavacCaretSurvivesArbitraryChunkSplits() {
-        let text =
-            "/home/dev/aoc/src/Day01.java:14: error: illegal start of expression\n        int x = ;\n                ^\n1 error\n"
+        let text = "/home/dev/aoc/src/Day01.java:14: error: illegal start of expression\n        int x = ;\n                ^\n1 error\n"
         var parser = ProblemParser.forProgram("gradlew")
         var got: [Problem] = []
         let bytes = Array(text.utf8)
@@ -905,8 +880,7 @@ final class ProblemsTests: XCTestCase {
         let cjkSnippet = "    const char *s = \"\u{4E2D}\u{6587}x\"; return totl;"
         var gutter = "    3 | \(cjkSnippet)"
         var gutterCaret = "      |" + String(repeating: " ", count: 37) + "^~~~"
-        var text =
-            "src/main.c: In function \u{2018}main\u{2019}:\n"
+        var text = "src/main.c: In function \u{2018}main\u{2019}:\n"
             + "src/main.c:3:37: error: \u{2018}totl\u{2019} undeclared (first use in this function)\n"
             + "\(gutter)\n\(gutterCaret)\n"
             + "src/main.c:3:37: note: each undeclared identifier is reported only once for each function it appears in\n"
@@ -923,16 +897,14 @@ final class ProblemsTests: XCTestCase {
         let combSnippet = "    const char *s = \"e\u{301}e\u{301}x\"; return totl;"
         gutter = "    2 | \(combSnippet)"
         gutterCaret = "      |" + String(repeating: " ", count: 35) + "^~~~"
-        text =
-            "src/main.c:2:35: error: \u{2018}totl\u{2019} undeclared\n"
+        text = "src/main.c:2:35: error: \u{2018}totl\u{2019} undeclared\n"
             + "\(gutter)\n\(gutterCaret)\n"
         problems = parseProblems(text)
         XCTAssertEqual(problems.count, 1, "\(problems)")
         XCTAssertEqual(problems[0].col, 37, "\(problems)")
 
         gutter = "    3 | \(cjkSnippet)"
-        text =
-            "src/main.c:3:37: error: \u{2018}totl\u{2019} undeclared\n"
+        text = "src/main.c:3:37: error: \u{2018}totl\u{2019} undeclared\n"
             + "\(gutter)\n"
             + "src/main.c:4:1: error: next thing broke\n"
         problems = parseProblems(text)
@@ -944,8 +916,7 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::gcc_tab_indented_line_keeps_display_col_documented_limitation
     func testGccTabIndentedLineKeepsDisplayColDocumentedLimitation() {
-        let text =
-            "src/main.c:2:16: error: \u{2018}totl\u{2019} undeclared (first use in this function)\n"
+        let text = "src/main.c:2:16: error: \u{2018}totl\u{2019} undeclared (first use in this function)\n"
             + "    2 |         return totl;\n"
             + "      |                ^~~~\n"
         let problems = parseProblems(text)
@@ -956,8 +927,7 @@ final class ProblemsTests: XCTestCase {
     // core/crates/tasks/src/problems.rs::clang_byte_cols_convert_to_char_cols_over_the_snippet
     func testClangByteColsConvertToCharColsOverTheSnippet() {
         var caret = String(repeating: " ", count: 36) + "^~~~"
-        var text =
-            "src/main.c:3:39: error: use of undeclared identifier 'totl'\n"
+        var text = "src/main.c:3:39: error: use of undeclared identifier 'totl'\n"
             + "    const char *s = \"\u{4E2D}\u{6587}x\"; return totl;\n"
             + "\(caret)\n"
         var problems = parseProblems(text)
@@ -966,8 +936,7 @@ final class ProblemsTests: XCTestCase {
         XCTAssertTrue(problems[0].context[0].contains("\u{4E2D}\u{6587}x"), "\(problems)")
 
         caret = String(repeating: " ", count: 34) + "^~~~"
-        text =
-            "src/main.c:2:37: error: use of undeclared identifier 'totl'\n"
+        text = "src/main.c:2:37: error: use of undeclared identifier 'totl'\n"
             + "    const char *s = \"\u{E9}\u{E9}x\"; return totl;\n"
             + "\(caret)\n"
         problems = parseProblems(text)
@@ -975,8 +944,7 @@ final class ProblemsTests: XCTestCase {
         XCTAssertEqual(problems[0].col, 35, "\(problems)")
 
         caret = String(repeating: " ", count: 15) + "^~~~"
-        text =
-            "src/main.c:2:9: error: use of undeclared identifier 'totl'\n"
+        text = "src/main.c:2:9: error: use of undeclared identifier 'totl'\n"
             + "        return totl;\n"
             + "\(caret)\n"
         problems = parseProblems(text)
@@ -986,8 +954,7 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::verbatim_snippet_with_tabs_converts_as_display_col
     func testVerbatimSnippetWithTabsConvertsAsDisplayCol() {
-        let text =
-            "src/main.c:2:16: error: use of undeclared identifier 'totl'\n"
+        let text = "src/main.c:2:16: error: use of undeclared identifier 'totl'\n"
             + "\treturn totl;\n"
             + "               ^~~~\n"
         let problems = parseProblems(text)
@@ -998,8 +965,7 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::clang_diagnostic_without_snippet_flushes_unchanged
     func testClangDiagnosticWithoutSnippetFlushesUnchanged() {
-        var text =
-            "src/main.c:3:5: warning: unused variable 'y' [-Wunused-variable]\n"
+        var text = "src/main.c:3:5: warning: unused variable 'y' [-Wunused-variable]\n"
             + "src/main.c:5:9: error: use of undeclared identifier 'z'\n"
             + "1 error generated.\n"
         var problems = parseProblems(text)
@@ -1032,8 +998,7 @@ final class ProblemsTests: XCTestCase {
         let snippet = "    const char *s = \"\u{4E2D}\u{6587}x\"; return totl;"
         let gutter = "    3 | \(snippet)"
         let gutterCaret = "      |" + String(repeating: " ", count: 37) + "^~~~"
-        let text =
-            "src/main.c:3:37: error: \u{2018}totl\u{2019} undeclared\n"
+        let text = "src/main.c:3:37: error: \u{2018}totl\u{2019} undeclared\n"
             + "\(gutter)\n\(gutterCaret)\n"
         var parser = ProblemParser.forProgram("gcc")
         var got: [Problem] = []
@@ -1049,8 +1014,7 @@ final class ProblemsTests: XCTestCase {
     // core/crates/tasks/src/problems.rs::tsc_pretty_utf16_cols_convert_to_char_cols_over_the_snippet
     func testTscPrettyUTF16ColsConvertToCharColsOverTheSnippet() {
         var tilde = String(repeating: " ", count: 39) + "~~~~"
-        var text =
-            "emoji.ts:1:38 - error TS2304: Cannot find name 'totl'.\n"
+        var text = "emoji.ts:1:38 - error TS2304: Cannot find name 'totl'.\n"
             + "\n"
             + "1 const s = \"\u{1F600}\u{1F600}x\"; const y: number = totl;\n"
             + "\(tilde)\n"
@@ -1065,8 +1029,7 @@ final class ProblemsTests: XCTestCase {
         XCTAssertEqual(problems[0].context.count, 2, "snippet + tilde kept as context")
 
         tilde = String(repeating: " ", count: 21) + "~~~~"
-        text =
-            "tab.ts:1:20 - error TS2304: Cannot find name 'totl'.\n"
+        text = "tab.ts:1:20 - error TS2304: Cannot find name 'totl'.\n"
             + "\n"
             + "1  const x: number = totl;\n"
             + "\(tilde)\n"
@@ -1077,8 +1040,7 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::tsc_dash_without_pretty_tail_flushes_unchanged
     func testTscDashWithoutPrettyTailFlushesUnchanged() {
-        let text =
-            "src/main.ts:7:3 - error TS2552: Cannot find name 'foo'.\n"
+        let text = "src/main.ts:7:3 - error TS2552: Cannot find name 'foo'.\n"
             + "src/main.ts:9:1 - error TS2304: Cannot find name 'baz'.\n"
         let problems = parseProblems(text)
         XCTAssertEqual(problems.count, 2, "\(problems)")
@@ -1117,8 +1079,7 @@ final class ProblemsTests: XCTestCase {
         XCTAssertNil(problems[0].line)
         XCTAssertEqual(problems[0].message, "Unresolved reference: repositories")
 
-        let whereText =
-            "FAILURE: Build failed with an exception.\n\n"
+        let whereText = "FAILURE: Build failed with an exception.\n\n"
             + "* Where:\n"
             + "Build file '/home/dev/aoc/build.gradle' line: 11, column: 0\n\n"
             + "* What went wrong:\n"
@@ -1189,8 +1150,7 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::groovy_where_header_is_consumed_once
     func testGroovyWhereHeaderIsConsumedOnce() {
-        let text =
-            GROOVY_EVAL_ERROR
+        let text = GROOVY_EVAL_ERROR
             + "\nFAILURE: Build failed with an exception.\n\n* What went wrong:\nA problem occurred evaluating root project 'aoc'.\n> Could not find method again() for arguments [].\n\nBUILD FAILED in 1s\n"
         let problems = parseProblems(text)
         XCTAssertEqual(problems.count, 2, "\(problems)")
@@ -1205,12 +1165,10 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::ansi_colour_does_not_change_results
     func testAnsiColourDoesNotChangeResults() {
-        let colored =
-            "\u{1b}[1m\u{1b}[31merror\u{1b}[0m[E0308]: mismatched types\n  \u{1b}[36m-->\u{1b}[0m src/main.rs:4:13\n"
+        let colored = "\u{1b}[1m\u{1b}[31merror\u{1b}[0m[E0308]: mismatched types\n  \u{1b}[36m-->\u{1b}[0m src/main.rs:4:13\n"
         let plain = "error[E0308]: mismatched types\n  --> src/main.rs:4:13\n"
         XCTAssertEqual(parseProblems(colored), parseProblems(plain))
-        let linked =
-            "\u{1b}]8;;http://example.com\u{1b}\\src/main.rs:4:13: error: boom\u{1b}]8;;\u{1b}\\\n"
+        let linked = "\u{1b}]8;;http://example.com\u{1b}\\src/main.rs:4:13: error: boom\u{1b}]8;;\u{1b}\\\n"
         let problems = parseProblems(linked)
         XCTAssertEqual(problems.count, 1, "\(problems)")
         XCTAssertEqual(problems[0].file, "src/main.rs")
@@ -1338,7 +1296,7 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::prop::arbitrary_text_never_panics_and_problems_are_well_formed
     func testArbitraryTextNeverPanicsAndProblemsAreWellFormed() {
-        var rng = SplitMix64(seed: 0x980B_0001)
+        var rng = SplitMix64(seed: 0x980B0001)
         for _ in 0..<256 {
             let text = randomProblemText(&rng, maxLen: 600)
             let problems = parseProblems(text)
@@ -1357,9 +1315,8 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::prop::chunked_feed_equals_one_shot
     func testChunkedFeedEqualsOneShot() {
-        let chars = Array(
-            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 :,.-[]()'\"/\n\t")
-        var rng = SplitMix64(seed: 0x980B_0002)
+        let chars = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 :,.-[]()'\"/\n\t")
+        var rng = SplitMix64(seed: 0x980B0002)
         for _ in 0..<256 {
             let partCount = Int(rng.nextInt(upperBound: 24))
             var parts: [String] = []
@@ -1384,7 +1341,7 @@ final class ProblemsTests: XCTestCase {
 
     // core/crates/tasks/src/problems.rs::prop::strip_ansi_total_and_idempotent
     func testStripAnsiTotalAndIdempotent() {
-        var rng = SplitMix64(seed: 0x980B_0003)
+        var rng = SplitMix64(seed: 0x980B0003)
         for _ in 0..<256 {
             let text = randomProblemText(&rng, maxLen: 200)
             let once = stripAnsi(text)

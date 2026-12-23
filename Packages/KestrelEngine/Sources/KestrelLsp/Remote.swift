@@ -84,9 +84,7 @@ public struct RemoteLspOptions: Equatable {
         return copy
     }
 
-    public static func fromLaunchPlan(_ plan: LaunchPlan, uriMapping: UriMapping?)
-        -> RemoteLspOptions
-    {
+    public static func fromLaunchPlan(_ plan: LaunchPlan, uriMapping: UriMapping?) -> RemoteLspOptions {
         RemoteLspOptions(
             program: plan.command,
             args: plan.args,
@@ -159,11 +157,9 @@ public struct UriMapping: Equatable, Sendable {
         case .array(let items):
             return .array(items.map { walk($0, direction: direction, key: nil) })
         case .object(let members):
-            return .object(
-                members.map {
-                    JSONMember(
-                        key: $0.key, value: walk($0.value, direction: direction, key: $0.key))
-                })
+            return .object(members.map {
+                JSONMember(key: $0.key, value: walk($0.value, direction: direction, key: $0.key))
+            })
         default:
             return value
         }
@@ -238,8 +234,7 @@ public func pathToFileUri(_ path: String) -> String {
     var out: [UInt8] = Array("file://".utf8)
     out.reserveCapacity(path.utf8.count + 8)
     for byte in path.utf8 {
-        let unreserved =
-            (byte >= 0x30 && byte <= 0x39)
+        let unreserved = (byte >= 0x30 && byte <= 0x39)
             || (byte >= 0x41 && byte <= 0x5A)
             || (byte >= 0x61 && byte <= 0x7A)
             || byte == 0x2D || byte == 0x2E || byte == 0x5F || byte == 0x7E
@@ -329,37 +324,21 @@ public struct Utf8ChunkEncoder {
             let secondHigh: UInt8
             switch lead {
             case 0xC2...0xDF:
-                expected = 2
-                secondLow = 0x80
-                secondHigh = 0xBF
+                expected = 2; secondLow = 0x80; secondHigh = 0xBF
             case 0xE0:
-                expected = 3
-                secondLow = 0xA0
-                secondHigh = 0xBF
+                expected = 3; secondLow = 0xA0; secondHigh = 0xBF
             case 0xE1...0xEC:
-                expected = 3
-                secondLow = 0x80
-                secondHigh = 0xBF
+                expected = 3; secondLow = 0x80; secondHigh = 0xBF
             case 0xED:
-                expected = 3
-                secondLow = 0x80
-                secondHigh = 0x9F
+                expected = 3; secondLow = 0x80; secondHigh = 0x9F
             case 0xEE...0xEF:
-                expected = 3
-                secondLow = 0x80
-                secondHigh = 0xBF
+                expected = 3; secondLow = 0x80; secondHigh = 0xBF
             case 0xF0:
-                expected = 4
-                secondLow = 0x90
-                secondHigh = 0xBF
+                expected = 4; secondLow = 0x90; secondHigh = 0xBF
             case 0xF1...0xF3:
-                expected = 4
-                secondLow = 0x80
-                secondHigh = 0xBF
+                expected = 4; secondLow = 0x80; secondHigh = 0xBF
             case 0xF4:
-                expected = 4
-                secondLow = 0x80
-                secondHigh = 0x8F
+                expected = 4; secondLow = 0x80; secondHigh = 0x8F
             default:
                 i += 1
                 continue
@@ -509,8 +488,7 @@ private final class RemoteSharedState: @unchecked Sendable {
     }
 
     func readChunk() async throws -> [UInt8]? {
-        try await withCheckedThrowingContinuation {
-            (continuation: CheckedContinuation<[UInt8]?, Error>) in
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[UInt8]?, Error>) in
             lock.lock()
             if !inbound.isEmpty {
                 let data = inbound
@@ -535,8 +513,7 @@ private final class RemoteSharedState: @unchecked Sendable {
     }
 
     func waitFlush() async throws {
-        try await withCheckedThrowingContinuation {
-            (continuation: CheckedContinuation<Void, Error>) in
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             lock.lock()
             if let error {
                 lock.unlock()
@@ -634,14 +611,13 @@ public final class RemoteLspTransport: LspByteStream, @unchecked Sendable {
         options: RemoteLspOptions
     ) async throws -> RemoteLspTransport {
         do {
-            try await channel.sendRequest(
-                .lspSpawn(
-                    id: sessionID,
-                    program: options.program,
-                    args: options.args,
-                    cwd: options.cwd,
-                    env: options.env
-                ))
+            try await channel.sendRequest(.lspSpawn(
+                id: sessionID,
+                program: options.program,
+                args: options.args,
+                cwd: options.cwd,
+                env: options.env
+            ))
         } catch let error as RemoteTransportError {
             throw error
         } catch {
@@ -747,8 +723,7 @@ public final class RemoteLspTransport: LspByteStream, @unchecked Sendable {
                     inFrame.removeFirst(used)
                     if let value = parseLSPJSON(body) {
                         let mapped = mapper.mapClientToRemoteJson(value)
-                        outFrames.append(
-                            contentsOf: encodeBytes(Array(serializeLSPJSON(mapped).utf8)))
+                        outFrames.append(contentsOf: encodeBytes(Array(serializeLSPJSON(mapped).utf8)))
                     } else {
                         outFrames.append(contentsOf: raw)
                     }
@@ -891,10 +866,9 @@ public final class RemoteLspTransport: LspByteStream, @unchecked Sendable {
                                 frameBuf.removeFirst(used)
                                 if let value = parseLSPJSON(body) {
                                     let mapped = mapperRef.mapRemoteToClientJson(value)
-                                    emit.append(
-                                        contentsOf: encodeBytes(
-                                            Array(serializeLSPJSON(mapped).utf8)
-                                        ))
+                                    emit.append(contentsOf: encodeBytes(
+                                        Array(serializeLSPJSON(mapped).utf8)
+                                    ))
                                 } else {
                                     emit.append(contentsOf: raw)
                                 }

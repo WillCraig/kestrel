@@ -1,7 +1,6 @@
-import Foundation
 import XCTest
-
 @testable import KestrelSearch
+import Foundation
 
 final class ProjectSearchTests: XCTestCase {
     private var roots: [String] = []
@@ -22,14 +21,11 @@ final class ProjectSearchTests: XCTestCase {
     @discardableResult
     private func writeBytes(_ root: String, _ rel: String, _ bytes: [UInt8]) throws -> String {
         let full = root + "/" + rel
-        try FileManager.default.createDirectory(
-            atPath: (full as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(atPath: (full as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: full, contents: Data(bytes))
         return full
     }
-    private func collect(_ root: String, _ options: SearchOptions) throws -> (
-        [SearchMatch], SearchStats
-    ) {
+    private func collect(_ root: String, _ options: SearchOptions) throws -> ([SearchMatch], SearchStats) {
         try collectMatches(root: root, options: options)
     }
     private func relPaths(_ root: String, _ matches: [SearchMatch]) -> [String] {
@@ -52,8 +48,7 @@ final class ProjectSearchTests: XCTestCase {
         XCTAssertEqual(first.firstRange, MatchRange(start: 6, end: 12))
         XCTAssertEqual(first.matchedText(first.ranges[0]), "needle")
         let line3 = matches.first { $0.path.hasSuffix("a.txt") && $0.lineNumber == 3 }!
-        XCTAssertEqual(
-            line3.ranges, [MatchRange(start: 0, end: 6), MatchRange(start: 13, end: 19)])
+        XCTAssertEqual(line3.ranges, [MatchRange(start: 0, end: 6), MatchRange(start: 13, end: 19)])
         XCTAssertEqual(stats.filesSearched, 2)
         XCTAssertEqual(stats.filesWithMatches, 2)
         XCTAssertEqual(stats.matchedLines, 3)
@@ -99,10 +94,8 @@ final class ProjectSearchTests: XCTestCase {
     func testCaseModes() throws {
         let root = try fixture()
         try write(root, "a.txt", "Needle needle NEEDLE\n")
-        XCTAssertEqual(
-            try collect(root, .literal("Needle").withCase(.sensitive)).0[0].ranges.count, 1)
-        XCTAssertEqual(
-            try collect(root, .literal("Needle").withCase(.insensitive)).0[0].ranges.count, 3)
+        XCTAssertEqual(try collect(root, .literal("Needle").withCase(.sensitive)).0[0].ranges.count, 1)
+        XCTAssertEqual(try collect(root, .literal("Needle").withCase(.insensitive)).0[0].ranges.count, 3)
         XCTAssertEqual(try collect(root, .literal("Needle").withCase(.smart)).0[0].ranges.count, 1)
         XCTAssertEqual(try collect(root, .literal("needle").withCase(.smart)).0[0].ranges.count, 3)
     }
@@ -112,8 +105,7 @@ final class ProjectSearchTests: XCTestCase {
         let root = try fixture()
         try write(root, "a.txt", "cat scatter cat\n_cat cat_\n")
         let (matches, _) = try collect(root, .literal("cat").withWholeWord(true))
-        XCTAssertEqual(
-            matches[0].ranges, [MatchRange(start: 0, end: 3), MatchRange(start: 12, end: 15)])
+        XCTAssertEqual(matches[0].ranges, [MatchRange(start: 0, end: 3), MatchRange(start: 12, end: 15)])
         XCTAssertEqual(matches.count, 1)
     }
 
@@ -161,15 +153,11 @@ final class ProjectSearchTests: XCTestCase {
         try write(root, "visible.txt", "needle\n")
         let (matches, _) = try collect(root, .literal("needle"))
         XCTAssertEqual(relPaths(root, matches), ["visible.txt"])
-        let hiddenOpts = SearchOptions.literal("needle")
-        var o = hiddenOpts
-        o.searchHidden = true
+        let hiddenOpts = SearchOptions.literal("needle"); var o = hiddenOpts; o.searchHidden = true
         let (hiddenMatches, _) = try collect(root, o)
         XCTAssertFalse(hiddenMatches.contains { $0.path.contains(".git/") })
         XCTAssertTrue(hiddenMatches.contains { $0.path.hasSuffix(".hidden") })
-        var noIgnore = SearchOptions.literal("needle")
-        noIgnore.respectIgnore = false
-        noIgnore.searchHidden = true
+        var noIgnore = SearchOptions.literal("needle"); noIgnore.respectIgnore = false; noIgnore.searchHidden = true
         let (all, _) = try collect(root, noIgnore)
         XCTAssertTrue(all.contains { $0.path.hasSuffix("ignored.txt") })
     }
@@ -197,8 +185,7 @@ final class ProjectSearchTests: XCTestCase {
     // project.rs::non_utf8_lines_do_not_panic
     func testNonUTF8Lines() throws {
         let root = try fixture()
-        try writeBytes(
-            root, "bad.txt", [0x66, 0xFF, 0x66, 0x0A, 0x6E, 0x65, 0x65, 0x64, 0x6C, 0x65])
+        try writeBytes(root, "bad.txt", [0x66, 0xFF, 0x66, 0x0A, 0x6E, 0x65, 0x65, 0x64, 0x6C, 0x65])
         let (matches, _) = try collect(root, .literal("needle"))
         XCTAssertEqual(matches.count, 1)
         XCTAssertEqual(matches[0].lineNumber, 2)
@@ -264,8 +251,7 @@ final class ProjectSearchTests: XCTestCase {
         try write(root, "a.txt", "needle\n")
         let token = CancellationToken()
         token.cancel()
-        let (matches, stats) = try collectMatches(
-            root: root, options: .literal("needle"), token: token)
+        let (matches, stats) = try collectMatches(root: root, options: .literal("needle"), token: token)
         XCTAssertTrue(matches.isEmpty)
         XCTAssertTrue(stats.cancelled)
     }
@@ -301,9 +287,7 @@ final class ProjectSearchTests: XCTestCase {
 
     // project.rs::streaming_configuration_errors_are_synchronous
     func testStreamingConfigErrors() {
-        XCTAssertThrowsError(
-            try searchStreaming(root: NSTemporaryDirectory(), options: .literal(""))
-        ) { e in
+        XCTAssertThrowsError(try searchStreaming(root: NSTemporaryDirectory(), options: .literal(""))) { e in
             XCTAssertEqual(e as? SearchError, .emptyPattern)
         }
         let missing = NSTemporaryDirectory() + UUID().uuidString
@@ -313,14 +297,9 @@ final class ProjectSearchTests: XCTestCase {
     // project.rs::replace_preview_literal_groups_files_and_does_not_write
     func testReplacePreviewLiteral() throws {
         let matches = [
-            SearchMatch(
-                path: "a.rs", lineNumber: 2, line: "let needle = 1;",
-                ranges: [MatchRange(start: 4, end: 10)]),
-            SearchMatch(
-                path: "b.rs", lineNumber: 5, line: "needle here",
-                ranges: [MatchRange(start: 0, end: 6)]),
-            SearchMatch(
-                path: "a.rs", lineNumber: 1, line: "needle", ranges: [MatchRange(start: 0, end: 6)]),
+            SearchMatch(path: "a.rs", lineNumber: 2, line: "let needle = 1;", ranges: [MatchRange(start: 4, end: 10)]),
+            SearchMatch(path: "b.rs", lineNumber: 5, line: "needle here", ranges: [MatchRange(start: 0, end: 6)]),
+            SearchMatch(path: "a.rs", lineNumber: 1, line: "needle", ranges: [MatchRange(start: 0, end: 6)]),
         ]
         let preview = previewReplace(matches, replacement: "haystack")
         XCTAssertEqual(preview.totalFiles, 2)
@@ -334,15 +313,11 @@ final class ProjectSearchTests: XCTestCase {
     func testReplacePreviewRegex() throws {
         let options = SearchOptions.regex("([a-z]+)([0-9]+)")
         let line = "k1 v22"
-        let matches = [
-            SearchMatch(
-                path: "a.rs", lineNumber: 1, line: line,
-                ranges: [MatchRange(start: 0, end: 2), MatchRange(start: 3, end: 6)])
-        ]
+        let matches = [SearchMatch(path: "a.rs", lineNumber: 1, line: line,
+                                   ranges: [MatchRange(start: 0, end: 2), MatchRange(start: 3, end: 6)])]
         let preview = try previewReplaceWithOptions(matches, options: options, replacement: "$2$1")
         XCTAssertEqual(preview.files[0].lines[0].replaced, "1k 22v")
-        let preview2 = try previewReplaceWithOptions(
-            matches, options: options, replacement: "$$-$0")
+        let preview2 = try previewReplaceWithOptions(matches, options: options, replacement: "$$-$0")
         XCTAssertEqual(preview2.files[0].lines[0].replaced, "$-k1 $-v22")
     }
 
@@ -356,14 +331,9 @@ final class ProjectSearchTests: XCTestCase {
 
     // project.rs::replace_preview_total_counts_only_spliced_ranges
     func testReplacePreviewHostileRanges() {
-        let matches = [
-            SearchMatch(
-                path: "a", lineNumber: 1, line: "abcd",
-                ranges: [
-                    MatchRange(start: 1, end: 3), MatchRange(start: 2, end: 4),
-                    MatchRange(start: 9, end: 10), MatchRange(start: 3, end: 2),
-                ])
-        ]
+        let matches = [SearchMatch(path: "a", lineNumber: 1, line: "abcd",
+                                   ranges: [MatchRange(start: 1, end: 3), MatchRange(start: 2, end: 4),
+                                            MatchRange(start: 9, end: 10), MatchRange(start: 3, end: 2)])]
         let p = previewReplace(matches, replacement: "X")
         XCTAssertEqual(p.totalMatches, 1)
         XCTAssertEqual(p.files[0].lines[0].replaced, "aXd")

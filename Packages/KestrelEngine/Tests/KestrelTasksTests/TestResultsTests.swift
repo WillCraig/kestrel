@@ -1,6 +1,5 @@
-import KestrelTestSupport
 import XCTest
-
+import KestrelTestSupport
 @testable import KestrelTasks
 
 final class TestResultsTests: XCTestCase {
@@ -21,8 +20,7 @@ final class TestResultsTests: XCTestCase {
 
         """
 
-    private let junitXml =
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    private let junitXml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
         + "<testsuite name=\"aoc.day01.Day01Test\" tests=\"3\" skipped=\"1\" failures=\"1\" errors=\"0\" time=\"0.42\">\n"
         + "  <properties>\n"
         + "    <property name=\"java.version\" value=\"21\"/>\n"
@@ -40,8 +38,7 @@ final class TestResultsTests: XCTestCase {
         + "  <system-out><![CDATA[printing <raw> & stuff]]></system-out>\n"
         + "</testsuite>\n"
 
-    private let junitXmlMulti =
-        "<testsuites>\n"
+    private let junitXmlMulti = "<testsuites>\n"
         + "  <testsuite name=\"aoc.day01.Day01Test\" tests=\"1\" time=\"0.1\">\n"
         + "    <testcase name=\"part1()\" classname=\"aoc.day01.Day01Test\" time=\"0.1\"/>\n"
         + "  </testsuite>\n"
@@ -63,8 +60,7 @@ final class TestResultsTests: XCTestCase {
             "<testsuite name=\"s\"><testcase name=\"a\rb\" time=\"0.1\"/></testsuite>",
             "<testsuite name=\"s\"><testcase name=\"a&#xD;b\" time=\"0.1\"/></testsuite>",
         ] {
-            XCTAssertThrowsError(
-                try parseJUnitXml(xml), "must reject as malformed: \(xml.debugDescription)")
+            XCTAssertThrowsError(try parseJUnitXml(xml), "must reject as malformed: \(xml.debugDescription)")
         }
         let artifact =
             "<testsuite name=\"aoc.day01.Day01Test\" tests=\"2\" failures=\"1\" time=\"0.3\">\n"
@@ -165,8 +161,7 @@ final class TestResultsTests: XCTestCase {
         XCTAssertEqual(problems[0].severity, .error)
         XCTAssertEqual(problems[0].line, 57)
         XCTAssertEqual(problems[0].code, "org.opentest4j.AssertionFailedError")
-        XCTAssertTrue(
-            problems[0].message.contains("expected: <42> but was: <41>"), problems[0].message)
+        XCTAssertTrue(problems[0].message.contains("expected: <42> but was: <41>"), problems[0].message)
     }
 
     // core/crates/tasks/src/test_results.rs::junit_xml_wrapper_and_error_outcome
@@ -186,8 +181,7 @@ final class TestResultsTests: XCTestCase {
 
     // core/crates/tasks/src/test_results.rs::junit_xml_failure_without_message_attr_uses_first_line
     func testJunitXmlFailureWithoutMessageAttrUsesFirstLine() throws {
-        let xml =
-            "<testsuite name=\"s\"><testcase name=\"t()\" classname=\"C\">"
+        let xml = "<testsuite name=\"s\"><testcase name=\"t()\" classname=\"C\">"
             + "<failure>java.lang.AssertionError: nope\n\tat C.t(C.java:3)</failure>"
             + "</testcase></testsuite>"
         let suites = try parseJUnitXml(xml)
@@ -263,7 +257,7 @@ final class TestResultsTests: XCTestCase {
 
     // core/crates/tasks/src/test_results.rs::prop::junit_xml_arbitrary_never_panics
     func testJunitXmlArbitraryNeverPanics() {
-        var rng = SplitMix64(seed: 0x7E57_0001)
+        var rng = SplitMix64(seed: 0x7E570001)
         for _ in 0..<256 {
             let xml = randomString(&rng, maxLen: 512)
             if let suites = try? parseJUnitXml(xml) {
@@ -292,7 +286,7 @@ final class TestResultsTests: XCTestCase {
 
     // core/crates/tasks/src/test_results.rs::prop::console_arbitrary_never_panics
     func testConsoleArbitraryNeverPanics() {
-        var rng = SplitMix64(seed: 0x7E57_0002)
+        var rng = SplitMix64(seed: 0x7E570002)
         for _ in 0..<256 {
             let text = randomString(&rng, maxLen: 512)
             for r in parseGradleConsoleTests(text) {
@@ -307,7 +301,7 @@ final class TestResultsTests: XCTestCase {
 
     // core/crates/tasks/src/test_results.rs::prop::decode_entities_total
     func testDecodeEntitiesTotal() {
-        var rng = SplitMix64(seed: 0x7E57_0003)
+        var rng = SplitMix64(seed: 0x7E570003)
         for _ in 0..<256 {
             let text = randomString(&rng, maxLen: 128)
             let once = decodeEntities(text)

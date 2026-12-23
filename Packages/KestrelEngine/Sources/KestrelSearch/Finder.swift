@@ -8,11 +8,9 @@ public struct FinderConfig: Equatable, Sendable {
     public var recencyHalfLifeMs: UInt64
     public var historyCapacity: Int
 
-    public init(
-        openBoost: Int32 = 32, recencyBoost: Int32 = 24,
-        recencyHalfLifeMs: UInt64 = 24 * 60 * 60 * 1000,
-        historyCapacity: Int = 2048
-    ) {
+    public init(openBoost: Int32 = 32, recencyBoost: Int32 = 24,
+                recencyHalfLifeMs: UInt64 = 24 * 60 * 60 * 1000,
+                historyCapacity: Int = 2048) {
         self.openBoost = openBoost
         self.recencyBoost = recencyBoost
         self.recencyHalfLifeMs = recencyHalfLifeMs
@@ -50,10 +48,7 @@ public enum FinderEvent: Equatable, Sendable {
 public struct SyncReport: Equatable, Sendable {
     public var added: Int
     public var removed: Int
-    public init(added: Int = 0, removed: Int = 0) {
-        self.added = added
-        self.removed = removed
-    }
+    public init(added: Int = 0, removed: Int = 0) { self.added = added; self.removed = removed }
 }
 
 private struct TouchState: Equatable, Sendable {
@@ -137,8 +132,7 @@ public struct FinderIndex {
 
     @discardableResult
     public mutating func rename(_ from: String, _ to: String) -> Bool {
-        guard let fromNorm = FinderIndex.normalize(from), let toNorm = FinderIndex.normalize(to)
-        else {
+        guard let fromNorm = FinderIndex.normalize(from), let toNorm = FinderIndex.normalize(to) else {
             return false
         }
         if fromNorm == toNorm { return byPath[fromNorm] != nil }
@@ -162,14 +156,11 @@ public struct FinderIndex {
 
     @discardableResult
     public mutating func renameUnder(_ from: String, _ to: String) -> Int {
-        guard let fromNorm = FinderIndex.normalize(from), let toNorm = FinderIndex.normalize(to)
-        else {
+        guard let fromNorm = FinderIndex.normalize(from), let toNorm = FinderIndex.normalize(to) else {
             return 0
         }
         if fromNorm == toNorm { return 0 }
-        let affected = entries.map { $0.path }.filter {
-            $0 == fromNorm || $0.hasPrefix(fromNorm + "/")
-        }
+        let affected = entries.map { $0.path }.filter { $0 == fromNorm || $0.hasPrefix(fromNorm + "/") }
         var moved = 0
         for old in affected {
             let suffix = old == fromNorm ? "" : String(old.dropFirst(fromNorm.count + 1))
@@ -183,9 +174,9 @@ public struct FinderIndex {
     @discardableResult
     public mutating func apply(_ event: FinderEvent) -> Bool {
         switch event {
-        case .added(let p): return add(p)
-        case .removed(let p): return remove(p)
-        case .renamed(let from, let to): return rename(from, to)
+        case let .added(p): return add(p)
+        case let .removed(p): return remove(p)
+        case let .renamed(from, to): return rename(from, to)
         }
     }
 
@@ -268,23 +259,15 @@ public struct FinderIndex {
         if limit == 0 || entries.isEmpty { return [] }
         let displays = entries.map { $0.display }
         let scores = fuzzyBatchScores(query, displays)
-        struct Ranking {
-            var combined: Int32
-            var fuzzy: Int32
-            var boost: Int32
-            var seq: UInt64
-            var display: String
-            var slot: Int
-        }
+        struct Ranking { var combined: Int32; var fuzzy: Int32; var boost: Int32; var seq: UInt64; var display: String; var slot: Int }
         var survivors: [Ranking] = []
         survivors.reserveCapacity(limit)
         for (slot, entry) in entries.enumerated() {
             guard let fuzzy = scores[slot] else { continue }
             let boost = FinderIndex.boost(for: entry.touch, config: config, nowMs: nowMs)
             let combined = fuzzy.addingReportingOverflow(boost).overflow ? Int32.max : fuzzy + boost
-            let cand = Ranking(
-                combined: combined, fuzzy: fuzzy, boost: boost, seq: entry.touch.accessSeq,
-                display: entry.display, slot: slot)
+            let cand = Ranking(combined: combined, fuzzy: fuzzy, boost: boost, seq: entry.touch.accessSeq,
+                               display: entry.display, slot: slot)
             survivors.append(cand)
         }
         survivors.sort { a, b in
@@ -296,10 +279,9 @@ public struct FinderIndex {
         return survivors.prefix(limit).map { hit in
             let e = entries[hit.slot]
             let indices = fuzzyMatch(query, e.display)?.indices ?? []
-            return FinderHit(
-                path: e.path, display: e.display, score: hit.combined,
-                fuzzyScore: hit.fuzzy, boost: hit.boost, indices: indices,
-                open: e.touch.open, lastAccessMs: e.touch.lastAccessMs)
+            return FinderHit(path: e.path, display: e.display, score: hit.combined,
+                             fuzzyScore: hit.fuzzy, boost: hit.boost, indices: indices,
+                             open: e.touch.open, lastAccessMs: e.touch.lastAccessMs)
         }
     }
 
@@ -330,8 +312,7 @@ public struct FinderIndex {
 
     private mutating func enforceHistoryCapacity() {
         while history.count > config.historyCapacity {
-            guard let oldest = history.min(by: { $0.value.accessSeq < $1.value.accessSeq })?.key
-            else { break }
+            guard let oldest = history.min(by: { $0.value.accessSeq < $1.value.accessSeq })?.key else { break }
             history.removeValue(forKey: oldest)
         }
     }
@@ -342,9 +323,7 @@ public struct FinderIndex {
         if config.recencyBoost != 0, let at = touch.lastAccessMs {
             let halfLife = max(config.recencyHalfLifeMs, 1)
             let age = nowMs > at ? nowMs - at : 0
-            if age < halfLife.multipliedReportingOverflow(by: 64).partialValue
-                || halfLife > UInt64.max / 64
-            {
+            if age < halfLife.multipliedReportingOverflow(by: 64).partialValue || halfLife > UInt64.max / 64 {
                 let decay = pow(0.5, Double(age) / Double(halfLife))
                 boost += Int64(Double(config.recencyBoost) * decay)
             }
@@ -387,8 +366,8 @@ public struct FinderIndex {
     }
 }
 
-extension Array {
-    fileprivate mutating func swapRemove(_ index: Int) -> Element {
+private extension Array {
+    mutating func swapRemove(_ index: Int) -> Element {
         if index == count - 1 { return removeLast() }
         let last = removeLast()
         let removed = self[index]

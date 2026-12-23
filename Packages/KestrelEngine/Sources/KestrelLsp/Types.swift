@@ -130,8 +130,7 @@ public struct LspRange: Hashable, Sendable {
     public init(json: LspJSON) throws {
         _ = try jsonRequireObject(json, "Range")
         guard let startValue = json.value(forKey: "start"),
-            let endValue = json.value(forKey: "end")
-        else {
+              let endValue = json.value(forKey: "end") else {
             throw LSPModelError.message("Range: missing start or end")
         }
         self.start = try Position(json: startValue)
@@ -235,8 +234,7 @@ public struct OptionalVersionedTextDocumentIdentifier: Equatable, Sendable {
     public init(json: LspJSON) throws {
         _ = try jsonRequireObject(json, "OptionalVersionedTextDocumentIdentifier")
         self.uri = try jsonRequiredString(json, "uri", "OptionalVersionedTextDocumentIdentifier")
-        self.version = try jsonOptionalInt(
-            json, "version", "OptionalVersionedTextDocumentIdentifier")
+        self.version = try jsonOptionalInt(json, "version", "OptionalVersionedTextDocumentIdentifier")
     }
 }
 
@@ -278,8 +276,7 @@ public struct InsertReplaceEdit: Equatable, Sendable {
         _ = try jsonRequireObject(json, "InsertReplaceEdit")
         self.newText = try jsonRequiredString(json, "newText", "InsertReplaceEdit")
         guard let insertValue = json.value(forKey: "insert"),
-            let replaceValue = json.value(forKey: "replace")
-        else {
+              let replaceValue = json.value(forKey: "replace") else {
             throw LSPModelError.message("InsertReplaceEdit: missing insert or replace")
         }
         self.insert = try LspRange(json: insertValue)
@@ -451,11 +448,10 @@ public struct InitializeParams: Equatable, Sendable {
             members.append(JSONMember(key: "trace", value: .string(trace)))
         }
         if let workspaceFolders {
-            members.append(
-                JSONMember(
-                    key: "workspaceFolders",
-                    value: .array(workspaceFolders.map { $0.toJSON() })
-                ))
+            members.append(JSONMember(
+                key: "workspaceFolders",
+                value: .array(workspaceFolders.map { $0.toJSON() })
+            ))
         }
         if let clientInfo {
             members.append(JSONMember(key: "clientInfo", value: clientInfo.toJSON()))
@@ -574,8 +570,7 @@ public struct NegotiatedCapabilities: Equatable, Sendable {
                 } else {
                     syncKind = .none
                 }
-                openClose =
-                    try jsonOptionalBool(syncValue, "openClose", "TextDocumentSyncOptions") ?? false
+                openClose = try jsonOptionalBool(syncValue, "openClose", "TextDocumentSyncOptions") ?? false
                 if let save = syncValue.value(forKey: "save"), !save.isNull {
                     if case .object = save {
                         saveIncludeText = (save["includeText"].asBool ?? false)
@@ -650,8 +645,7 @@ public func isValidLspUri(_ uri: String) -> Bool {
             guard (v >= 65 && v <= 90) || (v >= 97 && v <= 122) else { return false }
             first = false
         } else {
-            let ok =
-                (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
+            let ok = (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
                 || (v >= 48 && v <= 57) || v == 43 || v == 45 || v == 46
             guard ok else { return false }
         }

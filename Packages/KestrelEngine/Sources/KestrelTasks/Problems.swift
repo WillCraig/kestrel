@@ -92,8 +92,7 @@ public enum MatcherKind: String, CaseIterable, Equatable, Hashable, Sendable {
         }
         for scalar in ext.unicodeScalars {
             let v = scalar.value
-            let alnum =
-                (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A)
+            let alnum = (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A)
                 || (v >= 0x61 && v <= 0x7A)
             if !alnum && scalar != "+" {
                 return nil
@@ -296,18 +295,18 @@ public func stripAnsi(_ s: String) -> String {
             out.append(contentsOf: bytes[start..<i])
             continue
         }
-        i += 1  // consume ESC
+        i += 1 // consume ESC
         if i >= bytes.count {
             break
         }
         switch bytes[i] {
-        case 0x5B:  // '['
+        case 0x5B: // '['
             i += 1
             while i < bytes.count && !(bytes[i] >= 0x40 && bytes[i] <= 0x7E) {
                 i += 1
             }
             i = min(i + 1, bytes.count)
-        case 0x5D:  // ']'
+        case 0x5D: // ']'
             i += 1
             while i < bytes.count && bytes[i] != 0x07 && bytes[i] != 0x1B {
                 i += 1
@@ -316,7 +315,7 @@ public func stripAnsi(_ s: String) -> String {
                 i += 1
             }
             i = min(i + 1, bytes.count)
-        case 0x28, 0x29, 0x2A, 0x2B, 0x2D, 0x2E, 0x2F:  // ( ) * + - . /
+        case 0x28, 0x29, 0x2A, 0x2B, 0x2D, 0x2E, 0x2F: // ( ) * + - . /
             i = min(i + 2, bytes.count)
         default:
             i += 1
@@ -1707,8 +1706,7 @@ func isBareJavaExceptionHeader(_ line: String) -> Bool {
     }
     for scalar in head.unicodeScalars {
         let c = scalar.value
-        let alnum =
-            (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A)
+        let alnum = (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A)
             || (c >= 0x61 && c <= 0x7A)
         if !(alnum || scalar == "." || scalar == "_" || scalar == "$") {
             return false

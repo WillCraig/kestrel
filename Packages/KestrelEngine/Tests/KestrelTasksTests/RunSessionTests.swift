@@ -1,7 +1,6 @@
-import KestrelRemoteProto
-import KestrelTestSupport
 import XCTest
-
+import KestrelTestSupport
+import KestrelRemoteProto
 @testable import KestrelTasks
 
 final class RunSessionTests: XCTestCase {

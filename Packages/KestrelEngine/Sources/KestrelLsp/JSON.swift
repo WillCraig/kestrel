@@ -161,15 +161,9 @@ private struct LSPJSONParser {
         case 0x7B: return try parseObject()
         case 0x5B: return try parseArray()
         case 0x22: return .string(try parseString())
-        case 0x74:
-            try expectLiteral("true")
-            return .bool(true)
-        case 0x66:
-            try expectLiteral("false")
-            return .bool(false)
-        case 0x6E:
-            try expectLiteral("null")
-            return .null
+        case 0x74: try expectLiteral("true"); return .bool(true)
+        case 0x66: try expectLiteral("false"); return .bool(false)
+        case 0x6E: try expectLiteral("null"); return .null
         case 0x2D, 0x30...0x39: return try parseNumber()
         default:
             throw LSPJSONParseFailure(message: "unexpected byte")

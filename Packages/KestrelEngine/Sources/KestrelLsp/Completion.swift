@@ -44,9 +44,7 @@ public struct Snippet: Equatable, Sendable {
             let end = expander.textBytes.count
             expander.tabstops.append(TabStop(index: 0, start: end, end: end, choices: nil))
         }
-        let indexed = expander.tabstops.enumerated().map {
-            (offset: $0.offset, element: $0.element)
-        }
+        let indexed = expander.tabstops.enumerated().map { (offset: $0.offset, element: $0.element) }
         let sorted = indexed.sorted { lhs, rhs in
             let a = lhs.element
             let b = rhs.element
@@ -186,9 +184,7 @@ private struct SnippetParser {
             switch scalar {
             case SNIPPET_BACKSLASH:
                 if let escaped = peekAt(1),
-                    escaped == SNIPPET_DOLLAR || escaped == SNIPPET_BACKSLASH
-                        || escaped == SNIPPET_RBRACE
-                {
+                   escaped == SNIPPET_DOLLAR || escaped == SNIPPET_BACKSLASH || escaped == SNIPPET_RBRACE {
                     text.unicodeScalars.append(escaped)
                     pos += 2
                 } else {
@@ -334,10 +330,9 @@ private struct SnippetParser {
             switch scalar {
             case SNIPPET_BACKSLASH:
                 if let escaped = peek(),
-                    escaped == SNIPPET_COMMA || escaped == SNIPPET_PIPE
-                        || escaped == SNIPPET_BACKSLASH || escaped == SNIPPET_RBRACE
-                        || escaped == SNIPPET_DOLLAR
-                {
+                   escaped == SNIPPET_COMMA || escaped == SNIPPET_PIPE
+                    || escaped == SNIPPET_BACKSLASH || escaped == SNIPPET_RBRACE
+                    || escaped == SNIPPET_DOLLAR {
                     current.unicodeScalars.append(escaped)
                     _ = bump()
                 } else {
@@ -423,8 +418,7 @@ private struct SnippetExpander {
         if index != 0, let definition = definitions[index] {
             let start = textBytes.count
             append(definition)
-            tabstops.append(
-                TabStop(index: index, start: start, end: textBytes.count, choices: choices))
+            tabstops.append(TabStop(index: index, start: start, end: textBytes.count, choices: choices))
             return
         }
         let start = textBytes.count
@@ -441,8 +435,7 @@ private struct SnippetExpander {
             if let definition = definitions[index] {
                 let start = textBytes.count
                 append(definition)
-                tabstops.append(
-                    TabStop(index: index, start: start, end: textBytes.count, choices: choices))
+                tabstops.append(TabStop(index: index, start: start, end: textBytes.count, choices: choices))
                 return
             }
             definitions[index] = text
@@ -628,20 +621,13 @@ public struct CompletionItem: Equatable, Sendable {
         if let documentation {
             members.append(JSONMember(key: "documentation", value: documentation.toJSON()))
         }
-        if let deprecated {
-            members.append(JSONMember(key: "deprecated", value: .bool(deprecated)))
-        }
+        if let deprecated { members.append(JSONMember(key: "deprecated", value: .bool(deprecated))) }
         if let preselect { members.append(JSONMember(key: "preselect", value: .bool(preselect))) }
         if let sortText { members.append(JSONMember(key: "sortText", value: .string(sortText))) }
-        if let filterText {
-            members.append(JSONMember(key: "filterText", value: .string(filterText)))
-        }
-        if let insertText {
-            members.append(JSONMember(key: "insertText", value: .string(insertText)))
-        }
+        if let filterText { members.append(JSONMember(key: "filterText", value: .string(filterText))) }
+        if let insertText { members.append(JSONMember(key: "insertText", value: .string(insertText))) }
         if let insertTextFormat {
-            members.append(
-                JSONMember(key: "insertTextFormat", value: .int(Int64(insertTextFormat.rawValue))))
+            members.append(JSONMember(key: "insertTextFormat", value: .int(Int64(insertTextFormat.rawValue))))
         }
         if let textEdit {
             members.append(JSONMember(key: "textEdit", value: textEdit.toJSON()))
@@ -651,18 +637,16 @@ public struct CompletionItem: Equatable, Sendable {
             members.append(JSONMember(key: "tags", value: .array(tags.map { .int(Int64($0)) })))
         }
         if let commitCharacters {
-            members.append(
-                JSONMember(
-                    key: "commitCharacters",
-                    value: .array(commitCharacters.map { .string($0) })
-                ))
+            members.append(JSONMember(
+                key: "commitCharacters",
+                value: .array(commitCharacters.map { .string($0) })
+            ))
         }
         if let additionalTextEdits {
-            members.append(
-                JSONMember(
-                    key: "additionalTextEdits",
-                    value: .array(additionalTextEdits.map { $0.toJSON() })
-                ))
+            members.append(JSONMember(
+                key: "additionalTextEdits",
+                value: .array(additionalTextEdits.map { $0.toJSON() })
+            ))
         }
         return .object(members)
     }
@@ -680,8 +664,7 @@ public struct CompletionList: Equatable, Sendable {
     public init(json: LspJSON) throws {
         _ = try jsonRequireObject(json, "CompletionList")
         guard let incompleteValue = json.value(forKey: "isIncomplete"),
-            let incomplete = incompleteValue.asBool
-        else {
+              let incomplete = incompleteValue.asBool else {
             throw LSPModelError.message("CompletionList.isIncomplete: expected boolean")
         }
         self.isIncomplete = incomplete
@@ -722,8 +705,7 @@ public struct CompletionOptions: Equatable, Sendable {
             }
             self.triggerCharacters = try items.map {
                 guard let text = $0.asString else {
-                    throw LSPModelError.message(
-                        "CompletionOptions.triggerCharacters: expected strings")
+                    throw LSPModelError.message("CompletionOptions.triggerCharacters: expected strings")
                 }
                 return text
             }
@@ -770,7 +752,7 @@ public struct CompletionContext: Equatable, Sendable {
 
     public func toJSON() -> LspJSON {
         var members: [JSONMember] = [
-            JSONMember(key: "triggerKind", value: .int(Int64(triggerKind)))
+            JSONMember(key: "triggerKind", value: .int(Int64(triggerKind))),
         ]
         if let triggerCharacter {
             members.append(JSONMember(key: "triggerCharacter", value: .string(triggerCharacter)))
