@@ -1,11 +1,12 @@
 import CoreGraphics
 import CoreText
 import KestrelBuffer
-@testable import KestrelEditor
 import KestrelRender
 import KestrelSyntax
 import KestrelText
 import XCTest
+
+@testable import KestrelEditor
 
 /// Additive engine layout/hit-test facade (architecture §4.4 / §6.1–6.4 / §7;
 /// UIKit cutover plan §2.7 item 8, Stage U0-Layout).
@@ -109,15 +110,18 @@ final class LayoutFacadeTests: XCTestCase {
     func testCharIndexMidpointTiesAndNonASCIIBoundaries() {
         let tabbed = Editor.fromText("a\tb")
         XCTAssertEqual(tabbed.charIndex(forLine: 0, displayColumn: -1), 0)
-        XCTAssertEqual(tabbed.charIndex(forLine: 0, displayColumn: 2.5), 2,
-                       "exact midpoint advances (ties downstream)")
-        XCTAssertEqual(tabbed.charIndex(forLine: 0, displayColumn: .nan), 3,
-                       "NaN comparisons fail through to the line end")
+        XCTAssertEqual(
+            tabbed.charIndex(forLine: 0, displayColumn: 2.5), 2,
+            "exact midpoint advances (ties downstream)")
+        XCTAssertEqual(
+            tabbed.charIndex(forLine: 0, displayColumn: .nan), 3,
+            "NaN comparisons fail through to the line end")
 
         let wide = Editor.fromText("a中b")
         XCTAssertEqual(wide.charIndex(forLine: 0, displayColumn: 1.9), 1)
-        XCTAssertEqual(wide.charIndex(forLine: 0, displayColumn: 2.0), 2,
-                       "wide cluster midpoint tie advances past 中")
+        XCTAssertEqual(
+            wide.charIndex(forLine: 0, displayColumn: 2.0), 2,
+            "wide cluster midpoint tie advances past 中")
         XCTAssertEqual(wide.charIndex(forLine: 0, displayColumn: 3.0), 2)
         XCTAssertEqual(wide.charIndex(forLine: 0, displayColumn: 3.5), 3)
 
@@ -128,15 +132,17 @@ final class LayoutFacadeTests: XCTestCase {
 
         let combining = Editor.fromText("e\u{301}x")
         XCTAssertEqual(combining.charIndex(forLine: 0, displayColumn: 0.4), 0)
-        XCTAssertEqual(combining.charIndex(forLine: 0, displayColumn: 0.5), 2,
-                       "combining cluster spans two scalars and advances together")
+        XCTAssertEqual(
+            combining.charIndex(forLine: 0, displayColumn: 0.5), 2,
+            "combining cluster spans two scalars and advances together")
     }
 
     // FoldsTests.testViewRevealColumnIsCharacterColumnOnTabbedLine.
     func testRevealCharacterColumnOnTabbedLine() {
         let editor = Editor.fromText("\tfoo\nbar")
-        XCTAssertEqual(editor.charIndex(forLine: 0, characterColumn: 1), 1,
-                       "character column 2 (0-based 1) is after the leading tab")
+        XCTAssertEqual(
+            editor.charIndex(forLine: 0, characterColumn: 1), 1,
+            "character column 2 (0-based 1) is after the leading tab")
         XCTAssertEqual(editor.charIndex(forLine: 0, characterColumn: 4), 4)
         XCTAssertEqual(editor.lineAndCharacterColumn(forCharIndex: 4).line, 0)
         XCTAssertEqual(editor.lineAndCharacterColumn(forCharIndex: 4).column, 4)
@@ -241,7 +247,8 @@ final class LayoutFacadeTests: XCTestCase {
         XCTAssertEqual(
             Editor.fromText("x").visibleDisplayRows(
                 scrollOffsetY: 0, viewportHeight: 100,
-                widthPoints: 400).upperBound, 1)
+                widthPoints: 400
+            ).upperBound, 1)
 
         let geometry = editor.layoutGeometry(widthPoints: 400)
         XCTAssertEqual(geometry.totalDisplayRows, 2)
@@ -262,11 +269,13 @@ final class LayoutFacadeTests: XCTestCase {
         let editor = syntheticEditor("abcd\nxy", showGutter: false)
         XCTAssertEqual(editor.charIndex(forPoint: CGPoint(x: 24, y: 15)), 1)
         XCTAssertEqual(editor.charIndex(forPoint: CGPoint(x: 29, y: 15)), 2)
-        XCTAssertEqual(editor.charIndex(forPoint: CGPoint(x: 19, y: 15)), 1,
-                       "0.5 midpoint tie advances downstream")
+        XCTAssertEqual(
+            editor.charIndex(forPoint: CGPoint(x: 19, y: 15)), 1,
+            "0.5 midpoint tie advances downstream")
         XCTAssertEqual(editor.charIndex(forPoint: CGPoint(x: 999, y: 15)), 4)
-        XCTAssertEqual(editor.charIndex(forPoint: CGPoint(x: 14, y: 999)), 5,
-                       "below the text clamps to the last row")
+        XCTAssertEqual(
+            editor.charIndex(forPoint: CGPoint(x: 14, y: 999)), 5,
+            "below the text clamps to the last row")
 
         let hit = editor.hitTest(CGPoint(x: 24, y: 15))
         XCTAssertEqual(hit.charIndex, 1)
@@ -302,8 +311,9 @@ final class LayoutFacadeTests: XCTestCase {
         XCTAssertEqual(editor.logicalLineForDisplayRow(0, widthPoints: 400), 0)
         XCTAssertEqual(editor.logicalLineForDisplayRow(1, widthPoints: 400), 4)
         XCTAssertEqual(editor.displayRowForLogicalLine(4, widthPoints: 400), 1)
-        XCTAssertEqual(editor.displayRowForLogicalLine(2, widthPoints: 400), 0,
-                       "hidden lines map to the fold header row")
+        XCTAssertEqual(
+            editor.displayRowForLogicalLine(2, widthPoints: 400), 0,
+            "hidden lines map to the fold header row")
 
         let line4Start = editor.buffer.lineStartChar(4)
         let caret = editor.caretRect(forCharIndex: line4Start)
@@ -471,8 +481,9 @@ final class LayoutFacadeTests: XCTestCase {
                 previousLine = line
             }
         }
-        XCTAssertEqual(editor.wrapGeneration, wrapGenAfterFrame,
-                       "same-width display queries must reuse the CoreText wrap map")
+        XCTAssertEqual(
+            editor.wrapGeneration, wrapGenAfterFrame,
+            "same-width display queries must reuse the CoreText wrap map")
         let digits = String(editor.buffer.lineCount).count
         XCTAssertEqual(editor.gutterWidth, Float(digits + 2) * advance14, accuracy: 1e-4)
 
@@ -747,8 +758,9 @@ final class LayoutFacadeTests: XCTestCase {
         func lastGlyphDX(_ frame: EncodedFrame) -> Float {
             var last: Float = .nan
             for primitive in frame.primitives {
-                if case let .glyphRun(_, _, _, glyphs) = primitive,
-                   let glyph = glyphs.last {
+                if case .glyphRun(_, _, _, let glyphs) = primitive,
+                    let glyph = glyphs.last
+                {
                     last = glyph.dx
                 }
             }
@@ -802,7 +814,7 @@ final class LayoutFacadeTests: XCTestCase {
     func testLargeWrappedLineScalarBoundaryMapping() {
         let line = String(repeating: "中", count: 600)
         let editor = syntheticEditor(line, showGutter: false, wrap: true)
-        let width: Float = 50 // 5 columns -> two wide clusters (4 cols) per row
+        let width: Float = 50  // 5 columns -> two wide clusters (4 cols) per row
         XCTAssertEqual(editor.displayRowCount(widthPoints: width), 300)
         let rects = editor.selectionRects(forCharRange: 0..<600, widthPoints: width)
         XCTAssertEqual(rects.count, 300)
@@ -1028,12 +1040,15 @@ final class LayoutFacadeTests: XCTestCase {
         requireSendable(editor.activeLayoutContext)
         requireSendable(editor.layoutGeometry(widthPoints: 400))
         requireSendable(EditorLayoutOptions())
-        requireSendable(EditorTextLine(
-            text: "", startCharIndex: 0, endCharIndex: 0, terminatorLength: 0))
-        requireSendable(EditorHitTest(
-            charIndex: 0, logicalLine: 0, displayRow: 0, displayColumn: 0))
-        requireSendable(EditorSelectionRect(
-            rect: .zero, containsStart: false, containsEnd: false))
+        requireSendable(
+            EditorTextLine(
+                text: "", startCharIndex: 0, endCharIndex: 0, terminatorLength: 0))
+        requireSendable(
+            EditorHitTest(
+                charIndex: 0, logicalLine: 0, displayRow: 0, displayColumn: 0))
+        requireSendable(
+            EditorSelectionRect(
+                rect: .zero, containsStart: false, containsEnd: false))
     }
 
     // Follow-up: explicit options showGutter field for the shell's

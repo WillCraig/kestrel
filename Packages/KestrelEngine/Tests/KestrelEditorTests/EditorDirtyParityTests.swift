@@ -1,6 +1,7 @@
-import XCTest
-@testable import KestrelEditor
 import KestrelBuffer
+import XCTest
+
+@testable import KestrelEditor
 
 /// Ports the remaining dirty/external-classification Rust tests
 /// (core/crates/editor/src/dirty.rs).
@@ -14,7 +15,8 @@ final class EditorDirtyParityTests: XCTestCase {
     func testBridgeEditsCountTowardDirty() throws {
         let editor = Editor.fromText("abc")
         let after3 = SelectionSet([.cursor(3)])
-        _ = try editor.applyReplaceRange(3..<3, "d", selectionsAfter: after3, groupableTyping: false)
+        _ = try editor.applyReplaceRange(
+            3..<3, "d", selectionsAfter: after3, groupableTyping: false)
         XCTAssertTrue(editor.isDirty)
         editor.markSaved()
         _ = try editor.applyReplaceRange(3..<4, "", selectionsAfter: after3, groupableTyping: false)

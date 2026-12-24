@@ -1,22 +1,23 @@
-import XCTest
-@testable import KestrelEditor
 import KestrelTestSupport
+import XCTest
+
+@testable import KestrelEditor
 
 private enum UndoParityEdit: Equatable, UndoableEdit {
     case insert(pos: Int, ch: Character)
     case delete(pos: Int, ch: Character)
     func inverted() -> UndoParityEdit {
         switch self {
-        case let .insert(pos, ch): return .delete(pos: pos, ch: ch)
-        case let .delete(pos, ch): return .insert(pos: pos, ch: ch)
+        case .insert(let pos, let ch): return .delete(pos: pos, ch: ch)
+        case .delete(let pos, let ch): return .insert(pos: pos, ch: ch)
         }
     }
 }
 
 private func applyParityEdit(_ doc: inout [Character], _ edit: UndoParityEdit) {
     switch edit {
-    case let .insert(pos, ch): doc.insert(ch, at: pos)
-    case let .delete(pos, ch):
+    case .insert(let pos, let ch): doc.insert(ch, at: pos)
+    case .delete(let pos, let ch):
         let removed = doc.remove(at: pos)
         XCTAssertEqual(removed, ch)
     }
@@ -27,12 +28,15 @@ private func applyParityEdit(_ doc: inout [Character], _ edit: UndoParityEdit) {
 final class UndoParityTests: XCTestCase {
     private typealias Tree = UndoTree<UndoParityEdit, Int>
 
-    private func ins(_ tree: inout Tree, _ doc: inout [Character], pos: Int, ch: Character,
-                     at: UInt64, opts: RecordOptions = .typing) throws {
+    private func ins(
+        _ tree: inout Tree, _ doc: inout [Character], pos: Int, ch: Character,
+        at: UInt64, opts: RecordOptions = .typing
+    ) throws {
         let edit = UndoParityEdit.insert(pos: pos, ch: ch)
         applyParityEdit(&doc, edit)
-        _ = try tree.record(edit, selectionBefore: pos, selectionAfter: pos + 1,
-                            atMs: at, options: opts)
+        _ = try tree.record(
+            edit, selectionBefore: pos, selectionAfter: pos + 1,
+            atMs: at, options: opts)
     }
 
     private func applyStep(_ doc: inout [Character], _ step: UndoStep<UndoParityEdit, Int>) {
@@ -74,22 +78,22 @@ final class UndoParityTests: XCTestCase {
         try ins(&tree, &doc, pos: 2, ch: "c", at: 300, opts: .standalone)
         let n3 = tree.currentNode
 
-        XCTAssertEqual(tree.nodeAtOrBeforeTime(atMs: 250), n2)
-        XCTAssertEqual(tree.nodeAtOrBeforeTime(atMs: 300), n3)
-        XCTAssertEqual(tree.nodeAtOrBeforeTime(atMs: 99), 0)
+        XCTAssertEqual(tree.nodeAtOrBeforeTime(250), n2)
+        XCTAssertEqual(tree.nodeAtOrBeforeTime(300), n3)
+        XCTAssertEqual(tree.nodeAtOrBeforeTime(99), 0)
 
-        var step = try tree.jumpEarlier()!
+        var step = tree.jumpEarlier()!
         applyStep(&doc, step)
         XCTAssertEqual(step.to, n2)
         XCTAssertEqual(doc, ["a", "b"])
-        step = try tree.jumpToTime(atMs: 100)!
+        step = tree.jumpToTime(100)!
         applyStep(&doc, step)
         XCTAssertEqual(step.to, n1)
         XCTAssertEqual(doc, ["a"])
-        step = try tree.jumpLater()!
+        step = tree.jumpLater()!
         applyStep(&doc, step)
         XCTAssertEqual(step.to, n2)
-        step = try tree.jumpToTime(atMs: 10_000)!
+        step = tree.jumpToTime(10_000)!
         applyStep(&doc, step)
         XCTAssertEqual(step.to, n3)
         XCTAssertNil(tree.jumpLater())
@@ -104,8 +108,9 @@ final class UndoParityTests: XCTestCase {
         XCTAssertNil(tree.redo())
         let edit = UndoParityEdit.insert(pos: 0, ch: "a")
         applyParityEdit(&doc, edit)
-        _ = try tree.record(edit, selectionBefore: 5, selectionAfter: 1, atMs: 0,
-                            options: .standalone)
+        _ = try tree.record(
+            edit, selectionBefore: 5, selectionAfter: 1, atMs: 0,
+            options: .standalone)
         try ins(&tree, &doc, pos: 1, ch: "b", at: 10, opts: .standalone)
         XCTAssertFalse(tree.canRedo)
         var step = tree.undo()!
@@ -129,7 +134,8 @@ final class UndoParityTests: XCTestCase {
         XCTAssertEqual(tree.editCount, 2)
         try tree.beginTransaction(selectionBefore: 2, atMs: 20)
         for i in 0..<3 {
-            let edit = UndoParityEdit.insert(pos: 2 + i, ch: Character(UnicodeScalar(UInt8(ascii: "c") + UInt8(i))))
+            let edit = UndoParityEdit.insert(
+                pos: 2 + i, ch: Character(UnicodeScalar(UInt8(ascii: "c") + UInt8(i))))
             applyParityEdit(&doc, edit)
             try tree.recordInTransaction(edit, selectionAfter: 3 + i, atMs: 21)
         }
@@ -146,8 +152,9 @@ final class UndoParityTests: XCTestCase {
         var tree = UndoTree<UndoParityEdit, Set<Int>>(initialSelection: [0])
         let edit = UndoParityEdit.insert(pos: 0, ch: "a")
         applyParityEdit(&doc, edit)
-        _ = try tree.record(edit, selectionBefore: [0], selectionAfter: [1], atMs: 0,
-                            options: .standalone)
+        _ = try tree.record(
+            edit, selectionBefore: [0], selectionAfter: [1], atMs: 0,
+            options: .standalone)
         let step = tree.undo()!
         XCTAssertEqual(step.selection, [0])
         assertGenericTreeInvariants(tree)
@@ -158,8 +165,9 @@ final class UndoParityTests: XCTestCase {
         var rng = SplitMix64(seed: 0xA11C_E5EED)
         for _ in 0..<64 {
             let ops = generateOps(&rng, maxOps: 40)
-            let config = UndoConfig(maxTransactions: 1_000_000, maxEdits: 1_000_000,
-                                    groupWindowMs: GROUP_WINDOW_MS)
+            let config = UndoConfig(
+                maxTransactions: 1_000_000, maxEdits: 1_000_000,
+                groupWindowMs: GROUP_WINDOW_MS)
             runUndoModel(ops, config: config, replay: true)
         }
     }
@@ -169,8 +177,9 @@ final class UndoParityTests: XCTestCase {
         var rng = SplitMix64(seed: 0x7194_7CA9_55)
         for _ in 0..<64 {
             let ops = generateOps(&rng, maxOps: 40)
-            let config = UndoConfig(maxTransactions: 8, maxEdits: 24,
-                                    groupWindowMs: GROUP_WINDOW_MS)
+            let config = UndoConfig(
+                maxTransactions: 8, maxEdits: 24,
+                groupWindowMs: GROUP_WINDOW_MS)
             runUndoModel(ops, config: config, replay: false)
         }
     }
@@ -261,14 +270,18 @@ final class UndoParityTests: XCTestCase {
         for _ in 0..<count {
             switch Int(rng.next() % 9) {
             case 0:
-                ops.append(.insert(pos: Int(rng.next() % 256), ch: Int(rng.next() % 256),
-                                   dt: Int(rng.next() % 401), typing: rng.next() % 2 == 1,
-                                   jump: rng.next() % 2 == 1))
+                ops.append(
+                    .insert(
+                        pos: Int(rng.next() % 256), ch: Int(rng.next() % 256),
+                        dt: Int(rng.next() % 401), typing: rng.next() % 2 == 1,
+                        jump: rng.next() % 2 == 1))
             case 1:
                 ops.append(.delete(pos: Int(rng.next() % 256), dt: Int(rng.next() % 401)))
             case 2:
-                ops.append(.explicit(pos: Int(rng.next() % 256), ch: Int(rng.next() % 256),
-                                     n: Int(rng.next() % 3) + 1, dt: Int(rng.next() % 401)))
+                ops.append(
+                    .explicit(
+                        pos: Int(rng.next() % 256), ch: Int(rng.next() % 256),
+                        n: Int(rng.next() % 3) + 1, dt: Int(rng.next() % 401)))
             case 3: ops.append(.undo)
             case 4: ops.append(.redo)
             case 5: ops.append(.flush)
@@ -295,7 +308,7 @@ final class UndoParityTests: XCTestCase {
         }
         for (i, op) in ops.enumerated() {
             switch op {
-            case let .insert(pos, ch, dt, typing, jump):
+            case .insert(let pos, let ch, let dt, let typing, let jump):
                 now += UInt64(dt)
                 let p = pos % (doc.count + 1)
                 let c = charOf(ch)
@@ -307,20 +320,24 @@ final class UndoParityTests: XCTestCase {
                 } else {
                     opts = .standalone
                 }
-                XCTAssertNoThrow(try tree.record(edit, selectionBefore: sel, selectionAfter: p + 1,
-                                                 atMs: now, options: opts))
+                XCTAssertNoThrow(
+                    try tree.record(
+                        edit, selectionBefore: sel, selectionAfter: p + 1,
+                        atMs: now, options: opts))
                 sel = p + 1
-            case let .delete(pos, dt):
+            case .delete(let pos, let dt):
                 now += UInt64(dt)
                 if !doc.isEmpty {
                     let p = pos % doc.count
                     let edit = UndoParityEdit.delete(pos: p, ch: doc[p])
                     applyParityEdit(&doc, edit)
-                    XCTAssertNoThrow(try tree.record(edit, selectionBefore: sel, selectionAfter: p,
-                                                     atMs: now, options: .standalone))
+                    XCTAssertNoThrow(
+                        try tree.record(
+                            edit, selectionBefore: sel, selectionAfter: p,
+                            atMs: now, options: .standalone))
                     sel = p
                 }
-            case let .explicit(pos, ch, n, dt):
+            case .explicit(let pos, let ch, let n, let dt):
                 now += UInt64(dt)
                 let c = charOf(ch)
                 XCTAssertNoThrow(try tree.beginTransaction(selectionBefore: sel, atMs: now))
@@ -328,8 +345,10 @@ final class UndoParityTests: XCTestCase {
                     let p = (pos + k) % (doc.count + 1)
                     let edit = UndoParityEdit.insert(pos: p, ch: c)
                     applyParityEdit(&doc, edit)
-                    XCTAssertNoThrow(try tree.recordInTransaction(edit, selectionAfter: p + 1,
-                                                                  atMs: now))
+                    XCTAssertNoThrow(
+                        try tree.recordInTransaction(
+                            edit, selectionAfter: p + 1,
+                            atMs: now))
                     sel = p + 1
                 }
                 _ = try? tree.endTransaction(atMs: now)
@@ -377,30 +396,34 @@ final class UndoParityTests: XCTestCase {
                     applyStep(step)
                     sel = step.selection
                 }
-            case let .jumpToIndex(idx):
+            case .jumpToIndex(let idx):
                 _ = tree.flushPending()
                 let history = tree.history
                 if !history.isEmpty {
                     let target = history[idx % history.count]
-                    switch tree.jumpTo(target) {
-                    case let .success(step):
+                    do {
+                        let step = try tree.jumpTo(target)
                         applyStep(step)
                         sel = step.selection
-                    case let .failure(error):
+                    } catch let error as UndoError {
                         if case UndoError.prunedNode = error {
                             // tolerated under tight caps
                         } else {
                             XCTFail("op \(i): unexpected jump error: \(error)")
                         }
+                    } catch {
+                        XCTFail("op \(i): unexpected jump error: \(error)")
                     }
                 }
             }
             assertTreeInvariants(tree)
-            XCTAssertLessThanOrEqual(tree.transactionCount, config.maxTransactions,
-                                     "op \(i): tx cap")
+            XCTAssertLessThanOrEqual(
+                tree.transactionCount, config.maxTransactions,
+                "op \(i): tx cap")
             if tree.pendingEditCount == 0 {
-                XCTAssertEqual(sel, tree.selectionAt(tree.currentNode),
-                               "op \(i): selection at current node")
+                XCTAssertEqual(
+                    sel, tree.selectionAt(tree.currentNode),
+                    "op \(i): selection at current node")
             }
             if replay {
                 let path = tree.pathFromRoot(tree.currentNode)!

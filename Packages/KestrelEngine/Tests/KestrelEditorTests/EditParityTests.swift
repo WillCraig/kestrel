@@ -1,7 +1,8 @@
-import XCTest
-@testable import KestrelEditor
 import KestrelBuffer
 import KestrelTestSupport
+import XCTest
+
+@testable import KestrelEditor
 
 private func parityCursors(_ positions: [Int]) -> SelectionSet {
     var s = SelectionSet()
@@ -228,8 +229,9 @@ final class EditParityTests: XCTestCase {
         XCTAssertEqual(transaction.edits.count, 3)
         XCTAssertEqual(transaction.inverseEdits.count, 3)
         XCTAssertEqual(parityCursorPositions(transaction.selectionsBefore), [0, 2, 4])
-        XCTAssertEqual(parityCursorPositions(transaction.selectionsAfter),
-                       parityCursorPositions(outcome.selections))
+        XCTAssertEqual(
+            parityCursorPositions(transaction.selectionsAfter),
+            parityCursorPositions(outcome.selections))
         let undo = transaction.inverse
         undo.apply(&buffer)
         XCTAssertEqual(buffer.text, "a b c")
@@ -243,8 +245,9 @@ final class EditParityTests: XCTestCase {
     func testOutOfBoundsSelectionFailsWithoutTouchingBuffer() {
         var buffer = Buffer.fromText("abc")
         let version = buffer.version
-        XCTAssertThrowsError(try EditEngine.insertText(
-            &buffer, selections: parityCursors([1, 99]), text: "x")
+        XCTAssertThrowsError(
+            try EditEngine.insertText(
+                &buffer, selections: parityCursors([1, 99]), text: "x")
         ) { error in
             XCTAssertEqual(error as? EditError, .selectionOutOfBounds(offset: 99, lenChars: 3))
         }
@@ -291,11 +294,13 @@ final class EditParityTests: XCTestCase {
             var buffer = Buffer.fromText(text)
             let outcome = try parityRunOp(&buffer, selections, op)
             XCTAssertEqual(buffer.text, expectedText, "case \(caseIndex)")
-            XCTAssertEqual(parityCursorPositions(outcome.selections), expectedCursors,
-                           "case \(caseIndex)")
+            XCTAssertEqual(
+                parityCursorPositions(outcome.selections), expectedCursors,
+                "case \(caseIndex)")
             XCTAssertEqual(outcome.transaction.selectionsBefore.asSlice, normalized)
-            XCTAssertEqual(outcome.transaction.selectionsAfter.asSlice,
-                           outcome.selections.asSlice)
+            XCTAssertEqual(
+                outcome.transaction.selectionsAfter.asSlice,
+                outcome.selections.asSlice)
             var undone = Buffer.fromText(buffer.text)
             outcome.transaction.applyInverse(&undone)
             XCTAssertEqual(undone.text, text, "case \(caseIndex) undo")
@@ -340,16 +345,18 @@ private func generateParityOp(_ rng: inout SplitMix64) -> ParityOp {
     }
 }
 
-private func parityRunOp(_ buffer: inout Buffer, _ selections: SelectionSet,
-                         _ op: ParityOp) throws -> EditOutcome {
+private func parityRunOp(
+    _ buffer: inout Buffer, _ selections: SelectionSet,
+    _ op: ParityOp
+) throws -> EditOutcome {
     switch op {
-    case let .insert(text):
+    case .insert(let text):
         return try EditEngine.insertText(&buffer, selections: selections, text: text)
     case .backspace:
         return try EditEngine.backspace(&buffer, selections: selections)
     case .deleteForward:
         return try EditEngine.deleteForward(&buffer, selections: selections)
-    case let .paste(text):
+    case .paste(let text):
         return try EditEngine.paste(&buffer, selections: selections, clipboard: text)
     case .newline:
         return try EditEngine.insertNewline(&buffer, selections: selections)
@@ -384,18 +391,22 @@ private func parityNaiveAppliedFromEnd(
 ) -> (String, [Int]) {
     let originalChars = Array(original.unicodeScalars)
     let pasteLines: [String]
-    if case let .paste(text) = op { pasteLines = parityOraclePasteLines(text) } else { pasteLines = [] }
+    if case .paste(let text) = op {
+        pasteLines = parityOraclePasteLines(text)
+    } else {
+        pasteLines = []
+    }
     var planned: [(Range<Int>, [Unicode.Scalar], Int)] = []
     for (i, sel) in normalized.enumerated() {
         let range: Range<Int>
         let replacement: [Unicode.Scalar]
         let cursorAfter: Int
         switch op {
-        case let .insert(text):
+        case .insert(let text):
             range = sel.start..<sel.end
             replacement = Array(text.unicodeScalars)
             cursorAfter = replacement.count
-        case let .paste(text):
+        case .paste(let text):
             let piece: String
             if normalized.count > 1 && pasteLines.count == normalized.count {
                 piece = pasteLines[i]
@@ -430,7 +441,10 @@ private func parityNaiveAppliedFromEnd(
             var idx = sel.start
             while idx > 0 {
                 idx -= 1
-                if originalChars[idx] == "\n" { lineStart = idx + 1; break }
+                if originalChars[idx] == "\n" {
+                    lineStart = idx + 1
+                    break
+                }
             }
             var indent: [Unicode.Scalar] = []
             var j = lineStart

@@ -46,10 +46,10 @@ final class FaceIdentityFrameTests: XCTestCase {
     }
 
     private func fnv1a64(_ bytes: [UInt8]) -> UInt64 {
-        var hash: UInt64 = 0xCBF29CE484222325
+        var hash: UInt64 = 0xCBF2_9CE4_8422_2325
         for byte in bytes {
             hash ^= UInt64(byte)
-            hash = hash &* 0x100000001B3
+            hash = hash &* 0x100_0000_01B3
         }
         return hash
     }
@@ -94,7 +94,7 @@ final class FaceIdentityFrameTests: XCTestCase {
         XCTAssertEqual(try decode(bytes), legacy.frame)
         XCTAssertEqual(try encode(explicitOff.frame), bytes)
         XCTAssertEqual(
-            fnv1a64(bytes), 4916713774813204006,
+            fnv1a64(bytes), 4_916_713_774_813_204_006,
             "pinned legacy CoreText bytes")
     }
 
@@ -146,7 +146,11 @@ final class FaceIdentityFrameTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(fallbackCount, 3)
         XCTAssertEqual(fallbackCount, expected.glyphs.filter { $0.face == .fallback }.count)
         // Real CGGlyph ids, not Unicode scalar ids, for fallback clusters.
-        XCTAssertTrue(runs[0].glyphs.contains { $0.glyphID != UInt32(0x4E2D) && $0.faceIdentity?.postScriptName == "PingFangSC-Regular" })
+        XCTAssertTrue(
+            runs[0].glyphs.contains {
+                $0.glyphID != UInt32(0x4E2D)
+                    && $0.faceIdentity?.postScriptName == "PingFangSC-Regular"
+            })
 
         // KDL1 v1 is unchanged and refuses non-primary face metadata loudly.
         XCTAssertThrowsError(try encode(result.frame)) { error in
@@ -165,9 +169,9 @@ final class FaceIdentityFrameTests: XCTestCase {
             Buffer.fromText(text), EditorConfig(showGutter: false))
         let font = monoFont()
         let theme = EditorFrameTheme(
-            background: 0x101010FF, foreground: 0xCCCCCCFF,
-            caret: 0xFFFFFFFF, selection: 0x444444FF)
-        let highlight: UInt32 = 0xFF0000FF
+            background: 0x1010_10FF, foreground: 0xCCCC_CCFF,
+            caret: 0xFFFF_FFFF, selection: 0x4444_44FF)
+        let highlight: UInt32 = 0xFF00_00FF
         let overlay = EditorFrameOverlay(
             additionalSelectionRanges: [1..<2],
             highlightSpans: [HighlightSpan(range: 1..<2, rgba: highlight)])
@@ -263,9 +267,9 @@ final class FaceIdentityFrameTests: XCTestCase {
         let foldRequest = EditorFrameRequest(
             viewport: Viewport(0, 2, 400),
             theme: EditorFrameTheme(
-                background: 0x282A36FF, foreground: 0xF8F8F2FF,
-                caret: 0xF8F8F2FF, selection: 0x44475AD9,
-                foldPlaceholder: 0x112233FF),
+                background: 0x282A_36FF, foreground: 0xF8F8_F2FF,
+                caret: 0xF8F8_F2FF, selection: 0x4447_5AD9,
+                foldPlaceholder: 0x1122_33FF),
             options: EditorFrameOptions(
                 showGutter: false, perFaceGlyphs: true))
         let foldResult = folded.frameWithCoreTextResult(
@@ -313,7 +317,8 @@ final class FaceIdentityFrameTests: XCTestCase {
         let font = monoFont()
         let viewport = Viewport(0, 2, 400)
         let off = editor.frameWithCoreTextResult(
-            viewport, font: font).frame
+            viewport, font: font
+        ).frame
         let on = editor.frameWithCoreTextResult(
             viewport, font: font, perFaceGlyphs: true)
         XCTAssertTrue(on.unsupportedFallbackSpans.isEmpty)
@@ -329,7 +334,8 @@ final class FaceIdentityFrameTests: XCTestCase {
             options: EditorFrameOptions(
                 showGutter: false, perFaceGlyphs: true))
         let overlayFrame = editor.frameWithCoreTextResult(
-            requestOn, font: font).frame
+            requestOn, font: font
+        ).frame
         let blob = try encode(overlayFrame)
         XCTAssertEqual(try decode(blob), overlayFrame)
         XCTAssertTrue(
@@ -362,13 +368,13 @@ final class FaceIdentityFrameTests: XCTestCase {
         ])
         editor.applyFoldAction(.close, line: 0)
         let theme = EditorFrameTheme(
-            background: 0x282A36FF, foreground: 0xF8F8F2FF,
-            caret: 0xF8F8F2FF, selection: 0x44475AD9,
-            gutterBackground: 0x21222CFF, gutterForeground: 0x6272A4FF,
-            gutterActiveForeground: 0x012345FF,
-            showLineNumbers: true, foldPlaceholder: 0x445566FF,
-            foldIndicator: 0xABCDEFFF, showFoldIndicator: true,
-            easymotionBackground: 0x112233FF)
+            background: 0x282A_36FF, foreground: 0xF8F8_F2FF,
+            caret: 0xF8F8_F2FF, selection: 0x4447_5AD9,
+            gutterBackground: 0x2122_2CFF, gutterForeground: 0x6272_A4FF,
+            gutterActiveForeground: 0x0123_45FF,
+            showLineNumbers: true, foldPlaceholder: 0x4455_66FF,
+            foldIndicator: 0xABCD_EFFF, showFoldIndicator: true,
+            easymotionBackground: 0x1122_33FF)
         let overlay = EditorFrameOverlay(
             easymotionLabels: [
                 EditorFrameEasymotionLabel(scalarOffset: 0, label: "文")
@@ -392,13 +398,15 @@ final class FaceIdentityFrameTests: XCTestCase {
         // Active gutter number "1" and inactive gutter number "3" are menlo
         // primary glyphs; fold indicator "+" is also primary.
         let activeGutter = glyphRuns(
-            result.frame, rgba: theme.gutterActiveForeground)
-            .flatMap { $0.glyphs }
+            result.frame, rgba: theme.gutterActiveForeground
+        )
+        .flatMap { $0.glyphs }
         XCTAssertEqual(activeGutter.map { $0.glyphID }, cgGlyphs("1", font: font))
         XCTAssertTrue(activeGutter.allSatisfy { $0.faceIdentity == nil })
         let inactiveGutter = glyphRuns(
-            result.frame, rgba: theme.gutterForeground)
-            .flatMap { $0.glyphs }
+            result.frame, rgba: theme.gutterForeground
+        )
+        .flatMap { $0.glyphs }
         XCTAssertEqual(inactiveGutter.map { $0.glyphID }, cgGlyphs("3", font: font))
         XCTAssertTrue(inactiveGutter.allSatisfy { $0.faceIdentity == nil })
         let foldIndicator = glyphRuns(result.frame, rgba: theme.foldIndicator)

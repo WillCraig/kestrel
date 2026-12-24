@@ -1,17 +1,23 @@
-import XCTest
-@testable import KestrelEditor
 import KestrelBuffer
+import XCTest
+
+@testable import KestrelEditor
 
 final class FindTests: XCTestCase {
     private func ranges(_ matches: [FindMatch]) -> [Range<Int>] { matches.map { $0.range } }
-    private func all(_ text: String, _ pattern: String, _ options: FindOptions = .default) -> [Range<Int>] {
+    private func all(_ text: String, _ pattern: String, _ options: FindOptions = .default)
+        -> [Range<Int>]
+    {
         ranges(try! findAll(Buffer.fromText(text), pattern, options))
     }
     private func selRanges(_ set: SelectionSet) -> [Range<Int>] {
         set.asSlice.map { $0.start..<$0.end }
     }
     private func cursors(_ set: SelectionSet) -> [Int] {
-        set.asSlice.map { s in XCTAssertEqual(s.anchor, s.head); return s.head }
+        set.asSlice.map { s in
+            XCTAssertEqual(s.anchor, s.head)
+            return s.head
+        }
     }
 
     // core/crates/editor/src/find.rs::literal_basic_unicode_offsets
@@ -86,8 +92,12 @@ final class FindTests: XCTestCase {
     // find.rs::errors_leave_buffer_untouched
     func testErrorsLeaveBufferUntouched() {
         let buffer = Buffer.fromText("abc")
-        XCTAssertThrowsError(try findAll(buffer, "")) { XCTAssertEqual($0 as? FindError, .emptyQuery) }
-        XCTAssertThrowsError(try findAll(buffer, "", .default.withRegex(true))) { XCTAssertEqual($0 as? FindError, .emptyQuery) }
+        XCTAssertThrowsError(try findAll(buffer, "")) {
+            XCTAssertEqual($0 as? FindError, .emptyQuery)
+        }
+        XCTAssertThrowsError(try findAll(buffer, "", .default.withRegex(true))) {
+            XCTAssertEqual($0 as? FindError, .emptyQuery)
+        }
         XCTAssertThrowsError(try findAll(buffer, "(", .default.withRegex(true))) {
             guard case .invalidRegex = $0 as? FindError else { return XCTFail("\($0)") }
         }
@@ -98,7 +108,9 @@ final class FindTests: XCTestCase {
         }
         XCTAssertEqual(b.text, "abc")
         XCTAssertEqual(b.version, v)
-        XCTAssertThrowsError(try replaceAll(&b, "", .default, "x")) { XCTAssertEqual($0 as? FindError, .emptyQuery) }
+        XCTAssertThrowsError(try replaceAll(&b, "", .default, "x")) {
+            XCTAssertEqual($0 as? FindError, .emptyQuery)
+        }
         XCTAssertEqual(b.version, v)
     }
 
@@ -139,19 +151,27 @@ final class FindTests: XCTestCase {
     func testAddNextOccurrence() throws {
         let buffer = Buffer.fromText("cat cat cat")
         let opts = FindOptions.default
-        func one(_ s: Int, _ e: Int) -> SelectionSet { SelectionSet([Selection(anchor: s, head: e)]) }
+        func one(_ s: Int, _ e: Int) -> SelectionSet {
+            SelectionSet([Selection(anchor: s, head: e)])
+        }
         var set = try addNextOccurrence(buffer, "cat", opts, current: one(0, 3))!
         XCTAssertEqual(selRanges(set), [0..<3, 4..<7])
         set = try addNextOccurrence(buffer, "cat", opts, current: set)!
         XCTAssertEqual(selRanges(set), [0..<3, 4..<7, 8..<11])
         XCTAssertNil(try addNextOccurrence(buffer, "cat", opts, current: set))
-        var two = one(4, 7); two.add(Selection(anchor: 8, head: 11))
+        var two = one(4, 7)
+        two.add(Selection(anchor: 8, head: 11))
         let wrapped = try addNextOccurrence(buffer, "cat", opts, current: two)!
         XCTAssertEqual(selRanges(wrapped), [0..<3, 4..<7, 8..<11])
         let cursor = SelectionSet([Selection.cursor(5)])
-        XCTAssertEqual(selRanges(try addNextOccurrence(buffer, "cat", opts, current: cursor)!), [4..<7])
-        XCTAssertEqual(selRanges(try addNextOccurrence(buffer, "cat", opts, current: SelectionSet())!), [0..<3])
-        XCTAssertNil(try addNextOccurrence(Buffer.fromText("dog"), "cat", opts, current: SelectionSet([.cursor(0)])))
+        XCTAssertEqual(
+            selRanges(try addNextOccurrence(buffer, "cat", opts, current: cursor)!), [4..<7])
+        XCTAssertEqual(
+            selRanges(try addNextOccurrence(buffer, "cat", opts, current: SelectionSet())!), [0..<3]
+        )
+        XCTAssertNil(
+            try addNextOccurrence(
+                Buffer.fromText("dog"), "cat", opts, current: SelectionSet([.cursor(0)])))
         let aa = Buffer.fromText("aa")
         let s = try addNextOccurrence(aa, "a", opts, current: one(0, 1))!
         XCTAssertEqual(selRanges(s), [0..<2])
@@ -162,7 +182,9 @@ final class FindTests: XCTestCase {
     func testAddPreviousOccurrence() throws {
         let buffer = Buffer.fromText("cat cat cat")
         let opts = FindOptions.default
-        func one(_ s: Int, _ e: Int) -> SelectionSet { SelectionSet([Selection(anchor: s, head: e)]) }
+        func one(_ s: Int, _ e: Int) -> SelectionSet {
+            SelectionSet([Selection(anchor: s, head: e)])
+        }
         var set = try addPreviousOccurrence(buffer, "cat", opts, current: one(8, 11))!
         XCTAssertEqual(selRanges(set), [4..<7, 8..<11])
         set = try addPreviousOccurrence(buffer, "cat", opts, current: set)!
@@ -171,7 +193,8 @@ final class FindTests: XCTestCase {
         let wrapped = try addPreviousOccurrence(buffer, "cat", opts, current: one(0, 3))!
         XCTAssertEqual(selRanges(wrapped), [0..<3, 8..<11])
         let cursor = SelectionSet([Selection.cursor(5)])
-        XCTAssertEqual(selRanges(try addPreviousOccurrence(buffer, "cat", opts, current: cursor)!), [4..<7])
+        XCTAssertEqual(
+            selRanges(try addPreviousOccurrence(buffer, "cat", opts, current: cursor)!), [4..<7])
     }
 
     // find.rs::replace_all_literal_is_one_transaction
@@ -181,7 +204,8 @@ final class FindTests: XCTestCase {
         XCTAssertEqual(buffer.text, "xx b xx b xx")
         XCTAssertEqual(outcome.replacements, 3)
         XCTAssertEqual(outcome.outcome.transaction.edits.count, 3)
-        XCTAssertEqual(selRanges(outcome.outcome.transaction.selectionsBefore), [0..<1, 4..<5, 8..<9])
+        XCTAssertEqual(
+            selRanges(outcome.outcome.transaction.selectionsBefore), [0..<1, 4..<5, 8..<9])
         XCTAssertEqual(cursors(outcome.selections), [2, 7, 12])
         let tx = outcome.outcome.transaction
         tx.inverse.apply(&buffer)
@@ -295,25 +319,41 @@ final class FindTests: XCTestCase {
                     let opts = FindOptions(caseSensitive: caseSensitive, wholeWord: whole)
                     let got = ranges(try findAll(Buffer.fromText(text), needle, opts))
                     // Naive O(n*m) scalar scan.
-                    let tc = Array(text.unicodeScalars), nc = Array(needle.unicodeScalars)
+                    let tc = Array(text.unicodeScalars)
+                    let nc = Array(needle.unicodeScalars)
                     var expected: [Range<Int>] = []
                     var i = 0
                     while i + nc.count <= tc.count {
                         var match = true
                         for k in 0..<nc.count {
-                            let eq = caseSensitive ? tc[i + k] == nc[k]
+                            let eq =
+                                caseSensitive
+                                ? tc[i + k] == nc[k]
                                 : String(tc[i + k]).lowercased() == String(nc[k]).lowercased()
-                            if !eq { match = false; break }
+                            if !eq {
+                                match = false
+                                break
+                            }
                         }
                         let end = i + nc.count
                         if match {
-                            let beforeOK = i == 0 || !(tc[i - 1] == "_" || tc[i - 1].properties.isAlphabetic || tc[i - 1].properties.numericType != nil)
-                            let afterOK = end == tc.count || !(tc[end] == "_" || tc[end].properties.isAlphabetic || tc[end].properties.numericType != nil)
+                            let beforeOK =
+                                i == 0
+                                || !(tc[i - 1] == "_" || tc[i - 1].properties.isAlphabetic
+                                    || tc[i - 1].properties.numericType != nil)
+                            let afterOK =
+                                end == tc.count
+                                || !(tc[end] == "_" || tc[end].properties.isAlphabetic
+                                    || tc[end].properties.numericType != nil)
                             if !whole || (beforeOK && afterOK) { expected.append(i..<end) }
                             i = end
-                        } else { i += 1 }
+                        } else {
+                            i += 1
+                        }
                     }
-                    XCTAssertEqual(got, expected, "text=\(text) needle=\(needle) cs=\(caseSensitive) ww=\(whole)")
+                    XCTAssertEqual(
+                        got, expected,
+                        "text=\(text) needle=\(needle) cs=\(caseSensitive) ww=\(whole)")
                 }
             }
             // replaceAll literal equals naive string replacement and undo restores.
@@ -331,7 +371,9 @@ final class FindTests: XCTestCase {
                 return out
             }()
             XCTAssertEqual(buffer.text, expectedText)
-            XCTAssertEqual(outcome.replacements, 0 == outcome.replacements ? outcome.replacements : outcome.replacements)
+            XCTAssertEqual(
+                outcome.replacements,
+                0 == outcome.replacements ? outcome.replacements : outcome.replacements)
             let tx = outcome.outcome.transaction
             tx.applyInverse(&buffer)
             XCTAssertEqual(buffer.text, text)
@@ -343,10 +385,10 @@ private struct SplitMixLiteFind {
     var state: UInt64
     init(seed: UInt64) { state = seed }
     mutating func next() -> UInt64 {
-        state &+= 0x9E3779B97F4A7C15
+        state &+= 0x9E37_79B9_7F4A_7C15
         var z = state
-        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
-        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
         return z ^ (z >> 31)
     }
 }

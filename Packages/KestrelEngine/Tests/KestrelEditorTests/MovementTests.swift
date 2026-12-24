@@ -1,4 +1,5 @@
 import XCTest
+
 @testable import KestrelEditor
 
 final class MovementTests: XCTestCase {
