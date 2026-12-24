@@ -1,24 +1,17 @@
+import XCTest
+@testable import KestrelEditor
 import KestrelBuffer
 import KestrelRender
-import KestrelSyntax
 import KestrelText
+import KestrelSyntax
 import KestrelTheme
-import XCTest
-
-@testable import KestrelEditor
 
 final class EditorCoreTests: XCTestCase {
     private func cursors(_ e: Editor) -> [Int] {
-        e.selections.asSlice.map { s in
-            XCTAssertEqual(s.anchor, s.head, "expected collapsed cursors")
-            return s.head
-        }
+        e.selections.asSlice.map { s in XCTAssertEqual(s.anchor, s.head, "expected collapsed cursors"); return s.head }
     }
     private func caretCount(_ frame: EncodedFrame) -> Int {
-        frame.primitives.filter {
-            if case .caret = $0 { return true }
-            return false
-        }.count
+        frame.primitives.filter { if case .caret = $0 { return true }; return false }.count
     }
 
     // core/crates/editor/src/view.rs::insert_at_every_cursor_is_one_undo_step
@@ -186,11 +179,8 @@ final class EditorCoreTests: XCTestCase {
         let editor = Editor.fromText("Cat cat scatter CAT")
         XCTAssertEqual(try editor.findMatchCount("cat", .default), 2)
         XCTAssertEqual(try editor.findMatchCount("cat", .default.withCaseSensitive(false)), 4)
-        XCTAssertEqual(
-            try editor.findMatchCount("cat", .default.withCaseSensitive(false).withWholeWord(true)),
-            3)
-        XCTAssertEqual(
-            try editor.findMatchCount("c.t", .default.withCaseSensitive(false).withRegex(true)), 4)
+        XCTAssertEqual(try editor.findMatchCount("cat", .default.withCaseSensitive(false).withWholeWord(true)), 3)
+        XCTAssertEqual(try editor.findMatchCount("c.t", .default.withCaseSensitive(false).withRegex(true)), 4)
         XCTAssertEqual(try editor.findMatchCount("dog", .default.withCaseSensitive(false)), 0)
     }
 
@@ -228,8 +218,7 @@ final class EditorCoreTests: XCTestCase {
     func testApplyReplaceRange() throws {
         let editor = Editor.fromText("hello world")
         let after = SelectionSet([.cursor(0)])
-        let outcome = try editor.applyReplaceRange(
-            0..<6, "bye ", selectionsAfter: after, groupableTyping: false)
+        let outcome = try editor.applyReplaceRange(0..<6, "bye ", selectionsAfter: after, groupableTyping: false)
         XCTAssertTrue(outcome.bufferChanged)
         XCTAssertEqual(editor.buffer.text, "bye world")
         editor.flushUndoGroup()
@@ -237,9 +226,7 @@ final class EditorCoreTests: XCTestCase {
         _ = try editor.handle(.undo)
         XCTAssertEqual(editor.buffer.text, "hello world")
         XCTAssertEqual(cursors(editor), [0])
-        XCTAssertThrowsError(
-            try editor.applyReplaceRange(
-                50..<60, "x", selectionsAfter: after, groupableTyping: false))
+        XCTAssertThrowsError(try editor.applyReplaceRange(50..<60, "x", selectionsAfter: after, groupableTyping: false))
         XCTAssertEqual(editor.buffer.text, "hello world")
     }
 
@@ -297,34 +284,21 @@ final class EditorCoreTests: XCTestCase {
         let frame = editor.frame(Viewport(0, 2, 400))
         let blob = try encode(frame)
         XCTAssertEqual(try decode(blob), frame)
-        guard case .rect(let x, let y, let w, let h, let rgba) = frame.primitives.first else {
-            return XCTFail()
-        }
+        guard case let .rect(x, y, w, h, rgba) = frame.primitives.first else { return XCTFail() }
         XCTAssertEqual(rgba, FrameTheme.default.background)
-        XCTAssertEqual(x, 0)
-        XCTAssertEqual(y, 0)
-        XCTAssertEqual(w, 400)
-        XCTAssertEqual(
-            h, 2 * editor.shaper.fontMetrics(FontKey.monospace(), size: editor.fontSize).lineHeight)
-        let runs = frame.primitives.filter {
-            if case .glyphRun = $0 { return true }
-            return false
-        }.count
+        XCTAssertEqual(x, 0); XCTAssertEqual(y, 0); XCTAssertEqual(w, 400); XCTAssertEqual(h, 2 * editor.shaper.fontMetrics(FontKey.monospace(), size: editor.fontSize).lineHeight)
+        let runs = frame.primitives.filter { if case .glyphRun = $0 { return true }; return false }.count
         XCTAssertGreaterThanOrEqual(runs, 2)
         let numberIds: [UInt32] = frame.primitives.compactMap { p in
-            guard case .glyphRun(_, _, let rgba, let glyphs) = p,
-                rgba == FrameTheme.default.gutterForeground
-            else { return nil }
+            guard case let .glyphRun(_, _, rgba, glyphs) = p, rgba == FrameTheme.default.gutterForeground else { return nil }
             return glyphs.first?.glyphID
         }
         XCTAssertEqual(numberIds, [UInt32(UInt8(ascii: "1")), UInt32(UInt8(ascii: "2"))])
         XCTAssertEqual(caretCount(frame), 1)
-        if case .caret(let x, let y, _, _) = frame.primitives.last! {
+        if case let .caret(x, y, _, _) = frame.primitives.last! {
             XCTAssertEqual(x, editor.gutterWidth, accuracy: 1e-4)
             XCTAssertEqual(y, 0)
-        } else {
-            XCTFail("expected caret")
-        }
+        } else { XCTFail("expected caret") }
     }
 
     // frame.rs::relative_line_numbers_render_distances_from_cursor_line
@@ -333,11 +307,8 @@ final class EditorCoreTests: XCTestCase {
         func gutterTexts() -> [String] {
             let frame = editor.frame(Viewport(0, 4, 400))
             return frame.primitives.compactMap { p in
-                guard case .glyphRun(_, _, let rgba, let glyphs) = p,
-                    rgba == FrameTheme.default.gutterForeground
-                else { return nil }
-                return String(
-                    glyphs.compactMap { g in Unicode.Scalar(g.glyphID).map { Character($0) } })
+                guard case let .glyphRun(_, _, rgba, glyphs) = p, rgba == FrameTheme.default.gutterForeground else { return nil }
+                return String(glyphs.compactMap { g in Unicode.Scalar(g.glyphID).map { Character($0) } })
             }
         }
         _ = try editor.handle(.setSelections(SelectionSet([.cursor(4)])))
@@ -371,15 +342,14 @@ final class EditorCoreTests: XCTestCase {
     // frame.rs::selection_rect_and_multi_carets
     func testSelectionAndCarets() throws {
         let editor = Editor.fromText("hello world")
-        _ = try editor.handle(
-            .setSelections(SelectionSet([Selection(anchor: 0, head: 5), .cursor(11)])))
+        _ = try editor.handle(.setSelections(SelectionSet([Selection(anchor: 0, head: 5), .cursor(11)])))
         let frame = editor.frame(Viewport(0, 1, 400))
         let selections = frame.primitives.filter {
-            if case .rect(_, _, _, _, let rgba) = $0 { return rgba == FrameTheme.default.selection }
+            if case let .rect(_, _, _, _, rgba) = $0 { return rgba == FrameTheme.default.selection }
             return false
         }
         XCTAssertEqual(selections.count, 1)
-        if case .rect(let x, _, let w, _, _) = selections[0] {
+        if case let .rect(x, _, w, _, _) = selections[0] {
             XCTAssertEqual(x, editor.gutterWidth, accuracy: 1e-4)
             XCTAssertGreaterThan(w, 0)
         }
@@ -391,32 +361,27 @@ final class EditorCoreTests: XCTestCase {
         let editor = Editor.fromText("let keyword = 1;")
         func countGlyphs(_ frame: EncodedFrame, _ rgba: UInt32) -> Int {
             frame.primitives.reduce(0) { acc, p in
-                if case .glyphRun(_, _, let r, let glyphs) = p, r == rgba {
-                    return acc + glyphs.count
-                }
+                if case let .glyphRun(_, _, r, glyphs) = p, r == rgba { return acc + glyphs.count }
                 return acc
             }
         }
         let plain = editor.frame(Viewport(0, 1, 400))
         XCTAssertEqual(countGlyphs(plain, FrameTheme.default.foreground), 16)
-        editor.setHighlights([HighlightSpan(range: 4..<11, rgba: 0xFF79_C6FF)])
+        editor.setHighlights([HighlightSpan(range: 4..<11, rgba: 0xFF79C6FF)])
         XCTAssertEqual(editor.highlights.count, 1)
         let frame = editor.frame(Viewport(0, 1, 400))
-        XCTAssertEqual(countGlyphs(frame, 0xFF79_C6FF), 7)
+        XCTAssertEqual(countGlyphs(frame, 0xFF79C6FF), 7)
         XCTAssertNoThrow(try encode(frame))
         editor.clearHighlights()
         XCTAssertTrue(editor.highlights.isEmpty)
         let after = editor.frame(Viewport(0, 1, 400))
-        XCTAssertEqual(countGlyphs(after, 0xFF79_C6FF), 0)
+        XCTAssertEqual(countGlyphs(after, 0xFF79C6FF), 0)
     }
 
     // frame.rs::degenerate_viewports_encode_without_panicking
     func testDegenerateViewports() throws {
         let editor = Editor.fromText("abc\ndef")
-        for vp in [
-            Viewport(0, 0, 0), Viewport(99, 10, 100), Viewport(0, 5, .nan), Viewport(0, 5, -10),
-            Viewport(0, 5, .infinity),
-        ] {
+        for vp in [Viewport(0, 0, 0), Viewport(99, 10, 100), Viewport(0, 5, .nan), Viewport(0, 5, -10), Viewport(0, 5, .infinity)] {
             let frame = editor.frame(vp)
             XCTAssertNoThrow(try encode(frame))
         }
@@ -433,11 +398,7 @@ final class EditorCoreTests: XCTestCase {
         let frame = editor.frame(Viewport(0, 4, 420))
         XCTAssertFalse(frame.primitives.isEmpty)
         let textGlyphs = frame.primitives.reduce(0) { acc, p in
-            if case .glyphRun(_, _, let rgba, let glyphs) = p,
-                rgba == FrameTheme.default.foldPlaceholder
-            {
-                return acc + glyphs.count
-            }
+            if case let .glyphRun(_, _, rgba, glyphs) = p, rgba == FrameTheme.default.foldPlaceholder { return acc + glyphs.count }
             return acc
         }
         XCTAssertGreaterThan(textGlyphs, 0)
@@ -453,17 +414,15 @@ final class EditorCoreTests: XCTestCase {
         _ = try editor.handle(.insertText("b"))
         let frame = editor.frame(Viewport(0, 1, 400))
         let glyphs = frame.primitives.reduce(0) { acc, p in
-            if case .glyphRun(_, _, let rgba, let g) = p, rgba == FrameTheme.default.foreground {
-                return acc + g.count
-            }
+            if case let .glyphRun(_, _, rgba, g) = p, rgba == FrameTheme.default.foreground { return acc + g.count }
             return acc
         }
         XCTAssertGreaterThanOrEqual(glyphs, 3)
     }
 }
 
-extension String.Index {
-    fileprivate func utf8Offset(in s: String) -> Int { s[..<self].utf8.count }
+private extension String.Index {
+    func utf8Offset(in s: String) -> Int { s[..<self].utf8.count }
 }
 
 final class DisplayFrameTests: XCTestCase {
@@ -476,8 +435,7 @@ final class DisplayFrameTests: XCTestCase {
         }
         let sb = starts[startRow]
         let nextStart = endRow + 1 < starts.count ? starts[endRow + 1] : text.utf8.count
-        let eb =
-            (nextStart > sb && Array(text.utf8)[nextStart - 1] == 0x0A) ? nextStart - 1 : nextStart
+        let eb = (nextStart > sb && Array(text.utf8)[nextStart - 1] == 0x0A) ? nextStart - 1 : nextStart
         return FoldRange(startByte: sb, endByte: eb, startRow: 0, endRow: 0)
     }
 
@@ -486,14 +444,10 @@ final class DisplayFrameTests: XCTestCase {
         let editor = Editor.fromText("a\nb")
         XCTAssertNil(editor.lastFrameInfo)
         let pre = FrameInfo()
-        XCTAssertEqual(pre.firstRow, 0)
-        XCTAssertEqual(pre.rowCount, 0)
-        XCTAssertEqual(pre.totalDisplayRows, 0)
-        XCTAssertEqual(pre.totalLogicalLines, 0)
-        XCTAssertNil(pre.firstLogicalLine)
-        XCTAssertNil(pre.lastLogicalLine)
-        XCTAssertEqual(pre.anchoredFirstRow, 0)
-        XCTAssertTrue(pre.rows.isEmpty)
+        XCTAssertEqual(pre.firstRow, 0); XCTAssertEqual(pre.rowCount, 0)
+        XCTAssertEqual(pre.totalDisplayRows, 0); XCTAssertEqual(pre.totalLogicalLines, 0)
+        XCTAssertNil(pre.firstLogicalLine); XCTAssertNil(pre.lastLogicalLine)
+        XCTAssertEqual(pre.anchoredFirstRow, 0); XCTAssertTrue(pre.rows.isEmpty)
         let blob = try editor.encodeFrame(Viewport(0, 2, 300))
         XCTAssertFalse(blob.isEmpty)
         let info = editor.lastFrameInfo!
@@ -517,9 +471,7 @@ final class DisplayFrameTests: XCTestCase {
     func testUnwrappedDisplayQueriesWithFolds() {
         let text = (0..<20).map { "line \($0)" }.joined(separator: "\n")
         let editor = Editor.fromText(text)
-        editor.setFoldRanges([
-            foldLines(text, 0, 9), foldLines(text, 2, 5), foldLines(text, 12, 14),
-        ])
+        editor.setFoldRanges([foldLines(text, 0, 9), foldLines(text, 2, 5), foldLines(text, 12, 14)])
         editor.applyFoldAction(.close, line: 0)
         editor.applyFoldAction(.close, line: 12)
         let width: Float = 400
@@ -583,7 +535,7 @@ final class DisplayFrameTests: XCTestCase {
         let frame = editor.frameWithTheme(Viewport(0, 8, 320), theme: .default)
         XCTAssertNoThrow(try encode(frame))
         let glyphs: [UInt32] = frame.primitives.flatMap { p -> [UInt32] in
-            if case .glyphRun(_, _, _, let gs) = p { return gs.map { $0.glyphID } }
+            if case let .glyphRun(_, _, _, gs) = p { return gs.map { $0.glyphID } }
             return []
         }
         XCTAssertFalse(glyphs.contains(UInt32(0x4E2D)))
@@ -602,16 +554,14 @@ final class DisplayFrameTests: XCTestCase {
         let frame = editor.frame(Viewport(0, 3, 140))
         XCTAssertNoThrow(try encode(frame))
         let textRuns = frame.primitives.filter {
-            if case .glyphRun(_, _, let rgba, _) = $0 {
-                return rgba == FrameTheme.default.foreground
-            }
+            if case let .glyphRun(_, _, rgba, _) = $0 { return rgba == FrameTheme.default.foreground }
             return false
         }.count
         XCTAssertGreaterThanOrEqual(textRuns, 3)
         _ = try editor.handle(.setSelections(SelectionSet([.cursor(13)])))
         let frame2 = editor.frame(Viewport(0, 3, 140))
         let carets = frame2.primitives.compactMap { p -> Float? in
-            if case .caret(_, let y, _, _) = p { return y }
+            if case let .caret(_, y, _, _) = p { return y }
             return nil
         }
         XCTAssertEqual(carets.count, 1)
@@ -652,9 +602,8 @@ final class EditorSyntaxIntegrationTests: XCTestCase {
 
     func testSetSyntaxHighlightsMapsBytesAndTheme() {
         let editor = Editor.fromText("fn main() {}\n")
-        editor.setSyntaxHighlights(
-            [KestrelSyntax.HighlightSpan(startByte: 0, endByte: 2, scope: .keyword)],
-            theme: Theme.kestrelNight())
+        editor.setSyntaxHighlights([KestrelSyntax.HighlightSpan(startByte: 0, endByte: 2, scope: .keyword)],
+                                   theme: Theme.kestrelNight())
         XCTAssertEqual(editor.highlights.count, 1)
         XCTAssertEqual(editor.highlights[0].range, 0..<2)
         let frame = editor.frame(Viewport(0, 1, 400))

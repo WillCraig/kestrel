@@ -1,23 +1,22 @@
-import KestrelBuffer
 import XCTest
-
 @testable import KestrelEditor
+import KestrelBuffer
 
 private enum TextEdit: Equatable, UndoableEdit {
     case insert(pos: Int, ch: Character)
     case delete(pos: Int, ch: Character)
     func inverted() -> TextEdit {
         switch self {
-        case .insert(let pos, let ch): return .delete(pos: pos, ch: ch)
-        case .delete(let pos, let ch): return .insert(pos: pos, ch: ch)
+        case let .insert(pos, ch): return .delete(pos: pos, ch: ch)
+        case let .delete(pos, ch): return .insert(pos: pos, ch: ch)
         }
     }
 }
 
 private func applyTextEdit(_ doc: inout [Character], _ edit: TextEdit) {
     switch edit {
-    case .insert(let pos, let ch): doc.insert(ch, at: pos)
-    case .delete(let pos, let ch):
+    case let .insert(pos, ch): doc.insert(ch, at: pos)
+    case let .delete(pos, ch):
         let removed = doc.remove(at: pos)
         XCTAssertEqual(removed, ch)
     }
@@ -57,8 +56,7 @@ final class EditTests: XCTestCase {
         func apply(_ old: String, _ new: String, _ hunks: [DiffHunk]) -> String {
             var out = ""
             var cursor = 0
-            let oldU = Array(old.utf8)
-            let newU = Array(new.utf8)
+            let oldU = Array(old.utf8), newU = Array(new.utf8)
             for h in hunks {
                 XCTAssertGreaterThanOrEqual(h.old.lowerBound, cursor)
                 out += String(decoding: oldU[cursor..<h.old.lowerBound], as: UTF8.self)
@@ -75,8 +73,7 @@ final class EditTests: XCTestCase {
         XCTAssertEqual(hunks.first?.old.lowerBound, 0)
         XCTAssertEqual(apply(old, new, hunks), new)
         let disjoint = diffHunks("aaa\nMIDDLE\nbbb", "xxx\nMIDDLE\nyyy")
-        XCTAssertEqual(
-            disjoint, [DiffHunk(old: 0..<3, new: 0..<3), DiffHunk(old: 11..<14, new: 11..<14)])
+        XCTAssertEqual(disjoint, [DiffHunk(old: 0..<3, new: 0..<3), DiffHunk(old: 11..<14, new: 11..<14)])
         XCTAssertTrue(diffHunks(old, old).isEmpty)
         let one = diffHunks("café", "cafè")
         XCTAssertEqual(one.count, 1)
@@ -86,8 +83,7 @@ final class EditTests: XCTestCase {
     // edit.rs::insert_types_at_every_cursor
     func testInsertTypesAtEveryCursor() throws {
         var buffer = Buffer.fromText("a b c")
-        let outcome = try EditEngine.insertText(
-            &buffer, selections: cursorsAt([0, 2, 4]), text: "xx")
+        let outcome = try EditEngine.insertText(&buffer, selections: cursorsAt([0, 2, 4]), text: "xx")
         XCTAssertEqual(buffer.text, "xxa xxb xxc")
         XCTAssertEqual(cursorPositions(outcome.selections), [2, 6, 10])
     }
@@ -171,8 +167,7 @@ final class EditTests: XCTestCase {
     // edit.rs::paste distributes lines / inserts newline with indent
     func testPasteAndNewline() throws {
         var buffer = Buffer.fromText("a\nb")
-        let outcome = try EditEngine.paste(
-            &buffer, selections: cursorsAt([1, 3]), clipboard: "X\nY\n")
+        let outcome = try EditEngine.paste(&buffer, selections: cursorsAt([1, 3]), clipboard: "X\nY\n")
         XCTAssertEqual(buffer.text, "aX\nbY")
         let _ = outcome
         var b2 = Buffer.fromText("  foo\nbar")
@@ -190,14 +185,11 @@ final class EditTests: XCTestCase {
 }
 
 final class UndoTests: XCTestCase {
-    private func ins(
-        _ tree: inout UndoTree<TextEdit, Int>, _ doc: inout [Character], pos: Int,
-        ch: Character, at: UInt64, opts: RecordOptions = .typing
-    ) throws {
+    private func ins(_ tree: inout UndoTree<TextEdit, Int>, _ doc: inout [Character], pos: Int,
+                     ch: Character, at: UInt64, opts: RecordOptions = .typing) throws {
         let edit = TextEdit.insert(pos: pos, ch: ch)
         applyTextEdit(&doc, edit)
-        try tree.record(
-            edit, selectionBefore: pos, selectionAfter: pos + 1, atMs: at, options: opts)
+        try tree.record(edit, selectionBefore: pos, selectionAfter: pos + 1, atMs: at, options: opts)
     }
 
     private func applyStep(_ doc: inout [Character], _ step: UndoStep<TextEdit, Int>) {
@@ -318,17 +310,15 @@ final class UndoTests: XCTestCase {
         XCTAssertEqual(doc, ["a"])
         XCTAssertEqual(step.selection, 1)
         XCTAssertThrowsError(try tree.redoTo(rootChild)) { error in
-            XCTAssertEqual(
-                error as? UndoError, .notChildOfCurrent(node: rootChild, current: rootChild))
+            XCTAssertEqual(error as? UndoError, .notChildOfCurrent(node: rootChild, current: rootChild))
         }
     }
 
     // undo.rs::pruning_removes_oldest_dead_branches_first
     func testPruningDeadBranchesFirst() throws {
         var doc: [Character] = []
-        var tree = UndoTree<TextEdit, Int>(
-            initialSelection: 0,
-            config: UndoConfig(maxTransactions: 3, maxEdits: 100, groupWindowMs: 300))
+        var tree = UndoTree<TextEdit, Int>(initialSelection: 0,
+                                            config: UndoConfig(maxTransactions: 3, maxEdits: 100, groupWindowMs: 300))
         try ins(&tree, &doc, pos: 0, ch: "a", at: 0, opts: .standalone)
         let a = tree.currentNode
         try ins(&tree, &doc, pos: 1, ch: "b", at: 10, opts: .standalone)
@@ -350,9 +340,8 @@ final class UndoTests: XCTestCase {
     // undo.rs::pruning_single_chain_creates_new_root
     func testPruningSingleChain() throws {
         var doc: [Character] = []
-        var tree = UndoTree<TextEdit, Int>(
-            initialSelection: 0,
-            config: UndoConfig(maxTransactions: 2, maxEdits: 100, groupWindowMs: 300))
+        var tree = UndoTree<TextEdit, Int>(initialSelection: 0,
+                                            config: UndoConfig(maxTransactions: 2, maxEdits: 100, groupWindowMs: 300))
         try ins(&tree, &doc, pos: 0, ch: "a", at: 0, opts: .standalone)
         try ins(&tree, &doc, pos: 1, ch: "b", at: 10, opts: .standalone)
         let rootBefore = tree.rootNode

@@ -1,8 +1,7 @@
+import XCTest
+@testable import KestrelEditor
 import KestrelBuffer
 import KestrelSyntax
-import XCTest
-
-@testable import KestrelEditor
 
 /// Semantic fold-state comparison helper: `FoldState.version` is an
 /// observable monotonic cache key and intentionally differs across a
@@ -29,8 +28,7 @@ final class DocStateHardeningTests: XCTestCase {
         let b = editor.buffer
         let startChar = b.lineStartChar(startRow)
         let nextStart = endRow + 1 < b.lineCount ? b.lineStartChar(endRow + 1) : b.lenChars
-        let endChar =
-            nextStart > startChar && b.slice((nextStart - 1)..<nextStart) == "\n"
+        let endChar = nextStart > startChar && b.slice((nextStart - 1)..<nextStart) == "\n"
             ? nextStart - 1 : nextStart
         return FoldRange(
             startByte: b.charToByte(startChar), endByte: b.charToByte(endChar),

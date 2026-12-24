@@ -1,7 +1,6 @@
-import KestrelSyntax
 import XCTest
-
 @testable import KestrelEditor
+import KestrelSyntax
 
 final class FoldTests: XCTestCase {
     private func fr(_ sb: Int, _ eb: Int, _ sr: Int, _ er: Int) -> FoldRange {
@@ -149,10 +148,7 @@ final class FoldTests: XCTestCase {
     func testCursorInNoFold() {
         var s = nested
         let v = s.version
-        for action in [
-            FoldAction.close, .open, .toggle, .closeRecursive, .openRecursive, .toggleRecursive,
-            .openAtCursor,
-        ] {
+        for action in [FoldAction.close, .open, .toggle, .closeRecursive, .openRecursive, .toggleRecursive, .openAtCursor] {
             s.apply(action, line: 10, count: 2)
             XCTAssertEqual(s.version, v)
             XCTAssertTrue(s.manual.isEmpty)
@@ -261,12 +257,7 @@ final class FoldTests: XCTestCase {
             Array(bytes[..<min(byte, bytes.count)]).filter { $0 == 0x0A }.count
         }
         XCTAssertEqual(s.ranges[0].key, FoldKey(startByte: 0, endByte: 0))
-        s.install(
-            s.ranges.map {
-                FoldRange(
-                    startByte: $0.key.startByte, endByte: $0.key.endByte, startRow: $0.startRow,
-                    endRow: $0.endRow)
-            })
+        s.install(s.ranges.map { FoldRange(startByte: $0.key.startByte, endByte: $0.key.endByte, startRow: $0.startRow, endRow: $0.endRow) })
         XCTAssertTrue(s.ranges.isEmpty)
     }
 

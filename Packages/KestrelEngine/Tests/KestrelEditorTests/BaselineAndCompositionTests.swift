@@ -1,19 +1,16 @@
+import XCTest
+@testable import KestrelEditor
 import KestrelBuffer
 import KestrelSyntax
 import KestrelTheme
-import XCTest
-
-@testable import KestrelEditor
 
 /// Saved-baseline absence and async-save race semantics (cutover plan
 /// §2.3/§2.7; architecture §4.3; issues #450, #642, #723).
 final class SavedBaselineTests: XCTestCase {
     private func select(_ editor: Editor, anchor: Int, head: Int) throws {
-        _ = try editor.handle(
-            .setSelections(
-                SelectionSet([
-                    Selection(anchor: anchor, head: head)
-                ])))
+        _ = try editor.handle(.setSelections(SelectionSet([
+            Selection(anchor: anchor, head: head),
+        ])))
     }
 
     private func cursor(_ editor: Editor, _ at: Int) throws {
@@ -394,11 +391,9 @@ final class SavedBaselineTests: XCTestCase {
 /// §2.3/§2.7; architecture §6.3; issue #4).
 final class MarkedCompositionTests: XCTestCase {
     private func select(_ editor: Editor, anchor: Int, head: Int) throws {
-        _ = try editor.handle(
-            .setSelections(
-                SelectionSet([
-                    Selection(anchor: anchor, head: head)
-                ])))
+        _ = try editor.handle(.setSelections(SelectionSet([
+            Selection(anchor: anchor, head: head),
+        ])))
     }
 
     private func cursor(_ editor: Editor, _ at: Int) throws {
@@ -691,10 +686,9 @@ final class MarkedCompositionTests: XCTestCase {
 
         // Invalid composition range fails closed with no state mutation.
         let beforeText = editor.buffer.text
-        XCTAssertThrowsError(
-            try editor.updateMarkedComposition(
-                replacing: 2..<99, with: "x",
-                selectedRange16: NSRange(location: 0, length: 0)))
+        XCTAssertThrowsError(try editor.updateMarkedComposition(
+            replacing: 2..<99, with: "x",
+            selectedRange16: NSRange(location: 0, length: 0)))
         XCTAssertEqual(editor.buffer.text, beforeText)
         XCTAssertFalse(editor.isComposingMarkedText)
     }
@@ -804,8 +798,7 @@ final class MarkedCompositionTests: XCTestCase {
         let b = editor.buffer
         let startChar = b.lineStartChar(startRow)
         let nextStart = endRow + 1 < b.lineCount ? b.lineStartChar(endRow + 1) : b.lenChars
-        let endChar =
-            nextStart > startChar && b.slice((nextStart - 1)..<nextStart) == "\n"
+        let endChar = nextStart > startChar && b.slice((nextStart - 1)..<nextStart) == "\n"
             ? nextStart - 1 : nextStart
         return FoldRange(
             startByte: b.charToByte(startChar), endByte: b.charToByte(endChar),
@@ -1135,11 +1128,9 @@ final class AdoptSavedBaselineTests: XCTestCase {
 
     func testAdoptSavedBaselineTextPreservesLiveStateAndTruthTable() throws {
         let editor = Editor.fromText("base")
-        _ = try editor.handle(
-            .setSelections(
-                SelectionSet([
-                    Selection(anchor: 0, head: editor.buffer.lenChars)
-                ])))
+        _ = try editor.handle(.setSelections(SelectionSet([
+            Selection(anchor: 0, head: editor.buffer.lenChars),
+        ])))
         _ = try editor.handle(.paste("BASE!"))
         try cursor(editor, 2)
         let txBefore = editor.undoTree.transactionCount
@@ -1197,8 +1188,7 @@ final class AdoptSavedBaselineTests: XCTestCase {
     func testAdoptSavedBaselineBytesDecodeLikeExternalCheck() throws {
         // UTF-16LE BOM bytes for "saved\n"; comparison is over decoded
         // content, so UTF-8 disk bytes with the same text also match.
-        let discBytes: [UInt8] =
-            [0xFF, 0xFE]
+        let discBytes: [UInt8] = [0xFF, 0xFE]
             + Array("saved\n".utf16.flatMap { [UInt8($0 & 0xFF), UInt8($0 >> 8)] })
         let editor = Editor.fromText("live\n")
         XCTAssertTrue(editor.adoptSavedBaseline(bytes: discBytes))

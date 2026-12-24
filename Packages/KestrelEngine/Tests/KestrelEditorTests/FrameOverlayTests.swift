@@ -55,7 +55,7 @@ final class FrameOverlayTests: XCTestCase {
     ) -> [(x: Float, y: Float, w: Float, h: Float)] {
         frame.primitives.compactMap { primitive in
             guard case .rect(let x, let y, let w, let h, let runRGBA) = primitive,
-                runRGBA == rgba
+                  runRGBA == rgba
             else { return nil }
             return (x, y, w, h)
         }
@@ -80,10 +80,10 @@ final class FrameOverlayTests: XCTestCase {
     }
 
     private func fnv1a64(_ bytes: [UInt8]) -> UInt64 {
-        var hash: UInt64 = 0xCBF2_9CE4_8422_2325
+        var hash: UInt64 = 0xCBF29CE484222325
         for byte in bytes {
             hash ^= UInt64(byte)
-            hash = hash &* 0x100_0000_01B3
+            hash = hash &* 0x100000001B3
         }
         return hash
     }
@@ -95,15 +95,15 @@ final class FrameOverlayTests: XCTestCase {
     // the old 9-argument initializer stay source-compatible.
     func testFrameThemeDefaultsAndFrameThemeBridgeSourceCompatible() {
         let legacy = FrameTheme.default
-        XCTAssertEqual(legacy.background, 0x282A_36FF)
-        XCTAssertEqual(legacy.gutterBackground, 0x2122_2CFF)
-        XCTAssertEqual(legacy.currentLine, 0x4447_5AFF)
-        XCTAssertEqual(legacy.selection, 0xBD93_F966)
-        XCTAssertEqual(legacy.foreground, 0xF8F8_F2FF)
-        XCTAssertEqual(legacy.gutterForeground, 0x6272_A4FF)
-        XCTAssertEqual(legacy.caret, 0xF8F8_F2FF)
-        XCTAssertEqual(legacy.foldBackground, 0x4447_5AFF)
-        XCTAssertEqual(legacy.foldPlaceholder, 0x6272_A4FF)
+        XCTAssertEqual(legacy.background, 0x282A36FF)
+        XCTAssertEqual(legacy.gutterBackground, 0x21222CFF)
+        XCTAssertEqual(legacy.currentLine, 0x44475AFF)
+        XCTAssertEqual(legacy.selection, 0xBD93F966)
+        XCTAssertEqual(legacy.foreground, 0xF8F8F2FF)
+        XCTAssertEqual(legacy.gutterForeground, 0x6272A4FF)
+        XCTAssertEqual(legacy.caret, 0xF8F8F2FF)
+        XCTAssertEqual(legacy.foldBackground, 0x44475AFF)
+        XCTAssertEqual(legacy.foldPlaceholder, 0x6272A4FF)
 
         // Old 9-argument initializer remains source-compatible.
         let custom = FrameTheme(
@@ -132,32 +132,32 @@ final class FrameOverlayTests: XCTestCase {
         XCTAssertFalse(bridged.showFoldIndicator)
         XCTAssertEqual(bridged.tokenRemap, [:])
         XCTAssertEqual(bridged.vimPalette, .dracula)
-        XCTAssertEqual(bridged.diagnosticError, 0xFF55_55FF)
-        XCTAssertEqual(bridged.diagnosticWarning, 0xF1FA_8CFF)
-        XCTAssertEqual(bridged.diagnosticNote, 0x8BE9_FDFF)
+        XCTAssertEqual(bridged.diagnosticError, 0xFF5555FF)
+        XCTAssertEqual(bridged.diagnosticWarning, 0xF1FA8CFF)
+        XCTAssertEqual(bridged.diagnosticNote, 0x8BE9FDFF)
 
         // Shell kestrelNight parity: no current line, no gutter.
         let night = EditorFrameTheme.kestrelNight
-        XCTAssertEqual(night.background, 0x282A_36FF)
-        XCTAssertEqual(night.foreground, 0xF8F8_F2FF)
-        XCTAssertEqual(night.caret, 0xF8F8_F2FF)
-        XCTAssertEqual(night.selection, 0x4447_5AD9)
+        XCTAssertEqual(night.background, 0x282A36FF)
+        XCTAssertEqual(night.foreground, 0xF8F8F2FF)
+        XCTAssertEqual(night.caret, 0xF8F8F2FF)
+        XCTAssertEqual(night.selection, 0x44475AD9)
         XCTAssertNil(night.currentLine)
         XCTAssertFalse(night.showLineNumbers)
 
-        XCTAssertEqual(EditorFrameVimPalette.dracula.normal, 0xFF79_C6FF)
-        XCTAssertEqual(EditorFrameVimPalette.dracula.insert, 0x50FA_7BFF)
-        XCTAssertEqual(EditorFrameVimPalette.dracula.visual, 0xBD93_F9FF)
-        XCTAssertEqual(EditorFrameVimPalette.dracula.replace, 0xFF55_55FF)
-        XCTAssertEqual(EditorFrameVimPalette.dracula.select, 0xFFB8_6CFF)
+        XCTAssertEqual(EditorFrameVimPalette.dracula.normal, 0xFF79C6FF)
+        XCTAssertEqual(EditorFrameVimPalette.dracula.insert, 0x50FA7BFF)
+        XCTAssertEqual(EditorFrameVimPalette.dracula.visual, 0xBD93F9FF)
+        XCTAssertEqual(EditorFrameVimPalette.dracula.replace, 0xFF5555FF)
+        XCTAssertEqual(EditorFrameVimPalette.dracula.select, 0xFFB86CFF)
         XCTAssertEqual(
             EditorFrameVimPalette.dracula.color(for: .visualLine),
             EditorFrameVimPalette.dracula.visual)
         XCTAssertEqual(
             EditorFrameVimPalette.dracula.color(for: .selectBlock),
             EditorFrameVimPalette.dracula.select)
-        XCTAssertEqual(EditorFrameVimPalette.kestrelDay.normal, 0xC218_5BFF)
-        XCTAssertEqual(EditorFrameVimPalette.highContrast.normal, 0xFF8F_D6FF)
+        XCTAssertEqual(EditorFrameVimPalette.kestrelDay.normal, 0xC2185BFF)
+        XCTAssertEqual(EditorFrameVimPalette.highContrast.normal, 0xFF8FD6FF)
     }
 
     // Shell theme/options behavior: current-line, gutter visibility/style,
@@ -166,16 +166,16 @@ final class FrameOverlayTests: XCTestCase {
         let text = "alpha\nbeta\ngamma"
         let editor = Editor.fromText(text)
         let advance = editor.shaper.charAdvance(size: editor.fontSize)
-        setSelections(editor, [Selection.cursor(8)])  // line 1 ("beta")
+        setSelections(editor, [Selection.cursor(8)]) // line 1 ("beta")
         let theme = EditorFrameTheme(
-            background: 0x0101_01FF,
-            foreground: 0x0202_02FF,
-            caret: 0x0303_03FF,
-            selection: 0x0404_04FF,
-            currentLine: 0x1122_33FF,
-            gutterBackground: 0x4455_66FF,
-            gutterForeground: 0x7788_99FF,
-            gutterActiveForeground: 0xAABB_CCFF,
+            background: 0x010101FF,
+            foreground: 0x020202FF,
+            caret: 0x030303FF,
+            selection: 0x040404FF,
+            currentLine: 0x112233FF,
+            gutterBackground: 0x445566FF,
+            gutterForeground: 0x778899FF,
+            gutterActiveForeground: 0xAABBCCFF,
             showLineNumbers: true)
 
         let frame = editor.frame(
@@ -185,16 +185,15 @@ final class FrameOverlayTests: XCTestCase {
         XCTAssertEqual(
             try XCTUnwrap(rects(frame, rgba: theme.gutterBackground).first).w,
             gutterW, accuracy: 1e-4)
-        let current = try XCTUnwrap(
-            frame.primitives.compactMap {
-                primitive -> (x: Float, y: Float, w: Float, h: Float)? in
-                if case .rect(let x, let y, let w, let h, let rgba) = primitive,
-                    rgba == theme.currentLine
-                {
-                    return (x: x, y: y, w: w, h: h)
-                }
-                return nil
-            }.first)
+        let current = try XCTUnwrap(frame.primitives.compactMap {
+            primitive -> (x: Float, y: Float, w: Float, h: Float)? in
+            if case .rect(let x, let y, let w, let h, let rgba) = primitive,
+               rgba == theme.currentLine
+            {
+                return (x: x, y: y, w: w, h: h)
+            }
+            return nil
+        }.first)
         XCTAssertEqual(current.x, gutterW, accuracy: 1e-4)
         XCTAssertEqual(current.y, lineHeight, accuracy: 1e-4)
         XCTAssertEqual(current.w, 300 - gutterW, accuracy: 1e-4)
@@ -262,14 +261,14 @@ final class FrameOverlayTests: XCTestCase {
         let text = "header\nhidden1\nhidden2\ntail"
         let editor = Editor.fromText(text)
         fold(editor, headerLine: 0, hiddenThrough: 2)
-        let gutterBackground: UInt32 = 0x1111_11FF
-        let gutterForeground: UInt32 = 0x2222_22FF
-        let gutterActive: UInt32 = 0x3333_33FF
+        let gutterBackground: UInt32 = 0x111111FF
+        let gutterForeground: UInt32 = 0x222222FF
+        let gutterActive: UInt32 = 0x333333FF
         let theme = EditorFrameTheme(
-            background: 0x0000_00FF,
-            foreground: 0xEEEE_EEFF,
-            caret: 0xFFFF_FF00,
-            selection: 0x4444_44FF,
+            background: 0x000000FF,
+            foreground: 0xEEEEEEFF,
+            caret: 0xFFFFFF00,
+            selection: 0x444444FF,
             currentLine: nil,
             gutterBackground: gutterBackground,
             gutterForeground: gutterForeground,
@@ -303,27 +302,27 @@ final class FrameOverlayTests: XCTestCase {
         XCTAssertEqual(glyphRuns(frame, rgba: theme.foreground).count, 2)
         let indicator = glyphRuns(frame, rgba: gutterActive).filter { $0.x == 1 }
         XCTAssertEqual(indicator.count, 1)
-        XCTAssertEqual(indicator.first?.glyphs.map(\.glyphID), [43])  // "+"
+        XCTAssertEqual(indicator.first?.glyphs.map(\.glyphID), [43]) // "+"
 
         // Explicit overrides win over fallbacks.
         var explicit = theme
-        explicit.foldBackground = 0xAA00_00FF
-        explicit.foldPlaceholder = 0xBB00_00FF
-        explicit.foldIndicator = 0xCC00_00FF
+        explicit.foldBackground = 0xAA0000FF
+        explicit.foldPlaceholder = 0xBB0000FF
+        explicit.foldIndicator = 0xCC0000FF
         let explicitFrame = editor.frame(
             EditorFrameRequest(viewport: Viewport(0, 2, 300), theme: explicit))
-        XCTAssertFalse(rects(explicitFrame, rgba: 0xAA00_00FF).isEmpty)
-        XCTAssertEqual(glyphRuns(explicitFrame, rgba: 0xBB00_00FF).count, 1)
-        XCTAssertEqual(glyphRuns(explicitFrame, rgba: 0xCC00_00FF).count, 1)
+        XCTAssertFalse(rects(explicitFrame, rgba: 0xAA0000FF).isEmpty)
+        XCTAssertEqual(glyphRuns(explicitFrame, rgba: 0xBB0000FF).count, 1)
+        XCTAssertEqual(glyphRuns(explicitFrame, rgba: 0xCC0000FF).count, 1)
 
         // currentLine fallback when foldBackground nil and gutter bg 0.
         var noGutterBg = theme
         noGutterBg.gutterBackground = 0
-        noGutterBg.currentLine = 0xDD00_00FF
+        noGutterBg.currentLine = 0xDD0000FF
         XCTAssertEqual(
             EditorFrameTheme(frameTheme: FrameTheme.default).resolvedFoldBackground,
             FrameTheme.default.foldBackground)
-        XCTAssertEqual(noGutterBg.resolvedFoldBackground, 0xDD00_00FF)
+        XCTAssertEqual(noGutterBg.resolvedFoldBackground, 0xDD0000FF)
         var zeroFallback = theme
         zeroFallback.gutterForeground = 0
         zeroFallback.gutterActiveForeground = 0
@@ -355,11 +354,11 @@ final class FrameOverlayTests: XCTestCase {
     // colours; overlay spans apply after stored spans; unknown colours pass
     // through; foreground is never remapped.
     func testTokenRemapAppliesToHighlightsWithOverlayWins() throws {
-        let sourcePink: UInt32 = 0xFF79_C6FF
-        let mappedPink: UInt32 = 0xC218_5BFF
-        let sourceCyan: UInt32 = 0x8BE9_FDFF
-        let mappedCyan: UInt32 = 0x0A6D_82FF
-        let unknown: UInt32 = 0x1234_5678
+        let sourcePink: UInt32 = 0xFF79C6FF
+        let mappedPink: UInt32 = 0xC2185BFF
+        let sourceCyan: UInt32 = 0x8BE9FDFF
+        let mappedCyan: UInt32 = 0x0A6D82FF
+        let unknown: UInt32 = 0x12345678
         let text = "public class Foo {}"
         let editor = Editor.fromText(text)
         editor.setHighlights([
@@ -367,8 +366,8 @@ final class FrameOverlayTests: XCTestCase {
             HighlightSpan(range: 7..<10, rgba: unknown),
         ])
         let theme = EditorFrameTheme(
-            background: 0x282A_36FF, foreground: 0xF8F8_F2FF,
-            caret: 0xF8F8_F2FF, selection: 0x4447_5AD9,
+            background: 0x282A36FF, foreground: 0xF8F8F2FF,
+            caret: 0xF8F8F2FF, selection: 0x44475AD9,
             tokenRemap: [sourcePink: mappedPink, sourceCyan: mappedCyan])
         let overlay = EditorFrameOverlay(
             highlightSpans: [HighlightSpan(range: 0..<3, rgba: sourceCyan)])
@@ -388,7 +387,7 @@ final class FrameOverlayTests: XCTestCase {
         // "public" is 6 glyphs: overlay cyan wins 0..<3, mapped pink 3..<6.
         XCTAssertEqual(mappedCyanGlyphs, 3)
         XCTAssertEqual(mappedPinkGlyphs, 3)
-        XCTAssertEqual(unknownGlyphs, 3)  // "Foo"
+        XCTAssertEqual(unknownGlyphs, 3) // "Foo"
         XCTAssertEqual(foregroundGlyphs, text.count - 6 - 3)
         XCTAssertTrue(glyphRuns(frame, rgba: sourcePink).isEmpty)
         XCTAssertTrue(glyphRuns(frame, rgba: sourceCyan).isEmpty)
@@ -397,13 +396,13 @@ final class FrameOverlayTests: XCTestCase {
     // Review blocker 1: tokenRemap must never remap plain unhighlighted
     // foreground; only explicit stored/overlay spans remap.
     func testTokenRemapDoesNotRemapPlainForeground() throws {
-        let foreground: UInt32 = 0xFAFA_FAFF
-        let remappedForeground: UInt32 = 0x1122_33FF
+        let foreground: UInt32 = 0xFAFAFAFF
+        let remappedForeground: UInt32 = 0x112233FF
         let text = "plain text"
         let editor = Editor.fromText(text)
         let theme = EditorFrameTheme(
-            background: 0x0000_00FF, foreground: foreground,
-            caret: foreground, selection: 0x4447_5AD9,
+            background: 0x000000FF, foreground: foreground,
+            caret: foreground, selection: 0x44475AD9,
             tokenRemap: [foreground: remappedForeground])
         let plain = editor.frame(
             EditorFrameRequest(
@@ -433,11 +432,11 @@ final class FrameOverlayTests: XCTestCase {
     // (later array entry wins everywhere), not last-started/inner-wins.
     func testOverlayHighlightSpansWinOverlapsByAppendOrderBothDirections() throws {
         let text = "abcdefghij"
-        let pink: UInt32 = 0xFF79_C6FF
-        let red: UInt32 = 0xFF55_55FF
+        let pink: UInt32 = 0xFF79C6FF
+        let red: UInt32 = 0xFF5555FF
         let theme = EditorFrameTheme(
-            background: 0x0000_00FF, foreground: 0xF8F8_F2FF,
-            caret: 0xF8F8_F2FF, selection: 0x4447_5AD9)
+            background: 0x000000FF, foreground: 0xF8F8F2FF,
+            caret: 0xF8F8F2FF, selection: 0x44475AD9)
         let options = EditorFrameOptions(showGutter: false)
 
         // Stored broad span then overlay inner span: overlay wins inside.
@@ -509,21 +508,21 @@ final class FrameOverlayTests: XCTestCase {
         let editor = Editor.fromText(text)
         let advance = editor.shaper.charAdvance(size: editor.fontSize)
         setSelections(editor, [Selection(anchor: 0, head: 1)])
-        let selection: UInt32 = 0x1111_11FF
-        let findMatch: UInt32 = 0x2222_22FF
-        let findCurrent: UInt32 = 0x3333_33FF
+        let selection: UInt32 = 0x111111FF
+        let findMatch: UInt32 = 0x222222FF
+        let findCurrent: UInt32 = 0x333333FF
         let theme = EditorFrameTheme(
-            background: 0x0000_00FF, foreground: 0xFFFF_FFFF,
-            caret: 0xFFFF_FFFF, selection: selection,
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: selection,
             findHighlight: findMatch, findCurrentHighlight: findCurrent)
         let overlay = EditorFrameOverlay(
             additionalSelectionRanges: [
-                1..<2,  // column
-                3..<4,  // find
-                5..<6,  // yank flash
-                7..<8,  // incsearch
-                9..<10,  // visual
-                0..<0,  // empty ignored
+                1..<2, // column
+                3..<4, // find
+                5..<6, // yank flash
+                7..<8, // incsearch
+                9..<10, // visual
+                0..<0, // empty ignored
             ],
             findHighlights: [
                 EditorFrameFindHighlight(range: 4..<6, isCurrentMatch: false),
@@ -539,11 +538,8 @@ final class FrameOverlayTests: XCTestCase {
         XCTAssertEqual(selectionRects.first?.x ?? -1, 0)
         for (index, rect) in selectionRects.enumerated() {
             XCTAssertEqual(rect.y, 0, accuracy: 1e-4)
-            XCTAssertEqual(
-                rect.h,
-                editor.shaper.fontMetrics(
-                    .monospace(), size: editor.fontSize
-                ).lineHeight, accuracy: 1e-4)
+            XCTAssertEqual(rect.h, editor.shaper.fontMetrics(
+                .monospace(), size: editor.fontSize).lineHeight, accuracy: 1e-4)
             if index > 0 {
                 XCTAssertEqual(
                     rect.x, advance * Float(2 * (index - 1) + 1), accuracy: 1e-3,
@@ -588,12 +584,12 @@ final class FrameOverlayTests: XCTestCase {
         let editor = Editor.fromText(text)
         let advance = editor.shaper.charAdvance(size: editor.fontSize)
         let metrics = editor.shaper.fontMetrics(.monospace(), size: editor.fontSize)
-        let error: UInt32 = 0xEE00_00FF
-        let warning: UInt32 = 0xFFAA_00FF
-        let note: UInt32 = 0x00AA_FFFF
+        let error: UInt32 = 0xEE0000FF
+        let warning: UInt32 = 0xFFAA00FF
+        let note: UInt32 = 0x00AAFFFF
         let theme = EditorFrameTheme(
-            background: 0x0000_00FF, foreground: 0xFFFF_FFFF,
-            caret: 0xFFFF_FFFF, selection: 0x1111_11FF,
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: 0x111111FF,
             diagnosticError: error, diagnosticWarning: warning,
             diagnosticNote: note)
         let overlay = EditorFrameOverlay(
@@ -646,27 +642,24 @@ final class FrameOverlayTests: XCTestCase {
         XCTAssertEqual(
             firstErrorSquiggle.y,
             10 + metrics.lineHeight + metrics.ascent + 2, accuracy: 1e-3)
-        let warningYs = Set(
-            warningRects.filter { $0.x > 3 && $0.y > 10 }.map {
-                Int(($0.y * 10).rounded())
-            })
+        let warningYs = Set(warningRects.filter { $0.x > 3 && $0.y > 10 }.map {
+            Int(($0.y * 10).rounded())
+        })
         XCTAssertTrue(
             warningYs.contains(
                 Int(((10 + metrics.ascent + 2) * 10).rounded())),
             "even seam and odd drop form the wave: \(warningYs)")
         // Diagnostics paint after selection and before first glyph run.
-        let firstDiagnostic = try XCTUnwrap(
-            frame.primitives.firstIndex {
-                if case .rect(_, _, _, _, let rgba) = $0 {
-                    return rgba == error || rgba == warning || rgba == note
-                }
-                return false
-            })
-        let firstGlyph = try XCTUnwrap(
-            frame.primitives.firstIndex {
-                if case .glyphRun = $0 { return true }
-                return false
-            })
+        let firstDiagnostic = try XCTUnwrap(frame.primitives.firstIndex {
+            if case .rect(_, _, _, _, let rgba) = $0 {
+                return rgba == error || rgba == warning || rgba == note
+            }
+            return false
+        })
+        let firstGlyph = try XCTUnwrap(frame.primitives.firstIndex {
+            if case .glyphRun = $0 { return true }
+            return false
+        })
         XCTAssertLessThan(firstDiagnostic, firstGlyph)
     }
 
@@ -677,12 +670,12 @@ final class FrameOverlayTests: XCTestCase {
         let text = "one\ntwo"
         let editor = Editor.fromText(text)
         let advance = editor.shaper.charAdvance(size: editor.fontSize)
-        let warning: UInt32 = 0xFFAA_00FF
+        let warning: UInt32 = 0xFFAA00FF
         let theme = EditorFrameTheme(
-            background: 0x0000_00FF, foreground: 0xFFFF_FFFF,
-            caret: 0xFFFF_FFFF, selection: 0x1111_11FF,
-            gutterBackground: 0x2222_22FF, gutterForeground: 0x3333_33FF,
-            gutterActiveForeground: 0x4444_44FF, showLineNumbers: true,
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: 0x111111FF,
+            gutterBackground: 0x222222FF, gutterForeground: 0x333333FF,
+            gutterActiveForeground: 0x444444FF, showLineNumbers: true,
             diagnosticWarning: warning)
         let options = EditorFrameOptions.shell
         let overlay = EditorFrameOverlay(
@@ -708,10 +701,10 @@ final class FrameOverlayTests: XCTestCase {
     // Follow-up: newline-only and empty-line selections paint the line-end
     // cell like the shell selectionRects adapter.
     func testNewlineAndEmptyLineSelectionPaintsCell() throws {
-        let selection: UInt32 = 0x4444_44FF
+        let selection: UInt32 = 0x444444FF
         let theme = EditorFrameTheme(
-            background: 0x0000_00FF, foreground: 0xFFFF_FFFF,
-            caret: 0xFFFF_FFFF, selection: selection)
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: selection)
         let options = EditorFrameOptions(showGutter: false)
 
         // "abcd\nxy" selecting the newline scalar only.
@@ -776,10 +769,10 @@ final class FrameOverlayTests: XCTestCase {
         let editor = Editor.fromText("1\n2")
         let advance = editor.shaper.charAdvance(size: editor.fontSize)
         let theme = EditorFrameTheme(
-            background: 0x0000_00FF, foreground: 0xFFFF_FFFF,
-            caret: 0xFFFF_FFFF, selection: 0x4444_44FF,
-            gutterBackground: 0x1111_11FF, gutterForeground: 0x2222_22FF,
-            gutterActiveForeground: 0x3333_33FF, showLineNumbers: true)
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: 0x444444FF,
+            gutterBackground: 0x111111FF, gutterForeground: 0x222222FF,
+            gutterActiveForeground: 0x333333FF, showLineNumbers: true)
         for (minimumPadding, ratio) in [
             (Float(10), Float(0.25)), (Float(1), Float(0.5)),
         ] {
@@ -794,9 +787,8 @@ final class FrameOverlayTests: XCTestCase {
             let padding = max(minimumPadding, advance * ratio)
             let gutterW = advance + 2 * padding
             let numberRuns = glyphRuns(
-                frame, rgba: theme.gutterForeground
-            )
-            .filter { $0.x < gutterW }
+                frame, rgba: theme.gutterForeground)
+                .filter { $0.x < gutterW }
             XCTAssertEqual(numberRuns.count, 1)
             XCTAssertEqual(
                 numberRuns[0].x, gutterW - padding - advance, accuracy: 1e-3,
@@ -811,13 +803,13 @@ final class FrameOverlayTests: XCTestCase {
         setSelections(editor, [Selection.cursor(1), Selection.cursor(4)])
         let advance = editor.shaper.charAdvance(size: editor.fontSize)
         let metrics = editor.shaper.fontMetrics(.monospace(), size: editor.fontSize)
-        let currentLine: UInt32 = 0x1122_33FF
-        let activeGutter: UInt32 = 0xAABB_CCFF
+        let currentLine: UInt32 = 0x112233FF
+        let activeGutter: UInt32 = 0xAABBCCFF
         let theme = EditorFrameTheme(
-            background: 0x0000_00FF, foreground: 0xFFFF_FFFF,
-            caret: 0xFFFF_FFFF, selection: 0x4444_44FF,
-            currentLine: currentLine, gutterBackground: 0x2222_22FF,
-            gutterForeground: 0x3333_33FF,
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: 0x444444FF,
+            currentLine: currentLine, gutterBackground: 0x222222FF,
+            gutterForeground: 0x333333FF,
             gutterActiveForeground: activeGutter, showLineNumbers: true)
         let frame = editor.frame(
             EditorFrameRequest(
@@ -826,9 +818,8 @@ final class FrameOverlayTests: XCTestCase {
         let gutterW = 3 * advance
         let currentRects = rects(frame, rgba: currentLine)
         XCTAssertEqual(currentRects.count, 1)
-        XCTAssertEqual(
-            currentRects[0].y, 0, accuracy: 1e-3,
-            "primary (first) selection is on line 0")
+        XCTAssertEqual(currentRects[0].y, 0, accuracy: 1e-3,
+                       "primary (first) selection is on line 0")
         XCTAssertEqual(currentRects[0].x, gutterW, accuracy: 1e-3)
         let activeRuns = glyphRuns(frame, rgba: activeGutter)
         XCTAssertEqual(activeRuns.count, 1)
@@ -845,10 +836,10 @@ final class FrameOverlayTests: XCTestCase {
         let editor = Editor.fromText(text)
         let advance = editor.shaper.charAdvance(size: editor.fontSize)
         let metrics = editor.shaper.fontMetrics(.monospace(), size: editor.fontSize)
-        let cellColor: UInt32 = 0xABCD_EFFF
+        let cellColor: UInt32 = 0xABCDEFFF
         let theme = EditorFrameTheme(
-            background: 0x0000_00FF, foreground: 0xFFFF_FFFF,
-            caret: 0xFFFF_FFFF, selection: 0x4447_5AD9,
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: 0x44475AD9,
             easymotionBackground: cellColor)
         let overlay = EditorFrameOverlay(
             easymotionLabels: [
@@ -867,8 +858,8 @@ final class FrameOverlayTests: XCTestCase {
         let labeledGlyphs = glyphRuns(labeled, rgba: theme.foreground)
             .flatMap { $0.glyphs.map(\.glyphID) }
         XCTAssertEqual(labeledGlyphs.count, plainGlyphs.count)
-        XCTAssertEqual(plainGlyphs[8], 111)  // "o"
-        XCTAssertEqual(labeledGlyphs[8], 97)  // "a"
+        XCTAssertEqual(plainGlyphs[8], 111) // "o"
+        XCTAssertEqual(labeledGlyphs[8], 97) // "a"
         XCTAssertNotEqual(labeledGlyphs, plainGlyphs)
         let cells = rects(labeled, rgba: cellColor)
         XCTAssertEqual(cells.count, 1)
@@ -876,16 +867,14 @@ final class FrameOverlayTests: XCTestCase {
         XCTAssertEqual(cells[0].w, advance, accuracy: 1e-3)
         XCTAssertEqual(cells[0].y, 0, accuracy: 1e-3)
         XCTAssertEqual(cells[0].h, metrics.lineHeight, accuracy: 1e-3)
-        let cellIndex = try XCTUnwrap(
-            labeled.primitives.firstIndex {
-                if case .rect(_, _, _, _, let rgba) = $0 { return rgba == cellColor }
-                return false
-            })
-        let firstGlyphIndex = try XCTUnwrap(
-            labeled.primitives.firstIndex {
-                if case .glyphRun = $0 { return true }
-                return false
-            })
+        let cellIndex = try XCTUnwrap(labeled.primitives.firstIndex {
+            if case .rect(_, _, _, _, let rgba) = $0 { return rgba == cellColor }
+            return false
+        })
+        let firstGlyphIndex = try XCTUnwrap(labeled.primitives.firstIndex {
+            if case .glyphRun = $0 { return true }
+            return false
+        })
         XCTAssertLessThan(cellIndex, firstGlyphIndex)
 
         // CoreText path: real CGGlyph ids and shaped positions.
@@ -942,8 +931,8 @@ final class FrameOverlayTests: XCTestCase {
         let invalidOverlay = EditorFrameOverlay(
             easymotionLabels: [
                 EditorFrameEasymotionLabel(scalarOffset: -1, label: "a"),
-                EditorFrameEasymotionLabel(scalarOffset: 2, label: "b"),  // newline
-                EditorFrameEasymotionLabel(scalarOffset: 5, label: "c"),  // EOF
+                EditorFrameEasymotionLabel(scalarOffset: 2, label: "b"), // newline
+                EditorFrameEasymotionLabel(scalarOffset: 5, label: "c"), // EOF
                 EditorFrameEasymotionLabel(scalarOffset: 0, label: ""),
             ])
         let invalidPlain = invalidEditor.frame(
@@ -965,11 +954,11 @@ final class FrameOverlayTests: XCTestCase {
         let editor = Editor.fromText("abc\ndef")
         let advance = editor.shaper.charAdvance(size: editor.fontSize)
         let metrics = editor.shaper.fontMetrics(.monospace(), size: editor.fontSize)
-        setSelections(editor, [Selection.cursor(5)])  // line1 col1
-        let selection: UInt32 = 0x1122_33FF
-        let caret: UInt32 = 0xAABB_CCFF
+        setSelections(editor, [Selection.cursor(5)]) // line1 col1
+        let selection: UInt32 = 0x112233FF
+        let caret: UInt32 = 0xAABBCCFF
         let theme = EditorFrameTheme(
-            background: 0x0000_00FF, foreground: 0xFFFF_FFFF,
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
             caret: caret, selection: selection)
         let options = EditorFrameOptions(showGutter: false)
         func build(
@@ -1003,64 +992,56 @@ final class FrameOverlayTests: XCTestCase {
 
         // Underline: final 2pt rect at the cell bottom in resolved colour.
         let underline = build(.underline)
-        guard
-            case .rect(let ux, let uy, let uw, let uh, let ur) =
-                underline.primitives.last
+        guard case .rect(let ux, let uy, let uw, let uh, let ur) =
+            underline.primitives.last
         else { return XCTFail("underline caret must end in a rect") }
         XCTAssertEqual(ux, advance, accuracy: 1e-3)
         XCTAssertEqual(uy, metrics.lineHeight + metrics.lineHeight - 2, accuracy: 1e-3)
         XCTAssertEqual(uw, advance, accuracy: 1e-3)
         XCTAssertEqual(uh, 2, accuracy: 1e-3)
         XCTAssertEqual(ur, caret)
-        XCTAssertFalse(
-            underline.primitives.contains {
-                if case .caret = $0 { return true }
-                return false
-            })
+        XCTAssertFalse(underline.primitives.contains {
+            if case .caret = $0 { return true }
+            return false
+        })
 
         // Block: selection-colour cell painted under glyphs, no wire caret.
-        let block = build(.block, caretColor: 0x0102_0304)
+        let block = build(.block, caretColor: 0x01020304)
         let blockRects = rects(block, rgba: selection)
         XCTAssertEqual(blockRects.count, 1)
         XCTAssertEqual(blockRects[0].x, advance, accuracy: 1e-3)
         XCTAssertEqual(blockRects[0].y, metrics.lineHeight, accuracy: 1e-3)
         XCTAssertEqual(blockRects[0].w, advance, accuracy: 1e-3)
-        let blockIndex = try XCTUnwrap(
-            block.primitives.firstIndex {
-                if case .rect(_, _, _, _, let rgba) = $0 { return rgba == selection }
-                return false
-            })
-        let firstGlyph = try XCTUnwrap(
-            block.primitives.firstIndex {
-                if case .glyphRun = $0 { return true }
-                return false
-            })
+        let blockIndex = try XCTUnwrap(block.primitives.firstIndex {
+            if case .rect(_, _, _, _, let rgba) = $0 { return rgba == selection }
+            return false
+        })
+        let firstGlyph = try XCTUnwrap(block.primitives.firstIndex {
+            if case .glyphRun = $0 { return true }
+            return false
+        })
         XCTAssertLessThan(blockIndex, firstGlyph)
-        XCTAssertFalse(
-            block.primitives.contains {
-                if case .caret = $0 { return true }
-                return false
-            })
+        XCTAssertFalse(block.primitives.contains {
+            if case .caret = $0 { return true }
+            return false
+        })
 
         // Hollow block: four 1.5pt border rects in caret colour under glyphs.
-        let override: UInt32 = 0x0102_0304
+        let override: UInt32 = 0x01020304
         let hollow = build(.hollowBlock, caretColor: override)
         let borderRects = rects(hollow, rgba: override)
         XCTAssertEqual(borderRects.count, 4)
-        XCTAssertTrue(
-            borderRects.allSatisfy {
-                ($0.w == 1.5 || $0.h == 1.5) && $0.x >= advance - 1e-3
-            })
-        let hollowIndex = try XCTUnwrap(
-            hollow.primitives.firstIndex {
-                if case .rect(_, _, _, _, let rgba) = $0 { return rgba == override }
-                return false
-            })
-        let hollowGlyph = try XCTUnwrap(
-            hollow.primitives.firstIndex {
-                if case .glyphRun = $0 { return true }
-                return false
-            })
+        XCTAssertTrue(borderRects.allSatisfy {
+            ($0.w == 1.5 || $0.h == 1.5) && $0.x >= advance - 1e-3
+        })
+        let hollowIndex = try XCTUnwrap(hollow.primitives.firstIndex {
+            if case .rect(_, _, _, _, let rgba) = $0 { return rgba == override }
+            return false
+        })
+        let hollowGlyph = try XCTUnwrap(hollow.primitives.firstIndex {
+            if case .glyphRun = $0 { return true }
+            return false
+        })
         XCTAssertLessThan(hollowIndex, hollowGlyph)
 
         // Vim palette modes tint the caret; explicit caretColor wins.
@@ -1110,29 +1091,27 @@ final class FrameOverlayTests: XCTestCase {
         fold(editor, headerLine: 0, hiddenThrough: 2)
         let advance = editor.shaper.charAdvance(size: editor.fontSize)
         let metrics = editor.shaper.fontMetrics(.monospace(), size: editor.fontSize)
-        let selection: UInt32 = 0x4444_44FF
-        let cell: UInt32 = 0xABCD_EFFF
-        let error: UInt32 = 0xEE00_00FF
+        let selection: UInt32 = 0x444444FF
+        let cell: UInt32 = 0xABCDEFFF
+        let error: UInt32 = 0xEE0000FF
         let theme = EditorFrameTheme(
-            background: 0x0000_00FF, foreground: 0xEEEE_EEFF,
-            caret: 0xFFFF_FFFF, selection: selection,
-            currentLine: nil, gutterBackground: 0x1111_11FF,
-            gutterForeground: 0x2222_22FF,
-            gutterActiveForeground: 0x3333_33FF,
+            background: 0x000000FF, foreground: 0xEEEEEEFF,
+            caret: 0xFFFFFFFF, selection: selection,
+            currentLine: nil, gutterBackground: 0x111111FF,
+            gutterForeground: 0x222222FF,
+            gutterActiveForeground: 0x333333FF,
             showLineNumbers: true,
             diagnosticError: error,
-            foldBackground: 0x5555_55FF,
-            foldPlaceholder: 0x6666_66FF,
-            foldIndicator: 0x7777_77FF,
+            foldBackground: 0x555555FF,
+            foldPlaceholder: 0x666666FF,
+            foldIndicator: 0x777777FF,
             showFoldIndicator: true,
             easymotionBackground: cell)
         let hiddenLineStart = editor.buffer.lineStartChar(1)
         let hiddenLineEnd = editor.buffer.lineStartChar(3)
-        setSelections(
-            editor,
-            [
-                Selection(anchor: hiddenLineStart, head: hiddenLineEnd)
-            ])
+        setSelections(editor, [
+            Selection(anchor: hiddenLineStart, head: hiddenLineEnd)
+        ])
         let overlay = EditorFrameOverlay(
             problemUnderlines: [
                 EditorFrameProblemUnderline(
@@ -1184,11 +1163,11 @@ final class FrameOverlayTests: XCTestCase {
         let shaper = CoreTextMonospaceShaper()
         let advance = shaper.charAdvance(for: font)
         let lineHeight = shaper.fontMetrics(font).lineHeight
-        let selection: UInt32 = 0x4444_44FF
-        let cell: UInt32 = 0xABCD_EFFF
+        let selection: UInt32 = 0x444444FF
+        let cell: UInt32 = 0xABCDEFFF
         let theme = EditorFrameTheme(
-            background: 0x0000_00FF, foreground: 0xFFFF_FFFF,
-            caret: 0xFFFF_FFFF, selection: selection,
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: selection,
             easymotionBackground: cell)
         let options = EditorFrameOptions(showGutter: false)
 
@@ -1262,11 +1241,11 @@ final class FrameOverlayTests: XCTestCase {
         let advance = CoreTextMonospaceShaper().charAdvance(for: font)
         setSelections(editor, [Selection.cursor(8)])
         let theme = EditorFrameTheme(
-            background: 0x0000_00FF, foreground: 0xFFFF_FFFF,
-            caret: 0xFFFF_FFFF, selection: 0x4444_44FF,
-            currentLine: 0x2222_22FF, gutterBackground: 0x1111_11FF,
-            gutterForeground: 0x3333_33FF,
-            gutterActiveForeground: 0x4444_44FF, showLineNumbers: true)
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: 0x444444FF,
+            currentLine: 0x222222FF, gutterBackground: 0x111111FF,
+            gutterForeground: 0x333333FF,
+            gutterActiveForeground: 0x444444FF, showLineNumbers: true)
 
         for options in [EditorFrameOptions.shell, EditorFrameOptions.frame] {
             let request = EditorFrameRequest(
@@ -1275,8 +1254,7 @@ final class FrameOverlayTests: XCTestCase {
             let frame = editor.frameWithCoreText(request, font: font)
             let info = try XCTUnwrap(editor.lastFrameInfo)
             let geometry = editor.layoutGeometry(
-                widthPoints: width,
-                options: EditorLayoutOptions(
+                widthPoints: width, options: EditorLayoutOptions(
                     contentInsetTop: options.contentInsetTop,
                     contentInsetLeft: options.contentInsetLeft,
                     gutterStyle: options.gutterStyle,
@@ -1295,13 +1273,11 @@ final class FrameOverlayTests: XCTestCase {
                 max(0, width - editor.gutterWidth), accuracy: 1e-3)
 
             // Caret row/geometry agrees between frame primitive and facade.
-            let caretCell = try XCTUnwrap(
-                frame.primitives.last.flatMap {
-                    primitive
-                        -> (x: Float, y: Float)? in
-                    if case .caret(let x, let y, _, _) = primitive { return (x, y) }
-                    return nil
-                })
+            let caretCell = try XCTUnwrap(frame.primitives.last.flatMap { primitive
+                -> (x: Float, y: Float)? in
+                if case .caret(let x, let y, _, _) = primitive { return (x, y) }
+                return nil
+            })
             let layoutCaret = editor.caretRect(
                 forCharIndex: 8, widthPoints: width,
                 options: EditorLayoutOptions(
@@ -1375,14 +1351,13 @@ final class FrameOverlayTests: XCTestCase {
                 monoEditor.displayRowCount(widthPoints: monoWidth),
                 geometry.totalDisplayRows)
             XCTAssertGreaterThan(geometry.totalDisplayRows, 1)
-            let caretCell = try XCTUnwrap(
-                frame.primitives.last.flatMap {
-                    primitive -> (x: Float, y: Float)? in
-                    if case .caret(let x, let y, _, _) = primitive {
-                        return (x, y)
-                    }
-                    return nil
-                })
+            let caretCell = try XCTUnwrap(frame.primitives.last.flatMap {
+                primitive -> (x: Float, y: Float)? in
+                if case .caret(let x, let y, _, _) = primitive {
+                    return (x, y)
+                }
+                return nil
+            })
             let layoutCaret = monoEditor.caretRect(
                 forCharIndex: 8, widthPoints: monoWidth,
                 options: layoutOptions)
@@ -1409,13 +1384,11 @@ final class FrameOverlayTests: XCTestCase {
         XCTAssertEqual(
             editor.lastFrameInfo?.totalDisplayRows,
             editor.layoutGeometry(
-                widthPoints: reproWidth, options: shellLayout
-            ).totalDisplayRows)
+                widthPoints: reproWidth, options: shellLayout).totalDisplayRows)
         XCTAssertEqual(
             editor.displayRowCount(widthPoints: reproWidth),
             editor.layoutGeometry(
-                widthPoints: reproWidth, options: shellLayout
-            ).totalDisplayRows)
+                widthPoints: reproWidth, options: shellLayout).totalDisplayRows)
     }
 
     // MARK: - Damage metadata
@@ -1498,7 +1471,7 @@ final class FrameOverlayTests: XCTestCase {
 
         // Selection/caret move damages old and new lines.
         var caretMoved = base
-        caretMoved.selections = [11..<11]  // line 2
+        caretMoved.selections = [11..<11] // line 2
         XCTAssertEqual(
             EditorFrameDamageCalculator.compute(
                 old: base, new: caretMoved, viewportWidth: 200),
@@ -1508,7 +1481,7 @@ final class FrameOverlayTests: XCTestCase {
             ]))
         // Adjacent lines merge into one band.
         var caretNext = base
-        caretNext.selections = [6..<6]  // line 1
+        caretNext.selections = [6..<6] // line 1
         XCTAssertEqual(
             EditorFrameDamageCalculator.compute(
                 old: base, new: caretNext, viewportWidth: 200),
@@ -1617,8 +1590,7 @@ final class FrameOverlayTests: XCTestCase {
     func testRequestDamageExplicitFullRedrawAndInvalidInputs() throws {
         let editor = Editor.fromText("abc\ndef")
         let lineHeight = editor.shaper.fontMetrics(
-            .monospace(), size: editor.fontSize
-        ).lineHeight
+            .monospace(), size: editor.fontSize).lineHeight
         let width: Float = 200
         let viewport = Viewport(0, 2, width)
         let legacy = editor.frame(EditorFrameRequest(viewport: viewport))
@@ -1669,15 +1641,15 @@ final class FrameOverlayTests: XCTestCase {
     func testInvalidAndNonFiniteInputsSanitize() throws {
         let editor = Editor.fromText("abc\ndef")
         let theme = EditorFrameTheme(
-            background: 0x0000_00FF, foreground: 0xFFFF_FFFF,
-            caret: 0xFFFF_FFFF, selection: 0x4444_44FF,
-            currentLine: 0x2222_22FF, gutterBackground: 0x1111_11FF,
-            gutterForeground: 0x3333_33FF,
-            gutterActiveForeground: 0x4444_44FF, showLineNumbers: true,
-            easymotionBackground: 0x5555_55FF)
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: 0x444444FF,
+            currentLine: 0x222222FF, gutterBackground: 0x111111FF,
+            gutterForeground: 0x333333FF,
+            gutterActiveForeground: 0x444444FF, showLineNumbers: true,
+            easymotionBackground: 0x555555FF)
         let overlay = EditorFrameOverlay(
             additionalSelectionRanges: [-5..<2, 100..<200, 4..<4],
-            highlightSpans: [HighlightSpan(range: -2..<99, rgba: 0x1234_56FF)],
+            highlightSpans: [HighlightSpan(range: -2..<99, rgba: 0x123456FF)],
             findHighlights: [
                 EditorFrameFindHighlight(range: -1..<2, isCurrentMatch: true)
             ],
@@ -1739,7 +1711,7 @@ final class FrameOverlayTests: XCTestCase {
         let text = "let x = 1;\nsecond\tline\nthird 中"
         let editor = Editor.fromText(text)
         editor.setHighlights([
-            HighlightSpan(range: 4..<8, rgba: 0xFF79_C6FF)
+            HighlightSpan(range: 4..<8, rgba: 0xFF79C6FF)
         ])
         let viewport = Viewport(0, 3, 200)
         let oldFrame = editor.frameWithTheme(viewport, theme: .default)
@@ -1750,7 +1722,7 @@ final class FrameOverlayTests: XCTestCase {
         let oldBytes = try encode(oldFrame)
         let newBytes = try encode(newFrame)
         XCTAssertEqual(newBytes, oldBytes)
-        XCTAssertEqual(fnv1a64(oldBytes), 3_346_148_497_045_742_581, "pinned legacy bytes")
+        XCTAssertEqual(fnv1a64(oldBytes), 3346148497045742581, "pinned legacy bytes")
 
         let font = monoFont(editor.fontSize)
         let oldCore = editor.frameWithCoreTextResult(
@@ -1767,12 +1739,12 @@ final class FrameOverlayTests: XCTestCase {
     func testKDL1EncodeDecodeUnaffected() throws {
         let editor = Editor.fromText("one two\nthree")
         let theme = EditorFrameTheme(
-            background: 0x282A_36FF, foreground: 0xF8F8_F2FF,
-            caret: 0xFFFF_FFFF, selection: 0x4447_5AD9,
-            currentLine: 0x4447_5AFF, gutterBackground: 0x2122_2CFF,
-            gutterForeground: 0x6272_A4FF,
-            gutterActiveForeground: 0xF8F8_F2FF, showLineNumbers: true,
-            diagnosticError: 0xFF55_55FF)
+            background: 0x282A36FF, foreground: 0xF8F8F2FF,
+            caret: 0xFFFFFFFF, selection: 0x44475AD9,
+            currentLine: 0x44475AFF, gutterBackground: 0x21222CFF,
+            gutterForeground: 0x6272A4FF,
+            gutterActiveForeground: 0xF8F8F2FF, showLineNumbers: true,
+            diagnosticError: 0xFF5555FF)
         let overlay = EditorFrameOverlay(
             additionalSelectionRanges: [0..<3],
             findHighlights: [
@@ -1815,10 +1787,10 @@ final class FrameOverlayTests: XCTestCase {
     func testShowPrimarySelectionFalseSuppressesPrimaryButKeepsOverlayRanges() {
         let editor = Editor.fromText("hello world")
         setSelections(editor, [Selection(anchor: 0, head: 5)])
-        let selection: UInt32 = 0x4444_44FF
+        let selection: UInt32 = 0x444444FF
         let theme = EditorFrameTheme(
-            background: 0x0000_00FF, foreground: 0xFFFF_FFFF,
-            caret: 0xFFFF_FFFF, selection: selection)
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: selection)
         let viewport = Viewport(0, 1, 300)
         let shown = editor.frame(
             EditorFrameRequest(viewport: viewport, theme: theme))
@@ -1840,8 +1812,7 @@ final class FrameOverlayTests: XCTestCase {
         }
         let advance = editor.shaper.charAdvance(size: editor.fontSize)
         let lineHeight = editor.shaper.fontMetrics(
-            .monospace(), size: editor.fontSize
-        ).lineHeight
+            .monospace(), size: editor.fontSize).lineHeight
         XCTAssertEqual(carets.count, 1, "suppressing selection keeps the caret")
         XCTAssertEqual(carets[0].x, 5 * advance, accuracy: 1e-3)
         XCTAssertEqual(carets[0].h, lineHeight, accuracy: 1e-3)
@@ -1849,12 +1820,10 @@ final class FrameOverlayTests: XCTestCase {
 
         // The flag withholds every live selection in the slice (not a
         // per-selection multi-cursor mask); all carets still paint.
-        setSelections(
-            editor,
-            [
-                Selection(anchor: 0, head: 5),
-                Selection(anchor: 6, head: 11),
-            ])
+        setSelections(editor, [
+            Selection(anchor: 0, head: 5),
+            Selection(anchor: 6, head: 11),
+        ])
         let multiHidden = editor.frame(
             EditorFrameRequest(
                 viewport: viewport, theme: theme,
@@ -1877,8 +1846,7 @@ final class FrameOverlayTests: XCTestCase {
                     showGutter: false, showPrimarySelection: false)))
         let overlayRects = rects(overlayShown, rgba: selection)
         XCTAssertEqual(overlayRects.count, 1)
-        XCTAssertGreaterThan(
-            overlayRects[0].x, 5 * editor.shaper.charAdvance(size: editor.fontSize))
+        XCTAssertGreaterThan(overlayRects[0].x, 5 * editor.shaper.charAdvance(size: editor.fontSize))
         XCTAssertEqual(
             editor.frame(
                 EditorFrameRequest(
@@ -1895,11 +1863,11 @@ final class FrameOverlayTests: XCTestCase {
         let shaper = CoreTextMonospaceShaper()
         let advance = shaper.charAdvance(for: font)
         let metrics = shaper.fontMetrics(font)
-        let foreground: UInt32 = 0xEEEE_EEFF
-        let selection: UInt32 = 0x4444_44FF
+        let foreground: UInt32 = 0xEEEEEEFF
+        let selection: UInt32 = 0x444444FF
         let theme = EditorFrameTheme(
-            background: 0x0000_00FF, foreground: foreground,
-            caret: 0xFFFF_FFFF, selection: selection)
+            background: 0x000000FF, foreground: foreground,
+            caret: 0xFFFFFFFF, selection: selection)
         let editor = Editor(
             buffer: Buffer.fromText("abcdefghij"),
             config: EditorConfig(fontSize: 14, showGutter: false))
@@ -1977,17 +1945,15 @@ final class FrameOverlayTests: XCTestCase {
         fold(editor, headerLine: 0, hiddenThrough: 2)
         let hiddenStart = editor.buffer.lineStartChar(1)
         let hiddenEnd = editor.buffer.lineStartChar(3)
-        setSelections(
-            editor,
-            [
-                Selection(anchor: hiddenStart, head: hiddenEnd)
-            ])
-        let selection: UInt32 = 0x4444_44FF
+        setSelections(editor, [
+            Selection(anchor: hiddenStart, head: hiddenEnd)
+        ])
+        let selection: UInt32 = 0x444444FF
         let theme = EditorFrameTheme(
-            background: 0x0000_00FF, foreground: 0xFFFF_FFFF,
-            caret: 0xFFFF_FFFF, selection: selection,
-            gutterBackground: 0x1111_11FF, gutterForeground: 0x2222_22FF,
-            gutterActiveForeground: 0x3333_33FF, showLineNumbers: true)
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: selection,
+            gutterBackground: 0x111111FF, gutterForeground: 0x222222FF,
+            gutterActiveForeground: 0x333333FF, showLineNumbers: true)
         let options = EditorFrameOptions(
             showGutter: true, gutterStyle: .padded(),
             contentInsetTop: 10, contentInsetLeft: 14)
