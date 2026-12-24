@@ -684,14 +684,6 @@ public final class MetalEditorView: UIView {
             vimWorkspaceRoot = newWorkspaceRoot
             isSwitchingDocument = false
             document = newDocument
-            // Live-view wrap guard: the view's fold display map and
-            // interaction geometry assume unwrapped rows; normalize once
-            // at attach instead of mutating EditorConfig from geometry
-            // getters. Direct-frame wrap rendering stays covered by
-            // LiveEditorFrameSource tests.
-            if newDocument.editor.config.wrapEnabled {
-                newDocument.editor.setWrapEnabled(false)
-            }
             documentObserverToken = newDocument.addChangeObserver { [weak self] change in
                 self?.documentDidChange(change)
             }
@@ -1345,13 +1337,6 @@ public final class MetalEditorView: UIView {
         fullRedraw: Bool,
         damage: [DisplayListDamageRect]
     ) -> LiveEditorFrameResult {
-        // Attach normalized wrap off for the live view; assert the
-        // invariant so a host re-enabling wrap on an attached document is
-        // caught rather than silently mixing wrap rows with the
-        // unwrapped view fold map.
-        assert(
-            !(document?.editor.config.wrapEnabled ?? false),
-            "wrapEnabled is guarded off for the attached live view")
         let snapshotText = text
         // Memoized per exact text for the syntax highlighter's line
         // mapping only; no per-frame full-string frame layout.
@@ -1751,16 +1736,42 @@ public final class MetalEditorView: UIView {
               rawRow < Double(geometry.displayRowCount)
         else { return nil }
         let displayRow = Int(floor(rawRow))
-        guard let row = map.row(at: displayRow), row.isClosedHeader,
+        // The engine display map is fold+wrap aware: resolve the display row
+        // to its visible logical line first, then map that line through the
+        // unwrapped fold-only map. Wrapped continuation rows are never fold
+        // headers.
+        guard let logicalLine = geometry.logicalLine(forDisplayRow: displayRow),
+              let foldRowIndex = map.displayRow(forLogicalLine: logicalLine),
+              let row = map.row(at: foldRowIndex), row.isClosedHeader,
+              row.logicalLine == logicalLine,
               let line = geometry.line(at: row.logicalLine)
         else { return nil }
         let leftInset = geometry.textLeftInset
         let gutterW = leftInset - geometry.contentInsetLeft
-        // Gutter indicator target: the gutter's fold cell for the row.
+        let firstHeaderRow = geometry.displayRow(forLogicalLine: row.logicalLine)
+            ?? displayRow
+        // Gutter indicator target: the gutter's fold cell is painted on the
+        // header logical line's FIRST display row (wrapped continuation
+        // rows and the placeholder suffix live on the last row).
         if gutterW > 0, point.x < gutterW {
-            return row.logicalLine
+            return displayRow == firstHeaderRow ? row.logicalLine : nil
         }
-        // Placeholder suffix target (`  ... N line(s)`).
+        // Placeholder suffix target (`  ... N line(s)`), painted on the
+        // logical line's last display row when the header itself wraps.
+        let lastHeaderRow: Int
+        if geometry.isWrapEnabled,
+           let headerRange = geometry.lineCharacterRange(at: row.logicalLine),
+           !headerRange.isEmpty
+        {
+            let endRect = geometry.caretRect(
+                forCharacterIndex: headerRange.upperBound, scrollOffset: .zero)
+            lastHeaderRow = max(
+                0, Int(floor((endRect.minY - geometry.contentInsetTop)
+                    / geometry.lineHeight)))
+        } else {
+            lastHeaderRow = firstHeaderRow
+        }
+        guard displayRow == lastHeaderRow else { return nil }
         let suffixStartX = leftInset
             + CGFloat(geometry.displayColumnCount(of: line.text)) * geometry.charAdvance
             - scrollOffset.x
@@ -1917,9 +1928,9 @@ public final class MetalEditorView: UIView {
                 w: Float(bounds.width), h: Float(selection.rect.height)))
         }
         if rects.isEmpty {
+            let row = geometry.displayRow(forCharacterIndex: range.lowerBound)
             let top = Int((geometry.contentInsetTop
-                + CGFloat(geometry.displayRow(forCharacterIndex: range.lowerBound))
-                    * geometry.lineHeight - scrollOffset.y) * 100)
+                + CGFloat(row) * geometry.lineHeight - scrollOffset.y) * 100)
             if seenY.insert(top).inserted {
                 rects.append(DisplayListDamageRect(
                     x: 0, y: Float(CGFloat(top) / 100), w: Float(bounds.width),
@@ -2002,10 +2013,19 @@ public final class MetalEditorView: UIView {
         clampScrollOffset()
 
         let metrics = currentFontMetrics
-        let damage = builder.damageRects(oldText: oldText, newText: newText,
+        let damage: [DisplayListDamageRect]
+        if document.editor.config.wrapEnabled
+            || !document.foldState.hiddenLines.isEmpty
+        {
+            // Wrapped/folded rows do not map 1:1 to logical lines; the
+            // legacy builder damage helper cannot band them safely.
+            damage = []
+        } else {
+            damage = builder.damageRects(oldText: oldText, newText: newText,
                                          viewportSize: bounds.size,
                                          scrollOffset: scrollOffset, metrics: metrics,
                                          theme: theme, foldMap: foldMap)
+        }
         if damage.isEmpty {
             requestRedraw(.full)
         } else {
@@ -2408,10 +2428,19 @@ extension MetalEditorView {
         clampScrollOffset()
 
         let metrics = currentFontMetrics
-        let damage = builder.damageRects(oldText: oldText, newText: newText,
+        let damage: [DisplayListDamageRect]
+        if document.editor.config.wrapEnabled
+            || !document.foldState.hiddenLines.isEmpty
+        {
+            // Wrapped/folded rows do not map 1:1 to logical lines; the
+            // legacy builder damage helper cannot band them safely.
+            damage = []
+        } else {
+            damage = builder.damageRects(oldText: oldText, newText: newText,
                                          viewportSize: bounds.size,
                                          scrollOffset: scrollOffset, metrics: metrics,
                                          theme: theme, foldMap: foldMap)
+        }
         if damage.isEmpty {
             requestRedraw(.full)
         } else {

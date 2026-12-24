@@ -383,19 +383,47 @@ extension MetalEditorView: UIAccessibilityReadingContent {
         else { return .zero }
         let line = lines[logicalLine]
         var columns = geometry.displayColumnCount(of: line.text)
-        if let foldRow = foldMap.row(at: lineNumber), foldRow.isClosedHeader {
-            columns += foldRow.placeholderText.count
+        let foldRow = foldMap.displayRow(forLogicalLine: logicalLine)
+            .flatMap { foldMap.row(at: $0) }
+        let isClosedHeader = foldRow?.isClosedHeader == true
+        if isClosedHeader {
+            columns += foldRow?.placeholderText.count ?? 0
         }
-        let width = max(
+        var rowX = geometry.textLeftInset
+        var width = max(
             geometry.charAdvance,
             CGFloat(columns) * geometry.charAdvance)
-        let bounds = CGRect(
-            x: geometry.textLeftInset - scrollOffset.x,
+        if geometry.isWrapEnabled, let charRange = geometry.lineCharacterRange(at: logicalLine),
+           charRange.lowerBound < charRange.upperBound
+        {
+            // Wrapped rows occupy only their engine segment width. Ask the
+            // same engine selection geometry for the segment rect on this
+            // display row (content coordinates, scroll zero) so reading
+            // frames follow wrap columns instead of the full logical line.
+            let rects = geometry.selectionRects(
+                forCharacterRange: charRange, scrollOffset: .zero)
+            let targetY = geometry.contentInsetTop
+                + CGFloat(lineNumber) * geometry.lineHeight
+            if let segment = rects.min(by: {
+                abs($0.rect.minY - targetY) < abs($1.rect.minY - targetY)
+            }), abs(segment.rect.minY - targetY) < 0.5 {
+                rowX = segment.rect.minX
+                width = max(geometry.charAdvance, segment.rect.width)
+                let headerLastRow = isClosedHeader
+                    && geometry.displayRow(forCharacterIndex: charRange.upperBound) == lineNumber
+                if headerLastRow {
+                    width += CGFloat(foldRow?.placeholderText.count ?? 0)
+                        * geometry.charAdvance
+                }
+            }
+        }
+        let frameRect = CGRect(
+            x: rowX - scrollOffset.x,
             y: geometry.contentInsetTop
                 + CGFloat(lineNumber) * geometry.lineHeight - scrollOffset.y,
             width: width,
             height: geometry.lineHeight)
-        return UIAccessibility.convertToScreenCoordinates(bounds, in: self)
+        return UIAccessibility.convertToScreenCoordinates(frameRect, in: self)
     }
 
     public func accessibilityPageContent() -> String? {
