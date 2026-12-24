@@ -590,11 +590,16 @@ final class EditorGeometryAdapter {
         return editor.lineAndDisplayColumn(forCharIndex: scalar)
     }
 
+    var isWrapEnabled: Bool {
+        editor?.config.wrapEnabled ?? false
+    }
+
+    /// Display row of a Character index using the engine's fold+wrap layout
+    /// position (the same mapping `caretRect` paints at). Derived from the
+    /// engine caret rect so a caret on a soft-wrap continuation row reports
+    /// that visual row rather than the logical line's first row.
     func displayRow(forCharacterIndex charIndex: Int) -> Int {
-        guard let editor else { return 0 }
-        let scalar = scalarIndex(forCharacterIndex: charIndex)
-        let line = editor.lineAndDisplayColumn(forCharIndex: scalar).line
-        return editor.displayRowForLogicalLine(line, widthPoints: viewportWidth) ?? line
+        displayPosition(forCharacterIndex: charIndex).displayRow
     }
 
     func displayPosition(
@@ -603,8 +608,27 @@ final class EditorGeometryAdapter {
         guard let editor else { return (0, 0, 0) }
         let scalar = scalarIndex(forCharacterIndex: charIndex)
         let (line, column) = editor.lineAndDisplayColumn(forCharIndex: scalar)
-        let row = editor.displayRowForLogicalLine(line, widthPoints: viewportWidth) ?? line
-        return (row, line, column)
+        let rect = editor.caretRect(
+            forCharIndex: scalar, scrollOffset: .zero,
+            widthPoints: viewportWidth, options: layoutOptions)
+        let lineHeight = CGFloat(editor.activeLayoutContext.lineHeight)
+        let row: Int
+        if lineHeight > 0 {
+            row = max(0, Int(floor((rect.minY - contentInsetTop) / lineHeight)))
+        } else {
+            row = editor.displayRowForLogicalLine(line, widthPoints: viewportWidth) ?? line
+        }
+        let advance = CGFloat(editor.activeLayoutContext.charAdvance)
+        // The caret rect's x is content-space relative to textLeftInset, so
+        // its offset divided by advance is the wrapped display column
+        // (including any continuation indent).
+        let columnFromRect: Int
+        if advance > 0 {
+            columnFromRect = max(0, Int(((rect.minX - textLeftInset) / advance).rounded()))
+        } else {
+            columnFromRect = column
+        }
+        return (row, line, columnFromRect)
     }
 
     func displayRow(forLogicalLine line: Int) -> Int? {

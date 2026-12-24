@@ -1,4 +1,5 @@
 import Foundation
+import KestrelEditor
 
 /// Find-bar state (issue #37): the query, replacement and options
 /// the user typed, the matches in the current document, and which
@@ -67,6 +68,14 @@ public final class FindReplaceViewModel: ObservableObject {
     private var pendingRefreshItem: DispatchWorkItem?
     private var pendingRefreshGeneration = 0
 
+    // Optional live-document binding (U2): when attached, document changes
+    // (edits, replace-all, undo/redo) refresh matches immediately from the
+    // document's engine buffer without a stale text snapshot. The legacy
+    // `refresh(text:caretCharIndex:)` API stays source-compatible.
+    private weak var boundDocument: NativeEditorDocument?
+    private var boundObserverToken: UUID?
+    private var boundCaretProvider: (() -> Int)?
+
     deinit {
         pendingRefreshItem?.cancel()
     }
@@ -112,6 +121,94 @@ public final class FindReplaceViewModel: ObservableObject {
         pendingRefreshGeneration += 1
         pendingRefreshItem?.cancel()
         pendingRefreshItem = nil
+    }
+
+    /// Binds this view model to a live `NativeEditorDocument` (U2): matches
+    /// recompute immediately from the document's engine buffer after every
+    /// document change (edit, replace-all, undo/redo), and `caretCharIndex`
+    /// comes from the supplied provider. `document` is held weakly.
+    public func attach(
+        document: NativeEditorDocument,
+        caretCharIndexProvider: @escaping () -> Int = { 0 }
+    ) {
+        detach()
+        boundDocument = document
+        boundCaretProvider = caretCharIndexProvider
+        boundObserverToken = document.addChangeObserver { [weak self] _ in
+            guard let self, let document = self.boundDocument else { return }
+            self.refresh(document: document, caretCharIndex: self.boundCaretProvider?() ?? 0)
+        }
+        refresh(document: document, caretCharIndex: caretCharIndexProvider())
+    }
+
+    /// Ends the live-document binding (does not clear existing matches).
+    public func detach() {
+        if let token = boundObserverToken {
+            boundDocument?.removeChangeObserver(token)
+        }
+        boundObserverToken = nil
+        boundDocument = nil
+        boundCaretProvider = nil
+    }
+
+    /// Debounced document-backed refresh (U2): the pending work captures the
+    /// live document reference and reads its current buffer when it fires,
+    /// so a burst of edits coalesces to the latest content with no text copy.
+    public func scheduleRefresh(document: NativeEditorDocument, caretCharIndex: Int) {
+        pendingRefreshGeneration += 1
+        let generation = pendingRefreshGeneration
+        pendingRefreshItem?.cancel()
+        let item = DispatchWorkItem { [weak self, weak document] in
+            guard let self, pendingRefreshGeneration == generation else { return }
+            pendingRefreshItem = nil
+            guard let document else { return }
+            refresh(document: document, caretCharIndex: caretCharIndex)
+        }
+        pendingRefreshItem = item
+        DispatchQueue.main.asyncAfter(
+            deadline: .now() + debounceInterval, execute: item)
+    }
+
+    /// Document-backed refresh (U2): runs the engine find directly on the
+    /// document's live buffer (no `document.text` snapshot copy) and maps
+    /// engine scalar ranges back to the shell's `Character` ranges with the
+    /// shared grapheme map. The 512 KiB find cap is checked on the buffer's
+    /// UTF-8 byte length.
+    public func refresh(document: NativeEditorDocument, caretCharIndex: Int) {
+        cancelPendingRefresh()
+        guard !query.isEmpty else {
+            matches = []
+            currentIndex = nil
+            errorMessage = nil
+            return
+        }
+        guard document.editor.buffer.lenBytes <= Self.maximumFindBytes else {
+            matches = []
+            currentIndex = nil
+            errorMessage = Self.documentTooLargeMessage
+            return
+        }
+        do {
+            matches = try document.findMatches(query: query, options: options)
+            errorMessage = nil
+            currentIndex = FindReplaceEngine.indexOfMatch(
+                containingOrAfter: caretCharIndex, in: matches)
+        } catch let error as KestrelEditor.FindError {
+            switch error {
+            case .invalidRegex, .emptyQuery:
+                matches = []
+                currentIndex = nil
+                errorMessage = "Invalid regular expression"
+            case .edit:
+                matches = []
+                currentIndex = nil
+                errorMessage = "Search failed"
+            }
+        } catch {
+            matches = []
+            currentIndex = nil
+            errorMessage = "Search failed"
+        }
     }
 
     /// Recomputes matches from `text` and reselects the current
@@ -208,6 +305,50 @@ public final class FindReplaceViewModel: ObservableObject {
             for: match, in: text, query: query, replacement: replacement, options: options))
             ?? match.matchedText
         return (match.range, insertion)
+    }
+
+    /// Document-backed replacement edit for the current match (U2): uses
+    /// the document's live engine buffer and capture expansion without
+    /// materializing a separate search copy.
+    public func replacementEdit(in document: NativeEditorDocument) -> (range: Range<Int>, insertion: String)? {
+        guard let match = currentMatch else { return nil }
+        do {
+            return try document.findReplacementEdit(
+                for: match, query: query, replacement: replacement, options: options)
+        } catch KestrelEditor.FindError.invalidRegex {
+            errorMessage = "Invalid regular expression"
+            return nil
+        } catch {
+            return nil
+        }
+    }
+
+    /// Document-backed whole-document replacement result (U2): computes the
+    /// engine's one-pass replace-all result from the document's live buffer
+    /// without mutating it (caller applies it as one undoable edit).
+    public func replaceAllResult(in document: NativeEditorDocument) -> (text: String, count: Int)? {
+        guard !query.isEmpty else { return nil }
+        guard document.editor.buffer.lenBytes <= Self.maximumFindBytes else {
+            errorMessage = Self.documentTooLargeMessage
+            return nil
+        }
+        do {
+            let result = try document.replaceAllFindResult(
+                query: query, options: options, replacement: replacement)
+            errorMessage = nil
+            return result
+        } catch let error as KestrelEditor.FindError {
+            switch error {
+            case .invalidRegex, .emptyQuery:
+                errorMessage = "Invalid regular expression"
+            case .edit:
+                errorMessage = "Replace failed"
+            }
+            return nil
+        } catch {
+            errorMessage = "Replace failed"
+            return nil
+        }
     }
 
     /// The whole-document replacement for Replace All, or nil when

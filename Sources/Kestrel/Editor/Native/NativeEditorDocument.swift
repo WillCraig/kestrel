@@ -1168,6 +1168,108 @@ public final class NativeEditorDocument {
         return count
     }
 
+    // MARK: - Document-backed shell find/replace projection (U2)
+
+    /// All non-overlapping matches of `query` found directly on this
+    /// document's live engine buffer (no full-text copy, no stale snapshot).
+    /// Ranges are shell `Character` indices (matched text/line/column match
+    /// `FindReplaceEngine` and `CoreFindEngine`), capped at `limit`
+    /// (default `FindReplaceEngine.maxMatches`). Throws
+    /// `KestrelEditor.FindError` for an invalid regex.
+    public func findMatches(
+        query: String,
+        options: FindOptions,
+        limit: Int = FindReplaceEngine.maxMatches
+    ) throws -> [FindMatch] {
+        guard !query.isEmpty, limit > 0 else { return [] }
+        let buffer = engine.snapshot()
+        let engineOptions = KestrelEditor.FindOptions(
+            caseSensitive: options.caseSensitive,
+            wholeWord: options.wholeWord,
+            regex: options.useRegex)
+        var iterator = try KestrelEditor.findIter(buffer, query, engineOptions)
+        let lines = engine.splitLines()
+        let map = EditorGraphemeMap.build(from: lines)
+        var matches: [FindMatch] = []
+        while matches.count < limit, let found = iterator.nextMatch() {
+            let charRange = map.characterRange(forScalarRange: found.range)
+            let line = buffer.lineOfChar(found.range.lowerBound)
+            let lineStartScalar = buffer.lineStartChar(line)
+            let column = max(
+                0,
+                map.characterIndex(forScalar: found.range.lowerBound)
+                    - map.characterIndex(forScalar: lineStartScalar))
+            matches.append(
+                FindMatch(
+                    range: charRange,
+                    matchedText: found.range.isEmpty ? "" : buffer.slice(found.range),
+                    line: line,
+                    column: column))
+        }
+        return matches
+    }
+
+    /// Single-match replacement edit against the live buffer, expanded by
+    /// the engine's regex capture rules and diffed to one `Character` range
+    /// edit (same contract as `CoreFindEngine.replacementEdit`). Returns nil
+    /// for a stale match (offset past the buffer or no longer resolving).
+    public func findReplacementEdit(
+        for match: FindMatch,
+        query: String,
+        replacement: String,
+        options: FindOptions
+    ) throws -> (range: Range<Int>, insertion: String)? {
+        let length = engine.buffer.lenChars
+        let lines = engine.splitLines()
+        let map = EditorGraphemeMap.build(from: lines)
+        let totalChars = map.characterCount
+        guard match.range.lowerBound >= 0, match.range.upperBound <= totalChars
+        else { return nil }
+        let scalarStart = map.scalarIndex(forCharacter: match.range.lowerBound)
+        guard scalarStart <= length else { return nil }
+        let oldBuffer = engine.snapshot()
+        var buffer = oldBuffer
+        let engineOptions = KestrelEditor.FindOptions(
+            caseSensitive: options.caseSensitive,
+            wholeWord: options.wholeWord,
+            regex: options.useRegex)
+        let outcome: ReplaceOutcome?
+        do {
+            outcome = try KestrelEditor.replaceNext(
+                &buffer, query, engineOptions, replacement,
+                fromChar: scalarStart, wrap: false)
+        } catch let error as KestrelEditor.FindError {
+            throw error
+        }
+        guard let outcome, outcome.replacements > 0 else { return nil }
+        let oldText = oldBuffer.slice(0..<oldBuffer.lenChars)
+        let newText = buffer.slice(0..<buffer.lenChars)
+        guard let edit = CoreFindEngine.textEdit(from: oldText, to: newText) else {
+            return nil
+        }
+        return edit
+    }
+
+    /// Whole-document replace-all result against the live buffer without
+    /// mutating this document: returns the would-be new text and replacement
+    /// count using the engine's one-pass replace rules (caller applies it as
+    /// one undoable edit).
+    public func replaceAllFindResult(
+        query: String,
+        options: FindOptions,
+        replacement: String
+    ) throws -> (text: String, count: Int) {
+        guard !query.isEmpty else { return (text, 0) }
+        var buffer = engine.snapshot()
+        let engineOptions = KestrelEditor.FindOptions(
+            caseSensitive: options.caseSensitive,
+            wholeWord: options.wholeWord,
+            regex: options.useRegex)
+        let outcome = try KestrelEditor.replaceAll(
+            &buffer, query, engineOptions, replacement)
+        return (buffer.slice(0..<buffer.lenChars), outcome.replacements)
+    }
+
     // MARK: - IME marked-text composition
 
     public var isComposingMarkedText: Bool { engine.isComposingMarkedText }

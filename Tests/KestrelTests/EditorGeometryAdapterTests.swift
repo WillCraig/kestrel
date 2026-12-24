@@ -889,19 +889,19 @@ final class EditorGeometryAdapterTests: XCTestCase {
         XCTAssertTrue(flagView.selectionEndHandleView.isHidden)
     }
 
-    func testWrapIsGuardedForAttachedLiveView() {
+    func testWrapIsPreservedForAttachedLiveView() {
         let config = EditorConfig(wrapEnabled: true, fontSize: 14, showGutter: false)
         let document = NativeEditorDocument(
             path: "", text: "abcdefghij", baseline: .currentText, config: config)
         XCTAssertTrue(document.editor.config.wrapEnabled)
         let view = MetalEditorView(document: document)
-        view.frame = CGRect(x: 0, y: 0, width: 120, height: 160)
-        XCTAssertFalse(
+        view.frame = CGRect(x: 0, y: 0, width: 60, height: 160)
+        XCTAssertTrue(
             document.editor.config.wrapEnabled,
-            "live view geometry guards wrap off until view fold/wrap maps migrate")
+            "attached live view keeps wrap enabled; geometry uses engine wrap rows")
         let result = view.makeDirectFrame(fullRedraw: true, damage: [])
         XCTAssertFalse(result.frame.primitives.isEmpty)
-        XCTAssertEqual(view.geometry.displayRowCount, 1)
+        XCTAssertGreaterThan(view.geometry.displayRowCount, 1)
     }
 
     // MARK: - Review fixes (Character columns, reload cache, wide accessibility)

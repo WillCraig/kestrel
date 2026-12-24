@@ -1,4 +1,5 @@
 import Foundation
+import KestrelBuffer
 import KestrelSyntax
 import KestrelTheme
 
@@ -293,6 +294,25 @@ public final class SyntaxHighlighter {
     private var cachedSpans: [SyntaxHighlightSpan] = []
     private var cachedWhileSettled = false
 
+    // Document-backed live path state (U2): source bytes/line tables are
+    // cached per buffer identity (document, epoch, version) so a steady-state
+    // frame only runs the visible-window highlight query; a buffer edit
+    // rebuilds the cached source/tree once, never per frame.
+    private var documentIdentity: ObjectIdentifier?
+    private var documentEpoch: UInt64 = 0
+    private var documentVersion: UInt64 = 0
+    private var documentLineStartsByte: [Int] = []
+    private var documentLineStartsChar: [Int] = []
+    private var documentLineCount = 0
+    private var documentSourceBytes: [UInt8] = []
+    /// Telemetry for focused tests: number of document source/tree rebuilds,
+    /// number of visible-window span requests, and the last requested logical
+    /// line window and UTF-8 byte window highlighted.
+    private(set) var documentStateRebuildCount = 0
+    private(set) var documentSpanRequestCount = 0
+    private(set) var lastRequestedLineRange: Range<Int>?
+    private(set) var lastHighlightedByteRange: Range<Int>?
+
     /// Kept for test/source compatibility with the previous background
     /// reparse model; the native highlighter parses synchronously.
     var lastSyncUptimeNanoseconds: UInt64 = 0
@@ -314,6 +334,15 @@ public final class SyntaxHighlighter {
         cachedSpans = []
         cachedWhileSettled = false
         lastSyncUptimeNanoseconds = 0
+        documentIdentity = nil
+        documentEpoch = 0
+        documentVersion = 0
+        documentLineStartsByte = []
+        documentLineStartsChar = []
+        documentLineCount = 0
+        documentSourceBytes = []
+        lastRequestedLineRange = nil
+        lastHighlightedByteRange = nil
     }
 
     /// Highlight spans for `rowCount` logical lines of `text` starting at
@@ -388,6 +417,216 @@ public final class SyntaxHighlighter {
         return result
     }
 
+    /// Live document-backed highlight spans for `rowCount` logical lines
+    /// starting at `firstLine` (Stage U2). Reads the attached
+    /// `NativeEditorDocument`'s current buffer directly — no per-frame
+    /// `document.text` materialization and no full-document line scan — and
+    /// caches source bytes/line tables/tree per `(document, bufferEpoch,
+    /// bufferVersion)`. The tree-sitter highlighter is queried only for the
+    /// visible lines' UTF-8 byte window (plus whatever context the engine
+    /// highlight query needs); results are converted to the shell's
+    /// `Character` ranges from the cached line tables and only the visible
+    /// line texts are materialized.
+    ///
+    /// Preserves the 512 KiB cap, the Blood lexical-fallback behavior, and
+    /// the same theme/plain-foreground filtering as `spans(text:...)`.
+    @MainActor
+    public func spans(
+        in document: NativeEditorDocument,
+        filename: String?,
+        firstLine: Int,
+        rowCount: Int,
+        theme: EditorFrameBuilder.Theme = .kestrelNight
+    ) -> [SyntaxHighlightSpan] {
+        guard firstLine >= 0, rowCount > 0 else { return [] }
+        let buffer = document.editor.buffer
+        guard buffer.lenBytes <= Self.maximumHighlightBytes else { return [] }
+        if installedFilename != filename {
+            installState(filename: filename)
+            guard language != nil else { return [] }
+        }
+        guard let language else { return [] }
+        let identity = ObjectIdentifier(document)
+        let epoch = document.editor.bufferEpoch
+        let version = buffer.version
+        if documentIdentity != identity || documentEpoch != epoch
+            || documentVersion != version
+        {
+            documentIdentity = identity
+            documentEpoch = epoch
+            documentVersion = version
+            rebuildDocumentState(buffer: buffer, document: document, language: language)
+        }
+        let lineCount = documentLineCount
+        guard lineCount > 0 else { return [] }
+        let clampedFirst = min(max(firstLine, 0), lineCount - 1)
+        let clampedLast = min(clampedFirst + rowCount, lineCount) - 1
+        let lineRange = clampedFirst..<(clampedLast + 1)
+        let key = CacheKey(
+            firstLine: clampedFirst, rowCount: lineRange.count, theme: theme)
+        documentSpanRequestCount += 1
+        lastRequestedLineRange = lineRange
+        if cachedWhileSettled, cachedKey == key {
+            return cachedSpans
+        }
+        let startByte = documentLineStartsByte[clampedFirst]
+        let lastLine = document.editor.line(at: clampedLast)?.text ?? ""
+        let endByte = min(
+            documentLineStartsByte[clampedLast] + lastLine.utf8.count,
+            documentSourceBytes.count)
+        lastHighlightedByteRange = startByte..<endByte
+        let raw: [KestrelSyntax.HighlightSpan]
+        if let fallbackSpans {
+            raw = fallbackSpans
+        } else if let tree, let highlighter {
+            raw = startByte < endByte
+                ? highlighter.highlight(tree, documentSourceBytes, startByte..<endByte)
+                : []
+        } else {
+            raw = []
+        }
+        var lineTexts: [String] = []
+        lineTexts.reserveCapacity(lineRange.count)
+        for line in clampedFirst...clampedLast {
+            lineTexts.append(document.editor.line(at: line)?.text ?? "")
+        }
+        let result = Self.convertDocumentSpans(
+            raw, lineTexts: lineTexts, firstLine: clampedFirst,
+            lastLine: clampedLast,
+            lineStartsByte: documentLineStartsByte,
+            lineStartsChar: documentLineStartsChar,
+            theme: theme)
+        cachedKey = key
+        cachedSpans = result
+        cachedWhileSettled = true
+        return result
+    }
+
+    @MainActor
+    private func rebuildDocumentState(
+        buffer: KestrelBuffer.Buffer,
+        document: NativeEditorDocument,
+        language: Language
+    ) {
+        documentStateRebuildCount += 1
+        let lines = document.editor.splitLines()
+        documentLineCount = lines.count
+        let graphemeMap = EditorGraphemeMap.build(from: lines)
+        var byteStarts: [Int] = []
+        var charStarts: [Int] = []
+        byteStarts.reserveCapacity(lines.count)
+        charStarts.reserveCapacity(lines.count)
+        var byteOffset = 0
+        for (index, line) in lines.enumerated() {
+            byteStarts.append(byteOffset)
+            charStarts.append(
+                graphemeMap.characterIndex(forScalar: line.startCharIndex))
+            byteOffset += line.text.utf8.count + line.terminatorLength
+            _ = index
+        }
+        documentLineStartsByte = byteStarts
+        documentLineStartsChar = charStarts
+        // One source byte rebuild per buffer identity; frames reuse it.
+        documentSourceBytes = Array(buffer.text.utf8)
+        fallbackSpans = nil
+        tree = nil
+        if language == .blood {
+            fallbackSpans = Self.registry.fallbackHighlight(language, documentSourceBytes)
+        } else if let parser {
+            tree = try? parser.parse(documentSourceBytes)
+        }
+        cachedKey = nil
+        cachedSpans = []
+        cachedWhileSettled = false
+        lastSyncUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
+    }
+
+    /// Byte-offset → Character-index conversion for the visible line window.
+    private static func documentCharacterIndex(
+        forByte byte: Int,
+        lineTexts: [String],
+        firstLine: Int,
+        lastLine: Int,
+        lineStartsByte: [Int],
+        lineStartsChar: [Int]
+    ) -> Int {
+        guard !lineTexts.isEmpty else { return 0 }
+        let lineEnd = lineStartsByte[lastLine] + lineTexts[lineTexts.count - 1].utf8.count
+        if byte >= lineEnd {
+            return lineStartsChar[lastLine] + lineTexts[lineTexts.count - 1].count
+        }
+        var lo = 0
+        var hi = lineTexts.count - 1
+        var chosen = 0
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if lineStartsByte[firstLine + mid] <= byte {
+                chosen = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        let lineIndex = firstLine + chosen
+        let lineText = lineTexts[chosen]
+        let lineStart = lineStartsByte[lineIndex]
+        let relative = max(0, min(byte - lineStart, lineText.utf8.count))
+        if relative == 0 { return lineStartsChar[lineIndex] }
+        if relative >= lineText.utf8.count {
+            return lineStartsChar[lineIndex] + lineText.count
+        }
+        var consumed = 0
+        var chars = 0
+        for character in lineText {
+            let width = character.utf8.count
+            if consumed + width > relative { break }
+            consumed += width
+            chars += 1
+        }
+        return lineStartsChar[lineIndex] + chars
+    }
+
+    private static func convertDocumentSpans(
+        _ raw: [KestrelSyntax.HighlightSpan],
+        lineTexts: [String],
+        firstLine: Int,
+        lastLine: Int,
+        lineStartsByte: [Int],
+        lineStartsChar: [Int],
+        theme: EditorFrameBuilder.Theme
+    ) -> [SyntaxHighlightSpan] {
+        guard !raw.isEmpty, firstLine <= lastLine else { return [] }
+        let windowStart = lineStartsByte[firstLine]
+        let windowEnd = lineStartsByte[lastLine] + lineTexts[lineTexts.count - 1].utf8.count
+        var result: [SyntaxHighlightSpan] = []
+        for span in raw {
+            if span.scope == .none { continue }
+            guard let rawColor = scopeColors[span.scope] else { continue }
+            if rawColor == plainForegroundRGBA { continue }
+            let color = SyntaxPalette.color(forCoreRGBA: rawColor, theme: theme)
+            let startByte = max(span.startByte, windowStart)
+            let endByte = min(span.endByte, windowEnd)
+            guard startByte < endByte else { continue }
+            let startChar = documentCharacterIndex(
+                forByte: startByte, lineTexts: lineTexts,
+                firstLine: firstLine, lastLine: lastLine,
+                lineStartsByte: lineStartsByte, lineStartsChar: lineStartsChar)
+            let endChar = documentCharacterIndex(
+                forByte: endByte, lineTexts: lineTexts,
+                firstLine: firstLine, lastLine: lastLine,
+                lineStartsByte: lineStartsByte, lineStartsChar: lineStartsChar)
+            guard startChar < endChar else { continue }
+            if let last = result.last, last.rgba == color,
+               last.range.upperBound == startChar
+            {
+                result[result.count - 1].range = last.range.lowerBound..<endChar
+            } else {
+                result.append(SyntaxHighlightSpan(range: startChar..<endChar, rgba: color))
+            }
+        }
+        return result
+    }
+
     private func installState(filename: String?) {
         installedFilename = filename
         installedText = nil
@@ -397,6 +636,13 @@ public final class SyntaxHighlighter {
         cachedKey = nil
         cachedSpans = []
         cachedWhileSettled = false
+        documentIdentity = nil
+        documentEpoch = 0
+        documentVersion = 0
+        documentLineStartsByte = []
+        documentLineStartsChar = []
+        documentLineCount = 0
+        documentSourceBytes = []
         language = Self.languageForDesignator(filename)
         parser = nil
         highlighter = nil
