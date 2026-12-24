@@ -20,14 +20,20 @@ public struct EditorConfig {
     public var absoluteLineNumbers: Bool
     public var relativeLineNumbers: Bool
 
-    public init(undo: UndoConfig = .default, wrapEnabled: Bool = false,
-                fontSize: Float = DEFAULT_EDITOR_FONT_SIZE, tabWidth: Int = DEFAULT_TAB_WIDTH,
-                layoutCacheCapacity: Int = DEFAULT_LAYOUT_CACHE_CAPACITY,
-                showGutter: Bool = true, absoluteLineNumbers: Bool = true,
-                relativeLineNumbers: Bool = false) {
-        self.undo = undo; self.wrapEnabled = wrapEnabled; self.fontSize = fontSize
-        self.tabWidth = max(1, tabWidth); self.layoutCacheCapacity = layoutCacheCapacity
-        self.showGutter = showGutter; self.absoluteLineNumbers = absoluteLineNumbers
+    public init(
+        undo: UndoConfig = .default, wrapEnabled: Bool = false,
+        fontSize: Float = DEFAULT_EDITOR_FONT_SIZE, tabWidth: Int = DEFAULT_TAB_WIDTH,
+        layoutCacheCapacity: Int = DEFAULT_LAYOUT_CACHE_CAPACITY,
+        showGutter: Bool = true, absoluteLineNumbers: Bool = true,
+        relativeLineNumbers: Bool = false
+    ) {
+        self.undo = undo
+        self.wrapEnabled = wrapEnabled
+        self.fontSize = fontSize
+        self.tabWidth = max(1, tabWidth)
+        self.layoutCacheCapacity = layoutCacheCapacity
+        self.showGutter = showGutter
+        self.absoluteLineNumbers = absoluteLineNumbers
         self.relativeLineNumbers = relativeLineNumbers
     }
     public static let `default` = EditorConfig()
@@ -112,7 +118,7 @@ public final class Editor {
     /// records one transaction for the whole composition.
     private var activeComposition: ActiveComposition?
     public private(set) var bufferEpoch: UInt64 = 0
-    private var goalColumn: Int?
+    public private(set) var goalColumn: Int?
     private var movedSinceEdit = false
     /// Current fold presentation state, externally read-only so callers
     /// cannot bypass fold actions, selection snapping, or version bumps.
@@ -126,8 +132,7 @@ public final class Editor {
     /// default Monospace frame or before any frame renders.
     var activeLayoutFontStorage: CTFont?
     /// Single-slot content-size cache keyed by text/fold/wrap/layout state.
-    var layoutContentSizeCache:
-        (key: EditorLayoutContentSizeCacheKey, size: CGSize)?
+    var layoutContentSizeCache: (key: EditorLayoutContentSizeCacheKey, size: CGSize)?
     private var indentLanguageValue: (Language, IndentOptions)?
     private var textCache: (UInt64, String)?
     private let startTime = Date()
@@ -142,7 +147,8 @@ public final class Editor {
         self.shaper = MonospaceShaper().withTabWidth(DEFAULT_TAB_WIDTH)
         self.cache = LayoutCache(capacity: DEFAULT_LAYOUT_CACHE_CAPACITY)
         let (h, len) = fingerprintBuffer(buffer)
-        self.savedFingerprint = SavedFingerprint(hash: h, byteLen: len, bufferVersion: buffer.version)
+        self.savedFingerprint = SavedFingerprint(
+            hash: h, byteLen: len, bufferVersion: buffer.version)
         self.savedBaselinePresent = true
         self.foldState = FoldState()
     }
@@ -181,10 +187,11 @@ public final class Editor {
         let normalized: [FoldRange] = ranges.map { r in
             let startChar = buffer.byteToChar(r.startByte)
             let endChar = buffer.byteToChar(r.endByte)
-            return FoldRange(startByte: buffer.charToByte(startChar),
-                             endByte: buffer.charToByte(endChar),
-                             startRow: buffer.lineOfChar(startChar),
-                             endRow: buffer.lineOfChar(endChar))
+            return FoldRange(
+                startByte: buffer.charToByte(startChar),
+                endByte: buffer.charToByte(endChar),
+                startRow: buffer.lineOfChar(startChar),
+                endRow: buffer.lineOfChar(endChar))
         }
         // Syntax fold refreshes arrive during IME composition for the live
         // preview text. If the effective installed folds are unchanged,
@@ -379,7 +386,10 @@ public final class Editor {
     public func currentFingerprint() -> SavedFingerprint {
         let v = buffer.version
         if savedBaselinePresent, savedBaselineTracksLiveVersion,
-           v == savedFingerprint.bufferVersion { return savedFingerprint }
+            v == savedFingerprint.bufferVersion
+        {
+            return savedFingerprint
+        }
         if let cached = currentFingerprintCache, cached.bufferVersion == v { return cached }
         let (h, len) = fingerprintBuffer(buffer)
         let fp = SavedFingerprint(hash: h, byteLen: len, bufferVersion: v)
@@ -392,7 +402,10 @@ public final class Editor {
         // dirty until an explicit save establishes one.
         if !savedBaselinePresent { return true }
         if savedBaselineTracksLiveVersion,
-           buffer.version == savedFingerprint.bufferVersion { return false }
+            buffer.version == savedFingerprint.bufferVersion
+        {
+            return false
+        }
         if buffer.isLargeFile { return true }
         return !currentFingerprint().matchesContent(savedFingerprint)
     }
@@ -430,33 +443,43 @@ public final class Editor {
     public func handle(_ command: EditorCommand) throws -> HandleOutcome {
         commitMarkedCompositionIfNeeded()
         switch command {
-        case let .insertText(text):
+        case .insertText(let text):
             let groupable = text.unicodeScalars.count == 1
-            return try applyEdit({ buf, sels in try EditEngine.insertText(&buf, selections: sels, text: text) },
-                                 groupable: groupable, span: plannedSpan(.replace))
-        case let .paste(text):
-            return try applyEdit({ buf, sels in try EditEngine.paste(&buf, selections: sels, clipboard: text) },
-                                 groupable: false, span: plannedSpan(.replace))
+            return try applyEdit(
+                { buf, sels in try EditEngine.insertText(&buf, selections: sels, text: text) },
+                groupable: groupable, span: plannedSpan(.replace))
+        case .paste(let text):
+            return try applyEdit(
+                { buf, sels in try EditEngine.paste(&buf, selections: sels, clipboard: text) },
+                groupable: false, span: plannedSpan(.replace))
         case .backspace:
-            return try applyEdit({ buf, sels in try EditEngine.backspace(&buf, selections: sels) },
-                                 groupable: true, span: plannedSpan(.backspace))
+            return try applyEdit(
+                { buf, sels in try EditEngine.backspace(&buf, selections: sels) },
+                groupable: true, span: plannedSpan(.backspace))
         case .deleteForward:
-            return try applyEdit({ buf, sels in try EditEngine.deleteForward(&buf, selections: sels) },
-                                 groupable: true, span: plannedSpan(.deleteForward))
+            return try applyEdit(
+                { buf, sels in try EditEngine.deleteForward(&buf, selections: sels) },
+                groupable: true, span: plannedSpan(.deleteForward))
         case .insertNewline:
             if let (language, options) = indentLanguageValue {
                 let snapshot = buffer.text
                 let byteOfChar = byteOffsets(of: snapshot)
-                return try applyEdit({ buf, sels in
-                    try EditEngine.insertNewline(buffer: &buf, selections: sels) { ctx in
-                        let byte = ctx.offset < byteOfChar.count ? byteOfChar[ctx.offset] : snapshot.utf8.count
-                        return suggestIndent(source: snapshot, byteOffset: byte, language: language, options: options)
-                    }
-                }, groupable: false, span: plannedSpan(.replace))
+                return try applyEdit(
+                    { buf, sels in
+                        try EditEngine.insertNewline(buffer: &buf, selections: sels) { ctx in
+                            let byte =
+                                ctx.offset < byteOfChar.count
+                                ? byteOfChar[ctx.offset] : snapshot.utf8.count
+                            return suggestIndent(
+                                source: snapshot, byteOffset: byte, language: language,
+                                options: options)
+                        }
+                    }, groupable: false, span: plannedSpan(.replace))
             }
-            return try applyEdit({ buf, sels in try EditEngine.insertNewline(&buf, selections: sels) },
-                                 groupable: false, span: plannedSpan(.replace))
-        case let .move(motion):
+            return try applyEdit(
+                { buf, sels in try EditEngine.insertNewline(&buf, selections: sels) },
+                groupable: false, span: plannedSpan(.replace))
+        case .move(let motion):
             return applyMove(motion)
         case .undo:
             if let step = undo.undo() {
@@ -470,7 +493,7 @@ public final class Editor {
                 return HandleOutcome(selections: selections, transaction: nil, bufferChanged: true)
             }
             return HandleOutcome(selections: selections, transaction: nil, bufferChanged: false)
-        case let .setSelections(set):
+        case .setSelections(let set):
             selections = clamped(set)
             movedSinceEdit = true
             goalColumn = nil
@@ -478,33 +501,46 @@ public final class Editor {
         }
     }
 
-    public func applyReplaceRange(_ range: Range<Int>, _ text: String, selectionsAfter: SelectionSet,
-                                  groupableTyping: Bool) throws -> HandleOutcome {
+    public func applyReplaceRange(
+        _ range: Range<Int>, _ text: String, selectionsAfter: SelectionSet,
+        groupableTyping: Bool
+    ) throws -> HandleOutcome {
         commitMarkedCompositionIfNeeded()
         let len = buffer.lenChars
         let start = min(range.lowerBound, len)
         let end = min(range.upperBound, len)
         let span = (min(start, end), max(start, end))
-        return try applyEdit({ buf, sels in
-            try EditEngine.replaceRange(&buf, range: range, text: text, before: sels, after: selectionsAfter)
-        }, groupable: groupableTyping, span: span)
+        return try applyEdit(
+            { buf, sels in
+                try EditEngine.replaceRange(
+                    &buf, range: range, text: text, before: sels, after: selectionsAfter)
+            }, groupable: groupableTyping, span: span)
     }
 
-    public func applyReplaceHunks(_ hunks: [Edit], selectionsAfter: SelectionSet,
-                                  groupableTyping: Bool) throws -> HandleOutcome {
+    public func applyReplaceHunks(
+        _ hunks: [Edit], selectionsAfter: SelectionSet,
+        groupableTyping: Bool
+    ) throws -> HandleOutcome {
         commitMarkedCompositionIfNeeded()
         let len = buffer.lenChars
-        var lo = len, hi = 0
+        var lo = len
+        var hi = 0
         for h in hunks {
-            let s = min(h.range.lowerBound, len), e = min(h.range.upperBound, len)
-            lo = min(lo, min(s, e)); hi = max(hi, max(s, e))
+            let s = min(h.range.lowerBound, len)
+            let e = min(h.range.upperBound, len)
+            lo = min(lo, min(s, e))
+            hi = max(hi, max(s, e))
         }
-        if hunks.isEmpty { lo = 0; hi = 0 }
-        return try applyEdit({ buf, sels in
-            try EditEngine.replaceHunks(&buf, hunks: hunks, before: sels, after: selectionsAfter)
-        }, groupable: groupableTyping, span: (lo, hi))
+        if hunks.isEmpty {
+            lo = 0
+            hi = 0
+        }
+        return try applyEdit(
+            { buf, sels in
+                try EditEngine.replaceHunks(
+                    &buf, hunks: hunks, before: sels, after: selectionsAfter)
+            }, groupable: groupableTyping, span: (lo, hi))
     }
-
 
     public func setIndentLanguage(_ language: Language?) {
         indentLanguageValue = language.map { ($0, IndentOptions.forLanguage($0)) }
@@ -520,7 +556,10 @@ public final class Editor {
         var out: [Int] = [0]
         out.reserveCapacity(text.unicodeScalars.count + 1)
         var off = 0
-        for sc in text.unicodeScalars { off += sc.utf8.count; out.append(off) }
+        for sc in text.unicodeScalars {
+            off += sc.utf8.count
+            out.append(off)
+        }
         return out
     }
 
@@ -531,7 +570,8 @@ public final class Editor {
             let range = buffer.byteToChar(s.startByte)..<buffer.byteToChar(s.endByte)
             guard range.lowerBound < range.upperBound else { return nil }
             let fg = theme.styleFor(s.scope.captureName).foreground
-            let rgba = (UInt32(fg.r) << 24) | (UInt32(fg.g) << 16) | (UInt32(fg.b) << 8) | UInt32(fg.a)
+            let rgba =
+                (UInt32(fg.r) << 24) | (UInt32(fg.g) << 16) | (UInt32(fg.b) << 8) | UInt32(fg.a)
             return HighlightSpan(range: range, rgba: rgba)
         }
         updateHighlights(paint)
@@ -540,7 +580,9 @@ public final class Editor {
     private func updateHighlights(_ spans: [HighlightSpan]) {
         var s = spans
         s.sort { a, b in
-            if a.range.lowerBound != b.range.lowerBound { return a.range.lowerBound < b.range.lowerBound }
+            if a.range.lowerBound != b.range.lowerBound {
+                return a.range.lowerBound < b.range.lowerBound
+            }
             return a.range.upperBound < b.range.upperBound
         }
         storedHighlights = s
@@ -555,19 +597,27 @@ public final class Editor {
     }
 
     @discardableResult
-    public func findNextMatch(_ pattern: String, _ options: FindOptions = .default, wrap: Bool) throws -> FindMatch? {
+    public func findNextMatch(_ pattern: String, _ options: FindOptions = .default, wrap: Bool)
+        throws -> FindMatch?
+    {
         commitMarkedCompositionIfNeeded()
         let from = primarySelection?.head ?? 0
-        guard let found = try findNext(buffer, pattern, options, fromChar: from, wrap: wrap) else { return nil }
+        guard let found = try findNext(buffer, pattern, options, fromChar: from, wrap: wrap) else {
+            return nil
+        }
         try selectFoundMatch(found)
         return found
     }
 
     @discardableResult
-    public func findPrevMatch(_ pattern: String, _ options: FindOptions = .default, wrap: Bool) throws -> FindMatch? {
+    public func findPrevMatch(_ pattern: String, _ options: FindOptions = .default, wrap: Bool)
+        throws -> FindMatch?
+    {
         commitMarkedCompositionIfNeeded()
         let from = primarySelection?.start ?? 0
-        guard let found = try findPrev(buffer, pattern, options, fromChar: from, wrap: wrap) else { return nil }
+        guard let found = try findPrev(buffer, pattern, options, fromChar: from, wrap: wrap) else {
+            return nil
+        }
         try selectFoundMatch(found)
         return found
     }
@@ -581,32 +631,40 @@ public final class Editor {
     }
 
     @discardableResult
-    public func replaceNextMatch(_ pattern: String, _ options: FindOptions = .default,
-                                 _ replacement: String, wrap: Bool) throws -> Int {
+    public func replaceNextMatch(
+        _ pattern: String, _ options: FindOptions = .default,
+        _ replacement: String, wrap: Bool
+    ) throws -> Int {
         commitMarkedCompositionIfNeeded()
         let from = primarySelection?.start ?? 0
-        guard let found = try findNext(buffer, pattern, options, fromChar: from, wrap: wrap) else { return 0 }
+        guard let found = try findNext(buffer, pattern, options, fromChar: from, wrap: wrap) else {
+            return 0
+        }
         let matchLine = buffer.lineOfChar(found.start)
         revealLine(matchLine)
         let span = (found.start, found.end)
         let patternCopy = pattern
         let replacementCopy = replacement
         let optionsCopy = options
-        _ = try applyEdit({ buf, sels in
-            let before = sels
-            let outcome = try replaceAllInternal(&buf, [found], patternCopy, optionsCopy, replacementCopy)
-            var tx = outcome.outcome.transaction
-            tx.selectionsBefore = before
-            var out = outcome.outcome
-            out.transaction = tx
-            return out
-        }, groupable: false, span: span)
+        _ = try applyEdit(
+            { buf, sels in
+                let before = sels
+                let outcome = try replaceAllInternal(
+                    &buf, [found], patternCopy, optionsCopy, replacementCopy)
+                var tx = outcome.outcome.transaction
+                tx.selectionsBefore = before
+                var out = outcome.outcome
+                out.transaction = tx
+                return out
+            }, groupable: false, span: span)
         return 1
     }
 
     @discardableResult
-    public func replaceAllMatches(_ pattern: String, _ options: FindOptions = .default,
-                                  _ replacement: String) throws -> Int {
+    public func replaceAllMatches(
+        _ pattern: String, _ options: FindOptions = .default,
+        _ replacement: String
+    ) throws -> Int {
         commitMarkedCompositionIfNeeded()
         let matches = try findAll(buffer, pattern, options)
         guard let first = matches.first, let last = matches.last else { return 0 }
@@ -615,15 +673,17 @@ public final class Editor {
         let patternCopy = pattern
         let replacementCopy = replacement
         let optionsCopy = options
-        _ = try applyEdit({ buf, sels in
-            let before = sels
-            let outcome = try replaceAllInternal(&buf, matches, patternCopy, optionsCopy, replacementCopy)
-            var tx = outcome.outcome.transaction
-            tx.selectionsBefore = before
-            var out = outcome.outcome
-            out.transaction = tx
-            return out
-        }, groupable: false, span: span)
+        _ = try applyEdit(
+            { buf, sels in
+                let before = sels
+                let outcome = try replaceAllInternal(
+                    &buf, matches, patternCopy, optionsCopy, replacementCopy)
+                var tx = outcome.outcome.transaction
+                tx.selectionsBefore = before
+                var out = outcome.outcome
+                out.transaction = tx
+                return out
+            }, groupable: false, span: span)
         return count
     }
 
@@ -633,28 +693,39 @@ public final class Editor {
 
     private func plannedSpan(_ kind: SpanKind) -> (Int, Int) {
         let len = buffer.lenChars
-        var lo = len, hi = 0
+        var lo = len
+        var hi = 0
         for sel in selections.asSlice {
             let range: Range<Int>
             switch kind {
             case .replace: range = sel.start..<sel.end
             case .backspace:
-                if sel.start < sel.end { range = sel.start..<sel.end }
-                else if sel.start > 0 { range = (sel.start - 1)..<sel.start }
-                else { range = sel.start..<sel.start }
+                if sel.start < sel.end {
+                    range = sel.start..<sel.end
+                } else if sel.start > 0 {
+                    range = (sel.start - 1)..<sel.start
+                } else {
+                    range = sel.start..<sel.start
+                }
             case .deleteForward:
-                if sel.start < sel.end { range = sel.start..<sel.end }
-                else if sel.start < len { range = sel.start..<(sel.start + 1) }
-                else { range = sel.start..<sel.start }
+                if sel.start < sel.end {
+                    range = sel.start..<sel.end
+                } else if sel.start < len {
+                    range = sel.start..<(sel.start + 1)
+                } else {
+                    range = sel.start..<sel.start
+                }
             }
             lo = min(lo, min(range.lowerBound, len))
-            hi = max(hi, max(range.upperBound, len))
+            hi = max(hi, min(range.upperBound, len))
         }
         return selections.isEmpty ? (0, 0) : (lo, hi)
     }
 
-    private func applyEdit(_ op: (inout Buffer, SelectionSet) throws -> EditOutcome,
-                           groupable: Bool, span: (Int, Int)) throws -> HandleOutcome {
+    private func applyEdit(
+        _ op: (inout Buffer, SelectionSet) throws -> EditOutcome,
+        groupable: Bool, span: (Int, Int)
+    ) throws -> HandleOutcome {
         let (lo, hi) = span
         let firstLinePre = buffer.lineOfChar(min(lo, buffer.lenChars))
         let lastLinePre = buffer.lineOfChar(min(hi, buffer.lenChars))
@@ -684,15 +755,18 @@ public final class Editor {
             } else {
                 options = .standalone
             }
-            _ = try? undo.record(transaction, selectionBefore: transaction.selectionsBefore,
-                                 selectionAfter: transaction.selectionsAfter, atMs: now, options: options)
+            _ = try? undo.record(
+                transaction, selectionBefore: transaction.selectionsBefore,
+                selectionAfter: transaction.selectionsAfter, atMs: now, options: options)
             movedSinceEdit = false
             goalColumn = nil
             let postEnd = transaction.inverseEdits.last?.range.upperBound ?? hi
-            resyncWrap(firstLinePre: firstLinePre, removedLinesPre: removedLinesPre, postEndChar: postEnd)
+            resyncWrap(
+                firstLinePre: firstLinePre, removedLinesPre: removedLinesPre, postEndChar: postEnd)
         }
-        return HandleOutcome(selections: selections, transaction: changed ? transaction : nil,
-                             bufferChanged: changed)
+        return HandleOutcome(
+            selections: selections, transaction: changed ? transaction : nil,
+            bufferChanged: changed)
     }
 
     private func openFoldsForEdits(_ edits: [Edit]) {
@@ -718,7 +792,8 @@ public final class Editor {
             let end = max(start, min(range.upperBound, len))
             let firstLine = buffer.lineOfChar(start)
             let lastLine = start == end ? firstLine : buffer.lineOfChar(end)
-            for fold in foldState.ranges where fold.endRow > fold.startRow && foldState.isEffectiveClosed(fold) {
+            for fold in foldState.ranges
+            where fold.endRow > fold.startRow && foldState.isEffectiveClosed(fold) {
                 let hiddenFirst = fold.startRow + 1
                 let hiddenLast = fold.endRow
                 if max(firstLine, hiddenFirst) <= min(lastLine, hiddenLast) {
@@ -736,13 +811,16 @@ public final class Editor {
         }
         for edit in transaction.edits.reversed() {
             let range = edit.range
-            let replacedBytes = buffer.charToByte(range.lowerBound)..<buffer.charToByte(range.upperBound)
+            let replacedBytes =
+                buffer.charToByte(range.lowerBound)..<buffer.charToByte(range.upperBound)
             let oldLineCount = buffer.lineCount
             buffer.replace(range, with: edit.text)
             let lineDelta = buffer.lineCount - oldLineCount
             let newByteLen = edit.text.utf8.count
             let buf = buffer
-            foldState.remapEdit(replacedBytes: replacedBytes, newByteLen: newByteLen, lineDelta: lineDelta) { byte in
+            foldState.remapEdit(
+                replacedBytes: replacedBytes, newByteLen: newByteLen, lineDelta: lineDelta
+            ) { byte in
                 buf.lineOfChar(buf.byteToChar(byte))
             }
         }
@@ -775,8 +853,10 @@ public final class Editor {
         for sel in set.asSlice {
             let anchor = min(max(0, sel.anchor), len)
             let head = min(max(0, sel.head), len)
-            out.add(Selection(anchor: hasHidden ? snapOffset(anchor) : anchor,
-                              head: hasHidden ? snapOffset(head) : head))
+            out.add(
+                Selection(
+                    anchor: hasHidden ? snapOffset(anchor) : anchor,
+                    head: hasHidden ? snapOffset(head) : head))
         }
         return out
     }
@@ -797,8 +877,10 @@ public final class Editor {
         var set = SelectionSet()
         var goal = incomingGoal
         for sel in selections.asSlice {
-            let (pos, newGoal) = hasHidden
-                ? applyMotionFolded(text, sel.head, motion, goalColumn: incomingGoal, hidden: hidden)
+            let (pos, newGoal) =
+                hasHidden
+                ? applyMotionFolded(
+                    text, sel.head, motion, goalColumn: incomingGoal, hidden: hidden)
                 : applyMotion(text, sel.head, motion, goalColumn: incomingGoal)
             goal = newGoal
             set.add(.cursor(min(pos, len)))
@@ -819,7 +901,8 @@ public final class Editor {
         movedSinceEdit = true
         goalColumn = nil
         if wrapMap != nil {
-            let firstLine = buffer.lineOfChar(min(step.edits.first?.edits.first?.range.lowerBound ?? 0, buffer.lenChars))
+            let firstLine = buffer.lineOfChar(
+                min(step.edits.first?.edits.first?.range.lowerBound ?? 0, buffer.lenChars))
             let removed = max(0, (wrapMap?.lineCount ?? 0) - firstLine)
             if var map = wrapMap {
                 let lines = collectLines(firstLine, buffer.lineCount)
@@ -842,8 +925,14 @@ public final class Editor {
 
     public func setWrapEnabled(_ enabled: Bool) {
         var changed = false
-        if config.wrapEnabled != enabled { config.wrapEnabled = enabled; changed = true }
-        if !enabled && wrapMap != nil { wrapMap = nil; changed = true }
+        if config.wrapEnabled != enabled {
+            config.wrapEnabled = enabled
+            changed = true
+        }
+        if !enabled && wrapMap != nil {
+            wrapMap = nil
+            changed = true
+        }
         if changed { wrapGeneration &+= 1 }
     }
 
@@ -856,7 +945,10 @@ public final class Editor {
         let s = sanitizeFontSize(size)
         let changed = config.fontSize.bitPattern != s.bitPattern
         config.fontSize = s
-        if wrapMap != nil || changed { wrapMap = nil; wrapGeneration &+= 1 }
+        if wrapMap != nil || changed {
+            wrapMap = nil
+            wrapGeneration &+= 1
+        }
     }
 
     public var layoutCacheStats: CacheStats { cache.stats }
@@ -886,18 +978,25 @@ public final class Editor {
     /// it with the default Monospace advance.
     func ensureWrapMap(textWidth: Float, charAdvance: Float, tabWidth: Int? = nil) {
         if !config.wrapEnabled {
-            if wrapMap != nil { wrapMap = nil; wrapGeneration &+= 1 }
+            if wrapMap != nil {
+                wrapMap = nil
+                wrapGeneration &+= 1
+            }
             return
         }
         let advance: Float = charAdvance.isFinite && charAdvance > 0 ? charAdvance : 0
         let tabWidth = max(1, tabWidth ?? config.tabWidth)
         if let map = wrapMap, wrapTextWidth.bitPattern == textWidth.bitPattern,
-           wrapCharAdvanceBits == advance.bitPattern,
-           wrapTabWidth == tabWidth,
-           map.lineCount == buffer.lineCount { return }
+            wrapCharAdvanceBits == advance.bitPattern,
+            wrapTabWidth == tabWidth,
+            map.lineCount == buffer.lineCount
+        {
+            return
+        }
         let provider = MonospaceWidth(Double(advance), Double(Float(tabWidth) * advance))
         let lines = collectLines(0, buffer.lineCount)
-        wrapMap = WrapMap(config: WrapConfig(width: Double(max(0, textWidth)), provider: provider), lines: lines)
+        wrapMap = WrapMap(
+            config: WrapConfig(width: Double(max(0, textWidth)), provider: provider), lines: lines)
         wrapTextWidth = textWidth
         wrapCharAdvanceBits = advance.bitPattern
         wrapTabWidth = tabWidth
@@ -1044,9 +1143,11 @@ extension Editor {
         let currentStart = active.originalRange.lowerBound
         let tx = Transaction(
             edits: [Edit(range: active.originalRange, text: active.currentText)],
-            inverseEdits: [Edit(
-                range: currentStart..<active.currentRange.upperBound,
-                text: active.replacedText)],
+            inverseEdits: [
+                Edit(
+                    range: currentStart..<active.currentRange.upperBound,
+                    text: active.replacedText)
+            ],
             selectionsBefore: active.selectionsBefore,
             selectionsAfter: selections)
         do {
@@ -1105,8 +1206,10 @@ extension Editor {
     private func validateCompositionRange(_ range: Range<Int>) throws {
         let len = buffer.lenChars
         if range.lowerBound < 0 || range.upperBound > len
-            || range.lowerBound > range.upperBound {
-            let offset = range.lowerBound < 0
+            || range.lowerBound > range.upperBound
+        {
+            let offset =
+                range.lowerBound < 0
                 ? range.lowerBound
                 : (range.upperBound > len ? range.upperBound : range.lowerBound)
             throw EditError.selectionOutOfBounds(offset: offset, lenChars: len)
@@ -1152,7 +1255,9 @@ extension Editor {
 }
 
 /// Internal find replacement helper shared with Editor.
-func replaceAllInternal(_ buffer: inout Buffer, _ matches: [FindMatch], _ pattern: String,
-                        _ options: FindOptions, _ replacement: String) throws -> ReplaceOutcome {
+func replaceAllInternal(
+    _ buffer: inout Buffer, _ matches: [FindMatch], _ pattern: String,
+    _ options: FindOptions, _ replacement: String
+) throws -> ReplaceOutcome {
     try replaceMatches(&buffer, matches, pattern, options, replacement)
 }

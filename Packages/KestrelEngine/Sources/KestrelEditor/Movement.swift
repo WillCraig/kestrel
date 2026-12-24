@@ -25,14 +25,16 @@ public enum Motion: Equatable, Sendable {
     case down
 }
 
-public func applyMotion(_ text: String, _ pos: Int, _ motion: Motion,
-                        goalColumn: Int? = nil) -> (Int, Int?) {
+public func applyMotion(
+    _ text: String, _ pos: Int, _ motion: Motion,
+    goalColumn: Int? = nil
+) -> (Int, Int?) {
     switch motion {
     case .graphemeLeft: return (prevGrapheme(text, pos), nil)
     case .graphemeRight: return (nextGrapheme(text, pos), nil)
-    case let .wordForward(k): return (nextWordStart(text, pos, k), nil)
-    case let .wordBackward(k): return (prevWordStart(text, pos, k), nil)
-    case let .wordEnd(k): return (nextWordEnd(text, pos, k), nil)
+    case .wordForward(let k): return (nextWordStart(text, pos, k), nil)
+    case .wordBackward(let k): return (prevWordStart(text, pos, k), nil)
+    case .wordEnd(let k): return (nextWordEnd(text, pos, k), nil)
     case .lineStart: return (lineStart(text, pos), nil)
     case .smartLineStart: return (smartLineStart(text, pos), nil)
     case .lineEnd: return (lineEnd(text, pos), nil)
@@ -45,8 +47,10 @@ public func applyMotion(_ text: String, _ pos: Int, _ motion: Motion,
     }
 }
 
-public func applyMotionFolded(_ text: String, _ pos: Int, _ motion: Motion,
-                              goalColumn: Int? = nil, hidden: [Range<Int>]) -> (Int, Int?) {
+public func applyMotionFolded(
+    _ text: String, _ pos: Int, _ motion: Motion,
+    goalColumn: Int? = nil, hidden: [Range<Int>]
+) -> (Int, Int?) {
     if hidden.isEmpty { return applyMotion(text, pos, motion, goalColumn: goalColumn) }
     let p = snapHiddenLanding(text, pos, hidden)
     switch motion {
@@ -150,7 +154,9 @@ private func graphemeCount(_ s: String) -> Int {
         let bytes = Array(s.utf8)
         var crlf = 0
         if bytes.count >= 2 {
-            for i in 0..<(bytes.count - 1) where bytes[i] == 0x0D && bytes[i + 1] == 0x0A { crlf += 1 }
+            for i in 0..<(bytes.count - 1) where bytes[i] == 0x0D && bytes[i + 1] == 0x0A {
+                crlf += 1
+            }
         }
         return bytes.count - crlf
     }
@@ -202,7 +208,9 @@ private func groupOf(_ c: CharClass, _ kind: WordKind) -> Group {
     }
 }
 
-private func isWordStart(_ prev: CharClass?, _ curr: CharClass, _ next: CharClass?, _ kind: WordKind) -> Bool {
+private func isWordStart(
+    _ prev: CharClass?, _ curr: CharClass, _ next: CharClass?, _ kind: WordKind
+) -> Bool {
     if groupOf(curr, kind) == .separator { return false }
     guard let prev = prev else { return true }
     if groupOf(prev, kind) == .separator { return true }
@@ -328,7 +336,9 @@ private func nextLineStartScalar(_ text: String, _ ls: Int) -> Int? {
     let scalars = Array(text.unicodeScalars)
     let end = lineEndScalar(text, ls)
     if end >= scalars.count { return nil }
-    if scalars[end] == "\r" && end + 1 < scalars.count && scalars[end + 1] == "\n" { return end + 2 }
+    if scalars[end] == "\r" && end + 1 < scalars.count && scalars[end + 1] == "\n" {
+        return end + 2
+    }
     return end + 1
 }
 
@@ -364,7 +374,10 @@ public func smartLineStart(_ text: String, _ pos: Int) -> Int {
     var firstNonWS = le
     var i = ls
     while i < le {
-        if scalars[i] != " " && scalars[i] != "\t" { firstNonWS = i; break }
+        if scalars[i] != " " && scalars[i] != "\t" {
+            firstNonWS = i
+            break
+        }
         i += 1
     }
     if snapped == ls { return firstNonWS }
@@ -503,7 +516,8 @@ private func lineIndexAt(_ text: String, _ offset: Int) -> Int {
             lines += 1
             if i + 1 < end && scalars[i + 1] == "\n" { i += 2 } else { i += 1 }
         } else if s == "\n" {
-            lines += 1; i += 1
+            lines += 1
+            i += 1
         } else {
             i += 1
         }
@@ -532,19 +546,24 @@ private func snapHiddenLanding(_ text: String, _ pos: Int, _ hidden: [Range<Int>
     return lineStartForHeader(text, ls, line, header)
 }
 
-private func visibleStart(_ text: String, _ pos: Int, _ hidden: [Range<Int>]) -> (pos: Int, ls: Int, line: Int) {
+private func visibleStart(_ text: String, _ pos: Int, _ hidden: [Range<Int>]) -> (
+    pos: Int, ls: Int, line: Int
+) {
     let p = max(0, min(pos, scalarCount(text)))
     let snapped = snapDownChar(text, p)
     var ls = lineStartScalar(text, snapped)
     var line = lineIndexAt(text, ls)
+    var byte = snapped
     if hiddenRangeContaining(hidden, line) != nil {
         let header = headerLineForHidden(hidden, line)
         if header != line {
-            ls = lineStartForHeader(text, ls, line, header)
+            let hls = lineStartForHeader(text, ls, line, header)
+            byte = hls
+            ls = hls
             line = header
         }
     }
-    return (ls, ls, line)
+    return (byte, ls, line)
 }
 
 private func lineStartOfLine(_ text: String, _ target: Int) -> Int? {
@@ -567,9 +586,11 @@ private func nextVisibleLine(_ hidden: [Range<Int>], _ line: Int) -> Int {
     return next
 }
 
-private func moveUpFolded(_ text: String, _ pos: Int, _ goalColumn: Int?, _ hidden: [Range<Int>]) -> (Int, Int?) {
-    let (_, ls, line) = visibleStart(text, pos, hidden)
-    let goal = goalColumn ?? graphemeColumn(text, ls)
+private func moveUpFolded(_ text: String, _ pos: Int, _ goalColumn: Int?, _ hidden: [Range<Int>])
+    -> (Int, Int?)
+{
+    let (byte, _, line) = visibleStart(text, pos, hidden)
+    let goal = goalColumn ?? graphemeColumn(text, byte)
     guard line > 0 else { return (0, goal) }
     var target = line - 1
     while let r = hiddenRangeContaining(hidden, target) {
@@ -583,9 +604,11 @@ private func moveUpFolded(_ text: String, _ pos: Int, _ goalColumn: Int?, _ hidd
     return (byteAtGraphemeColumn(text, tls, end, goal), goal)
 }
 
-private func moveDownFolded(_ text: String, _ pos: Int, _ goalColumn: Int?, _ hidden: [Range<Int>]) -> (Int, Int?) {
-    let (_, ls, line) = visibleStart(text, pos, hidden)
-    let goal = goalColumn ?? graphemeColumn(text, ls)
+private func moveDownFolded(_ text: String, _ pos: Int, _ goalColumn: Int?, _ hidden: [Range<Int>])
+    -> (Int, Int?)
+{
+    let (byte, ls, line) = visibleStart(text, pos, hidden)
+    let goal = goalColumn ?? graphemeColumn(text, byte)
     let targetLine = nextVisibleLine(hidden, line)
     if targetLine > line, let tls = lineStartOfLine(text, targetLine) {
         let end = lineEndScalar(text, tls)
