@@ -148,6 +148,7 @@ final class FindTests: XCTestCase {
     }
 
     // find.rs::add_next_occurrence_walks_and_wraps + adjacent termination
+    // core/crates/editor/src/find.rs::add_next_adjacent_occurrences_terminate
     func testAddNextOccurrence() throws {
         let buffer = Buffer.fromText("cat cat cat")
         let opts = FindOptions.default

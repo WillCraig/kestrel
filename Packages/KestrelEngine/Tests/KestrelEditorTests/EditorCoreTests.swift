@@ -244,6 +244,8 @@ final class EditorCoreTests: XCTestCase {
     }
 
     // dirty.rs tests adapted to Editor
+    // core/crates/editor/src/dirty.rs::fresh_editor_is_clean_and_edits_make_it_dirty
+    // core/crates/editor/src/dirty.rs::mark_saved_cleans_and_later_edits_dirty_again
     func testDirtyTrackingAndExternalChange() throws {
         let editor = Editor.fromText("hello")
         XCTAssertFalse(editor.isDirty)

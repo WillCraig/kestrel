@@ -25,7 +25,8 @@ public struct FoldKey: Hashable, Comparable, Sendable {
     public var startByte: Int
     public var endByte: Int
     public init(startByte: Int, endByte: Int) {
-        self.startByte = startByte; self.endByte = endByte
+        self.startByte = startByte
+        self.endByte = endByte
     }
     public static func < (a: FoldKey, b: FoldKey) -> Bool {
         a.startByte != b.startByte ? a.startByte < b.startByte : a.endByte < b.endByte
@@ -73,7 +74,9 @@ public struct FoldState: Equatable {
         }
         var deduped: [FoldRange] = []
         for r in candidates {
-            if let last = deduped.last, last.startByte == r.startByte, last.endByte == r.endByte { continue }
+            if let last = deduped.last, last.startByte == r.startByte, last.endByte == r.endByte {
+                continue
+            }
             deduped.append(r)
         }
         var installed: [InstalledFold] = []
@@ -83,8 +86,10 @@ public struct FoldState: Equatable {
             if let top = stack.last, r.endByte > top { continue }
             let level = UInt32(min(stack.count + 1, Int(FOLD_LEVEL_ALL_OPEN)))
             stack.append(r.endByte)
-            installed.append(InstalledFold(key: FoldKey(startByte: r.startByte, endByte: r.endByte),
-                                            startRow: r.startRow, endRow: r.endRow, level: level))
+            installed.append(
+                InstalledFold(
+                    key: FoldKey(startByte: r.startByte, endByte: r.endByte),
+                    startRow: r.startRow, endRow: r.endRow, level: level))
         }
         return installed
     }
@@ -96,7 +101,8 @@ public struct FoldState: Equatable {
     /// fold-version-keyed caches invalidate rather than observing a
     /// rollback to a stale preview version.
     mutating func restoreSnapshot(_ snapshot: FoldState) {
-        let semanticChanged = ranges != snapshot.ranges
+        let semanticChanged =
+            ranges != snapshot.ranges
             || manual != snapshot.manual
             || foldlevel != snapshot.foldlevel
             || enabled != snapshot.enabled
@@ -193,7 +199,9 @@ public struct FoldState: Equatable {
     public var hiddenLines: [Range<Int>] { hidden }
 
     public func isClosedHeader(_ line: Int) -> InstalledFold? {
-        ranges.first { $0.startRow == line && $0.endRow > $0.startRow && keyClosed($0.key, $0.level) }
+        ranges.first {
+            $0.startRow == line && $0.endRow > $0.startRow && keyClosed($0.key, $0.level)
+        }
     }
 
     public func enclosing(_ line: Int) -> [InstalledFold] {
@@ -202,8 +210,10 @@ public struct FoldState: Equatable {
 
     public func isEffectiveClosed(_ fold: InstalledFold) -> Bool { keyClosed(fold.key, fold.level) }
 
-    public mutating func remapEdit(replacedBytes: Range<Int>, newByteLen: Int, lineDelta: Int,
-                                   lineOfByte: (Int) -> Int) {
+    public mutating func remapEdit(
+        replacedBytes: Range<Int>, newByteLen: Int, lineDelta: Int,
+        lineOfByte: (Int) -> Int
+    ) {
         let a = min(replacedBytes.lowerBound, replacedBytes.upperBound)
         let b = max(replacedBytes.lowerBound, replacedBytes.upperBound)
         let newRanges = ranges.map { fold -> InstalledFold in
@@ -219,13 +229,16 @@ public struct FoldState: Equatable {
             } else {
                 (sr, er) = (lineOfByte(startByte), lineOfByte(endByte))
             }
-            return InstalledFold(key: FoldKey(startByte: startByte, endByte: endByte),
-                                 startRow: sr, endRow: er, level: fold.level)
+            return InstalledFold(
+                key: FoldKey(startByte: startByte, endByte: endByte),
+                startRow: sr, endRow: er, level: fold.level)
         }
         var newManual: [FoldKey: Bool] = [:]
         for (key, closed) in manual {
-            newManual[FoldKey(startByte: mapStart(key.startByte, a, b, newByteLen),
-                              endByte: mapEnd(key.endByte, a, b, newByteLen))] = closed
+            newManual[
+                FoldKey(
+                    startByte: mapStart(key.startByte, a, b, newByteLen),
+                    endByte: mapEnd(key.endByte, a, b, newByteLen))] = closed
         }
         if newRanges != ranges || newManual != manual {
             ranges = newRanges
@@ -246,7 +259,9 @@ public struct FoldState: Equatable {
         return changed
     }
 
-    public mutating func adoptFoldClosedState(manual incoming: [FoldKey: Bool], foldlevel: Int32, enabled: Bool) {
+    public mutating func adoptFoldClosedState(
+        manual incoming: [FoldKey: Bool], foldlevel: Int32, enabled: Bool
+    ) {
         let keys = Set(ranges.map { $0.key })
         let newManual = incoming.filter { keys.contains($0.key) }
         let newLevel = max(0, min(FOLD_LEVEL_ALL_OPEN, foldlevel))
@@ -263,7 +278,8 @@ public struct FoldState: Equatable {
     }
 
     public mutating func setFoldlevelClearManual(_ level: Int32) {
-        let changed = setFoldlevelEntry(level) || clearManualEntry()
+        var changed = setFoldlevelEntry(level)
+        changed = clearManualEntry() || changed
         if changed { bump() }
     }
 
@@ -291,12 +307,15 @@ public struct FoldState: Equatable {
         }
     }
 
-    private func keyClosed(_ key: FoldKey, _ level: UInt32) -> Bool { enabled && storedClosed(key, level) }
+    private func keyClosed(_ key: FoldKey, _ level: UInt32) -> Bool {
+        enabled && storedClosed(key, level)
+    }
     private func storedClosed(_ key: FoldKey, _ level: UInt32) -> Bool {
         manual[key] ?? (Int32(level) > foldlevel)
     }
     private func subtreeKeys(_ outer: FoldKey) -> [FoldKey] {
-        ranges.filter { $0.key.startByte >= outer.startByte && $0.key.endByte <= outer.endByte }.map { $0.key }
+        ranges.filter { $0.key.startByte >= outer.startByte && $0.key.endByte <= outer.endByte }.map
+        { $0.key }
     }
     private mutating func SetManual(_ key: FoldKey, _ closed: Bool) -> Bool {
         let prev = manual[key]
@@ -309,12 +328,18 @@ public struct FoldState: Equatable {
         return changed
     }
     private mutating func setEnabledEntry(_ enabled: Bool) -> Bool {
-        if self.enabled != enabled { self.enabled = enabled; return true }
+        if self.enabled != enabled {
+            self.enabled = enabled
+            return true
+        }
         return false
     }
     private mutating func setFoldlevelEntry(_ level: Int32) -> Bool {
         let l = max(0, min(FOLD_LEVEL_ALL_OPEN, level))
-        if foldlevel != l { foldlevel = l; return true }
+        if foldlevel != l {
+            foldlevel = l
+            return true
+        }
         return false
     }
     private mutating func bump() {
@@ -324,13 +349,16 @@ public struct FoldState: Equatable {
     private mutating func rebuildHidden() {
         var intervals: [Range<Int>] = []
         if enabled {
-            for fold in ranges where fold.endRow > fold.startRow && keyClosed(fold.key, fold.level) {
+            for fold in ranges where fold.endRow > fold.startRow && keyClosed(fold.key, fold.level)
+            {
                 let start = fold.startRow + 1
                 let end = fold.endRow + 1
                 if start < end { intervals.append(start..<end) }
             }
         }
-        intervals.sort { a, b in a.lowerBound != b.lowerBound ? a.lowerBound < b.lowerBound : a.upperBound < b.upperBound }
+        intervals.sort { a, b in
+            a.lowerBound != b.lowerBound ? a.lowerBound < b.lowerBound : a.upperBound < b.upperBound
+        }
         var merged: [Range<Int>] = []
         for r in intervals {
             if let last = merged.last, r.lowerBound <= last.upperBound {

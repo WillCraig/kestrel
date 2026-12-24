@@ -10,7 +10,9 @@ public struct Viewport: Equatable, Sendable {
     public var rowCount: Int
     public var widthPoints: Float
     public init(firstRow: Int, rowCount: Int, widthPoints: Float) {
-        self.firstRow = firstRow; self.rowCount = rowCount; self.widthPoints = widthPoints
+        self.firstRow = firstRow
+        self.rowCount = rowCount
+        self.widthPoints = widthPoints
     }
     public init(_ firstRow: Int, _ rowCount: Int, _ widthPoints: Float) {
         self.init(firstRow: firstRow, rowCount: rowCount, widthPoints: widthPoints)
@@ -20,7 +22,10 @@ public struct Viewport: Equatable, Sendable {
 public struct HighlightSpan: Equatable, Sendable {
     public var range: Range<Int>
     public var rgba: UInt32
-    public init(range: Range<Int>, rgba: UInt32) { self.range = range; self.rgba = rgba }
+    public init(range: Range<Int>, rgba: UInt32) {
+        self.range = range
+        self.rgba = rgba
+    }
     public static func new(_ range: Range<Int>, _ rgba: UInt32) -> HighlightSpan {
         HighlightSpan(range: range, rgba: rgba)
     }
@@ -37,18 +42,25 @@ public struct FrameTheme: Equatable, Sendable {
     public var foldBackground: UInt32
     public var foldPlaceholder: UInt32
 
-    public init(background: UInt32, gutterBackground: UInt32, currentLine: UInt32,
-                selection: UInt32, foreground: UInt32, gutterForeground: UInt32,
-                caret: UInt32, foldBackground: UInt32, foldPlaceholder: UInt32) {
-        self.background = background; self.gutterBackground = gutterBackground
-        self.currentLine = currentLine; self.selection = selection; self.foreground = foreground
-        self.gutterForeground = gutterForeground; self.caret = caret
-        self.foldBackground = foldBackground; self.foldPlaceholder = foldPlaceholder
+    public init(
+        background: UInt32, gutterBackground: UInt32, currentLine: UInt32,
+        selection: UInt32, foreground: UInt32, gutterForeground: UInt32,
+        caret: UInt32, foldBackground: UInt32, foldPlaceholder: UInt32
+    ) {
+        self.background = background
+        self.gutterBackground = gutterBackground
+        self.currentLine = currentLine
+        self.selection = selection
+        self.foreground = foreground
+        self.gutterForeground = gutterForeground
+        self.caret = caret
+        self.foldBackground = foldBackground
+        self.foldPlaceholder = foldPlaceholder
     }
     public static let `default` = FrameTheme(
-        background: 0x282A36FF, gutterBackground: 0x21222CFF, currentLine: 0x44475AFF,
-        selection: 0xBD93F966, foreground: 0xF8F8F2FF, gutterForeground: 0x6272A4FF,
-        caret: 0xF8F8F2FF, foldBackground: 0x44475AFF, foldPlaceholder: 0x6272A4FF)
+        background: 0x282A_36FF, gutterBackground: 0x2122_2CFF, currentLine: 0x4447_5AFF,
+        selection: 0xBD93_F966, foreground: 0xF8F8_F2FF, gutterForeground: 0x6272_A4FF,
+        caret: 0xF8F8_F2FF, foldBackground: 0x4447_5AFF, foldPlaceholder: 0x6272_A4FF)
 }
 
 /// A viewport-visible document range whose cluster shaped through a
@@ -89,7 +101,8 @@ private struct HighlightSweep {
 
     init(spans: [HighlightSpan], frameStart: Int, frameEnd: Int) {
         // Spans are sorted by start; partition point for start < frameEnd.
-        var lo = 0, hi = spans.count
+        var lo = 0
+        var hi = spans.count
         while lo < hi {
             let mid = (lo + hi) / 2
             if spans[mid].range.lowerBound < frameEnd { lo = mid + 1 } else { hi = mid }
@@ -177,7 +190,12 @@ func sanitizeWidth(_ w: Float) -> Float {
 
 func shapePrefixChars(_ textWidth: Float, _ advance: Float) -> Int {
     if !advance.isFinite || advance <= 0 || !textWidth.isFinite || textWidth < 0 { return Int.max }
-    let cols = Int(ceil(textWidth / advance))
+    let ratio = textWidth / advance
+    // Swift's Int(Float) traps outside Int range; Rust's `as usize` cast
+    // saturates. Clamp before converting so absurd finite widths (1e30)
+    // behave like the Rust saturating cast.
+    if !ratio.isFinite || ratio >= Float(Int.max / 8) { return Int.max }
+    let cols = Int(ceil(ratio))
     let raw = cols <= Int.max / 8 ? cols * 8 : Int.max
     let plus = raw <= Int.max - 64 ? raw + 64 : Int.max
     return max(1024, plus)
@@ -280,7 +298,9 @@ extension Editor {
     public func setHighlights(_ spans: [HighlightSpan]) {
         var s = spans
         s.sort { a, b in
-            if a.range.lowerBound != b.range.lowerBound { return a.range.lowerBound < b.range.lowerBound }
+            if a.range.lowerBound != b.range.lowerBound {
+                return a.range.lowerBound < b.range.lowerBound
+            }
             return a.range.upperBound < b.range.upperBound
         }
         storedHighlights = s
@@ -298,7 +318,10 @@ extension Editor {
         if !config.showGutter { return 0 }
         var digits = 1
         var n = buffer.lineCount
-        while n >= 10 { digits += 1; n /= 10 }
+        while n >= 10 {
+            digits += 1
+            n /= 10
+        }
         return Float(digits + 2) * charAdvance
     }
 
@@ -449,64 +472,91 @@ extension Editor {
         var primitives: [EncodedPrimitive] = []
         primitives.append(.rect(x: 0, y: 0, w: width, h: frameHeight, rgba: theme.background))
         if gutterW > 0 {
-            primitives.append(.rect(x: 0, y: 0, w: gutterW, h: frameHeight, rgba: theme.gutterBackground))
+            primitives.append(
+                .rect(x: 0, y: 0, w: gutterW, h: frameHeight, rgba: theme.gutterBackground))
         }
         if let cursorLine = cursorLine {
             for (slot, row) in rows.enumerated() where row.logicalLine == cursorLine {
-                primitives.append(.rect(x: gutterW, y: Float(slot) * lineHeight, w: textWidth, h: lineHeight, rgba: theme.currentLine))
+                primitives.append(
+                    .rect(
+                        x: gutterW, y: Float(slot) * lineHeight, w: textWidth, h: lineHeight,
+                        rgba: theme.currentLine))
             }
         }
         for (slot, row) in rows.enumerated() where row.fold != nil {
-            primitives.append(.rect(x: gutterW, y: Float(slot) * lineHeight, w: textWidth, h: lineHeight, rgba: theme.foldBackground))
+            primitives.append(
+                .rect(
+                    x: gutterW, y: Float(slot) * lineHeight, w: textWidth, h: lineHeight,
+                    rgba: theme.foldBackground))
         }
         // selections
         for sel in selections.asSlice where sel.start < sel.end {
             for (slot, row) in rows.enumerated() {
                 let lineRange = row.lineStartChar..<(row.lineStartChar + row.lineCharCount)
                 let seg = row.charRange()
-                let segGlobal = (lineRange.lowerBound + seg.lowerBound)..<(lineRange.lowerBound + seg.upperBound)
+                let globalStart = lineRange.lowerBound + seg.lowerBound
+                let globalEnd = lineRange.lowerBound + seg.upperBound
+                let segGlobal = globalStart..<globalEnd
                 let lo = max(sel.start, segGlobal.lowerBound)
                 let hi = min(sel.end, segGlobal.upperBound)
                 let coversHidden = row.fold != nil && selectionCoversHidden(sel, row)
                 if lo >= hi {
                     if coversHidden && textWidth > 0 {
-                        primitives.append(.rect(x: gutterW, y: Float(slot) * lineHeight, w: textWidth, h: lineHeight, rgba: theme.selection))
+                        primitives.append(
+                            .rect(
+                                x: gutterW, y: Float(slot) * lineHeight, w: textWidth,
+                                h: lineHeight, rgba: theme.selection))
                     }
                     continue
                 }
-                let x1 = row.indentX() + (row.laid.xForColumn(lo - lineRange.lowerBound) - row.segmentOriginX())
-                let x2 = row.indentX() + (row.laid.xForColumn(hi - lineRange.lowerBound) - row.segmentOriginX())
+                let x1 =
+                    row.indentX()
+                    + (row.laid.xForColumn(lo - lineRange.lowerBound) - row.segmentOriginX())
+                let x2 =
+                    row.indentX()
+                    + (row.laid.xForColumn(hi - lineRange.lowerBound) - row.segmentOriginX())
                 let vx1 = max(0, min(x1, textWidth))
                 let vx2 = coversHidden ? textWidth : max(0, min(x2, textWidth))
                 if vx2 > vx1 {
-                    primitives.append(.rect(x: gutterW + vx1, y: Float(slot) * lineHeight, w: vx2 - vx1, h: lineHeight, rgba: theme.selection))
+                    primitives.append(
+                        .rect(
+                            x: gutterW + vx1, y: Float(slot) * lineHeight, w: vx2 - vx1,
+                            h: lineHeight, rgba: theme.selection))
                 }
             }
         }
         let frameStart = rows.first?.lineStartChar ?? 0
         let frameEnd = rows.last.map { $0.lineStartChar + $0.laid.sourceCharCount } ?? 0
-        var sweep = HighlightSweep(spans: storedHighlights, frameStart: frameStart, frameEnd: frameEnd)
+        var sweep = HighlightSweep(
+            spans: storedHighlights, frameStart: frameStart, frameEnd: frameEnd)
         let clipX = textWidth + advance
-        let gutterCursorLine = primarySelection.map { buffer.lineOfChar(min($0.head, buffer.lenChars)) }
+        let gutterCursorLine = primarySelection.map {
+            buffer.lineOfChar(min($0.head, buffer.lenChars))
+        }
         let cursorVisibleIndex = gutterCursorLine.map { visibleLogicalIndex($0) }
         for (slot, row) in rows.enumerated() {
             let y = Float(slot) * lineHeight
-            pushTextRuns(&primitives, row: row, sweep: &sweep,
-                         gutterW: gutterW, clipX: clipX, baselineY: y + metrics.ascent,
-                         fallbackSpans: &fallbackSpans, theme: theme,
-                         perFaceGlyphs: perFaceGlyphs)
+            pushTextRuns(
+                &primitives, row: row, sweep: &sweep,
+                gutterW: gutterW, clipX: clipX, baselineY: y + metrics.ascent,
+                fallbackSpans: &fallbackSpans, theme: theme,
+                perFaceGlyphs: perFaceGlyphs)
             if row.fold != nil && row.isLineEnd {
-                pushFoldSuffix(&primitives, row: row, gutterW: gutterW, textWidth: textWidth,
-                               clipX: clipX, baselineY: y + metrics.ascent, source: source,
-                               theme: theme, perFaceGlyphs: perFaceGlyphs)
+                pushFoldSuffix(
+                    &primitives, row: row, gutterW: gutterW, textWidth: textWidth,
+                    clipX: clipX, baselineY: y + metrics.ascent, source: source,
+                    theme: theme, perFaceGlyphs: perFaceGlyphs)
             }
             if gutterW > 0 && row.isLineStart {
-                pushLineNumber(&primitives, row: row, cursorVisibleIndex: cursorVisibleIndex,
-                               gutterW: gutterW, baselineY: y + metrics.ascent, source: source,
-                               theme: theme, perFaceGlyphs: perFaceGlyphs)
+                pushLineNumber(
+                    &primitives, row: row, cursorVisibleIndex: cursorVisibleIndex,
+                    gutterW: gutterW, baselineY: y + metrics.ascent, source: source,
+                    theme: theme, perFaceGlyphs: perFaceGlyphs)
             }
         }
-        primitives.append(contentsOf: caretPrimitives(rows, gutterW: gutterW, lineHeight: lineHeight, rgba: theme.caret))
+        primitives.append(
+            contentsOf: caretPrimitives(
+                rows, gutterW: gutterW, lineHeight: lineHeight, rgba: theme.caret))
         return (
             EncodedFrame(
                 damage: [DamageRect(x: 0, y: 0, w: width, h: frameHeight)],
@@ -522,7 +572,8 @@ extension Editor {
         if startLine >= lineCount || fold.hiddenLines == 0 { return false }
         let endLine = min(row.logicalLine + fold.hiddenLines, lineCount - 1)
         let hiddenStart = buffer.lineStartChar(startLine)
-        let hiddenEnd = endLine + 1 < lineCount ? buffer.lineStartChar(endLine + 1) : buffer.lenChars
+        let hiddenEnd =
+            endLine + 1 < lineCount ? buffer.lineStartChar(endLine + 1) : buffer.lenChars
         return sel.start < hiddenEnd && sel.end > hiddenStart
     }
 
@@ -534,7 +585,8 @@ extension Editor {
         let currentFoldVersion = foldState.version
         let anchored: Int
         if let prevVersion = display.lastFrameFoldVersion, prevVersion != currentFoldVersion,
-           let line = display.lastFrameAnchorLine {
+            let line = display.lastFrameAnchorLine
+        {
             let a: Int
             if line < totalLogical {
                 a = map.displayRowForLine(line) ?? max(0, total - 1)
@@ -546,8 +598,13 @@ extension Editor {
             anchored = firstRow
         }
         let rowInfo: [FrameRowInfo] = rows.map { row in
-            FrameRowInfo(displayRow: row.row, logicalLine: row.logicalLine,
-                         fold: row.fold.map { FrameFoldInfo(hiddenLines: $0.hiddenLines, level: $0.level, endLine: row.logicalLine + $0.hiddenLines) })
+            FrameRowInfo(
+                displayRow: row.row, logicalLine: row.logicalLine,
+                fold: row.fold.map {
+                    FrameFoldInfo(
+                        hiddenLines: $0.hiddenLines, level: $0.level,
+                        endLine: row.logicalLine + $0.hiddenLines)
+                })
         }
         var info = FrameInfo()
         info.firstRow = firstRow
@@ -571,7 +628,8 @@ extension Editor {
         let want = viewport.rowCount
         if want <= 0 { return [] }
         let hasHidden = !foldState.hiddenLines.isEmpty
-        var specs: [(row: Int, line: Int, segment: Segment?, visibleIndex: Int, fold: FoldRowInfo?)] = []
+        var specs:
+            [(row: Int, line: Int, segment: Segment?, visibleIndex: Int, fold: FoldRowInfo?)] = []
         if let map = wrapMap {
             let display = displayMap()
             let total = display.totalDisplayRows()
@@ -581,7 +639,8 @@ extension Editor {
             var displayRow = firstClamped
             var line = 0
             // Find starting raw row / logical line.
-            if let raw = display.rawWrapRowForDisplayRow(firstClamped), let l = map.lineForRow(raw) {
+            if let raw = display.rawWrapRowForDisplayRow(firstClamped), let l = map.lineForRow(raw)
+            {
                 line = l
             } else {
                 line = display.logicalLineForDisplayRow(firstClamped) ?? 0
@@ -635,7 +694,8 @@ extension Editor {
         rows.reserveCapacity(specs.count)
         for spec in specs {
             let raw = buffer.line(spec.line)
-            let stripped = scalarCorrectTerminators
+            let stripped =
+                scalarCorrectTerminators
                 ? stripTerminatorScalars(raw) : stripTerminator(raw)
             let shapeText: String
             if let seg = spec.segment {
@@ -646,10 +706,12 @@ extension Editor {
                 shapeText = clipToPrefix(stripped, prefixChars)
             }
             let laid = source.layout(shapeText)
-            rows.append(VisibleRow(row: spec.row, logicalLine: spec.line, segment: spec.segment,
-                                   laid: laid, lineStartChar: buffer.lineStartChar(spec.line),
-                                   lineCharCount: stripped.unicodeScalars.count,
-                                   visibleIndex: spec.visibleIndex, fold: spec.fold))
+            rows.append(
+                VisibleRow(
+                    row: spec.row, logicalLine: spec.line, segment: spec.segment,
+                    laid: laid, lineStartChar: buffer.lineStartChar(spec.line),
+                    lineCharCount: stripped.unicodeScalars.count,
+                    visibleIndex: spec.visibleIndex, fold: spec.fold))
         }
         return rows
     }
@@ -675,7 +737,9 @@ extension Editor {
             let ci = Int(glyph.clusterIndex)
             guard ci < row.laid.clusters.count else { continue }
             let cluster = row.laid.clusters[ci]
-            if cluster.charRange.upperBound <= segChars.lowerBound || cluster.charRange.lowerBound >= segChars.upperBound {
+            if cluster.charRange.upperBound <= segChars.lowerBound
+                || cluster.charRange.lowerBound >= segChars.upperBound
+            {
                 continue
             }
             let carriedIdentity: GlyphFaceIdentity?
@@ -683,7 +747,9 @@ extension Editor {
                 if perFaceGlyphs, let identity = glyph.faceIdentity {
                     carriedIdentity = identity
                 } else {
-                    let globalRange = (row.lineStartChar + cluster.charRange.lowerBound)..<(row.lineStartChar + cluster.charRange.upperBound)
+                    let globalStart = row.lineStartChar + cluster.charRange.lowerBound
+                    let globalEnd = row.lineStartChar + cluster.charRange.upperBound
+                    let globalRange = globalStart..<globalEnd
                     if var last = fallbackSpans.last, last.range == globalRange {
                         last.glyphIDs.append(glyph.glyphId)
                         fallbackSpans[fallbackSpans.count - 1] = last
@@ -707,16 +773,21 @@ extension Editor {
                 runs[runs.count - 1] = last
             } else {
                 runs.append(
-                    (rgba, dxAbs, [
-                        EncodedGlyph(
-                            glyphID: glyph.glyphId, dx: 0, dy: 0,
-                            faceIdentity: carriedIdentity)
-                    ]))
+                    (
+                        rgba, dxAbs,
+                        [
+                            EncodedGlyph(
+                                glyphID: glyph.glyphId, dx: 0, dy: 0,
+                                faceIdentity: carriedIdentity)
+                        ]
+                    ))
             }
         }
         for run in runs where !run.glyphs.isEmpty {
-            primitives.append(.glyphRun(x: gutterW + run.origin, y: baselineY,
-                                        rgba: run.rgba, glyphs: run.glyphs))
+            primitives.append(
+                .glyphRun(
+                    x: gutterW + run.origin, y: baselineY,
+                    rgba: run.rgba, glyphs: run.glyphs))
         }
     }
 
@@ -742,14 +813,17 @@ extension Editor {
                     glyph, dx: glyph.x, dy: 0, perFaceGlyphs: perFaceGlyphs)
             }
         if !glyphs.isEmpty {
-            primitives.append(.glyphRun(x: gutterW + textEndX, y: baselineY,
-                                        rgba: theme.foldPlaceholder, glyphs: Array(glyphs)))
+            primitives.append(
+                .glyphRun(
+                    x: gutterW + textEndX, y: baselineY,
+                    rgba: theme.foldPlaceholder, glyphs: Array(glyphs)))
         }
     }
 
     func gutterNumberText(_ line: Int, _ visibleIndex: Int, _ cursorVisibleIndex: Int?) -> String {
         if !config.relativeLineNumbers { return String(line + 1) }
-        let cursorLine = primarySelection.map { buffer.lineOfChar(min($0.head, buffer.lenChars)) } ?? line
+        let cursorLine =
+            primarySelection.map { buffer.lineOfChar(min($0.head, buffer.lenChars)) } ?? line
         if line == cursorLine {
             return config.absoluteLineNumbers ? String(line + 1) : "0"
         }
@@ -776,25 +850,30 @@ extension Editor {
                 glyph, dx: glyph.x, dy: 0, perFaceGlyphs: perFaceGlyphs)
         }
         if !glyphs.isEmpty {
-            primitives.append(.glyphRun(x: x, y: baselineY, rgba: theme.gutterForeground, glyphs: glyphs))
+            primitives.append(
+                .glyphRun(x: x, y: baselineY, rgba: theme.gutterForeground, glyphs: glyphs))
         }
     }
 
-    private func caretPrimitives(_ rows: [VisibleRow], gutterW: Float, lineHeight: Float, rgba: UInt32) -> [EncodedPrimitive] {
+    private func caretPrimitives(
+        _ rows: [VisibleRow], gutterW: Float, lineHeight: Float, rgba: UInt32
+    ) -> [EncodedPrimitive] {
         var out: [EncodedPrimitive] = []
         let len = buffer.lenChars
         for sel in selections.asSlice {
             let head = min(max(0, sel.head), len)
-            guard let row = rows.first(where: { r in
-                let start = r.lineStartChar
-                let end = start + r.lineCharCount
-                if head < start || head > end { return false }
-                let seg = r.charRange()
-                let col = head - start
-                return (col >= seg.lowerBound && col < seg.upperBound)
-                    || (col == seg.upperBound && col == r.lineCharCount)
-                    || (r.segment == nil && col <= r.lineCharCount)
-            }) else { continue }
+            guard
+                let row = rows.first(where: { r in
+                    let start = r.lineStartChar
+                    let end = start + r.lineCharCount
+                    if head < start || head > end { return false }
+                    let seg = r.charRange()
+                    let col = head - start
+                    return (col >= seg.lowerBound && col < seg.upperBound)
+                        || (col == seg.upperBound && col == r.lineCharCount)
+                        || (r.segment == nil && col <= r.lineCharCount)
+                })
+            else { continue }
             let slot = rows.firstIndex(where: { $0.row == row.row }) ?? 0
             let start = row.lineStartChar
             let seg = row.charRange()
