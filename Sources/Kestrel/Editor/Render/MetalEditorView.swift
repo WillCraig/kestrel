@@ -1337,10 +1337,6 @@ public final class MetalEditorView: UIView {
         fullRedraw: Bool,
         damage: [DisplayListDamageRect]
     ) -> LiveEditorFrameResult {
-        let snapshotText = text
-        // Memoized per exact text for the syntax highlighter's line
-        // mapping only; no per-frame full-string frame layout.
-        let lines = builder.splitLines(snapshotText)
         let additional = (columnSelectionRanges ?? vimAdditionalSelectionRanges ?? [])
             + findHighlightRanges + (vimYankFlashRanges ?? [])
         let explicitDamage: EditorFrameDamage = fullRedraw
@@ -1348,24 +1344,26 @@ public final class MetalEditorView: UIView {
             : .rects(damage.map {
                 DamageRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
             })
+        let attachedDocument = document
         let request = LiveEditorFrameRequest(
-            document: document,
+            document: attachedDocument,
             viewportSize: bounds.size,
             scrollOffset: scrollOffset,
             font: ctFont,
             theme: theme,
             contentInsetTop: CGFloat(EditorGeometrySupport.defaultContentInsetTop),
             contentInsetLeft: CGFloat(EditorGeometrySupport.defaultContentInsetLeft),
-            graphemeMap: document == nil ? nil : geometry.graphemeMap(),
+            graphemeMap: attachedDocument == nil ? nil : geometry.graphemeMap(),
             additionalSelectionRanges: additional,
             showPrimarySelection: columnSelectionRanges == nil,
             syntaxSpans: [],
             syntaxSpansProvider: { [self] range in
-                guard !range.isEmpty else { return [] }
+                guard !range.isEmpty, let attachedDocument else { return [] }
+                // Document-backed visible-window highlighting: no full text
+                // snapshot materialization per frame (U2).
                 return highlightSpans(
-                    forText: snapshotText,
-                    firstLine: range.lowerBound, rowCount: range.count,
-                    lines: lines)
+                    in: attachedDocument,
+                    firstLine: range.lowerBound, rowCount: range.count)
             },
             problemUnderlines: problemUnderlines,
             easymotionLabels: vimEasymotionLabels ?? [],
@@ -1450,6 +1448,18 @@ public final class MetalEditorView: UIView {
             text: text, filename: highlightFilename ?? vimFilename,
             firstLine: firstLine, rowCount: rowCount,
             theme: theme, lines: lines)
+    }
+
+    /// Document-backed visible-window syntax spans for the live direct path
+    /// (U2): the highlighter reads the attached document's current buffer,
+    /// caches bytes/tree per buffer identity, and queries only the visible
+    /// line window. Legacy path tests keep using `highlightSpans(forText:...)`.
+    func highlightSpans(
+        in document: NativeEditorDocument, firstLine: Int, rowCount: Int
+    ) -> [SyntaxHighlightSpan] {
+        syntaxHighlighter.spans(
+            in: document, filename: highlightFilename ?? vimFilename,
+            firstLine: firstLine, rowCount: rowCount, theme: theme)
     }
 
     func requestRedraw(_ request: RedrawRequest) {
