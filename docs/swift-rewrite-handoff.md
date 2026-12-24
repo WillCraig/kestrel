@@ -219,10 +219,27 @@ Integration increments:
   single-file glob filtering, FakeFs/LocalFs errno/symlink/temp/watch semantics and Scan ignore
   precedence. Full engine 2,202 passed (0 failures), daemon 4 passed. Remaining follow-up: add
   cross-module test-target deps for full Editor/Vim/Terminal AoC journey assertions.
+- [#170](https://github.com/WillCraig/kestrel/pull/170) completed S8b SSH + daemon polish:
+  `chacha20-poly1305@openssh.com` (verified against OpenSSH source, RFC 8439 vectors and OpenSSL
+  cross-check), encrypted OpenSSH keys (bcrypt + AES-CTR/CBC, real `ssh-keygen` tests), RSA-SHA2
+  userauth with `server-sig-algs` (SHA-1 excluded), keepalives and client/server rekeying (session ID
+  and sequence numbers preserved); macOS daemon watch moved to FSEvents with hardened lifetime and
+  serialized disposal; 3 real-binary wire e2e test suites (daemon gate now 7 green, KestrelSSH 88,
+  KestrelRemote 149). Security review + re-review approved; combined engine gate at `7b6704d`
+  verified 2,233 passed (0 failures).
+- [#171](https://github.com/WillCraig/kestrel/pull/171) cut shell Source Control over to `KestrelGit`:
+  deleted shell mirror `GitRepository`/`GitIndex`/`GitObjectStore`/`GitIgnore` (typealiases + thin
+  `LineDiffer` wrapper over `KestrelGit.diffTexts`), wired real local/smart-HTTP/SSH fetch/pull/push
+  (Keychain Basic credentials, fail-closed host-key prompt bridge, off-main-actor work, progress/busy/
+  cancellation and honest error outcomes), and ported imara-diff Histogram/Myers/postprocess hunk
+  parity, lossless byte-path/gitlink handling and symlink/lock/checkout hardening. Gates: app 972
+  passed (1 skip), UI 3/3, device build; combined integration gate at `2f15e28` passed engine 2,253,
+  daemon 7, app 972 (1 skip), UI 3/3, device build, licenses. `KestrelGit` package product added to
+  `project.yml`.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
-`KestrelTasks`, `KestrelVim`, `KestrelRemoteProto`, `KestrelRemote`, `KestrelSSH`.
+`KestrelTasks`, `KestrelVim`, `KestrelRemoteProto`, `KestrelRemote`, `KestrelSSH`, `KestrelGit`.
 It still links `Frameworks/KestrelCore.xcframework` pending S11. The C-ABI
 `KestrelEditorHandle` has no callers and no longer houses the native `CoreExternalClassifier`
 (relocated in #168); its source file and C-ABI/XCFramework artifacts are retained only until S11
@@ -435,9 +452,9 @@ hardening, deeper Vim/find/syntax-controller snapshot migration, and U4+ UIKit c
   bounded forced-fetch ancestry, credential redaction, temp staging outside `refs/`, post-commit
   reflog failure surfacing). #166 streams smart-HTTP responses with incremental `maxResponseBytes`
   enforcement instead of buffering full bodies; #167 adds quarantine/dangling cleanup for pack
-  object writes and deeper cancellation through pack collection/checkout. Transports are opt-in;
-  `Repository.open` defaults to `UnavailableRemoteTransport`, and the shell does not yet wire the
-  transport.
+  object writes and deeper cancellation through pack collection/checkout. Package `Repository.open`
+  default remains `UnavailableRemoteTransport` for source compatibility, but the shell Source Control
+  model now routes real local/HTTP/SSH transports and no longer uses the mirror Git engine (#171).
 - Complete remaining remote Git I/O polish: optional real-sshd integration,
   openat/crash-journal hardening, and shell Source Control wiring. Port the remaining
   Rust `core/crates/git/src/transport.rs` behavior
@@ -452,11 +469,14 @@ hardening, deeper Vim/find/syntax-controller snapshot migration, and U4+ UIKit c
 
 ### 3. S8 — remaining SSH and daemon polish
 
-- **SSH algorithm gaps if needed:** ChaCha20-Poly1305, classic DH group KEX, encrypted OpenSSH
-  private keys (bcrypt_pbkdf/CBC), RSA user auth (RSA host verify already supported), rekeying,
-  keepalives. Keep the algorithm set narrow and security/golden-vector tests green.
-- Real-sshd or in-process fake-server end-to-end journeys beyond the scripted session/channel
-  fakes; daemon watch currently polls a 25 ms snapshot diff instead of FSEvents.
+- ChaCha20-Poly1305, bcrypt/AES encrypted OpenSSH keys, RSA-SHA2 userauth, keepalives and rekeying
+  landed in #170 (security-reviewed). Narrow optional extras only if needed: classic DH group KEX,
+  encrypted PKCS#8 / legacy PEM encryption, `chacha20` `openssh-key-v1` container cipher (all fail
+  closed with typed errors today).
+- Loopback in-process fake-server e2e and real `kestrel-remote` binary wire e2e landed (#170);
+  daemon watch now uses FSEvents on macOS (polling fallback). Optional real `sshd` interop beyond
+  loopback harness remains a nice-to-have; host-key prompt UX integration in shell Source Control
+  is tracked with S9 Source Control wiring (#171).
 
 ### 4. Remaining gaps in landed modules (see ledger)
 
@@ -471,7 +491,8 @@ hardening, deeper Vim/find/syntax-controller snapshot migration, and U4+ UIKit c
   `Buffer` keeps its chunk-directory COW rope; profile against Rust budgets and consider persistent
   B+ tree/arena optimization if needed. Add cross-module AoC integration test-target deps to
   `KestrelTasksTests` for the full Editor/Vim/Terminal journey assertions deferred from #169.
-- `KestrelRemoteDaemon`: wire/daemon e2e tests and host-key prompt integration in the shell.
+- `KestrelRemoteDaemon`: real-binary wire/daemon e2e landed in #170; host-key prompt integration in
+  shell Source Control is part of S9 Source Control wiring (#171).
 - `KestrelEngineBench` / S10: run the full benchmark matrix against Rust baselines on the same
   machine (frame times, memory, startup, 100k-line device run), record raw numbers and regressions
   honestly; device measurements on iPad Air 4 (60 Hz) still required.
@@ -493,7 +514,10 @@ Only after S4–S10 are green and git transport has landed:
   core build scripts; update `project.yml`, README/CONTRIBUTING/LICENSING; regenerate the Xcode
   project; run the full local gate (units + serial UI smoke + strict accessibility audit on an
   iPad simulator).
-- Do not start S11 or delete `core/` without Will's explicit approval.
+- Approval status: Will granted explicit S11 approval on 2026-12-23 ("if you feel it is time, then
+  you could delete the rust") conditioned on coordinator judgment — coordinator policy is to run S11
+  as a separate PR only AFTER S4–S10 are green and Rust benchmark baselines/test ports are captured
+  (so Rust ground truth is preserved until parity is proven).
 
 ## Environment, conventions, and starting checklist
 
