@@ -11,7 +11,11 @@ public struct Edit: Equatable, Hashable, Sendable {
         self.text = text
     }
     public var insertedChars: Int { text.unicodeScalars.count }
-    public var removedChars: Int { max(0, range.upperBound - range.lowerBound) }
+    public var removedChars: Int {
+        let (diff, overflow) = range.upperBound.subtractingReportingOverflow(range.lowerBound)
+        if overflow { return range.upperBound > range.lowerBound ? Int.max : 0 }
+        return max(0, diff)
+    }
 }
 
 public struct Transaction: Equatable, Sendable, UndoableEdit {

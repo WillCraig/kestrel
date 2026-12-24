@@ -274,6 +274,18 @@ final class EditParityTests: XCTestCase {
         XCTAssertEqual(parityCursorPositions(outcome.selections), [3])
     }
 
+    // core/crates/editor/src/edit.rs::removed_chars_saturates_on_reversed_range
+    func testRemovedCharsSaturatesOnReversedRange() {
+        // Swift Range enforces lowerBound <= upperBound at construction
+        // (reversed 9..<4 cannot be represented); an empty range, an
+        // Int.max span and a negative-origin span pin the same
+        // saturating/non-negative contract.
+        XCTAssertEqual(Edit(range: 9..<9, text: "x").removedChars, 0)
+        XCTAssertEqual(Edit(range: 0..<Int.max, text: "").removedChars, Int.max)
+        XCTAssertEqual(Edit(range: -10..<Int.max, text: "").removedChars, Int.max)
+        XCTAssertEqual(Edit(range: 0..<0, text: "").removedChars, 0)
+    }
+
     // core/crates/editor/src/edit.rs::batch_matches_applying_from_end_and_undo_roundtrips
     func testBatchMatchesApplyingFromEndAndUndoRoundtrips() throws {
         var rng = SplitMix64(seed: 0xBA7C_485E_ED17)
