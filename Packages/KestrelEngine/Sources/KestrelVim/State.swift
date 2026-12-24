@@ -127,6 +127,10 @@ public final class VimState {
     public var cursor: Int = 0
     public var mode: Mode = .normal
     var motionCtx = MotionContext()
+    var motionFoldVersion: UInt64 = 0
+    var foldHiddenEpoch: UInt64 = 0
+    var directHiddenLines: [Range<Int>] = []
+    var directHiddenActive = false
     public var registers = Registers()
     public var search: SearchState
     var shiftwidth = 8
