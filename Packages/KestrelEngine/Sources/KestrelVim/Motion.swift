@@ -9,8 +9,10 @@ public enum Motion: Equatable, Hashable, Sendable {
     case nextLineFirstNonBlank, prevLineFirstNonBlank, downLinesFirstNonBlank
     case lineEnd, lastNonBlank
     case firstLine, lastLine
-    case findChar(Unicode.Scalar), findCharBackward(Unicode.Scalar)
-    case tillChar(Unicode.Scalar), tillCharBackward(Unicode.Scalar)
+    case findChar(Unicode.Scalar)
+    case findCharBackward(Unicode.Scalar)
+    case tillChar(Unicode.Scalar)
+    case tillCharBackward(Unicode.Scalar)
     case repeatFind, repeatFindReverse
     case percent
     case paragraphForward, paragraphBackward
@@ -18,7 +20,8 @@ public enum Motion: Equatable, Hashable, Sendable {
     case sectionOpenBackward, sectionOpenForward, sectionCloseForward, sectionCloseBackward
     case unmatchedBraceBackward, unmatchedBraceForward
     case sentenceForward, sentenceBackward
-    case markToLine(Unicode.Scalar), markToExact(Unicode.Scalar)
+    case markToLine(Unicode.Scalar)
+    case markToExact(Unicode.Scalar)
 
     public var bodyKeys: String {
         switch self {
@@ -101,17 +104,17 @@ public struct MotionSpec: Equatable, Sendable {
     public func effect(_ ctx: MotionContext) -> MotionEffect {
         switch motion {
         case .left, .right, .wordForward, .wordForwardBig, .wordBackward, .wordBackwardBig,
-             .lineStart, .firstNonBlank, .paragraphForward, .paragraphBackward,
-             .screenTop, .screenMiddle, .screenBottom, .sectionOpenBackward,
-             .sectionOpenForward, .sectionCloseForward, .sectionCloseBackward,
-             .unmatchedBraceBackward, .unmatchedBraceForward,
-             .sentenceForward, .sentenceBackward, .markToExact:
+            .lineStart, .firstNonBlank, .paragraphForward, .paragraphBackward,
+            .screenTop, .screenMiddle, .screenBottom, .sectionOpenBackward,
+            .sectionOpenForward, .sectionCloseForward, .sectionCloseBackward,
+            .unmatchedBraceBackward, .unmatchedBraceForward,
+            .sentenceForward, .sentenceBackward, .markToExact:
             return .exclusive
         case .down, .up, .nextLineFirstNonBlank, .prevLineFirstNonBlank,
-             .downLinesFirstNonBlank, .firstLine, .lastLine, .markToLine:
+            .downLinesFirstNonBlank, .firstLine, .lastLine, .markToLine:
             return .linewise
         case .wordEndForward, .wordEndForwardBig, .wordEndBackward, .wordEndBackwardBig,
-             .lineEnd, .lastNonBlank, .column, .findChar, .tillChar:
+            .lineEnd, .lastNonBlank, .column, .findChar, .tillChar:
             return .inclusive
         case .findCharBackward, .tillCharBackward:
             return .exclusive
@@ -286,6 +289,111 @@ struct VimMotionEngine {
             pos = lineStart(chars, pos - 1)
         }
         return pos
+    }
+
+    func moveDownVisible(_ lineStartPos: Int, _ count: Int, _ hidden: [Range<Int>]) -> Int {
+        if hidden.isEmpty { return moveDown(lineStartPos, count) }
+        let line = lineOf(chars, lineStartPos)
+        let target = visibleLineAfterSteps(hidden, line, count, true, totalLines())
+        if target == line { return lineStartPos }
+        return moveDown(0, target)
+    }
+
+    func moveUpVisible(_ lineStartPos: Int, _ count: Int, _ hidden: [Range<Int>]) -> Int {
+        if hidden.isEmpty { return moveUp(lineStartPos, count) }
+        let line = lineOf(chars, lineStartPos)
+        let target = visibleLineAfterSteps(hidden, line, count, false, totalLines())
+        if target == line { return lineStartPos }
+        return moveDown(0, target)
+    }
+
+    func snapHiddenLanding(_ motion: Motion, _ pos: Int, _ hidden: [Range<Int>]) -> Int {
+        if hidden.isEmpty { return pos }
+        let line = lineOf(chars, pos)
+        guard let range = hiddenRangeContaining(hidden, line) else { return pos }
+        let header = max(0, range.lowerBound - 1)
+        let headerStart = moveDown(0, header)
+        switch motion {
+        case .firstLine, .lastLine, .paragraphForward, .paragraphBackward,
+            .sentenceForward, .sentenceBackward,
+            .sectionOpenBackward, .sectionOpenForward,
+            .sectionCloseForward, .sectionCloseBackward,
+            .unmatchedBraceBackward, .unmatchedBraceForward:
+            return firstNonblankOfLine(headerStart)
+        default:
+            return headerStart
+        }
+    }
+
+    func adjustForwardWordOrigin(_ origin: Int, _ hidden: [Range<Int>]) -> Int? {
+        let lastLine = max(0, totalLines() - 1)
+        let line = lineOf(chars, origin)
+        let range =
+            hiddenRangeContaining(hidden, line)
+            ?? hiddenRangeStartingAt(hidden, line + 1)
+        guard let range = range else { return origin }
+        if range.upperBound > lastLine { return nil }
+        let afterStart = moveDown(0, range.upperBound)
+        return max(0, afterStart - 1)
+    }
+
+    func forwardWordOriginAfterRange(_ range: Range<Int>) -> Int? {
+        let lastLine = max(0, totalLines() - 1)
+        if range.upperBound > lastLine { return nil }
+        let afterStart = moveDown(0, range.upperBound)
+        return max(0, afterStart - 1)
+    }
+
+    func adjustBackwardWordOrigin(_ origin: Int, _ hidden: [Range<Int>]) -> Int? {
+        let line = lineOf(chars, origin)
+        if hiddenRangeStartingAt(hidden, line + 1) != nil {
+            return lineStartOf(origin)
+        }
+        if let range = hiddenRangeContaining(hidden, line) {
+            let header = max(0, range.lowerBound - 1)
+            return moveDown(0, header)
+        }
+        return origin
+    }
+
+    func wordStepFolded(_ from: Int, _ motion: Motion, _ hidden: [Range<Int>]) -> Int? {
+        if hidden.isEmpty { return wordStep(from, motion) }
+        let forward: Bool
+        switch motion {
+        case .wordForward, .wordForwardBig, .wordEndForward, .wordEndForwardBig:
+            forward = true
+        default:
+            forward = false
+        }
+        guard
+            let origin = forward
+                ? adjustForwardWordOrigin(from, hidden)
+                : adjustBackwardWordOrigin(from, hidden)
+        else { return nil }
+        guard var target = wordStep(origin, motion) else { return nil }
+        if forward {
+            let limit = hidden.count + 2
+            for _ in 0..<limit {
+                let line = lineOf(chars, target)
+                guard let range = hiddenRangeContaining(hidden, line) else { break }
+                guard let nextOrigin = forwardWordOriginAfterRange(range),
+                    let next = wordStep(nextOrigin, motion)
+                else { return nil }
+                target = next
+            }
+            if hiddenRangeContaining(hidden, lineOf(chars, target)) != nil { return nil }
+        } else if let range = hiddenRangeContaining(hidden, lineOf(chars, target)) {
+            let header = max(0, range.lowerBound - 1)
+            target = moveDown(0, header)
+        }
+        return target
+    }
+
+    func countedWordMotionFolded(
+        _ count: Int, _ motion: Motion,
+        _ hidden: [Range<Int>]
+    ) -> Int? {
+        countedWordMotion(count) { self.wordStepFolded($0, motion, hidden) }
     }
 
     func lastPos() -> Int {
@@ -559,7 +667,9 @@ struct VimMotionEngine {
     func countedParagraph(_ count: Int, _ forward: Bool) -> Int? {
         var pos = cursor
         for _ in 0..<count {
-            guard let p = forward ? paragraphStepForward(pos) : paragraphStepBackward(pos) else { return nil }
+            guard let p = forward ? paragraphStepForward(pos) : paragraphStepBackward(pos) else {
+                return nil
+            }
             pos = p
         }
         return pos
@@ -597,8 +707,9 @@ struct VimMotionEngine {
         if forward {
             var i = from + 1
             while i < len {
-                if chars[i] == "{" { depth += 1 }
-                else if chars[i] == "}" {
+                if chars[i] == "{" {
+                    depth += 1
+                } else if chars[i] == "}" {
                     if depth == 0 { return i }
                     depth -= 1
                 }
@@ -609,8 +720,9 @@ struct VimMotionEngine {
             var i = from
             while i > 0 {
                 i -= 1
-                if chars[i] == "}" { depth += 1 }
-                else if chars[i] == "{" {
+                if chars[i] == "}" {
+                    depth += 1
+                } else if chars[i] == "{" {
                     if depth == 0 { return i }
                     depth -= 1
                 }
@@ -636,9 +748,13 @@ struct VimMotionEngine {
         starts.append(i)
         while i < len {
             if (chars[i] == "." || chars[i] == "!" || chars[i] == "?")
-                && (i + 1 >= len || chars[i + 1] == " " || chars[i + 1] == "\t" || chars[i + 1] == "\n") {
+                && (i + 1 >= len || chars[i + 1] == " " || chars[i + 1] == "\t"
+                    || chars[i + 1] == "\n")
+            {
                 var next = i + 1
-                while next < len && (chars[next] == " " || chars[next] == "\t" || chars[next] == "\n") { next += 1 }
+                while next < len
+                    && (chars[next] == " " || chars[next] == "\t" || chars[next] == "\n")
+                { next += 1 }
                 if next < len { starts.append(next) }
                 i = next
             } else {
@@ -688,13 +804,15 @@ struct VimMotionEngine {
             pos += 1
         }
         guard let (ch, start) = initial,
-              let (open, close, isOpen) = VimMotionEngine.bracketPair(ch) else { return nil }
+            let (open, close, isOpen) = VimMotionEngine.bracketPair(ch)
+        else { return nil }
         if isOpen {
             var depth = 0
             var p = start
             while p < len {
-                if chars[p] == open { depth += 1 }
-                else if chars[p] == close {
+                if chars[p] == open {
+                    depth += 1
+                } else if chars[p] == close {
                     depth -= 1
                     if depth == 0 { return p }
                 }
@@ -705,8 +823,9 @@ struct VimMotionEngine {
             var depth = 0
             var p = start
             while true {
-                if chars[p] == close { depth += 1 }
-                else if chars[p] == open {
+                if chars[p] == close {
+                    depth += 1
+                } else if chars[p] == open {
                     depth -= 1
                     if depth == 0 { return p }
                 }
@@ -727,15 +846,31 @@ struct VimMotionEngine {
 
     func screenMotion(_ ctx: MotionContext, _ count: Int, _ which: Int) -> Int? {
         let height = max(1, ctx.pageLines)
-        let top = ctx.viewportTop
-        let line: Int
-        switch which {
-        case 0: line = top + max(0, count - 1)
-        case 1: line = top + height / 2
-        default: line = max(top, top + height - 1 - max(0, count - 1))
+        let hidden = ctx.hiddenLines
+        if hidden.isEmpty {
+            let top = ctx.viewportTop
+            let line: Int
+            switch which {
+            case 0: line = top + max(0, count - 1)
+            case 1: line = top + height / 2
+            default: line = max(top, top + height - 1 - max(0, count - 1))
+            }
+            let lastLine = max(0, totalLines() - 1)
+            let start = moveDown(0, min(line, lastLine))
+            return firstNonblankOfLine(start)
         }
-        let lastLine = max(0, totalLines() - 1)
-        let start = moveDown(0, min(line, lastLine))
+        let total = totalLines()
+        let top = normalizeVisibleLine(hidden, ctx.viewportTop)
+        let topIndex = visibleLineIndex(hidden, top)
+        let lastVisible = max(0, total - hiddenTotalLines(hidden) - 1)
+        let index: Int
+        switch which {
+        case 0: index = topIndex + max(0, count - 1)
+        case 1: index = topIndex + height / 2
+        default: index = max(topIndex, topIndex + height - 1 - max(0, count - 1))
+        }
+        let line = visibleLineAtIndex(hidden, min(index, lastVisible), total)
+        let start = moveDown(0, line)
         return firstNonblankOfLine(start)
     }
 
@@ -763,7 +898,10 @@ struct VimMotionEngine {
             return pos == cursor ? nil : pos
         case .down, .up:
             let forward = spec.motion == .down
-            let target = forward ? moveDown(ls, count) : moveUp(ls, count)
+            let target =
+                forward
+                ? moveDownVisible(ls, count, ctx.hiddenLines)
+                : moveUpVisible(ls, count, ctx.hiddenLines)
             if target == ls { return nil }
             let col: Int
             switch ctx.goalColumn {
@@ -777,42 +915,44 @@ struct VimMotionEngine {
             }
             return byteAtCol(target, col)
         case .wordForward, .wordForwardBig, .wordBackward, .wordBackwardBig,
-             .wordEndForward, .wordEndForwardBig, .wordEndBackward, .wordEndBackwardBig:
+            .wordEndForward, .wordEndForwardBig, .wordEndBackward, .wordEndBackwardBig:
             let m = spec.motion
-            return countedWordMotion(count) { self.wordStep($0, m) }
+            return countedWordMotionFolded(count, m, ctx.hiddenLines)
         case .lineStart:
             return ls
         case .firstNonBlank:
             return firstNonblankOfLine(ls)
         case .nextLineFirstNonBlank:
-            let target = moveDown(ls, count)
+            let target = moveDownVisible(ls, count, ctx.hiddenLines)
             if target == ls { return nil }
             return firstNonblankOfLine(target)
         case .prevLineFirstNonBlank:
-            let target = moveUp(ls, count)
+            let target = moveUpVisible(ls, count, ctx.hiddenLines)
             if target == ls { return nil }
             return firstNonblankOfLine(target)
         case .downLinesFirstNonBlank:
-            let target = moveDown(ls, count - 1)
+            let target = moveDownVisible(ls, count - 1, ctx.hiddenLines)
             return firstNonblankOfLine(target)
         case .column:
             let col0 = (spec.count ?? 1) - 1
             return byteAtCol(ls, col0)
         case .lineEnd:
             if count >= 2 && lineEndOf(cursor) == len { return nil }
-            let target = moveDown(ls, count - 1)
+            let target = moveDownVisible(ls, count - 1, ctx.hiddenLines)
             return lastCharOfLine(target)
         case .lastNonBlank:
             if count >= 2 && lineEndOf(cursor) == len { return nil }
-            let target = moveDown(ls, count - 1)
+            let target = moveDownVisible(ls, count - 1, ctx.hiddenLines)
             return lastNonblankOfLine(target)
         case .firstLine:
             let lines = totalLines()
-            let targetLine = spec.count.map { min($0, lines) - 1 } ?? 0
+            let rawTarget = spec.count.map { min($0, lines) - 1 } ?? 0
+            let targetLine = normalizeVisibleLine(ctx.hiddenLines, rawTarget)
             return firstNonblankOfLine(moveDown(0, targetLine))
         case .lastLine:
             let lines = totalLines()
-            let targetLine = spec.count.map { min($0, lines) - 1 } ?? max(0, lines - 1)
+            let rawTarget = spec.count.map { min($0, lines) - 1 } ?? max(0, lines - 1)
+            let targetLine = normalizeVisibleLine(ctx.hiddenLines, rawTarget)
             return firstNonblankOfLine(moveDown(0, targetLine))
         case .findChar(let ch):
             return directFind(ch, false, false, count)
@@ -867,14 +1007,21 @@ struct VimMotionEngine {
     }
 }
 
-public func applyMotion(_ chars: VChars, _ cursor: Int, _ spec: MotionSpec,
-                        _ ctx: inout MotionContext) -> Int? {
+public func applyMotion(
+    _ chars: VChars, _ cursor: Int, _ spec: MotionSpec,
+    _ ctx: inout MotionContext
+) -> Int? {
     let engine = VimMotionEngine(chars, cursor)
-    let target = engine.dispatch(spec, ctx)
+    let rawTarget = engine.dispatch(spec, ctx)
+    let target = rawTarget.map { raw in
+        opensFoldsOnLand(spec.motion)
+            ? raw
+            : engine.snapHiddenLanding(spec.motion, raw, ctx.hiddenLines)
+    }
     guard let pos = target else {
         switch spec.motion {
         case .findChar, .findCharBackward, .tillChar, .tillCharBackward,
-             .repeatFind, .repeatFindReverse:
+            .repeatFind, .repeatFindReverse:
             ctx.lastFind = nil
         default: break
         }
@@ -898,7 +1045,9 @@ public func applyMotion(_ chars: VChars, _ cursor: Int, _ spec: MotionSpec,
     return pos
 }
 
-public func applyMotion(_ text: String, _ cursor: Int, _ spec: MotionSpec,
-                        _ ctx: inout MotionContext) -> Int? {
+public func applyMotion(
+    _ text: String, _ cursor: Int, _ spec: MotionSpec,
+    _ ctx: inout MotionContext
+) -> Int? {
     applyMotion(toChars(text), cursor, spec, &ctx)
 }

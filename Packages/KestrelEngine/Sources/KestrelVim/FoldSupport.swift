@@ -3,6 +3,8 @@
 // expand_range_over_folds, visual.rs fold expansion, and state.rs fold
 // APIs).
 import Foundation
+import KestrelEditor
+import KestrelSyntax
 
 func hiddenRangeContaining(_ hidden: [Range<Int>], _ line: Int) -> Range<Int>? {
     var lo = 0
@@ -164,6 +166,54 @@ extension VimState {
         motionCtx.hiddenLines = foldState.hiddenLines
         motionFoldVersion = foldState.version
         cursor = snapHiddenCursorPos(cursor)
+    }
+
+    /// Convenience for row-indexed syntax folds: builds a FoldState with
+    /// folds `(startLine, endLine)` (inclusive rows) and optionally closes
+    /// them. Returns false if the row input is empty/invalid.
+    @discardableResult
+    public func setFoldRows(_ folds: [(start: Int, end: Int)], closed: Bool = true) -> Bool {
+        guard !folds.isEmpty else { return false }
+        let scalars = chars
+        var lineStarts = [0]
+        var byteStarts = [0]
+        var byteOff = 0
+        for (i, sc) in scalars.enumerated() {
+            byteOff += sc.utf8.count
+            if sc == "\n" {
+                lineStarts.append(i + 1)
+                byteStarts.append(byteOff)
+            }
+        }
+        lineStarts.append(scalars.count)
+        byteStarts.append(byteOff)
+        var ranges: [FoldRange] = []
+        for (s, e) in folds {
+            let startLine = max(0, min(s, lineStarts.count - 2))
+            let endLine = max(startLine, min(e, lineStarts.count - 2))
+            let startByte = byteStarts[startLine]
+            let endStart = byteStarts[min(endLine + 1, byteStarts.count - 1)]
+            var endByte = endStart
+            if endStart > startByte && endStart <= byteOff {
+                let bytes = Array(charsToString(scalars).utf8)
+                if endStart - 1 < bytes.count && bytes[endStart - 1] == 10 {
+                    endByte = endStart - 1
+                }
+            }
+            ranges.append(
+                FoldRange(
+                    startByte: startByte, endByte: endByte,
+                    startRow: startLine, endRow: endLine))
+        }
+        var fs = FoldState()
+        fs.install(ranges)
+        if closed {
+            for (s, _) in folds {
+                fs.apply(.close, line: max(0, s), count: nil)
+            }
+        }
+        setFoldState(fs)
+        return true
     }
 
     /// Installs closed-fold hidden line ranges directly (0-based, the lines

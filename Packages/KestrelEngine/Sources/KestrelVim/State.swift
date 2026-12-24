@@ -249,17 +249,69 @@ public final class VimState {
     }
 
     func assignText(_ newChars: VChars) {
-        if !foldState.ranges.isEmpty {
+        if !foldState.ranges.isEmpty || directHiddenActive {
             remapFoldTextChange(oldText: chars, newText: newChars)
         }
         adjustMarksBetween(&motionCtx.marks, chars, newChars)
         chars = newChars
     }
 
+    func remapDirectHiddenLines(oldText: VChars, newText: VChars) {
+        if directHiddenLines.isEmpty || oldText == newText { return }
+        let oldStr = charsToString(oldText)
+        let newStr = charsToString(newText)
+        let oldLines = oldStr.split(separator: "\n", omittingEmptySubsequences: false).map(
+            String.init)
+        let newLines = newStr.split(separator: "\n", omittingEmptySubsequences: false).map(
+            String.init)
+        var prefix = 0
+        while prefix < oldLines.count && prefix < newLines.count
+            && oldLines[prefix] == newLines[prefix]
+        {
+            prefix += 1
+        }
+        var suffix = 0
+        while suffix < oldLines.count - prefix && suffix < newLines.count - prefix
+            && oldLines[oldLines.count - 1 - suffix] == newLines[newLines.count - 1 - suffix]
+        {
+            suffix += 1
+        }
+        let oldMidEnd = oldLines.count - suffix
+        let newMidCount = newLines.count - prefix - suffix
+        let lineDelta = newMidCount - (oldMidEnd - prefix)
+        var mappedLines: [Int] = []
+        for range in directHiddenLines {
+            for line in range {
+                let l = min(max(0, line), max(0, oldLines.count - 1))
+                if l < prefix {
+                    mappedLines.append(l)
+                } else if l >= oldMidEnd {
+                    mappedLines.append(max(0, l + lineDelta))
+                } else if newMidCount > 0 {
+                    mappedLines.append(prefix + min(l - prefix, newMidCount - 1))
+                }
+            }
+        }
+        let sorted = Array(Set(mappedLines)).sorted()
+        var rebuilt: [Range<Int>] = []
+        for line in sorted {
+            if let last = rebuilt.last, last.upperBound == line {
+                rebuilt[rebuilt.count - 1] = last.lowerBound..<(line + 1)
+            } else {
+                rebuilt.append(line..<(line + 1))
+            }
+        }
+        directHiddenLines = rebuilt
+        motionCtx.hiddenLines = rebuilt
+    }
+
     /// Remaps the fold snapshot through a whole-buffer replacement using
     /// the editor's hunk-level diff (core/crates/editor/src/edit.rs::
     /// remap_fold_text_change and kestrel_vim state.rs::remap_fold_change).
     func remapFoldTextChange(oldText: VChars, newText: VChars) {
+        if directHiddenActive {
+            remapDirectHiddenLines(oldText: oldText, newText: newText)
+        }
         if foldState.ranges.isEmpty || oldText == newText { return }
         let oldStr = charsToString(oldText)
         let newStr = charsToString(newText)
@@ -311,7 +363,7 @@ public final class VimState {
         let oldText = chars
         body()
         installMarksForEdit(mapped)
-        if !foldState.ranges.isEmpty {
+        if !foldState.ranges.isEmpty || directHiddenActive {
             remapFoldTextChange(oldText: oldText, newText: chars)
         }
     }
@@ -448,12 +500,12 @@ public final class VimState {
     }
 
     public func setCursor(_ pos: Int) {
-        cursor = clampNormalCursor(chars, pos)
+        cursor = snapHiddenCursorPos(clampNormalCursor(chars, pos))
         motionCtx.goalColumn = .column(colOf(chars, cursor))
     }
 
     public func setCursorExact(_ pos: Int) {
-        cursor = min(max(0, pos), chars.count)
+        cursor = snapHiddenCursorPos(min(max(0, pos), chars.count))
         motionCtx.goalColumn = .column(colOf(chars, cursor))
     }
 
@@ -561,7 +613,9 @@ public final class VimState {
     public func pageLinesValue() -> Int { pageLines }
     public func setViewportTop(_ line: Int) {
         let last = max(0, lineRanges(chars).count - 1)
-        viewportTop = min(max(0, line), last)
+        let normalized = normalizeVisibleLine(effectiveHiddenLines(), line)
+        viewportTop = min(max(0, normalized), last)
+        motionCtx.viewportTop = viewportTop
     }
     public func viewportTopValue() -> Int { viewportTop }
     public func setWrapWidth(_ columns: Int) { wrapWidth = max(0, columns) }
@@ -769,6 +823,7 @@ public final class VimState {
     func feedKeyInner(_ key: Key) {
         if keyBudget == 0 { return }
         keyBudget -= 1
+        syncMotionFoldView()
         let watch =
             (mappingDepth == 0 && macroDepth == 0 && dotDepth == 0)
             ? (textVersion, cursor, mode) : nil
@@ -1683,6 +1738,7 @@ public final class VimState {
     }
 
     func completeMotion(_ rawSpecIn: MotionSpec) {
+        syncMotionFoldView()
         let rawSpec = rawSpecIn
         if let plugin = pendingPluginOp {
             pendingPluginOp = nil
@@ -1808,6 +1864,9 @@ public final class VimState {
             default: break
             }
             cursor = finalTarget
+            if opensFoldsOnLand(rawSpec.motion) {
+                revealCursorIfHidden()
+            }
             if let v = visual, v.kind == .block {
                 switch rawSpec.motion {
                 case .lineEnd: visual?.toEol = true
@@ -1819,6 +1878,9 @@ public final class VimState {
                 default: break
                 }
             }
+        }
+        if visual?.kind == .block {
+            openBlockVisualFolds()
         }
         clampCursor()
         if moved { adjustViewportForCursor() }
@@ -1902,7 +1964,8 @@ public final class VimState {
     func executeOperator(
         _ op: Operator, _ rangeIn: OpRange, _ register: RegisterName, _ dot: DotParts
     ) {
-        let range = rangeIn.normalized()
+        syncMotionFoldView()
+        let range = expandRangeOverFolds(chars, rangeIn, effectiveHiddenLines())
         let large = range.isLarge(chars)
         let pre: (VChars, Int, Int)? = op.modifiesText ? (chars, cursor, undoSeq) : nil
         var working = chars
@@ -2001,6 +2064,7 @@ public final class VimState {
     }
 
     func doDollarChange(_ change: Bool) {
+        syncMotionFoldView()
         let (prefix, register) = takeRegister()
         let op: Operator = change ? .change : .delete
         var ctx = motionCtx
@@ -2815,26 +2879,44 @@ public final class VimState {
         foldState.apply(action, line: line, count: cnt)
         options.foldlevel = foldState.foldlevel
         options.foldenable = foldState.enabled
-        effects.append(.fold(action: action, line: line, count: cnt))
-        // Cursor snap if hidden in a closed fold: snap to header start.
-        let ln = lineOf(chars, cursor)
-        if let range = foldState.hiddenLines.first(where: { $0.contains(ln) }) {
-            let header = max(0, range.lowerBound - 1)
-            cursor = lineRangeByIndex(chars, header).0
-            syncGoal()
+        syncMotionFoldView()
+        if directHiddenActive {
+            let snapped = snapHiddenCursorPos(cursor)
+            if snapped != cursor {
+                cursor = snapped
+                syncGoal()
+            }
+        } else {
+            cursor = snapHiddenCursorPos(cursor)
+            if cursor > 0 || line == 0 { syncGoal() }
         }
+        effects.append(.fold(action: action, line: line, count: cnt))
     }
 
-    func doZScroll(_ c: Unicode.Scalar) {
+    func doZScroll(_ c: UnicodeScalar) {
         let cnt = count ?? 1
         count = nil
         let cursorLine = lineOf(chars, cursor)
         let height = max(1, pageLines)
+        let hidden = effectiveHiddenLines()
         let top: Int
-        switch c {
-        case "t": top = max(0, cursorLine - (cnt - 1))
-        case "z": top = max(0, cursorLine - height / 2)
-        default: top = max(0, cursorLine + cnt - height)
+        if hidden.isEmpty {
+            switch c {
+            case "t": top = max(0, cursorLine - (cnt - 1))
+            case "z": top = max(0, cursorLine - height / 2)
+            default: top = max(0, cursorLine + cnt - height)
+            }
+        } else {
+            let total = lineRanges(chars).count
+            let lastVisible = max(0, total - hiddenTotalLines(hidden) - 1)
+            let cursorIdx = visibleLineIndex(hidden, normalizeVisibleLine(hidden, cursorLine))
+            let topIdx: Int
+            switch c {
+            case "t": topIdx = max(0, cursorIdx - (cnt - 1))
+            case "z": topIdx = max(0, cursorIdx - height / 2)
+            default: topIdx = max(0, cursorIdx + cnt - height)
+            }
+            top = visibleLineAtIndex(hidden, min(topIdx, lastVisible), total)
         }
         setViewportTop(top)
     }
@@ -2842,12 +2924,35 @@ public final class VimState {
     func doScrollViewport(_ down: Bool) {
         let cnt = count ?? 1
         count = nil
-        let lastLine = max(0, lineRanges(chars).count - 1)
-        let newTop = down ? min(viewportTop + cnt, lastLine) : max(0, viewportTop - cnt)
+        let page = max(1, pageLines)
+        let hidden = effectiveHiddenLines()
+        let total = lineRanges(chars).count
+        if hidden.isEmpty {
+            let lastLine = max(0, total - 1)
+            let newTop = down ? min(viewportTop + cnt, lastLine) : max(0, viewportTop - cnt)
+            let cursorLine = lineOf(chars, cursor)
+            let bottom = min(newTop + page - 1, lastLine)
+            if cursorLine < newTop || cursorLine > bottom {
+                let targetLine = down ? newTop : bottom
+                let ls = lineRangeByIndex(chars, targetLine).0
+                let ce = lineEndContent(chars, ls)
+                let col = colOf(chars, cursor)
+                let goal = motionCtx.goalColumn
+                cursor = ce > ls ? ls + min(col, ce - ls - 1) : ls
+                motionCtx.goalColumn = goal
+            }
+            setViewportTop(newTop)
+            return
+        }
+        let lastVisible = max(0, total - hiddenTotalLines(hidden) - 1)
+        let topIdx = visibleLineIndex(hidden, normalizeVisibleLine(hidden, viewportTop))
+        let newTopIdx = down ? min(topIdx + cnt, lastVisible) : max(0, topIdx - cnt)
         let cursorLine = lineOf(chars, cursor)
-        let bottom = min(newTop + max(1, pageLines) - 1, lastLine)
-        if cursorLine < newTop || cursorLine > bottom {
-            let targetLine = down ? newTop : bottom
+        let cursorIdx = visibleLineIndex(hidden, normalizeVisibleLine(hidden, cursorLine))
+        let bottomIdx = min(newTopIdx + page - 1, lastVisible)
+        if cursorIdx < newTopIdx || cursorIdx > bottomIdx {
+            let targetIdx = down ? newTopIdx : bottomIdx
+            let targetLine = visibleLineAtIndex(hidden, targetIdx, total)
             let ls = lineRangeByIndex(chars, targetLine).0
             let ce = lineEndContent(chars, ls)
             let col = colOf(chars, cursor)
@@ -2855,22 +2960,41 @@ public final class VimState {
             cursor = ce > ls ? ls + min(col, ce - ls - 1) : ls
             motionCtx.goalColumn = goal
         }
-        setViewportTop(newTop)
+        setViewportTop(visibleLineAtIndex(hidden, newTopIdx, total))
     }
 
     func adjustViewportForCursor() {
         let page = max(1, pageLines)
         let eff = min(options.scrolloff, max(0, page - 1) / 2)
         let cursorLine = lineOf(chars, cursor)
-        let maxTop = max(0, lineRanges(chars).count - page)
-        var top = viewportTop
-        if cursorLine < top + eff {
-            top = max(0, cursorLine - eff)
-        } else if cursorLine > top + page - 1 - eff {
-            top = cursorLine + eff - (page - 1)
+        let hidden = effectiveHiddenLines()
+        let total = lineRanges(chars).count
+        if hidden.isEmpty {
+            let maxTop = max(0, total - page)
+            var top = viewportTop
+            if cursorLine < top + eff {
+                top = max(0, cursorLine - eff)
+            } else if cursorLine > top + page - 1 - eff {
+                top = cursorLine + eff - (page - 1)
+            }
+            top = min(max(0, top), maxTop)
+            if top != viewportTop { setViewportTop(top) }
+            return
         }
-        top = min(max(0, top), maxTop)
-        if top != viewportTop { setViewportTop(top) }
+        let totalVisible = max(0, total - hiddenTotalLines(hidden))
+        let maxTop = max(0, totalVisible - page)
+        let cursorIdx = visibleLineIndex(hidden, normalizeVisibleLine(hidden, cursorLine))
+        let oldTopIdx = visibleLineIndex(hidden, normalizeVisibleLine(hidden, viewportTop))
+        var topIdx = oldTopIdx
+        if cursorIdx < topIdx + eff {
+            topIdx = max(0, cursorIdx - eff)
+        } else if cursorIdx > topIdx + page - 1 - eff {
+            topIdx = cursorIdx + eff - (page - 1)
+        }
+        topIdx = min(max(0, topIdx), maxTop)
+        if topIdx != oldTopIdx {
+            setViewportTop(visibleLineAtIndex(hidden, topIdx, total))
+        }
     }
 
     func handleCtrlW(_ key: Key) {
@@ -3121,12 +3245,7 @@ public final class VimState {
         } else {
             cursor = clampNormalCursor(chars, cursor)
         }
-        // Fold hidden snap: header line start if hidden.
-        let ln = lineOf(chars, cursor)
-        if let range = foldState.hiddenLines.first(where: { $0.contains(ln) }) {
-            let header = max(0, range.lowerBound - 1)
-            cursor = lineRangeByIndex(chars, header).0
-        }
+        cursor = snapHiddenCursorPos(cursor)
     }
 
     func syncGoal() {

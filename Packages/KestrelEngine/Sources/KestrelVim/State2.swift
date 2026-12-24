@@ -853,8 +853,11 @@ extension VimState {
     }
 
     func doVisualOperator(_ op: Operator) {
+        openBlockVisualFolds()
         guard let v = visual else { return }
-        let sel = v.selection(chars, cursor)
+        let sel = expandVisualSelectionOverFolds(
+            chars, v.selection(chars, cursor),
+            effectiveHiddenLines())
         let (_, register) = takeRegister()
         noteLastVisual(v)
         let pre = (chars, cursor, undoSeq)
@@ -896,6 +899,7 @@ extension VimState {
     }
 
     func doVisualBlockInsert(right: Bool) {
+        openBlockVisualFolds()
         guard let v = visual else { return }
         if v.kind != .block {
             let sel = v.selection(chars, cursor)
@@ -933,8 +937,11 @@ extension VimState {
     }
 
     func doVisualPut() {
+        openBlockVisualFolds()
         guard let v = visual else { return }
-        let sel = v.selection(chars, cursor)
+        let sel = expandVisualSelectionOverFolds(
+            chars, v.selection(chars, cursor),
+            effectiveHiddenLines())
         let (_, register) = takeRegister()
         let replaced = sel.content(chars)
         let actionLarge = sel.kind == .line || replaced.isLarge()
@@ -1082,8 +1089,11 @@ extension VimState {
     }
 
     func selectType(_ typed: Unicode.Scalar?, key: Key) {
+        openBlockVisualFolds()
         guard let v = visual else { return }
-        let sel = v.selection(chars, cursor)
+        let sel = expandVisualSelectionOverFolds(
+            chars, v.selection(chars, cursor),
+            effectiveHiddenLines())
         let pre = (chars, cursor, undoSeq)
         if sel.ranges.allSatisfy({ $0.isEmpty }) && typed == nil {
             noteLastVisual(v)
@@ -1149,7 +1159,7 @@ extension VimState {
         if input.buf.isEmpty || !search.options.incsearch {
             cursor = input.origin
         } else if let m = search.incsearchMatch(chars, input.origin, input.buf, input.dir) {
-            cursor = m.0
+            cursor = snapHiddenCursorPos(m.0)
         } else {
             cursor = input.origin
         }
@@ -1173,6 +1183,7 @@ extension VimState {
                     recordJump(input.origin)
                     setContextMarkAt(input.origin)
                     cursor = m.0
+                    revealCursorIfHidden()
                     syncGoal()
                     adjustViewportForCursor()
                 }
@@ -1184,6 +1195,7 @@ extension VimState {
                         recordJump(input.origin)
                         setContextMarkAt(input.origin)
                         cursor = m.0
+                        revealCursorIfHidden()
                         syncGoal()
                         adjustViewportForCursor()
                     } else {
@@ -1278,6 +1290,7 @@ extension VimState {
             recordJump(cursor)
             setContextMark()
             cursor = m.0
+            revealCursorIfHidden()
             if !pat.isEmpty { try? search.setPattern(pat, lastDir) }
             syncGoal()
             adjustViewportForCursor()
@@ -1297,6 +1310,7 @@ extension VimState {
             recordJump(cursor)
             setContextMark()
             cursor = m.0
+            revealCursorIfHidden()
             syncGoal()
             adjustViewportForCursor()
         }
@@ -1626,6 +1640,7 @@ extension VimState {
             assignText(text)
             bumpTextVersion()
             cursor = cur
+            revealCursorIfHidden()
             modified = true
             syncGoal()
             clampCursor()
@@ -1639,6 +1654,7 @@ extension VimState {
             assignText(text)
             bumpTextVersion()
             cursor = cur
+            revealCursorIfHidden()
             modified = true
             syncGoal()
             clampCursor()
@@ -1695,6 +1711,7 @@ extension VimState {
         assignText(toChars(lines.joined(separator: "\n")))
         bumpTextVersion()
         cursor = undoStack[boundary].1
+        revealCursorIfHidden()
         modified = true
         syncGoal()
         clampCursor()
@@ -1745,6 +1762,7 @@ extension VimState {
     }
 
     func pageMotion(_ down: Bool, _ lines: Int) {
+        syncMotionFoldView()
         let motion: Motion = down ? .down : .up
         let spec = MotionSpec(motion: motion, count: lines)
         if let op = pendingOperator {
@@ -1976,6 +1994,9 @@ extension VimState {
             modified = true
         }
         cursor = out.cursor
+        if let header = hiddenHeaderLine(effectiveHiddenLines(), lineOf(chars, cursor)) {
+            cursor = firstNonblank(chars, lineRangeByIndex(chars, header))
+        }
         syncGoal()
         if let (reg, deletedText) = out.deleted {
             storeDeletedLines(reg, deletedText)
