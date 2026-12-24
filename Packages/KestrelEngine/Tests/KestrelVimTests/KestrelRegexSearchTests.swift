@@ -31,7 +31,7 @@ final class KestrelRegexEngineTests: XCTestCase {
         XCTAssertNil(result)
         XCTAssertLessThan(elapsed, 0.5, "KestrelRegex search should be linear-time")
         // Same shape through :s planning path.
-        let cmd = try parseEx(":s/\\(a\\+\\)\\+/X/")
+        let cmd = try parseEx(":s/\\(a\\+\\)\\+$/X/")
         var state = SearchState()
         let ctx = ExContext(
             filename: nil, modified: false, lastSubstitute: nil,
