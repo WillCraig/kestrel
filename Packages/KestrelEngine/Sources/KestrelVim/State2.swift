@@ -2093,8 +2093,17 @@ extension VimState {
     }
 
     func feedNormalKeysStr(_ keys: String) {
-        for key in parseKeys(keys) {
+        for var key in parseKeys(keys) {
             if keyBudget == 0 { break }
+            if case .char(let c) = key {
+                if c == "\u{1b}" {
+                    key = .esc
+                } else if c == "\r" {
+                    key = .enter
+                } else if c == "\u{3}" {
+                    key = .ctrl("c")
+                }
+            }
             feedKeyInner(key)
         }
         if mode == .insert || mode == .replace {
@@ -2137,21 +2146,23 @@ extension VimState {
         syncGoal()
     }
 
-    func runGlobalLines(range: AddressRange?, pattern: String, invert: Bool, inner: String) {
+    func runGlobalLines(
+        range: AddressRange?, pattern: String, invert: Bool, inner: String
+    ) {
         let first: Int
         let last: Int
-        do {
-            if let r = range {
+        if let r = range {
+            do {
                 let res = try resolveExRange(r)
                 first = res.0
                 last = res.1
-            } else {
-                first = 0
-                last = max(0, lineRanges(chars).count - 1)
+            } catch {
+                effects.append(.message((error as? VimError)?.message ?? "\(error)"))
+                return
             }
-        } catch {
-            effects.append(.message((error as? VimError)?.message ?? "\(error)"))
-            return
+        } else {
+            first = 0
+            last = max(0, lineRanges(chars).count - 1)
         }
         let pat = pattern.isEmpty ? search.pattern : pattern
         if pat.isEmpty {
@@ -2166,11 +2177,10 @@ extension VimState {
         try? search.setPattern(pat, .forward)
         registers.setSearchText(pat)
         var matched: [Int] = []
-        for li in first...last {
+        for li in first...max(first, last) {
             let (ls, le) = lineRangeByIndex(chars, li)
             let line = sliceToString(chars, ls..<le)
-            let isMatch = re.isMatch(in: line)
-            if isMatch != invert { matched.append(li) }
+            if re.isMatch(in: line) != invert { matched.append(li) }
         }
         if inner.trimmingCharacters(in: .whitespaces).isEmpty {
             if let lastM = matched.last { gotoLineStart(lastM) }
@@ -2192,6 +2202,8 @@ extension VimState {
             let before = total
             let fxBefore = effects.count
             if let parsed = try? parseEx(inner), case .normal(_, let keys) = parsed {
+                var stripped = keys.trimmingCharacters(in: .whitespaces)
+                if stripped.isEmpty { stripped = keys }
                 feedNormalKeysStr(keys)
             } else {
                 runEx(inner)
@@ -2368,26 +2380,9 @@ extension VimState {
     }
 
     func evalEcho(_ args: String) -> String {
-        let t = args.trimmingCharacters(in: .whitespaces)
-        if t.isEmpty { return "" }
-        if let q = t.first, q == "\"" || q == "'", t.last == q, t.count >= 2 {
-            return String(t.dropFirst().dropLast())
-        }
-        if let n = Int(t) { return String(n) }
-        if t.hasPrefix("g:") {
-            let key = String(t.dropFirst(2))
-            if let v = appliedConfig?.globals[key] { return v.asString() }
-            return "E121: Undefined variable: t"
-        }
-        if t.hasPrefix("&") {
-            let name = String(t.dropFirst())
-            if let b = options.boolValue(name) { return b ? "1" : "0" }
-            if let line = try? options.queryToken(name) {
-                return line.split(separator: "=").dropFirst().joined(separator: "=")
-            }
-            return "E113: Unknown option: \(name)"
-        }
-        return "E15: Invalid expression: \"\(t)\""
+        let trimmed = args.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { return "" }
+        return evalEchoExpression(args)
     }
 
     // MARK: - Display motions, add/subtract
