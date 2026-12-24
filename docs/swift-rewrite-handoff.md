@@ -227,10 +227,19 @@ Integration increments:
   serialized disposal; 3 real-binary wire e2e test suites (daemon gate now 7 green, KestrelSSH 88,
   KestrelRemote 149). Security review + re-review approved; combined engine gate at `7b6704d`
   verified 2,233 passed (0 failures).
+- [#171](https://github.com/WillCraig/kestrel/pull/171) cut shell Source Control over to `KestrelGit`:
+  deleted shell mirror `GitRepository`/`GitIndex`/`GitObjectStore`/`GitIgnore` (typealiases + thin
+  `LineDiffer` wrapper over `KestrelGit.diffTexts`), wired real local/smart-HTTP/SSH fetch/pull/push
+  (Keychain Basic credentials, fail-closed host-key prompt bridge, off-main-actor work, progress/busy/
+  cancellation and honest error outcomes), and ported imara-diff Histogram/Myers/postprocess hunk
+  parity, lossless byte-path/gitlink handling and symlink/lock/checkout hardening. Gates: app 972
+  passed (1 skip), UI 3/3, device build; combined integration gate at `2f15e28` passed engine 2,253,
+  daemon 7, app 972 (1 skip), UI 3/3, device build, licenses. `KestrelGit` package product added to
+  `project.yml`.
 
 The app target (`project.yml`) now links these local `KestrelEngine` products:
 `KestrelBuffer`, `KestrelProject`, `KestrelEditor`, `KestrelSyntax`, `KestrelTheme`,
-`KestrelTasks`, `KestrelVim`, `KestrelRemoteProto`, `KestrelRemote`, `KestrelSSH`.
+`KestrelTasks`, `KestrelVim`, `KestrelRemoteProto`, `KestrelRemote`, `KestrelSSH`, `KestrelGit`.
 It still links `Frameworks/KestrelCore.xcframework` pending S11. The C-ABI
 `KestrelEditorHandle` has no callers and no longer houses the native `CoreExternalClassifier`
 (relocated in #168); its source file and C-ABI/XCFramework artifacts are retained only until S11
@@ -443,9 +452,9 @@ hardening, deeper Vim/find/syntax-controller snapshot migration, and U4+ UIKit c
   bounded forced-fetch ancestry, credential redaction, temp staging outside `refs/`, post-commit
   reflog failure surfacing). #166 streams smart-HTTP responses with incremental `maxResponseBytes`
   enforcement instead of buffering full bodies; #167 adds quarantine/dangling cleanup for pack
-  object writes and deeper cancellation through pack collection/checkout. Transports are opt-in;
-  `Repository.open` defaults to `UnavailableRemoteTransport`, and the shell does not yet wire the
-  transport.
+  object writes and deeper cancellation through pack collection/checkout. Package `Repository.open`
+  default remains `UnavailableRemoteTransport` for source compatibility, but the shell Source Control
+  model now routes real local/HTTP/SSH transports and no longer uses the mirror Git engine (#171).
 - Complete remaining remote Git I/O polish: optional real-sshd integration,
   openat/crash-journal hardening, and shell Source Control wiring. Port the remaining
   Rust `core/crates/git/src/transport.rs` behavior
