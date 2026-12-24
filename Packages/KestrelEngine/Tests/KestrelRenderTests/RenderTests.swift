@@ -174,6 +174,34 @@ final class RenderTests: XCTestCase {
         }
     }
 
+    // U0-FrameOverlay (architecture §6.2): additive engine overlay/damage
+    // metadata rides the existing KDL1 v1 wire format with no new tags.
+    func testOverlayCompatibleFrameRoundTripsUnderUnchangedKDL1() throws {
+        let frame = EncodedFrame(
+            damage: [DamageRect(x: 0, y: 20, w: 300, h: 40)],
+            primitives: [
+                .rect(x: 0, y: 0, w: 300, h: 120, rgba: 0x282A36FF),
+                .rect(x: 0, y: 20, w: 300, h: 20, rgba: 0x44475AD9),
+                .rect(x: 3, y: 43, w: 4, h: 14, rgba: 0xFF5555FF),
+                .glyphRun(x: 24, y: 34, rgba: 0xF8F8F2FF, glyphs: [
+                    EncodedGlyph(glyphID: 65, dx: 0, dy: 0),
+                    EncodedGlyph(glyphID: 66, dx: 8.4, dy: 0),
+                ]),
+                .caret(x: 24, y: 20, h: 20, rgba: 0xF8F8F2FF),
+            ])
+        let blob = try encode(frame)
+        XCTAssertEqual(Array(blob.prefix(4)), Array("KDL1".utf8))
+        XCTAssertEqual(blob[4], 1)
+        XCTAssertEqual(blob[5], 0)
+        XCTAssertEqual(blob.count, try encodedLen(frame))
+        XCTAssertEqual(try decode(blob), frame)
+        XCTAssertFalse(frame.isFullRedraw)
+        let full = EncodedFrame(damage: [], primitives: frame.primitives)
+        let fullBlob = try encode(full)
+        XCTAssertEqual(try decode(fullBlob), full)
+        XCTAssertTrue(try decode(fullBlob).isFullRedraw)
+    }
+
     // encode.rs::arbitrary_frames_round_trip
     func testArbitraryFramesRoundTrip() throws {
         var rng = SplitMix64Lite(seed: 999)

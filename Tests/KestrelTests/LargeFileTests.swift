@@ -14,6 +14,7 @@ import XCTest
 /// fast) and asserts only a bounded preview is read — on the
 /// simulator, which is also where a whole-file read would jetsam
 /// first. On-device repeated-run evidence stays a follow-up.
+@MainActor
 final class LargeFileTests: XCTestCase {
     private var tempRoot: URL!
 

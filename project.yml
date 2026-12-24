@@ -101,6 +101,11 @@ targets:
         product: KestrelRemote
       - package: KestrelEngine
         product: KestrelSSH
+      # Pure-Swift git engine (S9 source-control cutover, D5): status,
+      # index, diff, commit and fetch/pull/push transports with no
+      # process spawning or libgit2.
+      - package: KestrelEngine
+        product: KestrelGit
       # App Intents (issue #72): linking the framework is what makes
       # the build's App Intents metadata extraction discover
       # `KestrelShortcuts` for Shortcuts / Siri / Spotlight.
@@ -126,6 +131,8 @@ targets:
           - Fixtures/**
     dependencies:
       - target: Kestrel
+      - package: KestrelEngine
+        product: KestrelGit
     # Real-git fixture repositories (issue #12 source-control tests);
     # `.git` dirs are stored as `dotgit` so the outer repo tracks
     # them. Copied as a tree (XcodeGen resources flatten same-named

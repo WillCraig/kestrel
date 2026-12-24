@@ -36,8 +36,11 @@ public enum RecoveryError: Error, Equatable {
 public struct RecoveryConfig: Equatable, Sendable {
     public var maxEntries: Int
     public var maxTotalBytes: UInt64
-    public init(maxEntries: Int = DEFAULT_MAX_ENTRIES, maxTotalBytes: UInt64 = DEFAULT_MAX_TOTAL_BYTES) {
-        self.maxEntries = maxEntries; self.maxTotalBytes = maxTotalBytes
+    public init(
+        maxEntries: Int = DEFAULT_MAX_ENTRIES, maxTotalBytes: UInt64 = DEFAULT_MAX_TOTAL_BYTES
+    ) {
+        self.maxEntries = maxEntries
+        self.maxTotalBytes = maxTotalBytes
     }
     public static let `default` = RecoveryConfig()
 }
@@ -53,7 +56,7 @@ public struct RecoveryEntry: Equatable, Sendable {
     public var differsFromTarget: Bool
 }
 
-private struct EntryHeader: Equatable {
+struct EntryHeader: Equatable {
     var version: UInt32
     var id: String
     var key: String
@@ -66,7 +69,7 @@ private struct EntryHeader: Equatable {
     var headerHash: String?
 }
 
-private struct ParsedEntry {
+struct ParsedEntry {
     var header: EntryHeader
     var payload: [UInt8]
 }
@@ -75,10 +78,22 @@ private func headerDigest(_ header: EntryHeader, includeSeq: Bool) -> String {
     var buf: [UInt8] = []
     func putLen(_ n: Int) {
         var v = UInt64(n)
-        for _ in 0..<8 { buf.append(UInt8(v & 0xFF)); v >>= 8 }
+        for _ in 0..<8 {
+            buf.append(UInt8(v & 0xFF))
+            v >>= 8
+        }
     }
-    func put(_ bytes: [UInt8]) { putLen(bytes.count); buf.append(contentsOf: bytes) }
-    func putU64(_ v: UInt64) { var x = v; for _ in 0..<8 { buf.append(UInt8(x & 0xFF)); x >>= 8 } }
+    func put(_ bytes: [UInt8]) {
+        putLen(bytes.count)
+        buf.append(contentsOf: bytes)
+    }
+    func putU64(_ v: UInt64) {
+        var x = v
+        for _ in 0..<8 {
+            buf.append(UInt8(x & 0xFF))
+            x >>= 8
+        }
+    }
     putU64(UInt64(header.version))
     put(Array(header.id.utf8))
     put(Array(header.key.utf8))
@@ -125,7 +140,8 @@ private func encodeHeader(_ header: EntryHeader) -> String {
     parts.append("\"saved_at_ms\":\(header.savedAtMs)")
     parts.append("\"payload_len\":\(header.payloadLen)")
     parts.append("\"payload_hash\":\(jsonEscape(header.payloadHash))")
-    parts.append("\"saved_fingerprint\":\(header.savedFingerprint.map { jsonEscape($0) } ?? "null")")
+    parts.append(
+        "\"saved_fingerprint\":\(header.savedFingerprint.map { jsonEscape($0) } ?? "null")")
     parts.append("\"seq\":\(header.seq)")
     if let hh = header.headerHash {
         parts.append("\"header_hash\":\(jsonEscape(hh))")
@@ -148,7 +164,8 @@ private func parseEntry(_ bytes: [UInt8], source: String) -> Result<ParsedEntry,
     }
     let headerBytes = Array(bytes[..<nl])
     guard let obj = try? JSONSerialization.jsonObject(with: Data(headerBytes), options: []),
-          let dict = obj as? [String: Any] else {
+        let dict = obj as? [String: Any]
+    else {
         return .failure(.corrupt(path: source, detail: "invalid header JSON"))
     }
     func u64(_ key: String) -> UInt64? {
@@ -159,12 +176,13 @@ private func parseEntry(_ bytes: [UInt8], source: String) -> Result<ParsedEntry,
         return nil
     }
     guard let versionNum = dict["version"] as? NSNumber,
-          let id = dict["id"] as? String,
-          let key = dict["key"] as? String,
-          let targetPath = dict["target_path"] as? String,
-          let savedAt = u64("saved_at_ms"),
-          let payloadLen = u64("payload_len"),
-          let payloadHash = dict["payload_hash"] as? String else {
+        let id = dict["id"] as? String,
+        let key = dict["key"] as? String,
+        let targetPath = dict["target_path"] as? String,
+        let savedAt = u64("saved_at_ms"),
+        let payloadLen = u64("payload_len"),
+        let payloadHash = dict["payload_hash"] as? String
+    else {
         return .failure(.corrupt(path: source, detail: "invalid header JSON"))
     }
     if versionNum.doubleValue != Double(versionNum.uint64Value) {
@@ -173,8 +191,11 @@ private func parseEntry(_ bytes: [UInt8], source: String) -> Result<ParsedEntry,
     let version = versionNum.uint32Value
     let savedFingerprint: String?
     if let raw = dict["saved_fingerprint"], !(raw is NSNull) {
-        if let s = raw as? String { savedFingerprint = s }
-        else { return .failure(.corrupt(path: source, detail: "invalid header JSON")) }
+        if let s = raw as? String {
+            savedFingerprint = s
+        } else {
+            return .failure(.corrupt(path: source, detail: "invalid header JSON"))
+        }
     } else {
         savedFingerprint = nil
     }
@@ -183,10 +204,13 @@ private func parseEntry(_ bytes: [UInt8], source: String) -> Result<ParsedEntry,
     if let raw = dict["header_hash"], !(raw is NSNull), headerHash == nil {
         return .failure(.corrupt(path: source, detail: "invalid header JSON"))
     }
-    let header = EntryHeader(version: version, id: id, key: key, targetPath: targetPath,
-                             savedAtMs: savedAt, payloadLen: payloadLen, payloadHash: payloadHash,
-                             savedFingerprint: savedFingerprint, seq: seq, headerHash: headerHash)
-    if version != RECOVERY_FORMAT_VERSION && version != FORMAT_VERSION_2 && version != LEGACY_FORMAT_VERSION {
+    let header = EntryHeader(
+        version: version, id: id, key: key, targetPath: targetPath,
+        savedAtMs: savedAt, payloadLen: payloadLen, payloadHash: payloadHash,
+        savedFingerprint: savedFingerprint, seq: seq, headerHash: headerHash)
+    if version != RECOVERY_FORMAT_VERSION && version != FORMAT_VERSION_2
+        && version != LEGACY_FORMAT_VERSION
+    {
         return .failure(.corrupt(path: source, detail: "unsupported format version \(version)"))
     }
     if !isValidId(header.id) {
@@ -207,7 +231,11 @@ private func parseEntry(_ bytes: [UInt8], source: String) -> Result<ParsedEntry,
     }
     let payload = Array(bytes[(nl + 1)...])
     if UInt64(payload.count) != header.payloadLen {
-        return .failure(.corrupt(path: source, detail: "payload length \(payload.count) does not match header \(header.payloadLen)"))
+        return .failure(
+            .corrupt(
+                path: source,
+                detail: "payload length \(payload.count) does not match header \(header.payloadLen)"
+            ))
     }
     if contentHash(payload) != header.payloadHash {
         return .failure(.corrupt(path: source, detail: "payload hash mismatch"))
@@ -246,17 +274,20 @@ public final class RecoveryStore {
     }
 
     @discardableResult
-    public func save(key: String, targetPath: String, payload: [UInt8], savedFingerprint: String?,
-                     atMs: UInt64? = nil) throws -> String {
+    public func save(
+        key: String, targetPath: String, payload: [UInt8], savedFingerprint: String?,
+        atMs: UInt64? = nil
+    ) throws -> String {
         if key.isEmpty { throw RecoveryError.invalidInput("key must not be empty") }
         let id = idForKey(key)
         try wrapIo { try fs.createDirAll(dir) }
         let seq = try nextSeq()
-        let header = EntryHeader(version: RECOVERY_FORMAT_VERSION, id: id, key: key,
-                                 targetPath: targetPath, savedAtMs: atMs ?? nowMs(),
-                                 payloadLen: UInt64(payload.count),
-                                 payloadHash: contentHash(payload),
-                                 savedFingerprint: savedFingerprint, seq: seq, headerHash: nil)
+        let header = EntryHeader(
+            version: RECOVERY_FORMAT_VERSION, id: id, key: key,
+            targetPath: targetPath, savedAtMs: atMs ?? nowMs(),
+            payloadLen: UInt64(payload.count),
+            payloadHash: contentHash(payload),
+            savedFingerprint: savedFingerprint, seq: seq, headerHash: nil)
         let path = entryPath(id)
         let bytes = encodeEntry(header, payload: payload)
         try wrapIo { try fs.writeAtomic(path, bytes) }
@@ -270,7 +301,8 @@ public final class RecoveryStore {
         do {
             let bytes = try fs.read(p)
             if let s = String(bytes: bytes, encoding: .utf8),
-               let last = UInt64(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                let last = UInt64(s.trimmingCharacters(in: .whitespacesAndNewlines))
+            {
                 return max(last &+ 1, 1)
             }
             return try seqAfterScan()
@@ -305,11 +337,12 @@ public final class RecoveryStore {
         }
         let parsed: ParsedEntry
         switch parseEntry(bytes, source: path) {
-        case let .success(p): parsed = p
-        case let .failure(e): throw e
+        case .success(let p): parsed = p
+        case .failure(let e): throw e
         }
         if parsed.header.id != id {
-            throw RecoveryError.corrupt(path: path, detail: "header id \(parsed.header.id) does not match file name \(id)")
+            throw RecoveryError.corrupt(
+                path: path, detail: "header id \(parsed.header.id) does not match file name \(id)")
         }
         return (try entryMeta(parsed), parsed.payload)
     }
@@ -345,7 +378,7 @@ public final class RecoveryStore {
         return removed
     }
 
-    private func discardIfUnchanged(_ expected: ParsedEntry) throws -> Bool {
+    func discardIfUnchanged(_ expected: ParsedEntry) throws -> Bool {
         let id = expected.header.id
         let path = entryPath(id)
         let trash = pruneTrashPath(id)
@@ -355,16 +388,19 @@ public final class RecoveryStore {
         }
         let claimed: ParsedEntry? = {
             guard let bytes = try? fs.read(trash) else { return nil }
-            if case let .success(p) = parseEntry(bytes, source: trash) { return p }
+            if case .success(let p) = parseEntry(bytes, source: trash) { return p }
             return nil
         }()
-        let unchanged = claimed.map { $0.header == expected.header && $0.payload == expected.payload } ?? false
+        let unchanged =
+            claimed.map { $0.header == expected.header && $0.payload == expected.payload } ?? false
         if !unchanged {
             do {
                 _ = try fs.metadata(path)
                 _ = try? fs.remove(trash)
             } catch let e as FsError where e.kind == .notFound {
-                do { try fs.rename(trash, path) } catch let e2 as FsError { throw RecoveryError.io(e2) }
+                do { try fs.rename(trash, path) } catch let e2 as FsError {
+                    throw RecoveryError.io(e2)
+                }
             } catch let e as FsError {
                 throw RecoveryError.io(e)
             }
@@ -390,13 +426,14 @@ public final class RecoveryStore {
     public func pruneClean(targetPath: String, targetBytes: [UInt8]) throws -> Int {
         let entries = try scan()
         var removed = 0
-        for parsed in entries where parsed.header.targetPath == targetPath && parsed.payload == targetBytes {
+        for parsed in entries
+        where parsed.header.targetPath == targetPath && parsed.payload == targetBytes {
             if try discardIfUnchanged(parsed) { removed += 1 }
         }
         return removed
     }
 
-    private func scan() throws -> [ParsedEntry] {
+    func scan() throws -> [ParsedEntry] {
         let dirEntries: [FsDirEntry]
         do { dirEntries = try fs.readDir(dir) } catch let e as FsError {
             if e.kind == .notFound { return [] }
@@ -409,13 +446,15 @@ public final class RecoveryStore {
             let id = String(entry.name.dropLast(ENTRY_SUFFIX.count))
             guard isValidId(id) else { continue }
             guard let bytes = try? fs.read(entry.path) else { continue }
-            if case let .success(p) = parseEntry(bytes, source: entry.path), p.header.id == id {
+            if case .success(let p) = parseEntry(bytes, source: entry.path), p.header.id == id {
                 parsed.append(p)
             }
         }
         parsed.sort { a, b in
             if a.header.seq != b.header.seq { return a.header.seq < b.header.seq }
-            if a.header.savedAtMs != b.header.savedAtMs { return a.header.savedAtMs < b.header.savedAtMs }
+            if a.header.savedAtMs != b.header.savedAtMs {
+                return a.header.savedAtMs < b.header.savedAtMs
+            }
             return a.header.id < b.header.id
         }
         return parsed
@@ -436,9 +475,10 @@ public final class RecoveryStore {
                 differs = true
             }
         }
-        return RecoveryEntry(id: h.id, key: h.key, targetPath: h.targetPath,
-                             savedAtMs: h.savedAtMs, payloadLen: h.payloadLen,
-                             payloadHash: h.payloadHash, savedFingerprint: h.savedFingerprint,
-                             differsFromTarget: differs)
+        return RecoveryEntry(
+            id: h.id, key: h.key, targetPath: h.targetPath,
+            savedAtMs: h.savedAtMs, payloadLen: h.payloadLen,
+            payloadHash: h.payloadHash, savedFingerprint: h.savedFingerprint,
+            differsFromTarget: differs)
     }
 }

@@ -1,6 +1,7 @@
 // Port of core/crates/vim/src/search.rs (state machine + Vim-regex
-// translation over Foundation's ICU regex for the Swift port).
+// translation over KestrelRegex's linear-time Rust-dialect engine).
 import Foundation
+import KestrelRegex
 
 public struct SearchOptions: Equatable, Sendable {
     public var ignorecase: Bool
@@ -9,8 +10,10 @@ public struct SearchOptions: Equatable, Sendable {
     public var hlsearch: Bool
     public var incsearch: Bool
 
-    public init(ignorecase: Bool = false, smartcase: Bool = false, wrapscan: Bool = true,
-                hlsearch: Bool = false, incsearch: Bool = false) {
+    public init(
+        ignorecase: Bool = false, smartcase: Bool = false, wrapscan: Bool = true,
+        hlsearch: Bool = false, incsearch: Bool = false
+    ) {
         self.ignorecase = ignorecase
         self.smartcase = smartcase
         self.wrapscan = wrapscan
@@ -32,7 +35,9 @@ public enum CaseSensitivity: Equatable, Sendable {
 
 public func caseSensitivity(_ pattern: String, _ options: SearchOptions) -> CaseSensitivity {
     if !options.ignorecase { return .sensitive }
-    if options.smartcase && pattern.unicodeScalars.contains(where: { CharacterSet.uppercaseLetters.contains($0) }) {
+    if options.smartcase
+        && pattern.unicodeScalars.contains(where: { CharacterSet.uppercaseLetters.contains($0) })
+    {
         return .sensitive
     }
     return .insensitive
@@ -100,10 +105,10 @@ struct VimRegexTranslator {
             out += "\\\(Character(c))"
             atStart = false
         case "<":
-            out += "(?<!\\w)(?=\\w)"
+            out += "\\b{start}"
             atStart = false
         case ">":
-            out += "(?<=\\w)(?!\\w)"
+            out += "\\b{end}"
             atStart = false
         case "n":
             out += "\n"
@@ -137,7 +142,9 @@ struct VimRegexTranslator {
                     if let h = peek, h.properties.isASCIIHexDigit {
                         hex.append(Character(h))
                         pos += 1
-                    } else { break }
+                    } else {
+                        break
+                    }
                 }
             }
             if hex.isEmpty {
@@ -215,9 +222,11 @@ struct VimRegexTranslator {
             out += "(?:" + opts.joined(separator: "|") + ")?"
             atStart = false
         case "@":
-            throw VimError.message("lookahead/behind is not supported by the regex engine")
+            throw VimError.message(
+                "lookahead/behind (\\@=, \\@!, \\@<=, \\@<!) is not supported by the regex engine")
         case "1"..."9":
-            throw VimError.message("backreference \\\(Character(c)) is not supported")
+            throw VimError.message(
+                "backreference \\\(Character(c)) in a pattern is not supported by the regex engine")
         default:
             VimRegexTranslator.pushEscapedLiteral(&out, c)
             atStart = false
@@ -254,13 +263,17 @@ struct VimRegexTranslator {
         }
         var first = true
         while true {
-            guard let c = bump() else { throw VimError.message("unclosed character class in pattern") }
+            guard let c = bump() else {
+                throw VimError.message("unclosed character class in pattern")
+            }
             if c == "]" && !first {
                 out += "]"
                 break
             }
             if c == "\\" {
-                guard let e = bump() else { throw VimError.message("trailing backslash in pattern") }
+                guard let e = bump() else {
+                    throw VimError.message("trailing backslash in pattern")
+                }
                 switch e {
                 case "d", "D", "s", "S", "w", "W":
                     out += "\\\(Character(e))"
@@ -268,7 +281,7 @@ struct VimRegexTranslator {
                 case "t": out += "\t"
                 case "r": out += "\r"
                 default:
-                    if e.properties.generalCategory == .mathSymbol || e.properties.isASCIIHexDigit == false && !isAlphanumericScalar(e) {
+                    if isASCIIPunctuation(e) {
                         out += "\\\(Character(e))"
                     } else {
                         out.append(Character(e))
@@ -341,61 +354,68 @@ struct VimRegexTranslator {
 
 extension Unicode.Scalar {
     var isASCIIHexDigit: Bool {
-        (value >= 48 && value <= 57) || (value >= 65 && value <= 70) || (value >= 97 && value <= 102)
+        (value >= 48 && value <= 57) || (value >= 65 && value <= 70)
+            || (value >= 97 && value <= 102)
     }
+}
+
+func isASCIIPunctuation(_ c: Unicode.Scalar) -> Bool {
+    let v = c.value
+    if v >= 33 && v <= 47 { return true }
+    if v >= 58 && v <= 64 { return true }
+    if v >= 91 && v <= 96 { return true }
+    if v >= 123 && v <= 126 { return true }
+    return false
 }
 
 public func translateVimRegex(_ pattern: String, options: SearchOptions) throws -> String {
     try translateWithCase(pattern, caseSensitivity(pattern, options))
 }
 
-public func translateWithCase(_ pattern: String, _ caseSensitivity: CaseSensitivity) throws -> String {
+public func translateWithCase(_ pattern: String, _ caseSensitivity: CaseSensitivity) throws
+    -> String
+{
     var prefix = "(?m)"
     if caseSensitivity == .insensitive { prefix += "(?i)" }
     var tr = VimRegexTranslator(chars: Array(pattern.unicodeScalars), out: prefix)
     return try tr.run()
 }
 
-func compileVimRegex(_ pattern: String, _ options: SearchOptions) throws -> NSRegularExpression {
+func compileVimRegex(_ pattern: String, _ options: SearchOptions) throws -> Regex {
     try compileWithCase(pattern, caseSensitivity(pattern, options))
 }
 
-func compileWithCase(_ pattern: String, _ cs: CaseSensitivity) throws -> NSRegularExpression {
+func compileWithCase(_ pattern: String, _ cs: CaseSensitivity) throws -> Regex {
     let translated = try translateWithCase(pattern, cs)
     do {
-        return try NSRegularExpression(pattern: translated, options: [.anchorsMatchLines])
+        return try Regex(translated, options: .defaultOptions)
     } catch {
-        throw VimError.message("invalid pattern \(pattern): \(error.localizedDescription)")
+        throw VimError.message("invalid pattern \(pattern): \(error)")
     }
 }
 
-/// String-level match helper converting NSRange (UTF-16) to scalar offsets.
+/// String-level match helper in scalar offsets.
 struct RegexMatch {
     var start: Int
     var end: Int
 }
 
-func regexFirstMatch(_ re: NSRegularExpression, _ text: String, fromUTF16: Int) -> RegexMatch? {
-    let ns = text as NSString
-    let range = NSRange(location: min(max(0, fromUTF16), ns.length), length: max(0, ns.length - min(max(0, fromUTF16), ns.length)))
-    guard let m = re.firstMatch(in: text, options: [], range: range) else { return nil }
-    return RegexMatch(start: scalarOffset(forUTF16: m.range.location, in: text),
-                      end: scalarOffset(forUTF16: NSMaxRange(m.range), in: text))
+func reportedRange(_ match: RegexMatchData) -> RegexMatch {
+    if match.captures.count > 1, let group = match.captures[1] {
+        return RegexMatch(start: group.start, end: group.end)
+    }
+    return RegexMatch(start: match.start, end: match.end)
 }
 
-func allMatchesInString(_ re: NSRegularExpression, _ text: String) -> [RegexMatch] {
-    let ns = text as NSString
-    let matches = re.matches(in: text, options: [], range: NSRange(location: 0, length: ns.length))
-    return matches.map { m in
-        let r: NSRange
-        if m.numberOfRanges > 1 && m.range(at: 1).location != NSNotFound {
-            r = m.range(at: 1)
-        } else {
-            r = m.range
-        }
-        return RegexMatch(start: scalarOffset(forUTF16: r.location, in: text),
-                          end: scalarOffset(forUTF16: NSMaxRange(r), in: text))
-    }
+typealias RegexMatchData = KestrelRegex.RegexMatch
+
+func regexFirstMatch(_ re: Regex, _ text: String, from: Int) -> RegexMatch? {
+    guard let m = re.find(in: text, from: from) else { return nil }
+    return reportedRange(m)
+}
+
+func allMatchesInString(_ re: Regex, _ text: String) -> [RegexMatch] {
+    re.findAll(in: text).map { reportedRange($0) }
 }
 
 public final class SearchState {
@@ -438,7 +458,9 @@ public final class SearchState {
         next(toChars(text), from, count)
     }
 
-    public func nextDir(_ chars: VChars, _ from: Int, _ dir: SearchDirection, _ count: Int) -> (Int, Int)? {
+    public func nextDir(_ chars: VChars, _ from: Int, _ dir: SearchDirection, _ count: Int) -> (
+        Int, Int
+    )? {
         if pattern.isEmpty { return nil }
         guard let re = try? compileVimRegex(pattern, options) else { return nil }
         var cur = from
@@ -451,17 +473,23 @@ public final class SearchState {
         return found
     }
 
-    public func nextDir(_ text: String, _ from: Int, _ dir: SearchDirection, _ count: Int) -> (Int, Int)? {
+    public func nextDir(_ text: String, _ from: Int, _ dir: SearchDirection, _ count: Int) -> (
+        Int, Int
+    )? {
         nextDir(toChars(text), from, dir, count)
     }
 
-    public func incsearchMatch(_ chars: VChars, _ origin: Int, _ pattern: String, _ dir: SearchDirection) -> (Int, Int)? {
+    public func incsearchMatch(
+        _ chars: VChars, _ origin: Int, _ pattern: String, _ dir: SearchDirection
+    ) -> (Int, Int)? {
         if pattern.isEmpty { return nil }
         guard let re = try? compileVimRegex(pattern, options) else { return nil }
         return findOnce(chars, re, origin, dir, options.wrapscan, true)
     }
 
-    public func incsearchMatch(_ text: String, _ origin: Int, _ pattern: String, _ dir: SearchDirection) -> (Int, Int)? {
+    public func incsearchMatch(
+        _ text: String, _ origin: Int, _ pattern: String, _ dir: SearchDirection
+    ) -> (Int, Int)? {
         incsearchMatch(toChars(text), origin, pattern, dir)
     }
 
@@ -476,14 +504,17 @@ public final class SearchState {
         allMatches(toChars(text))
     }
 
-    func findOnce(_ chars: VChars, _ re: NSRegularExpression, _ from: Int,
-                  _ dir: SearchDirection, _ wrapscan: Bool, _ inclusive: Bool) -> (Int, Int)? {
+    func findOnce(
+        _ chars: VChars, _ re: Regex, _ from: Int,
+        _ dir: SearchDirection, _ wrapscan: Bool, _ inclusive: Bool
+    ) -> (Int, Int)? {
         let text = charsToString(chars)
         if text.contains("\r\n") && !pattern.contains("\\r") && !pattern.contains("\r") {
             let collapsed = text.replacingOccurrences(of: "\r\n", with: "\n")
             // map scalar offset in original to collapsed
             let fromCollapsed = collapsedOffset(chars, from)
-            guard let m = findOnceString(collapsed, re, fromCollapsed, dir, wrapscan, inclusive) else { return nil }
+            guard let m = findOnceString(collapsed, re, fromCollapsed, dir, wrapscan, inclusive)
+            else { return nil }
             let map = crlfMap(chars)
             return (map[m.0] ?? m.0, map[m.1] ?? m.1)
         }
@@ -522,13 +553,16 @@ public final class SearchState {
         return map
     }
 
-    private func findOnceString(_ text: String, _ re: NSRegularExpression, _ from: Int,
-                                _ dir: SearchDirection, _ wrapscan: Bool, _ inclusive: Bool) -> (Int, Int)? {
+    private func findOnceString(
+        _ text: String, _ re: Regex, _ from: Int,
+        _ dir: SearchDirection, _ wrapscan: Bool, _ inclusive: Bool
+    ) -> (Int, Int)? {
         let matches = allMatchesInString(re, text)
         guard !matches.isEmpty else { return nil }
         switch dir {
         case .forward:
-            if let m = matches.first(where: { $0.start > from || (inclusive && $0.start == from) }) {
+            if let m = matches.first(where: { $0.start > from || (inclusive && $0.start == from) })
+            {
                 return (m.start, m.end)
             }
             if wrapscan, let first = matches.first { return (first.start, first.end) }

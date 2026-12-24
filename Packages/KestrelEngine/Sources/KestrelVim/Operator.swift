@@ -194,8 +194,19 @@ public struct OpRange: Equatable, Sendable {
 
 // MARK: - Ranges
 
-func rangeForMotion(_ chars: VChars, _ cursor: Int, _ spec: MotionSpec,
-                    _ ctx: inout MotionContext) -> OpRange? {
+func rangeForMotion(
+    _ chars: VChars, _ cursor: Int, _ spec: MotionSpec,
+    _ ctx: inout MotionContext
+) -> OpRange? {
+    rangeForMotionRaw(chars, cursor, spec, &ctx).map {
+        expandRangeOverFolds(chars, $0, ctx.hiddenLines)
+    }
+}
+
+func rangeForMotionRaw(
+    _ chars: VChars, _ cursor: Int, _ spec: MotionSpec,
+    _ ctx: inout MotionContext
+) -> OpRange? {
     let cursor = clampNormalCursor(chars, cursor)
     let effect = spec.effect(ctx)
     guard let target = applyMotion(chars, cursor, spec, &ctx) else {
@@ -233,7 +244,8 @@ func rangeForMotion(_ chars: VChars, _ cursor: Int, _ spec: MotionSpec,
                 }
             }
             if (spec.motion == .wordForward || spec.motion == .wordForwardBig)
-                && !chars.isEmpty && target == chars.count - 1 {
+                && !chars.isEmpty && target == chars.count - 1
+            {
                 end = target + 1
             }
             if spec.motion == .right {
@@ -250,8 +262,10 @@ func rangeForMotion(_ chars: VChars, _ cursor: Int, _ spec: MotionSpec,
     }
 }
 
-public func rangeForMotion(_ text: String, _ cursor: Int, _ spec: MotionSpec,
-                           _ ctx: inout MotionContext) -> OpRange? {
+public func rangeForMotion(
+    _ text: String, _ cursor: Int, _ spec: MotionSpec,
+    _ ctx: inout MotionContext
+) -> OpRange? {
     rangeForMotion(toChars(text), cursor, spec, &ctx)
 }
 
@@ -299,8 +313,10 @@ func isDoubled(_ op: Operator, _ c: Unicode.Scalar) -> Bool {
 
 // MARK: - Text objects
 
-public func unescapedQuotePositions(_ chars: VChars, _ ls: Int, _ le: Int,
-                                    _ quote: Unicode.Scalar) -> [Int] {
+public func unescapedQuotePositions(
+    _ chars: VChars, _ ls: Int, _ le: Int,
+    _ quote: Unicode.Scalar
+) -> [Int] {
     var out: [Int] = []
     var i = ls
     while i < le {
@@ -318,20 +334,24 @@ public func unescapedQuotePositions(_ chars: VChars, _ ls: Int, _ le: Int,
     return out
 }
 
-func bracketPairsFor(_ chars: VChars, _ open: Unicode.Scalar,
-                     _ close: Unicode.Scalar) -> [(Int, Int)] {
+func bracketPairsFor(
+    _ chars: VChars, _ open: Unicode.Scalar,
+    _ close: Unicode.Scalar
+) -> [(Int, Int)] {
     var stack: [Int] = []
     var pairs: [(Int, Int)] = []
     for (i, c) in chars.enumerated() {
-        if c == open { stack.append(i) }
-        else if c == close {
+        if c == open {
+            stack.append(i)
+        } else if c == close {
             if let o = stack.popLast() { pairs.append((o, i)) }
         }
     }
     return pairs
 }
 
-func wordRange(_ chars: VChars, _ cursorIn: Int, big: Bool, outer: Bool, count: Int) -> (Int, Int)? {
+func wordRange(_ chars: VChars, _ cursorIn: Int, big: Bool, outer: Bool, count: Int) -> (Int, Int)?
+{
     if chars.isEmpty { return nil }
     let cursor = min(cursorIn, chars.count - 1)
     let isBreak: (Int) -> Bool = { i in
@@ -388,8 +408,10 @@ func wordRange(_ chars: VChars, _ cursorIn: Int, big: Bool, outer: Bool, count: 
     return (start, end)
 }
 
-func quoteRange(_ chars: VChars, _ cursor: Int, _ quote: Unicode.Scalar,
-                outer: Bool, count: Int) -> (Int, Int)? {
+func quoteRange(
+    _ chars: VChars, _ cursor: Int, _ quote: Unicode.Scalar,
+    outer: Bool, count: Int
+) -> (Int, Int)? {
     let ls = lineStart(chars, cursor)
     let le = lineEnd(chars, cursor)
     let positions = unescapedQuotePositions(chars, ls, le, quote)
@@ -432,14 +454,17 @@ func bracketPairChars(_ open: Unicode.Scalar) -> (Unicode.Scalar, Unicode.Scalar
     }
 }
 
-func matchPairBackward(_ chars: VChars, _ closePos: Int, _ open: Unicode.Scalar,
-                       _ close: Unicode.Scalar) -> Int? {
+func matchPairBackward(
+    _ chars: VChars, _ closePos: Int, _ open: Unicode.Scalar,
+    _ close: Unicode.Scalar
+) -> Int? {
     var depth = 0
     var i = closePos
     while true {
         let c = chars[i]
-        if c == close { depth += 1 }
-        else if c == open {
+        if c == close {
+            depth += 1
+        } else if c == open {
             depth -= 1
             if depth == 0 { return i }
         }
@@ -448,8 +473,10 @@ func matchPairBackward(_ chars: VChars, _ closePos: Int, _ open: Unicode.Scalar,
     }
 }
 
-func findBracketOpen(_ chars: VChars, _ cursor: Int, _ open: Unicode.Scalar,
-                     _ close: Unicode.Scalar) -> Int? {
+func findBracketOpen(
+    _ chars: VChars, _ cursor: Int, _ open: Unicode.Scalar,
+    _ close: Unicode.Scalar
+) -> Int? {
     if cursor >= chars.count { return nil }
     if chars[cursor] == close {
         if let lo = matchPairBackward(chars, cursor, open, close) { return lo }
@@ -458,8 +485,9 @@ func findBracketOpen(_ chars: VChars, _ cursor: Int, _ open: Unicode.Scalar,
     var i = cursor
     while true {
         let c = chars[i]
-        if c == close { depth += 1 }
-        else if c == open {
+        if c == close {
+            depth += 1
+        } else if c == open {
             if depth == 0 { return i }
             depth -= 1
         }
@@ -468,14 +496,17 @@ func findBracketOpen(_ chars: VChars, _ cursor: Int, _ open: Unicode.Scalar,
     }
 }
 
-func findBracketClose(_ chars: VChars, _ openPos: Int, _ open: Unicode.Scalar,
-                      _ close: Unicode.Scalar) -> Int? {
+func findBracketClose(
+    _ chars: VChars, _ openPos: Int, _ open: Unicode.Scalar,
+    _ close: Unicode.Scalar
+) -> Int? {
     var depth = 0
     var i = openPos
     while i < chars.count {
         let c = chars[i]
-        if c == open { depth += 1 }
-        else if c == close {
+        if c == open {
+            depth += 1
+        } else if c == close {
             depth -= 1
             if depth == 0 { return i }
         }
@@ -484,8 +515,10 @@ func findBracketClose(_ chars: VChars, _ openPos: Int, _ open: Unicode.Scalar,
     return nil
 }
 
-func bracketRange(_ chars: VChars, _ cursor: Int, _ openIn: Unicode.Scalar,
-                  outer: Bool, count: Int) -> (Int, Int)? {
+func bracketRange(
+    _ chars: VChars, _ cursor: Int, _ openIn: Unicode.Scalar,
+    outer: Bool, count: Int
+) -> (Int, Int)? {
     let (open, close) = bracketPairChars(openIn)
     var from = cursor
     var found: (Int, Int)?
@@ -528,8 +561,10 @@ func anyQuoteRange(_ chars: VChars, _ cursor: Int, outer: Bool, count: Int) -> (
 
 func anyBracketRange(_ chars: VChars, _ cursor: Int, outer: Bool, count: Int) -> (Int, Int)? {
     var containing: [(Int, Int)] = []
-    for (o, c) in [(Unicode.Scalar("("), Unicode.Scalar(")")),
-                   ("[", "]"), ("{", "}")] {
+    for (o, c) in [
+        (Unicode.Scalar("("), Unicode.Scalar(")")),
+        ("[", "]"), ("{", "}"),
+    ] {
         for pair in bracketPairsFor(chars, o, c) where pair.0 <= cursor && cursor <= pair.1 {
             containing.append(pair)
         }
@@ -542,8 +577,10 @@ func anyBracketRange(_ chars: VChars, _ cursor: Int, outer: Bool, count: Int) ->
 
 func argumentRange(_ chars: VChars, _ cursor: Int, outer: Bool, count: Int) -> (Int, Int)? {
     var containing: [(Int, Int)] = []
-    for (o, c) in [(Unicode.Scalar("("), Unicode.Scalar(")")),
-                   ("[", "]"), ("{", "}"), ("<", ">")] {
+    for (o, c) in [
+        (Unicode.Scalar("("), Unicode.Scalar(")")),
+        ("[", "]"), ("{", "}"), ("<", ">"),
+    ] {
         containing.append(contentsOf: bracketPairsFor(chars, o, c))
     }
     containing = containing.filter { $0.0 <= cursor && cursor <= $0.1 }
@@ -597,8 +634,12 @@ func argumentRange(_ chars: VChars, _ cursor: Int, outer: Bool, count: Int) -> (
     let trim: (Int, Int) -> (Int, Int) = { s0, e0 in
         var s = s0
         var e = e0
-        while s < e && (chars[s] == " " || chars[s] == "\t" || chars[s] == "\n" || chars[s] == "\r") { s += 1 }
-        while e > s && (chars[e - 1] == " " || chars[e - 1] == "\t" || chars[e - 1] == "\n" || chars[e - 1] == "\r") { e -= 1 }
+        while s < e && (chars[s] == " " || chars[s] == "\t" || chars[s] == "\n" || chars[s] == "\r")
+        { s += 1 }
+        while e > s
+            && (chars[e - 1] == " " || chars[e - 1] == "\t" || chars[e - 1] == "\n"
+                || chars[e - 1] == "\r")
+        { e -= 1 }
         return (s, e)
     }
     let (innerStart, innerEnd) = trim(raw[idx].0, raw[lastIdx].1)
@@ -658,15 +699,21 @@ func paragraphRange(_ chars: VChars, _ cursor: Int, outer: Bool, count: Int) -> 
 func sentenceSpans(_ chars: VChars) -> [(Int, Int)] {
     var spans: [(Int, Int)] = []
     var start = 0
-    while start < chars.count && (chars[start] == " " || chars[start] == "\t" || chars[start] == "\n") { start += 1 }
+    while start < chars.count
+        && (chars[start] == " " || chars[start] == "\t" || chars[start] == "\n")
+    { start += 1 }
     var i = start
     while i < chars.count {
         if (chars[i] == "." || chars[i] == "!" || chars[i] == "?")
-            && (i + 1 >= chars.count || chars[i + 1] == " " || chars[i + 1] == "\t" || chars[i + 1] == "\n") {
+            && (i + 1 >= chars.count || chars[i + 1] == " " || chars[i + 1] == "\t"
+                || chars[i + 1] == "\n")
+        {
             let termEnd = i + 1
             spans.append((start, termEnd))
             var next = termEnd
-            while next < chars.count && (chars[next] == " " || chars[next] == "\t" || chars[next] == "\n") { next += 1 }
+            while next < chars.count
+                && (chars[next] == " " || chars[next] == "\t" || chars[next] == "\n")
+            { next += 1 }
             start = next
             i = next
         } else {
@@ -705,10 +752,16 @@ private func scanTags(_ chars: VChars) -> [TagToken] {
     var tokens: [TagToken] = []
     var i = 0
     while i < chars.count {
-        if chars[i] != "<" { i += 1; continue }
-        if i + 3 < chars.count && chars[i + 1] == "!" && chars[i + 2] == "-" && chars[i + 3] == "-" {
+        if chars[i] != "<" {
+            i += 1
+            continue
+        }
+        if i + 3 < chars.count && chars[i + 1] == "!" && chars[i + 2] == "-" && chars[i + 3] == "-"
+        {
             var j = i + 4
-            while j + 2 < chars.count && !(chars[j] == "-" && chars[j + 1] == "-" && chars[j + 2] == ">") { j += 1 }
+            while j + 2 < chars.count
+                && !(chars[j] == "-" && chars[j + 1] == "-" && chars[j + 2] == ">")
+            { j += 1 }
             i = min(chars.count, j + 3)
             continue
         }
@@ -728,7 +781,8 @@ private func scanTags(_ chars: VChars) -> [TagToken] {
         let nameStart = j
         while j < chars.count {
             let v = chars[j].value
-            let ok = (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || (v >= 48 && v <= 57)
+            let ok =
+                (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || (v >= 48 && v <= 57)
                 || chars[j] == "_" || chars[j] == "-" || chars[j] == ":" || chars[j] == "."
             if !ok { break }
             j += 1
@@ -780,14 +834,18 @@ func tagRange(_ chars: VChars, _ cursor: Int, outer: Bool, count: Int) -> (Int, 
     }
     var enclosing = pairs.filter { tokens[$0.0].start <= cursor && cursor < tokens[$0.1].end }
     if enclosing.isEmpty { return nil }
-    enclosing.sort { (tokens[$0.1].end - tokens[$0.0].start) < (tokens[$1.1].end - tokens[$1.0].start) }
+    enclosing.sort {
+        (tokens[$0.1].end - tokens[$0.0].start) < (tokens[$1.1].end - tokens[$1.0].start)
+    }
     let idx = min(max(0, count - 1), enclosing.count - 1)
     let (oi, ci) = enclosing[idx]
     return outer ? (tokens[oi].start, tokens[ci].end) : (tokens[oi].end, tokens[ci].start)
 }
 
-public func rangeForTextObject(_ chars: VChars, _ cursorIn: Int, _ spec: TextObjectSpec,
-                               _ count: Int) -> OpRange? {
+public func rangeForTextObject(
+    _ chars: VChars, _ cursorIn: Int, _ spec: TextObjectSpec,
+    _ count: Int
+) -> OpRange? {
     let cursor = clampNormalCursor(chars, cursorIn)
     let count = max(1, count)
     let pair: (Int, Int)?
@@ -807,8 +865,10 @@ public func rangeForTextObject(_ chars: VChars, _ cursorIn: Int, _ spec: TextObj
     return OpRange(start: s, end: e, kind: spec.kind == .paragraph ? .linewise : .charwise)
 }
 
-public func rangeForTextObject(_ text: String, _ cursor: Int, _ spec: TextObjectSpec,
-                               _ count: Int) -> OpRange? {
+public func rangeForTextObject(
+    _ text: String, _ cursor: Int, _ spec: TextObjectSpec,
+    _ count: Int
+) -> OpRange? {
     rangeForTextObject(toChars(text), cursor, spec, count)
 }
 
@@ -832,8 +892,9 @@ public struct OpOutcome: Equatable {
 func deleteLinewise(_ chars: inout VChars, _ rangeIn: OpRange) -> Int {
     let range = rangeIn.normalized()
     let len = chars.count
-    let r = OpRange(start: min(max(0, range.start), len),
-                    end: min(max(0, range.end), len), kind: range.kind)
+    let r = OpRange(
+        start: min(max(0, range.start), len),
+        end: min(max(0, range.end), len), kind: range.kind)
     let firstLine: Int
     if r.start == 0 || (r.start > 0 && chars[r.start - 1] == "\n") {
         firstLine = lineOf(chars, r.start)
@@ -845,7 +906,9 @@ func deleteLinewise(_ chars: inout VChars, _ rangeIn: OpRange) -> Int {
     let s = min(r.start, chars.count)
     let e = min(delEnd, chars.count)
     chars.removeSubrange(s..<max(s, e))
-    if reachesEof && r.start > 0 && r.start - 1 < chars.count && chars[r.start - 1] == "\n" && !chars.isEmpty {
+    if reachesEof && r.start > 0 && r.start - 1 < chars.count && chars[r.start - 1] == "\n"
+        && !chars.isEmpty
+    {
         let at = r.start - 1
         let from = (at > 0 && chars[at - 1] == "\r") ? at - 1 : at
         chars.removeSubrange(from..<min(at + 1, chars.count))
@@ -859,8 +922,9 @@ func deleteLinewise(_ chars: inout VChars, _ rangeIn: OpRange) -> Int {
 func changeLinewise(_ chars: inout VChars, _ rangeIn: OpRange) -> Int {
     let range = rangeIn.normalized()
     let len = chars.count
-    let r = OpRange(start: min(max(0, range.start), len),
-                    end: min(max(0, range.end), len), kind: range.kind)
+    let r = OpRange(
+        start: min(max(0, range.start), len),
+        end: min(max(0, range.end), len), kind: range.kind)
     let hadTrailingNewline = r.end < len && chars[r.end] == "\n"
     let hadCRLF = hadTrailingNewline && r.end > 0 && chars[r.end - 1] == "\r"
     let delEnd = hadTrailingNewline ? r.end + 1 : r.end
@@ -879,7 +943,9 @@ func changeLinewise(_ chars: inout VChars, _ rangeIn: OpRange) -> Int {
     return min(start + indent.count, chars.count)
 }
 
-func shiftLines(_ chars: inout VChars, _ first: Int, _ last: Int, _ op: Operator, _ shiftwidth: Int) -> Bool {
+func shiftLines(_ chars: inout VChars, _ first: Int, _ last: Int, _ op: Operator, _ shiftwidth: Int)
+    -> Bool
+{
     let sw = max(1, shiftwidth)
     var changed = false
     if first > last { return false }
@@ -901,7 +967,9 @@ func shiftLines(_ chars: inout VChars, _ first: Int, _ last: Int, _ op: Operator
                 } else if chars[removeEnd] == "\t" {
                     cols += sw
                     removeEnd += 1
-                } else { break }
+                } else {
+                    break
+                }
             }
             if removeEnd > ls {
                 chars.removeSubrange(ls..<removeEnd)
@@ -912,16 +980,19 @@ func shiftLines(_ chars: inout VChars, _ first: Int, _ last: Int, _ op: Operator
     return changed
 }
 
-func applyOperatorInPlace(_ chars: inout VChars, _ cursorIn: Int, _ op: Operator,
-                          _ rangeIn: OpRange, _ shiftwidth: Int) -> OpApply {
+func applyOperatorInPlace(
+    _ chars: inout VChars, _ cursorIn: Int, _ op: Operator,
+    _ rangeIn: OpRange, _ shiftwidth: Int
+) -> OpApply {
     let len = chars.count
     let cursor = clampNormalCursor(chars, cursorIn)
     let norm = rangeIn.normalized()
     let range = OpRange(start: min(norm.start, len), end: min(norm.end, len), kind: norm.kind)
     switch op {
     case .yank:
-        return OpApply(cursor: range.kind == .linewise ? cursor : range.start,
-                       content: range.content(chars), enterInsert: false, changed: false)
+        return OpApply(
+            cursor: range.kind == .linewise ? cursor : range.start,
+            content: range.content(chars), enterInsert: false, changed: false)
     case .delete, .change:
         let content = range.content(chars)
         let newCursor: Int
@@ -933,15 +1004,20 @@ func applyOperatorInPlace(_ chars: inout VChars, _ cursorIn: Int, _ op: Operator
             let s = min(range.start, chars.count)
             let e = min(max(s, range.end), chars.count)
             chars.removeSubrange(s..<e)
-            newCursor = op == .change ? min(range.start, chars.count) : clampNormalCursor(chars, range.start)
+            newCursor =
+                op == .change
+                ? min(range.start, chars.count) : clampNormalCursor(chars, range.start)
         }
-        return OpApply(cursor: newCursor, content: content, enterInsert: op == .change, changed: true)
+        return OpApply(
+            cursor: newCursor, content: content, enterInsert: op == .change, changed: true)
     case .indentRight, .indentLeft:
         let (first, last) = range.lines(chars)
         let changed = shiftLines(&chars, first, last, op, shiftwidth)
-        let curLine = min(lineOf(chars, min(cursor, chars.count)), max(0, lineRanges(chars).count - 1))
+        let curLine = min(
+            lineOf(chars, min(cursor, chars.count)), max(0, lineRanges(chars).count - 1))
         let lr = lineRangeByIndex(chars, curLine)
-        return OpApply(cursor: firstNonblank(chars, lr), content: nil, enterInsert: false, changed: changed)
+        return OpApply(
+            cursor: firstNonblank(chars, lr), content: nil, enterInsert: false, changed: changed)
     case .format, .equal:
         let formatCursor: Int
         if range.kind == .linewise {
@@ -972,32 +1048,40 @@ func applyOperatorInPlace(_ chars: inout VChars, _ cursorIn: Int, _ op: Operator
     }
 }
 
-public func applyOperator(_ text: String, _ cursor: Int, _ op: Operator,
-                          _ range: OpRange, _ shiftwidth: Int) -> OpOutcome {
+public func applyOperator(
+    _ text: String, _ cursor: Int, _ op: Operator,
+    _ range: OpRange, _ shiftwidth: Int
+) -> OpOutcome {
     var chars = toChars(text)
     let out = applyOperatorInPlace(&chars, cursor, op, range, shiftwidth)
-    return OpOutcome(text: charsToString(chars), cursor: out.cursor, content: out.content,
-                     enterInsert: out.enterInsert, changed: out.changed)
+    return OpOutcome(
+        text: charsToString(chars), cursor: out.cursor, content: out.content,
+        enterInsert: out.enterInsert, changed: out.changed)
 }
 
-public func applyOperatorMotion(_ text: String, _ cursor: Int, _ op: Operator,
-                                _ spec: MotionSpec, _ ctx: inout MotionContext,
-                                _ shiftwidth: Int) -> OpOutcome? {
+public func applyOperatorMotion(
+    _ text: String, _ cursor: Int, _ op: Operator,
+    _ spec: MotionSpec, _ ctx: inout MotionContext,
+    _ shiftwidth: Int
+) -> OpOutcome? {
     guard let range = rangeForMotion(toChars(text), cursor, spec, &ctx) else { return nil }
     return applyOperator(text, cursor, op, range, shiftwidth)
 }
 
-public func applyOperatorTextObject(_ text: String, _ cursor: Int, _ op: Operator,
-                                    _ spec: TextObjectSpec, _ count: Int,
-                                    _ shiftwidth: Int) -> OpOutcome? {
+public func applyOperatorTextObject(
+    _ text: String, _ cursor: Int, _ op: Operator,
+    _ spec: TextObjectSpec, _ count: Int,
+    _ shiftwidth: Int
+) -> OpOutcome? {
     let chars = toChars(text)
     guard let range = rangeForTextObject(chars, cursor, spec, count) else { return nil }
     if op == .change && range.kind == .linewise {
         let content = range.content(chars)
         var owned = chars
         let cur = changeLinewise(&owned, range)
-        return OpOutcome(text: charsToString(owned), cursor: cur, content: content,
-                         enterInsert: true, changed: true)
+        return OpOutcome(
+            text: charsToString(owned), cursor: cur, content: content,
+            enterInsert: true, changed: true)
     }
     var out = applyOperator(text, cursor, op, range, shiftwidth)
     if op == .yank && range.kind == .linewise {

@@ -1,5 +1,6 @@
 // Ported from core/crates/text/src/layout.rs
 // Line layout: Shaper, monospace fallback shaper, LRU line-layout cache, hit-testing.
+import CoreText
 import Foundation
 
 /// Default number of lines kept in a `LayoutCache`.
@@ -64,7 +65,7 @@ func hashContent(_ content: String) -> UInt64 {
 }
 
 /// Identifies a font face (family, weight, slant) independent of size.
-public struct FontKey: Hashable {
+public struct FontKey: Hashable, Sendable {
     public let family: String
     public let weight: UInt16
     public let italic: Bool
@@ -148,7 +149,264 @@ public struct FontMetrics: Equatable {
     public var lineHeight: Float { ascent + descent }
 }
 
-/// One shaped glyph. Glyphs are stored in visual (increasing-x) order.
+/// Which face produced a shaped glyph. The direct-frame renderer/atlas is
+/// keyed by one primary `CTFont`; fallback-face glyphs must never be painted
+/// through that primary font.
+public enum GlyphFace: Equatable, Sendable {
+    case primary
+    case fallback
+}
+
+/// Stable, Equatable/Hashable identity of a resolved CoreText font face
+/// sufficient to select or recreate the `CTFont` for a glyph during
+/// rendering (for example a per-face glyph atlas key).
+///
+/// Captures the CoreText PostScript name, sanitized point size (via
+/// `sanitizeFontSize`), symbolic traits, 2D font matrix, and any variation
+/// axis identifiers/values. It intentionally excludes CF/CTFont object
+/// identity so independently resolved fonts for the same face and size
+/// compare equal across shaping calls; primary and fallback faces differ by
+/// `postScriptName` in practice. All fields are immutable and normalized in
+/// `init` (finite point size/matrix/variation values, numeric-axis-sorted
+/// deduplicated variations) so Equatable/Hashable invariants cannot be
+/// broken by later mutation.
+///
+/// The variation dictionary is captured with numeric NSNumber axis
+/// identifiers (the form CoreText returns and `kCTFontVariationAttribute`
+/// expects); recreation applies those axes, classic bold/italic traits, and
+/// the matrix, then validates the recreated font by capturing its identity
+/// and requiring exact equality with `self`. Callers must handle a nil
+/// `resolvedFont()` result instead of drawing through a wrong/substituted
+/// face.
+///
+/// Limitation: exotic font descriptors are identified by the captured fields
+/// only (PostScript name, sanitized point size, symbolic traits, matrix, and
+/// variation axis identifiers/values). Descriptor attributes not represented
+/// in those fields (for example feature-settings dictionaries) are not
+/// captured, and `resolvedFont()` validation compares only the captured
+/// identity fields; callers that rely on such attributes must track them
+/// separately.
+public struct GlyphFaceIdentity: Equatable, Hashable, Sendable {
+    /// 2D affine font matrix components (`a b c d tx ty`). Fields are
+    /// immutable and normalized in `init` so equality/hashing invariants
+    /// cannot be broken by later mutation (for example assigning NaN).
+    public struct Matrix: Equatable, Hashable, Sendable {
+        public let a: Float
+        public let b: Float
+        public let c: Float
+        public let d: Float
+        public let tx: Float
+        public let ty: Float
+
+        public static let identity = Matrix()
+
+        public init(
+            a: Float = 1, b: Float = 0, c: Float = 0, d: Float = 1,
+            tx: Float = 0, ty: Float = 0
+        ) {
+            self.a = a.isFinite ? a : 1
+            self.b = b.isFinite ? b : 0
+            self.c = c.isFinite ? c : 0
+            self.d = d.isFinite ? d : 1
+            self.tx = tx.isFinite ? tx : 0
+            self.ty = ty.isFinite ? ty : 0
+        }
+
+        public var isIdentity: Bool {
+            self == .identity
+        }
+    }
+
+    /// One CoreText variation axis assignment.
+    ///
+    /// CoreText identifies variation axes by numeric `NSNumber` four-char
+    /// codes (for example `2003265652` = `"wght"`), and
+    /// `kCTFontVariationAttribute` requires those numeric keys. The
+    /// canonical storage is therefore `axisIdentifier`; `axis`/`axisTag`
+    /// are display/convenience views only.
+    public struct Variation: Equatable, Hashable, Sendable {
+        public let axisIdentifier: UInt32
+        public let value: Double
+
+        public init(axisIdentifier: UInt32, value: Double) {
+            self.axisIdentifier = axisIdentifier
+            self.value = value.isFinite ? value : 0
+        }
+
+        /// Convenience initializer accepting a four-character CoreText axis
+        /// tag (for example `"wght"`) or a decimal numeric identifier.
+        ///
+        /// Four-byte input is always interpreted as a tag first, so an
+        /// ambiguous four-digit string like `"1234"` is packed as ASCII tag
+        /// `0x31323334` rather than parsed as the number 1234. Use the
+        /// canonical `init(axisIdentifier:value:)` to avoid that ambiguity.
+        public init(axis: String, value: Double) {
+            let bytes = Array(axis.utf8)
+            let identifier: UInt32
+            if bytes.count == 4 {
+                identifier = bytes.reduce(UInt32(0)) {
+                    ($0 << 8) | UInt32($1)
+                }
+            } else if let parsed = UInt32(axis) {
+                identifier = parsed
+            } else {
+                preconditionFailure(
+                    "variation axis must be a 4-byte tag or numeric identifier")
+            }
+            self.init(axisIdentifier: identifier, value: value)
+        }
+
+        /// Four-character tag when the identifier is printable ASCII
+        /// (for example `"wght"`), otherwise nil.
+        public var axisTag: String? {
+            let bytes: [UInt8] = [
+                UInt8((axisIdentifier >> 24) & 0xFF),
+                UInt8((axisIdentifier >> 16) & 0xFF),
+                UInt8((axisIdentifier >> 8) & 0xFF),
+                UInt8(axisIdentifier & 0xFF),
+            ]
+            guard bytes.allSatisfy({ $0 >= 0x20 && $0 <= 0x7E }) else {
+                return nil
+            }
+            return String(bytes: bytes, encoding: .ascii)
+        }
+
+        /// Display form of the axis: its four-character tag when printable,
+        /// otherwise its numeric identifier.
+        public var axis: String {
+            axisTag ?? String(axisIdentifier)
+        }
+    }
+
+    /// Resolved CoreText PostScript face name (for example `Menlo-Regular`
+    /// or `PingFangSC-Regular`). Immutable so normalized equality/hash
+    /// invariants hold for the lifetime of the value.
+    public let postScriptName: String
+    /// Sanitized point size in points.
+    public let pointSize: Float
+    /// Raw `CTFontSymbolicTraits` value.
+    public let symbolicTraits: UInt32
+    /// Normalized font matrix.
+    public let matrix: Matrix
+    /// Unique variation axis assignments sorted by numeric axis identifier;
+    /// later duplicate entries to `init` override earlier ones.
+    public let variations: [Variation]
+
+    public init(
+        postScriptName: String,
+        pointSize: Float,
+        symbolicTraits: UInt32 = 0,
+        matrix: Matrix = .identity,
+        variations: [Variation] = []
+    ) {
+        self.postScriptName = postScriptName
+        self.pointSize = sanitizeFontSize(pointSize)
+        self.symbolicTraits = symbolicTraits
+        self.matrix = matrix
+        var byAxis: [UInt32: Double] = [:]
+        for variation in variations {
+            byAxis[variation.axisIdentifier] = variation.value
+        }
+        self.variations = byAxis.keys.sorted().map { axisIdentifier in
+            Variation(
+                axisIdentifier: axisIdentifier,
+                value: byAxis[axisIdentifier] ?? 0)
+        }
+    }
+
+    /// Captures the resolved face identity of a concrete `CTFont`.
+    /// CoreText variation dictionaries use numeric `NSNumber` axis keys;
+    /// those identifiers are preserved directly and sorted numerically.
+    public init(font: CTFont) {
+        let name = CTFontCopyPostScriptName(font) as String
+        let size = sanitizeFontSize(Float(CTFontGetSize(font)))
+        let traits = CTFontGetSymbolicTraits(font).rawValue
+        let m = CTFontGetMatrix(font)
+        let matrix = Matrix(
+            a: Float(m.a), b: Float(m.b), c: Float(m.c),
+            d: Float(m.d), tx: Float(m.tx), ty: Float(m.ty))
+        var variations: [Variation] = []
+        if let raw = CTFontCopyVariation(font) {
+            let dict = raw as NSDictionary
+            for (rawKey, rawValue) in dict {
+                guard let keyNumber = rawKey as? NSNumber,
+                    let valueNumber = rawValue as? NSNumber
+                else { continue }
+                let rawIdentifier = keyNumber.uint64Value
+                guard rawIdentifier <= UInt64(UInt32.max) else { continue }
+                variations.append(
+                    Variation(
+                        axisIdentifier: UInt32(rawIdentifier),
+                        value: valueNumber.doubleValue))
+            }
+        }
+        self.init(
+            postScriptName: name,
+            pointSize: size,
+            symbolicTraits: traits,
+            matrix: matrix,
+            variations: variations)
+    }
+
+    /// Recreates a font validated against the captured identity fields
+    /// (PostScript name, sanitized point size, numeric variation axes,
+    /// classic bold/italic traits, and matrix), or returns nil when CoreText
+    /// cannot reproduce those captured fields.
+    ///
+    /// Recreation is validated by re-reading the candidate font into a
+    /// `GlyphFaceIdentity` and requiring exact equality with `self`
+    /// (PostScript name, point size, traits, matrix, and variations). This
+    /// prevents silently returning a substituted face (for example
+    /// Helvetica for an unresolvable custom PS name) or a wrong variation
+    /// instance; attributes outside those captured fields are not checked.
+    public func resolvedFont() -> CTFont? {
+        let size = CGFloat(pointSize)
+        var matrix = CGAffineTransform(
+            a: CGFloat(self.matrix.a), b: CGFloat(self.matrix.b),
+            c: CGFloat(self.matrix.c), d: CGFloat(self.matrix.d),
+            tx: CGFloat(self.matrix.tx), ty: CGFloat(self.matrix.ty))
+        var font = CTFontCreateWithName(
+            postScriptName as CFString, size, &matrix)
+        if !variations.isEmpty {
+            let baseDescriptor = CTFontCopyFontDescriptor(font)
+            var variationDict: [NSNumber: NSNumber] = [:]
+            for variation in variations {
+                variationDict[NSNumber(value: variation.axisIdentifier)] =
+                    NSNumber(value: variation.value)
+            }
+            let attributes: [String: Any] = [
+                kCTFontVariationAttribute as String: variationDict
+            ]
+            let descriptor = CTFontDescriptorCreateCopyWithAttributes(
+                baseDescriptor, attributes as CFDictionary)
+            font = CTFontCreateCopyWithAttributes(
+                font, size, &matrix, descriptor)
+        }
+        let classicMask =
+            CTFontSymbolicTraits.boldTrait.rawValue
+            | CTFontSymbolicTraits.italicTrait.rawValue
+        let classicTraits = symbolicTraits & classicMask
+        if classicTraits != 0 {
+            guard
+                let variant = CTFontCreateCopyWithSymbolicTraits(
+                    font, size, &matrix,
+                    CTFontSymbolicTraits(rawValue: classicTraits),
+                    CTFontSymbolicTraits(rawValue: classicMask))
+            else { return nil }
+            font = variant
+        }
+        guard GlyphFaceIdentity(font: font) == self else { return nil }
+        return font
+    }
+}
+
+/// One shaped glyph. Glyphs are stored in CoreText visual order (a cluster
+/// may emit multiple glyphs whose x offsets/advances are not monotonic, e.g.
+/// negative combining advances).
+///
+/// Equatable includes `faceIdentity`: a CoreText-shaped glyph carrying a
+/// resolved face is not equal to a hand-built legacy glyph with the same
+/// `clusterIndex`/`glyphId`/position/advance but nil `faceIdentity`.
 public struct Glyph: Equatable {
     /// Index into `LaidOutLine.clusters` of the cluster this glyph belongs to.
     public var clusterIndex: UInt32
@@ -158,12 +416,29 @@ public struct Glyph: Equatable {
     public var x: Float
     /// Horizontal advance of this glyph, in points.
     public var advance: Float
+    /// Face that shaped this glyph (`fallback` glyphs are excluded from the
+    /// legacy primary-font frame path and reported as unsupported spans
+    /// unless the opt-in per-face frame mode carries their identity).
+    public var face: GlyphFace
+    /// Resolved CoreText face identity that actually shaped this glyph
+    /// (primary or fallback run font). Nil for the deterministic scalar-id
+    /// `MonospaceShaper`, which has no CoreText face.
+    public var faceIdentity: GlyphFaceIdentity?
 
-    public init(clusterIndex: UInt32, glyphId: UInt32, x: Float, advance: Float) {
+    public init(
+        clusterIndex: UInt32,
+        glyphId: UInt32,
+        x: Float,
+        advance: Float,
+        face: GlyphFace = .primary,
+        faceIdentity: GlyphFaceIdentity? = nil
+    ) {
         self.clusterIndex = clusterIndex
         self.glyphId = glyphId
         self.x = x
         self.advance = advance
+        self.face = face
+        self.faceIdentity = faceIdentity
     }
 }
 
@@ -455,17 +730,18 @@ public struct MonospaceShaper: Shaper, Equatable {
                 i += 1
                 continue
             }
-            // Remaining ASCII controls (including DEL) are zero-width and fold into
-            // the previous cluster, exactly like the generic path.
+            // Remaining ASCII controls (including DEL) are zero-width: fold into the
+            // previous cluster, or keep a leading zero-width cluster without a glyph
+            // so NUL/control never emits glyph 0 (`.notdef`) to the renderer.
             if !clusters.isEmpty {
                 let last = clusters.count - 1
                 clusters[last].charRange = clusters[last].charRange.lowerBound..<(i + 1)
                 clusters[last].byteRange = clusters[last].byteRange.lowerBound..<(i + 1)
             } else {
-                pushCluster(
-                    &clusters, &glyphs,
+                pushEmptyCluster(
+                    &clusters,
                     charRange: i..<(i + 1), byteRange: i..<(i + 1),
-                    x: x, advance: 0.0, glyphId: UInt32(b)
+                    x: x, advance: 0.0
                 )
             }
             i += 1
@@ -523,11 +799,21 @@ public struct MonospaceShaper: Shaper, Equatable {
             } else {
                 let widthCols = graphemeWidth(grapheme.text)
                 if widthCols == 0 {
+                    let isControl = grapheme.text.unicodeScalars.allSatisfy {
+                        $0.properties.generalCategory == .control
+                    }
                     if !clusters.isEmpty {
                         let last = clusters.count - 1
                         clusters[last].charRange = clusters[last].charRange.lowerBound..<charEnd
                         clusters[last].byteRange =
                             clusters[last].byteRange.lowerBound..<grapheme.byteEnd
+                    } else if isControl {
+                        pushEmptyCluster(
+                            &clusters,
+                            charRange: charIdx..<charEnd,
+                            byteRange: grapheme.byteStart..<grapheme.byteEnd,
+                            x: x, advance: 0.0
+                        )
                     } else {
                         pushCluster(
                             &clusters, &glyphs,
@@ -587,6 +873,18 @@ func pushCluster(
     )
 }
 
+func pushEmptyCluster(
+    _ clusters: inout [Cluster],
+    charRange: Range<Int>,
+    byteRange: Range<Int>,
+    x: Float,
+    advance: Float
+) {
+    clusters.append(
+        Cluster(charRange: charRange, byteRange: byteRange, x: x, advance: advance)
+    )
+}
+
 /// Lifetime counters for a `LayoutCache`.
 public struct CacheStats: Equatable {
     public var hits: UInt64
@@ -614,19 +912,30 @@ struct CacheKey: Hashable {
     let contentHash: UInt64
     let fontHash: UInt64
     let sizeBits: UInt32
+    /// 0 for the default deterministic MonospaceShaper; non-zero identity
+    /// for a resolved CoreText font so the two glyph-id spaces never mix.
+    let shaperKey: UInt64
+    /// CoreText shaper tab stop width; 0 for the default path.
+    let shaperTabWidth: UInt32
+    /// Effective CoreText column advance bits; 0 for the default path.
+    let advanceBits: UInt32
 }
 
 private final class CacheEntry {
     let key: CacheKey
     let font: FontKey
     let line: LaidOutLine
+    /// Present only for CoreText-shaped entries; validated with CFEqual on a
+    /// hit so a 64-bit shaperKey hash collision can never return wrong glyphs.
+    let coreTextFont: CTFont?
     var prev: Int?
     var next: Int?
 
-    init(key: CacheKey, font: FontKey, line: LaidOutLine) {
+    init(key: CacheKey, font: FontKey, line: LaidOutLine, coreTextFont: CTFont?) {
         self.key = key
         self.font = font
         self.line = line
+        self.coreTextFont = coreTextFont
     }
 }
 
@@ -711,23 +1020,106 @@ public final class LayoutCache {
         let key = CacheKey(
             contentHash: hashContent(line),
             fontHash: font.hash64(),
-            sizeBits: size.bitPattern
+            sizeBits: size.bitPattern,
+            shaperKey: 0,
+            shaperTabWidth: 0,
+            advanceBits: 0
         )
-        if capacity > 0, let idx = map[key] {
-            if let entry = slab[idx], entry.font == font && entry.line.text == line {
-                stats.hits += 1
-                moveToFront(idx)
-                return entry.line
-            }
-            // Hash collision (or stale slot): drop and shape fresh; counted as a miss.
-            removeEntry(idx)
+        if let hit = lookup(key, line: line, font: font, coreTextFont: nil) {
+            return hit
         }
         stats.misses += 1
         let shaped = shaper.shape(line, font: font, size: size)
         if capacity > 0 {
-            insert(key, font: font, line: shaped)
+            insert(key, font: font, line: shaped, coreTextFont: nil)
         }
         return shaped
+    }
+
+    /// Concrete CoreText line layout for architecture §4.4/§6.2: no
+    /// `any Shaper` existential is created on the line-shaping path, and the
+    /// supplied CTFont is used directly (glyph ids and advances belong to it).
+    /// The key includes the shaper's tab width and effective column advance so
+    /// tab-width/advance changes never reuse stale shaped lines.
+    public func layoutCoreText(
+        _ line: String,
+        font: FontKey,
+        size: Float,
+        shaper: CoreTextMonospaceShaper,
+        ctFont: CTFont,
+        advancePerColumn: Float
+    ) -> LaidOutLine {
+        let size = sanitizeFontSize(size)
+        let effectiveAdvance: Float
+        if advancePerColumn.isFinite, advancePerColumn > 0 {
+            effectiveAdvance = advancePerColumn
+        } else {
+            effectiveAdvance = shaper.charAdvance(for: ctFont)
+        }
+        let key = CacheKey(
+            contentHash: hashContent(line),
+            fontHash: font.hash64(),
+            sizeBits: size.bitPattern,
+            shaperKey: CoreTextMonospaceShaper.fontIdentity(for: ctFont),
+            shaperTabWidth: UInt32(max(1, shaper.tabWidth)),
+            advanceBits: effectiveAdvance.bitPattern
+        )
+        if let hit = lookup(key, line: line, font: font, coreTextFont: ctFont) {
+            return hit
+        }
+        stats.misses += 1
+        let shaped = shaper.shape(
+            line, resolvedFont: ctFont, advancePerColumn: effectiveAdvance)
+        if capacity > 0 {
+            insert(key, font: font, line: shaped, coreTextFont: ctFont)
+        }
+        return shaped
+    }
+
+    /// Convenience overload resolving the column advance from the supplied
+    /// CTFont. Non-optional and included in the cache key.
+    public func layoutCoreText(
+        _ line: String,
+        font: FontKey,
+        size: Float,
+        shaper: CoreTextMonospaceShaper,
+        ctFont: CTFont
+    ) -> LaidOutLine {
+        layoutCoreText(
+            line, font: font, size: size, shaper: shaper, ctFont: ctFont,
+            advancePerColumn: shaper.charAdvance(for: ctFont))
+    }
+
+    /// Looks up a cache hit, dropping a stale/colliding slot as a miss.
+    private func lookup(
+        _ key: CacheKey,
+        line: String,
+        font: FontKey,
+        coreTextFont: CTFont?
+    ) -> LaidOutLine? {
+        guard capacity > 0, let idx = map[key] else { return nil }
+        if let entry = slab[idx], entry.font == font, entry.line.text == line,
+            sameFont(entry.coreTextFont, coreTextFont)
+        {
+            stats.hits += 1
+            moveToFront(idx)
+            return entry.line
+        }
+        // Hash collision (or stale slot): drop and shape fresh; counted as a miss.
+        removeEntry(idx)
+        return nil
+    }
+
+    @inline(__always)
+    private func sameFont(_ stored: CTFont?, _ requested: CTFont?) -> Bool {
+        switch (stored, requested) {
+        case (nil, nil):
+            return true
+        case let (stored?, requested?):
+            return CFEqual(stored, requested)
+        default:
+            return false
+        }
     }
 
     /// Lays out a viewport's worth of lines, in order.
@@ -800,14 +1192,20 @@ public final class LayoutCache {
         }
     }
 
-    private func insert(_ key: CacheKey, font: FontKey, line: LaidOutLine) {
+    private func insert(
+        _ key: CacheKey,
+        font: FontKey,
+        line: LaidOutLine,
+        coreTextFont: CTFont?
+    ) {
         while len >= capacity {
             let before = len
             evictLRU()
             if len == before { break }
         }
         let idx = allocSlot()
-        slab[idx] = CacheEntry(key: key, font: font, line: line)
+        slab[idx] = CacheEntry(
+            key: key, font: font, line: line, coreTextFont: coreTextFont)
         map[key] = idx
         pushFront(idx)
     }

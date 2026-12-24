@@ -910,6 +910,13 @@ public struct EditorWindowView: View {
             }
         }
         .remoteHostKeyPromptSheet(coordinator: hostKeyPrompts)
+        .onAppear {
+            // S9 source-control cutover: wire the app's Keychain SSH
+            // identities, known-hosts pins and host-key prompt into the
+            // pure-Swift git transport.
+            sourceControl.attach(
+                remoteStore: remoteStore, promptCoordinator: hostKeyPrompts)
+        }
         .onChange(of: workspaceSession.openWorkspace?.url) { _, newURL in
             refreshAvailableTasks()
             // Issue #43: a new folder starts with an empty tree and
@@ -1538,15 +1545,23 @@ public struct EditorWindowView: View {
                 // squiggles/gutter markers (live) and spoken
                 // diagnostics (only once the run has finished).
                 let problemMarkers = runProblemMarkers(for: document)
+                let nativeDocument = model.nativeDocument(forPath: document.path)
                 MetalEditorRepresentable(
-                    text: Binding(
-                        get: { document.text },
-                        set: { model.updateText($0, forPath: document.path) }
-                    ),
-                    onEdit: { _, caret, line, column in
-                        caretCharIndex = caret
-                        model.cursorLine = line + 1
-                        model.cursorColumn = column + 1
+                    document: nativeDocument,
+                    onDocumentChange: { change in
+                        if let editorView = metalEditorRef.view {
+                            caretCharIndex = editorView.caretCharIndex
+                        } else if let nativeDocument {
+                            let map = UTF16OffsetMap(nativeDocument.text)
+                            let scalarHead = nativeDocument.primarySelection?.head
+                                ?? change.selectedRange.upperBound
+                            caretCharIndex = map.charIndex(forUTF16Offset:
+                                nativeDocument.utf16Offset(forCharIndex: scalarHead))
+                        } else {
+                            caretCharIndex = 0
+                        }
+                        model.cursorLine = change.caretLine
+                        model.cursorColumn = change.caretColumn
                     },
                     vimUI: vimUI,
                     // Vim `%` keeps the absolute-path rule; syntax
@@ -1582,13 +1597,16 @@ public struct EditorWindowView: View {
                     themeIsExplicit: editorSettings.theme.isExplicit,
                     smoothScrollingEnabled: editorSettings.smoothScrollingEnabled
                 )
-                .id(document.path)
                 .accessibilityLabel("\(document.displayName) editor")
                 .accessibilityIdentifier("editor")
             } else {
+                let nativeDocument = model.nativeDocument(forPath: document.path)
                 TextEditor(text: Binding(
-                    get: { document.text },
-                    set: { model.updateText($0, forPath: document.path) }
+                    get: { nativeDocument?.text ?? document.text },
+                    set: { newText in
+                        guard let nativeDocument, !nativeDocument.isPreviewOnly else { return }
+                        _ = try? nativeDocument.setText(newText)
+                    }
                 ))
                 .font(editorSettings.fontFamily.swiftUIFont(
                     explicitSize: editorSettings.fontSize.map { CGFloat($0) }))
@@ -2957,19 +2975,23 @@ public struct EditorWindowView: View {
     }
 
     /// Applies one replace edit: through the Metal view (one undo
-    /// step, caret after the insertion) when available, else by
-    /// splicing the document text directly for the `TextEditor`
-    /// fallback.
+    /// step, caret after the insertion) when available, else directly
+    /// through the selected document's single Editor authority for the
+    /// plain `TextEditor` fallback.
     private func applyFindReplaceEdit(range: Range<Int>, insertion: String, in document: EditorDocument) {
         if MetalEditorAvailability.isAvailable {
             findReplaceRequest = EditorFindReplaceRequest(range: range, insertion: insertion)
-        } else {
-            let text = document.text
-            guard range.lowerBound >= 0, range.upperBound <= text.count else { return }
-            var newText = String(text.prefix(range.lowerBound))
-            newText += insertion
-            newText += String(text.suffix(text.count - range.upperBound))
-            model.updateText(newText, forPath: document.path)
+        } else if let native = model.nativeDocument(forPath: document.path),
+                  !native.isPreviewOnly {
+            let text = native.text
+            let lower = max(0, min(range.lowerBound, text.count))
+            let upper = max(lower, min(range.upperBound, text.count))
+            let map = UTF16OffsetMap(text)
+            let scalarLower = native.charIndex(
+                forUTF16Offset: map.utf16Offset(forCharIndex: lower))
+            let scalarUpper = native.charIndex(
+                forUTF16Offset: map.utf16Offset(forCharIndex: upper))
+            _ = try? native.replaceRange(scalarLower..<scalarUpper, with: insertion)
         }
     }
 
@@ -3075,8 +3097,9 @@ public struct EditorWindowView: View {
                        !openDocument.isPreviewOnly {
                         findReplaceRequest = EditorFindReplaceRequest(
                             range: 0..<currentText.count, insertion: planned.text)
-                    } else {
-                        model.updateText(planned.text, forPath: group.filePath)
+                    } else if let native = model.nativeDocument(forPath: group.filePath),
+                              !native.isPreviewOnly {
+                        _ = try? native.setText(planned.text)
                     }
                 } else if !writeProjectFileText(planned.text, toPath: group.filePath) {
                     failedFiles.append(group.relativePath)
@@ -3517,7 +3540,10 @@ public struct EditorWindowView: View {
         let newText = RemoteCompletionInserter.inserting(
             item.insertionText, into: document.text,
             atLine: model.cursorLine, column: model.cursorColumn)
-        model.updateText(newText, forPath: document.path)
+        if let native = model.nativeDocument(forPath: document.path),
+           !native.isPreviewOnly {
+            _ = try? native.setText(newText)
+        }
     }
 
     private func restoreIfNeeded() {

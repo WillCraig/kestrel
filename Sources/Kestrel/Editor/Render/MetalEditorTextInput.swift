@@ -111,7 +111,7 @@ extension MetalEditorView: UITextInput {
     }
 
     public var endOfDocument: UITextPosition {
-        EditorTextPosition(offset16: utf16Offset(forCharIndex: text.count))
+        EditorTextPosition(offset16: utf16Offset(forCharIndex: geometry.characterCount))
     }
 
     public func text(in range: UITextRange) -> String? {
@@ -131,31 +131,27 @@ extension MetalEditorView: UITextInput {
     }
 
     public func setMarkedText(_ string: String?, selectedRange selectedRange16: NSRange) {
-        // Marked text (IME composition, dictation preview): each
-        // update replaces the previously marked span — or the current
-        // selection on the first update — and registers no undo; the
-        // single undo step lands at `unmarkText()` (issue #4). #3
-        // appended each update after the last, scrambling CJK input.
+        // Marked text (IME composition, dictation preview) is owned by
+        // the attached NativeEditorDocument's single Editor: each
+        // update replaces the previously marked span (never appends)
+        // without an undo branch; the single undo step lands at commit.
+        guard let document, !document.isPreviewOnly else { return }
         guard let string else {
             cancelMarkedText()
             return
         }
-        let plan: (editRange: Range<Int>, caretCharIndex: Int, anchorCharIndex: Int?)
-        if var composition = markedComposition {
-            plan = composition.update(to: string, selectedRange16: selectedRange16)
-            markedComposition = composition
-        } else {
-            let range = selectedRange
-            var composition = MarkedTextState(
-                charRange: range,
-                replacedText: substring(charRange: range),
-                selectedRange16: selectedRange16)
-            plan = composition.update(to: string, selectedRange16: selectedRange16)
-            markedComposition = composition
+        notifyTextInputDelegateTextWillChange()
+        notifyTextInputDelegateSelectionWillChange()
+        do {
+            _ = try document.updateMarkedComposition(
+                with: string, selectedRange16: selectedRange16)
+        } catch {
+            return
         }
-        performEditWithoutUndo(range: plan.editRange, insertion: string)
-        applyCaretSelection(index: plan.caretCharIndex, anchor: plan.anchorCharIndex)
-        syncMarkedTextRange16()
+        // The document change observer refreshes caches, selection,
+        // accessibility, overlays, delegate did-change notifications
+        // and redraw. Marked composition deliberately does not sync to
+        // the Vim mirror until commit.
     }
 
     public func unmarkText() {
@@ -165,32 +161,29 @@ extension MetalEditorView: UITextInput {
     public func position(from position: UITextPosition, offset: Int) -> UITextPosition? {
         guard let pos = position as? EditorTextPosition else { return nil }
         // `offset` is in UTF-16 units from `position`; negatives clamp,
-        // and the result snaps to a character boundary so it can never
-        // land between the surrogates of an emoji (issue #4).
-        let target16 = max(0, min(pos.offset16 + offset, utf16Offset(forCharIndex: text.count)))
-        return EditorTextPosition(offset16: utf16Map.snappedUTF16Offset(target16))
+        // and the result snaps to a layout grapheme cluster boundary so
+        // it can never land inside a surrogate pair or cluster.
+        let geometry = self.geometry
+        let maxOffset16 = geometry.utf16Offset(forCharacterIndex: geometry.characterCount)
+        let target16 = max(0, min(pos.offset16 + offset, maxOffset16))
+        return EditorTextPosition(offset16: geometry.snappedUTF16Offset(target16))
     }
 
     public func position(from position: UITextPosition, in direction: UITextLayoutDirection,
                          offset: Int) -> UITextPosition? {
         guard let pos = position as? EditorTextPosition else { return nil }
+        let geometry = self.geometry
         let step = direction == .left || direction == .up ? -1 : 1
         let charIndex = charIndex(forUTF16Offset: pos.offset16)
         let targetChar: Int
         if direction == .up || direction == .down {
-            // `charIndex(forDisplayRow:displayColumn:)` speaks
-            // tab-expanded display columns; keep the caret's visual
-            // column across vertical moves.
-            let (line, column) = builder.lineAndDisplayColumn(forCharIndex: charIndex, in: text)
-            let map = foldMap
-            let displayRow = map.displayRow(forLogicalLine: line) ?? line
-            let targetRow = max(0, min(
-                displayRow + step * offset, max(0, map.displayRowCount - 1)))
-            targetChar = builder.charIndex(
-                forDisplayRow: targetRow, displayColumn: Double(column),
-                in: text, foldMap: map)
+            // Engine display-row/column mapping preserves the tab-expanded
+            // visual column across vertical moves (fold/wrap aware) and
+            // converts back through the shared grapheme map.
+            targetChar = geometry.moveVertically(
+                fromCharacterIndex: charIndex, delta: step * offset)
         } else {
-            targetChar = max(0, min(charIndex + step * offset, text.count))
+            targetChar = max(0, min(charIndex + step * offset, geometry.characterCount))
         }
         return EditorTextPosition(offset16: utf16Offset(forCharIndex: targetChar))
     }
@@ -222,9 +215,10 @@ extension MetalEditorView: UITextInput {
     public func characterRange(byExtending position: UITextPosition,
                                in direction: UITextLayoutDirection) -> UITextRange? {
         guard let pos = position as? EditorTextPosition else { return nil }
+        let characterCount = geometry.characterCount
         let at = charIndex(forUTF16Offset: pos.offset16)
         let start = direction == .left || direction == .up ? max(0, at - 1) : at
-        let end = min(start + 1, text.count)
+        let end = min(start + 1, characterCount)
         guard start < end else { return nil }
         return EditorTextRange(
             startOffset16: utf16Offset(forCharIndex: start),
@@ -261,8 +255,9 @@ extension MetalEditorView: UITextInput {
     }
 
     public func characterRange(at point: CGPoint) -> UITextRange? {
+        let geometry = self.geometry
         let at = charIndex(forPoint: point)
-        guard at < text.count else { return nil }
+        guard at < geometry.characterCount else { return nil }
         return EditorTextRange(
             startOffset16: utf16Offset(forCharIndex: at),
             endOffset16: utf16Offset(forCharIndex: at + 1))
@@ -276,46 +271,27 @@ extension MetalEditorView: UITextInput {
     public func caretRect(for position: UITextPosition) -> CGRect {
         guard let pos = position as? EditorTextPosition else { return .zero }
         let charIndex = charIndex(forUTF16Offset: pos.offset16)
-        return builder.caretRect(text: text, caretCharIndex: charIndex,
-                                 scrollOffset: scrollOffset,
-                                 metrics: currentFontMetrics, theme: theme,
-                                 foldMap: foldMap)
+        return geometry.caretRect(
+            forCharacterIndex: charIndex, scrollOffset: scrollOffset)
     }
 
     public func selectionRects(for range: UITextRange) -> [UITextSelectionRect] {
         guard let range = range as? EditorTextRange else { return [] }
+        let geometry = self.geometry
         let charRange = charRange(forUTF16Range: range.startOffset16..<range.endOffset16)
         guard charRange.lowerBound < charRange.upperBound else {
-            return [EditorSelectionRect(rect: caretRect(for: range.start),
-                                        containsStart: true, containsEnd: true)]
+            return [EditorSelectionRect(
+                rect: caretRect(for: range.start),
+                containsStart: true, containsEnd: true)]
         }
-        let metrics = currentFontMetrics
-        let lines = builder.splitLines(text)
-        let map = foldMap
-        var rects: [UITextSelectionRect] = []
-        for (i, line) in lines.enumerated() {
-            if map.hasFolds, map.isHidden(i) { continue }
-            let lineEnd = line.startCharIndex + line.text.count
-            let lo = max(charRange.lowerBound, line.startCharIndex)
-            let hi = min(charRange.upperBound, lineEnd)
-            guard lo < hi else { continue }
-            let (_, startCol) = builder.lineAndDisplayColumn(forCharIndex: lo, in: text)
-            let (_, endCol) = builder.lineAndDisplayColumn(forCharIndex: hi, in: text)
-            let row = map.displayRow(forLogicalLine: i) ?? i
-            let rect = CGRect(
-                x: builder.textLeftInset(
-                    lineCount: lines.count,
-                    metrics: metrics, theme: theme)
-                    + CGFloat(startCol) * metrics.charAdvance - scrollOffset.x,
-                y: builder.contentInsetTop + CGFloat(row) * metrics.lineHeight - scrollOffset.y,
-                width: max(metrics.charAdvance, CGFloat(endCol - startCol) * metrics.charAdvance),
-                height: metrics.lineHeight)
-            rects.append(EditorSelectionRect(
-                rect: rect,
-                containsStart: lo == charRange.lowerBound,
-                containsEnd: hi == charRange.upperBound))
+        return geometry.selectionRects(
+            forCharacterRange: charRange, scrollOffset: scrollOffset
+        ).map { selection in
+            EditorSelectionRect(
+                rect: selection.rect,
+                containsStart: selection.containsStart,
+                containsEnd: selection.containsEnd)
         }
-        return rects
     }
 
     public var tokenizer: UITextInputTokenizer {
@@ -327,36 +303,9 @@ extension MetalEditorView: UITextInput {
     func rect(forUTF16Range range: Range<Int>) -> CGRect {
         let lower = charIndex(forUTF16Offset: range.lowerBound)
         let upper = charIndex(forUTF16Offset: range.upperBound)
-        let metrics = currentFontMetrics
-        let map = foldMap
-        let (startLine, startCol) = builder.lineAndDisplayColumn(forCharIndex: lower, in: text)
-        let (endLine, endCol) = builder.lineAndDisplayColumn(forCharIndex: upper, in: text)
-        let startRow = map.displayRow(forLogicalLine: startLine) ?? startLine
-        let endRow = map.displayRow(forLogicalLine: endLine) ?? endLine
-        let lines = builder.splitLines(text)
-        let lastLineEndCol: Int = {
-            guard let last = lines.last else { return 0 }
-            return builder.lineAndDisplayColumn(
-                forCharIndex: last.startCharIndex + last.text.count, in: text).column
-        }()
-        let x = builder.textLeftInset(
-            lineCount: lines.count, metrics: metrics, theme: theme)
-            + CGFloat(startCol) * metrics.charAdvance - scrollOffset.x
-        let width: CGFloat
-        if startRow == endRow {
-            width = max(metrics.charAdvance, CGFloat(endCol - startCol) * metrics.charAdvance)
-        } else {
-            return CGRect(
-                x: builder.textLeftInset(
-                    lineCount: lines.count, metrics: metrics, theme: theme) - scrollOffset.x,
-                y: builder.contentInsetTop + CGFloat(startRow) * metrics.lineHeight - scrollOffset.y,
-                width: max(1, CGFloat(lastLineEndCol) * metrics.charAdvance),
-                height: CGFloat(endRow - startRow + 1) * metrics.lineHeight)
-        }
-        return CGRect(
-            x: x,
-            y: builder.contentInsetTop + CGFloat(startRow) * metrics.lineHeight - scrollOffset.y,
-            width: width, height: metrics.lineHeight)
+        let charRange = min(lower, upper)..<max(lower, upper)
+        return geometry.firstRect(
+            forCharacterRange: charRange, scrollOffset: scrollOffset)
     }
 
     func setCaretFromTextInput(_ index: Int, anchor: Int?) {
@@ -371,41 +320,46 @@ extension MetalEditorView: UITextInput {
 
     // MARK: - Marked-text lifecycle (issue #4)
 
-    /// Ends the composition by committing it: registers the single
-    /// undo step for the whole composition and clears the marked
-    /// state. The text does not change, so callers' ranges stay
-    /// valid. No-op when nothing is being composed.
+    /// Ends the composition by committing it: the document Editor
+    /// records the single undo step for the whole composition and
+    /// clears the marked state. The text does not change, so callers'
+    /// ranges stay valid. No-op when nothing is being composed.
     func commitMarkedTextIfNeeded() {
-        guard let composition = markedComposition else {
-            markedTextRange16 = nil
-            return
+        guard let document, document.isComposingMarkedText else { return }
+        withSuppressedHostUpdates {
+            performViewDocumentMutation {
+                document.commitMarkedCompositionIfNeeded()
+            }
+            ensureVimControllerAfterCompositionIfNeeded()
+            // Marked composition was kept out of the Vim mirror and
+            // syntax fold sync; sync the committed text once and refresh
+            // folds, accessibility, overlays and repaint.
+            _ = syncFoldsForCurrentText()
+            clampScrollOffset()
+            syncTextToVimIfNeeded()
+            requestRedraw(.full)
+            updateAccessibility()
+            refreshTouchOverlays()
+            notifyTextInputDelegateTextDidChange()
+            onTextChange?(text, caretCharIndex)
+            seedObservedDocumentState()
         }
-        markedComposition = nil
-        markedTextRange16 = nil
-        registerCompositionUndo(composition)
+        emitHostDocumentChange()
     }
 
-    /// Cancels the composition (`setMarkedText(nil)`): removes the
-    /// marked span and restores the text it replaced. No undo is
-    /// registered — the net document change is zero.
+    /// Cancels the composition (`setMarkedText(nil)`): the document
+    /// Editor removes the marked span, restores the text it replaced
+    /// and the pre-composition selection, and records no undo branch.
     func cancelMarkedText() {
-        guard let composition = markedComposition else { return }
-        markedComposition = nil
-        markedTextRange16 = nil
-        let edit = composition.cancellationEdit
-        performEditWithoutUndo(range: edit.range, insertion: edit.insertion)
-    }
-
-    /// Mirrors the composition's character span into the UTF-16 range
-    /// `markedTextRange` exposes.
-    func syncMarkedTextRange16() {
-        guard let composition = markedComposition else {
-            markedTextRange16 = nil
-            return
-        }
-        let lower16 = utf16Offset(forCharIndex: composition.charRange.lowerBound)
-        let upper16 = utf16Offset(forCharIndex: composition.charRange.upperBound)
-        markedTextRange16 = lower16..<upper16
+        guard let document, document.isComposingMarkedText else { return }
+        notifyTextInputDelegateTextWillChange()
+        notifyTextInputDelegateSelectionWillChange()
+        _ = document.cancelMarkedComposition()
+        // Observer refreshes text/selection/accessibility/overlays and
+        // routes the restored text to the Vim mirror; finish a deferred
+        // Vim install if the host enabled Vim mid-composition.
+        ensureVimControllerAfterCompositionIfNeeded()
+        syncTextToVimIfNeeded()
     }
 
     /// Forwards a text change to the stored `UITextInputDelegate`.

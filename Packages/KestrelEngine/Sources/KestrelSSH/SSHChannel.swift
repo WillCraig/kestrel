@@ -103,7 +103,8 @@ public final class SSHChannel: @unchecked Sendable {
     /// Sends extended data (type 1 = stderr) on the channel.
     public func sendExtended(type: UInt32 = 1, data: [UInt8], timeout: Duration = .zero) throws {
         let deadline = SSHDeadline(timeout: timeout)
-        try sendExtendedData(type: type, data: data, deadline: deadline, operation: "SSHChannel.sendExtended")
+        try sendExtendedData(
+            type: type, data: data, deadline: deadline, operation: "SSHChannel.sendExtended")
     }
 
     /// Sends CHANNEL_EOF.
@@ -246,6 +247,10 @@ public final class SSHChannel: @unchecked Sendable {
                 return event
             }
             if closed {
+                if let terminalError {
+                    condition.unlock()
+                    throw terminalError
+                }
                 condition.unlock()
                 return nil
             }

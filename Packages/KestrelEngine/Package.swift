@@ -64,12 +64,12 @@ let package = Package(
         .target(name: "KestrelProject", dependencies: ["KestrelBuffer"], path: "Sources/KestrelProject", swiftSettings: swiftSettings),
         .target(name: "KestrelSearch", dependencies: ["KestrelBuffer", "KestrelRegex", "KestrelProject"], path: "Sources/KestrelSearch", swiftSettings: swiftSettings),
         .target(name: "KestrelRemoteProto", path: "Sources/KestrelRemoteProto", swiftSettings: swiftSettings),
-        .target(name: "KestrelVim", dependencies: ["KestrelEditor", "KestrelCommands", "KestrelSearch"], path: "Sources/KestrelVim", resources: [.copy("Resources")], swiftSettings: swiftSettings),
+        .target(name: "KestrelVim", dependencies: ["KestrelEditor", "KestrelCommands", "KestrelSearch", "KestrelRegex"], path: "Sources/KestrelVim", resources: [.copy("Resources")], swiftSettings: swiftSettings),
         .target(name: "KestrelLsp", dependencies: ["KestrelBuffer", "KestrelRemoteProto", "KestrelSettings", "KestrelSearch"], path: "Sources/KestrelLsp", swiftSettings: swiftSettings),
         .target(name: "KestrelSSH", dependencies: ["KestrelRemoteProto"], path: "Sources/KestrelSSH", swiftSettings: swiftSettings),
         .target(name: "KestrelRemote", dependencies: ["KestrelRemoteProto", "KestrelSSH", "KestrelProject", "KestrelSearch"], path: "Sources/KestrelRemote", swiftSettings: swiftSettings),
         .target(name: "KestrelTasks", dependencies: ["KestrelRemoteProto", "KestrelRegex", "KestrelProject"], path: "Sources/KestrelTasks", swiftSettings: swiftSettings),
-        .target(name: "KestrelGit", dependencies: ["KestrelProject", "KestrelRegex"], path: "Sources/KestrelGit", swiftSettings: swiftSettings),
+        .target(name: "KestrelGit", dependencies: ["KestrelProject", "KestrelRegex", "KestrelSSH"], path: "Sources/KestrelGit", swiftSettings: swiftSettings),
         .target(name: "KestrelTerminal", path: "Sources/KestrelTerminal", swiftSettings: swiftSettings),
         .target(name: "KestrelTestSupport", path: "Sources/KestrelTestSupport", swiftSettings: swiftSettings),
         .executableTarget(name: "KestrelEngineBench", dependencies: ["KestrelBuffer", "KestrelText", "KestrelEditor", "KestrelSearch"], path: "Sources/KestrelEngineBench", swiftSettings: swiftSettings),
@@ -90,8 +90,18 @@ let package = Package(
         .testTarget(name: "KestrelSSHTests", dependencies: ["KestrelSSH", "KestrelTestSupport"], path: "Tests/KestrelSSHTests"),
         .testTarget(name: "KestrelRemoteTests", dependencies: ["KestrelRemote", "KestrelTestSupport"], path: "Tests/KestrelRemoteTests"),
         .testTarget(name: "KestrelTasksTests", dependencies: ["KestrelTasks", "KestrelTestSupport"], path: "Tests/KestrelTasksTests"),
-        .testTarget(name: "KestrelGitTests", dependencies: ["KestrelGit", "KestrelTestSupport"], path: "Tests/KestrelGitTests"),
+        .testTarget(name: "KestrelGitTests", dependencies: ["KestrelGit", "KestrelSSH", "KestrelTestSupport"], path: "Tests/KestrelGitTests"),
         .testTarget(name: "KestrelTerminalTests", dependencies: ["KestrelTerminal", "KestrelTestSupport"], path: "Tests/KestrelTerminalTests"),
+        .testTarget(
+            name: "KestrelIntegrationTests",
+            dependencies: [
+                "KestrelBuffer", "KestrelEditor", "KestrelVim", "KestrelTasks",
+                "KestrelTerminal", "KestrelSyntax", "KestrelTheme", "KestrelLsp",
+                "KestrelSearch", "KestrelProject", "KestrelRender", "KestrelRegex",
+                "KestrelTestSupport",
+            ],
+            path: "Tests/KestrelIntegrationTests"
+        ),
     ],
     swiftLanguageModes: [.v5]
 )

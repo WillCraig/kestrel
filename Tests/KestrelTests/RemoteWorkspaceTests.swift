@@ -1430,6 +1430,7 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
 
 // MARK: - Editor model routing tests
 
+@MainActor
 final class RemoteDocumentModelTests: XCTestCase {
     private let hostID = UUID()
     private let path = "/remote/ws/Day01.java"

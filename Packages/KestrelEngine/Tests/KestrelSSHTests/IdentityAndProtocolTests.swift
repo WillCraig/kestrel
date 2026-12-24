@@ -1,6 +1,7 @@
-import XCTest
 import CryptoKit
 import KestrelTestSupport
+import XCTest
+
 @testable import KestrelSSH
 
 private func hex(_ bytes: [UInt8]) -> String {
@@ -76,10 +77,16 @@ final class IdentityAndProtocolTests: XCTestCase {
         XCTAssertThrowsError(
             try Identity(opensshPEM: rustEncryptedEd25519Key, passphrase: "wrong")
         ) { error in
-            guard case SSHIdentityError.encryptedKeyUnsupported = error else {
-                return XCTFail("expected encryptedKeyUnsupported, got \(error)")
+            guard case SSHIdentityError.incorrectPassphrase = error else {
+                return XCTFail("expected incorrectPassphrase, got \(error)")
             }
         }
+        // Encrypted aes256-ctr/bcrypt container decrypts with the right
+        // passphrase (passphrase "test-pass" from the Rust fixture).
+        let decrypted = try Identity(
+            opensshPEM: rustEncryptedEd25519Key, passphrase: "test-pass")
+        XCTAssertEqual(decrypted.kind, .ed25519)
+        XCTAssertEqual(decrypted.fingerprint, "8Qe4ppq2GNZJTNviabsKJPbs9Z8ZwBrL9AALHzf7KoA")
     }
 
     // core/crates/remote/src/client/config.rs::garbage_key_is_rejected
@@ -95,7 +102,10 @@ final class IdentityAndProtocolTests: XCTestCase {
             }
         }
         XCTAssertThrowsError(
-            try Identity(opensshPEM: "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n")
+            try Identity(
+                opensshPEM:
+                    "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n"
+            )
         )
     }
 
@@ -146,13 +156,43 @@ final class IdentityAndProtocolTests: XCTestCase {
         XCTAssertEqual(edFixture.fingerprint, "Wf4nPc/ubSE3fdhZT+bq6pq8tQvnKYe8tRFv8blKhAw")
     }
 
-    func testOpenSSHRSAIdentityIsTypedUnsupported() {
-        XCTAssertThrowsError(try fixtureKey("id_rsa")) { error in
-            guard case SSHIdentityError.unsupportedKeyType(let type) = error else {
-                return XCTFail("expected unsupportedKeyType, got \(error)")
+    func testOpenSSHRSAIdentityLoadsAndSigns() throws {
+        let identity = try fixtureKey("id_rsa")
+        XCTAssertEqual(identity.kind, .rsa)
+        XCTAssertEqual(identity.fingerprint, "+ZQSUFAJftil77VSc6w+m+URYoNnmsjgrPHfECqrrGg")
+        XCTAssertEqual(identity.authAlgorithm(), "rsa-sha2-512")
+        XCTAssertEqual(
+            identity.authAlgorithm(serverSignatureAlgorithms: ["rsa-sha2-256"]), "rsa-sha2-256")
+        let message = Array("rsa-auth-test".utf8)
+        let hostKey = try SSHHostKey(blob: identity.publicKeyBlob)
+        let signature = try identity.signatureBlob(
+            signedData: message, algorithm: "rsa-sha2-512")
+        XCTAssertTrue(
+            try hostKey.verifySignature(
+                signatureBlob: signature, negotiatedAlgorithm: "rsa-sha2-512", data: message))
+        let signature256 = try identity.signatureBlob(
+            signedData: message, algorithm: "rsa-sha2-256")
+        XCTAssertTrue(
+            try hostKey.verifySignature(
+                signatureBlob: signature256, negotiatedAlgorithm: "rsa-sha2-256", data: message))
+        XCTAssertThrowsError(
+            try identity.signatureBlob(signedData: message, algorithm: "ssh-rsa"))
+        let pem = try identity.opensshPEM(comment: "rsa-roundtrip")
+        let reloaded = try Identity(opensshPEM: pem)
+        XCTAssertEqual(reloaded, identity)
+    }
+
+    func testOpenSSHRSARejectsSHA1OnlyServer() throws {
+        let identity = try fixtureKey("id_rsa")
+        XCTAssertThrowsError(
+            try identity.resolveAuthAlgorithm(serverSignatureAlgorithms: ["ssh-rsa"])
+        ) { error in
+            guard case SSHError.unsupportedAlgorithm = error else {
+                return XCTFail("expected unsupportedAlgorithm, got \(error)")
             }
-            XCTAssertEqual(type, "ssh-rsa")
         }
+        XCTAssertEqual(
+            try identity.resolveAuthAlgorithm(serverSignatureAlgorithms: []), "rsa-sha2-512")
     }
 
     func testIdentityFromFile() throws {
@@ -226,7 +266,8 @@ final class IdentityAndProtocolTests: XCTestCase {
         XCTAssertEqual(SSHDefaults.stderrTailBytes, 16 * 1024)
         XCTAssertEqual(SSHDefaults.closeTimeout, .seconds(5))
 
-        let custom = config.withPort(2222).withTimeout(.seconds(3)).withHostKeyPromptTimeout(.milliseconds(50))
+        let custom = config.withPort(2222).withTimeout(.seconds(3)).withHostKeyPromptTimeout(
+            .milliseconds(50))
         XCTAssertEqual(custom.port, 2222)
         XCTAssertEqual(custom.connectTimeout, .seconds(3))
         XCTAssertEqual(custom.hostKeyPromptTimeout, .milliseconds(50))
@@ -360,9 +401,12 @@ final class IdentityAndProtocolTests: XCTestCase {
 
     // RFC 7748 §6.1 X25519 test vector, pinned through CryptoKit.
     func testX25519RFC7748Vector() throws {
-        let scalar = bytes(fromHex: "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
-        let peer = bytes(fromHex: "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
-        let expected = bytes(fromHex: "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
+        let scalar = bytes(
+            fromHex: "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+        let peer = bytes(
+            fromHex: "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+        let expected = bytes(
+            fromHex: "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552")
         let privateKey = try Curve25519.KeyAgreement.PrivateKey(
             rawRepresentation: Data(scalar))
         let publicKey = try Curve25519.KeyAgreement.PublicKey(
@@ -395,24 +439,28 @@ final class IdentityAndProtocolTests: XCTestCase {
             hex(hash), "6048acbdba72bdaa132977c0b166425e60998a48f590e48a42fc14d70590be2c")
         let mpintK = SSHWriter.mpintEncoded(shared)
         XCTAssertEqual(
-            hex(SSHKeyDerivation.deriveKey(
-                letter: UInt8(ascii: "A"), length: 12, mpintEncodedSharedSecret: mpintK,
-                exchangeHash: hash, sessionID: hash)),
+            hex(
+                SSHKeyDerivation.deriveKey(
+                    letter: UInt8(ascii: "A"), length: 12, mpintEncodedSharedSecret: mpintK,
+                    exchangeHash: hash, sessionID: hash)),
             "0beca663c55abecc27245d0f")
         XCTAssertEqual(
-            hex(SSHKeyDerivation.deriveKey(
-                letter: UInt8(ascii: "B"), length: 12, mpintEncodedSharedSecret: mpintK,
-                exchangeHash: hash, sessionID: hash)),
+            hex(
+                SSHKeyDerivation.deriveKey(
+                    letter: UInt8(ascii: "B"), length: 12, mpintEncodedSharedSecret: mpintK,
+                    exchangeHash: hash, sessionID: hash)),
             "e3377525426f1d6f7f208569")
         XCTAssertEqual(
-            hex(SSHKeyDerivation.deriveKey(
-                letter: UInt8(ascii: "C"), length: 32, mpintEncodedSharedSecret: mpintK,
-                exchangeHash: hash, sessionID: hash)),
+            hex(
+                SSHKeyDerivation.deriveKey(
+                    letter: UInt8(ascii: "C"), length: 32, mpintEncodedSharedSecret: mpintK,
+                    exchangeHash: hash, sessionID: hash)),
             "c69052f534bf23fecc301152b12d64f55ead2a4f5cbd775c45c7ae3b6985dbe5")
         XCTAssertEqual(
-            hex(SSHKeyDerivation.deriveKey(
-                letter: UInt8(ascii: "D"), length: 16, mpintEncodedSharedSecret: mpintK,
-                exchangeHash: hash, sessionID: hash)),
+            hex(
+                SSHKeyDerivation.deriveKey(
+                    letter: UInt8(ascii: "D"), length: 16, mpintEncodedSharedSecret: mpintK,
+                    exchangeHash: hash, sessionID: hash)),
             "7a3581dfbe3f5cb5c72bdf791bacc94f")
     }
 
@@ -443,8 +491,10 @@ final class IdentityAndProtocolTests: XCTestCase {
         let stream = MemoryByteStream()
         try codec.writePacket(payload, to: stream)
         try codec.writePacket(payload, to: stream)
-        let packet1 = "0000001c8304c2a20a74d72324a00dee36a37008b3261ae653edfdf6e621f12d5b74dbeb81e7ac4486a929f653a86d60"
-        let packet2 = "0000001c1a7a2e6bc9e2cd3508e9df82da2d7d6d9104b54080635f5a317f732821c82b278d4dba64d2465870a5b15db4"
+        let packet1 =
+            "0000001c8304c2a20a74d72324a00dee36a37008b3261ae653edfdf6e621f12d5b74dbeb81e7ac4486a929f653a86d60"
+        let packet2 =
+            "0000001c1a7a2e6bc9e2cd3508e9df82da2d7d6d9104b54080635f5a317f732821c82b278d4dba64d2465870a5b15db4"
         XCTAssertEqual(hex(stream.written), packet1 + packet2)
 
         let readerCodec = SSHPacketCodec()
@@ -511,7 +561,8 @@ final class IdentityAndProtocolTests: XCTestCase {
         let shortPadBody = [UInt8(3)] + [UInt8](repeating: 0, count: 11)
         XCTAssertThrowsError(
             try plainCodec.readPacket(
-                from: MemoryByteStream(readBytes: uint32Bytes(UInt32(shortPadBody.count)) + shortPadBody))
+                from: MemoryByteStream(
+                    readBytes: uint32Bytes(UInt32(shortPadBody.count)) + shortPadBody))
         ) { error in
             guard case SSHError.protocolError = error else {
                 return XCTFail("expected protocolError, got \(error)")

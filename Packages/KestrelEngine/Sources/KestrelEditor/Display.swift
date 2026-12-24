@@ -191,9 +191,13 @@ public struct DisplayMap {
 extension Editor {
     func ensureDisplayAt(_ widthPoints: Float) {
         let width = widthPoints.isFinite && widthPoints > 0 ? widthPoints : 0
+        let context = activeLayoutContext
         let gutter = gutterWidth
         let textWidth = max(0, width - gutter)
-        ensureWrapMap(textWidth: textWidth)
+        ensureWrapMap(
+            textWidth: textWidth,
+            charAdvance: context.charAdvance,
+            tabWidth: context.tabWidth)
         refreshDisplayCache()
     }
 
@@ -230,8 +234,8 @@ extension Editor {
         ensureDisplayAt(viewport.widthPoints)
         let map = displayMap()
         let total = map.totalDisplayRows()
-        let first = min(viewport.firstRow, total)
-        let produced = min(viewport.rowCount, max(0, total - first))
+        let first = min(max(0, viewport.firstRow), total)
+        let produced = min(max(0, viewport.rowCount), max(0, total - first))
         if produced == 0 { return 0..<0 }
         guard let firstLine = map.logicalLineForDisplayRow(first),
               let lastLine = map.logicalLineForDisplayRow(first + produced - 1) else { return 0..<0 }

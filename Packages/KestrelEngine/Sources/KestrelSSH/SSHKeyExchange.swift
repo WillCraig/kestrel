@@ -1,7 +1,7 @@
+import CryptoKit
 // SSH transport algorithm negotiation, exchange hash, and RFC 4253 §7.2 key
 // derivation for curve25519-sha256, AES-GCM ciphers, and SHA-2.
 import Foundation
-import CryptoKit
 
 /// SSH message numbers used by the transport and connection layers.
 enum SSHMessage {
@@ -51,6 +51,7 @@ enum SSHAlgorithms {
         "rsa-sha2-256",
     ]
     static let ciphers = [
+        SSHCipherSuite.chacha20Poly1305.rawValue,
         SSHCipherSuite.aes256GCM.rawValue,
         SSHCipherSuite.aes128GCM.rawValue,
     ]

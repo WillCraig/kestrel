@@ -1,4 +1,5 @@
 import XCTest
+
 @testable import KestrelSearch
 
 final class FuzzyTests: XCTestCase {
@@ -31,7 +32,8 @@ final class FuzzyTests: XCTestCase {
         XCTAssertTrue(zip(m.indices, m.indices.dropFirst()).allSatisfy { $0 < $1 })
     }
 
-    // fuzzy.rs::smart_case_*
+    // fuzzy.rs::smart_case_lowercase_query_is_insensitive
+    // fuzzy.rs::smart_case_uppercase_query_is_sensitive
     func testSmartCase() {
         XCTAssertNotNil(fuzzyMatch("main", "src/MAIN.rs"))
         XCTAssertNotNil(fuzzyMatch("MAIN", "src/MAIN.rs"))
@@ -51,7 +53,8 @@ final class FuzzyTests: XCTestCase {
     // fuzzy.rs::consecutive_beats_scattered
     func testConsecutiveBeatsScattered() {
         XCTAssertGreaterThan(score("main", "src/main.rs"), score("main", "src/my_app/init.rs"))
-        XCTAssertGreaterThan(fuzzyScore("main", "src/main.rs")!, fuzzyScore("main", "src/my_app/init.rs")!)
+        XCTAssertGreaterThan(
+            fuzzyScore("main", "src/main.rs")!, fuzzyScore("main", "src/my_app/init.rs")!)
     }
 
     // fuzzy.rs::word_boundary_bonus
@@ -82,7 +85,10 @@ final class FuzzyTests: XCTestCase {
 
     // fuzzy.rs::ranking_mrs_prefers_main_rs
     func testRankingMRSPrefersMain() {
-        let candidates = ["src/models.rs", "murus/file.txt", "src/mouse.rs", "src/main.rs", "README.md", "src/lib.rs"]
+        let candidates = [
+            "src/models.rs", "murus/file.txt", "src/mouse.rs", "src/main.rs", "README.md",
+            "src/lib.rs",
+        ]
         let hits = fuzzyTopK("mrs", candidates, 3)
         XCTAssertEqual(hits[0].candidate, "src/main.rs")
         XCTAssertEqual(hits[0].index, 3)
@@ -125,7 +131,8 @@ final class FuzzyTests: XCTestCase {
         XCTAssertEqual(m.indices, [504, 509, 510])
     }
 
-    // fuzzy.rs::top_k_edge_cases and ::top_k_ties_keep_input_order
+    // fuzzy.rs::top_k_edge_cases
+    // fuzzy.rs::top_k_ties_keep_input_order
     func testTopKEdgeCases() {
         let candidates = ["src/main.rs", "src/lib.rs"]
         XCTAssertTrue(fuzzyTopK("mrs", candidates, 0).isEmpty)
@@ -151,12 +158,16 @@ final class FuzzyTests: XCTestCase {
         XCTAssertTrue(zip(hits, hits.dropFirst()).allSatisfy { $0.score >= $1.score })
     }
 
-    // fuzzy.rs::score_and_match_agree, ::batch_scores_agree_with_match
+    // fuzzy.rs::score_and_match_agree
+    // fuzzy.rs::batch_scores_agree_with_match
     func testScoreAndMatchAgree() {
-        let pairs = [("mrs", "src/main.rs"), ("main", "src/my_app/init.rs"), ("fb", "fooBar.rs"),
-                     ("util", "util/file.rs"), ("Mé", "src/Mé.rs"), ("xyz", "src/main.rs")]
+        let pairs = [
+            ("mrs", "src/main.rs"), ("main", "src/my_app/init.rs"), ("fb", "fooBar.rs"),
+            ("util", "util/file.rs"), ("Mé", "src/Mé.rs"), ("xyz", "src/main.rs"),
+        ]
         for (q, c) in pairs {
-            XCTAssertEqual(fuzzyMatch(q, c)?.score, fuzzyMatch(q, c)?.score)
+            // The score-only path (bulk ranking) agrees with fuzzyMatch.
+            XCTAssertEqual(fuzzyBatchScores(q, [c])[0], fuzzyMatch(q, c)?.score, "\(q) vs \(c)")
             XCTAssertEqual(fuzzyScore(q, c), fuzzyMatch(q, c).map { UInt32(max(0, $0.score)) })
         }
         let long = String(repeating: "a", count: 64)
@@ -191,13 +202,16 @@ final class FuzzyTests: XCTestCase {
 
     // fuzzy.rs::top_k_with_max_k_returns_all_matches
     func testTopKWithMaxK() {
-        let hits = fuzzyTopK("mrs", ["src/main.rs", "src/lib.rs", "src/models.rs", "README.md"], .max)
+        let hits = fuzzyTopK(
+            "mrs", ["src/main.rs", "src/lib.rs", "src/models.rs", "README.md"], .max)
         XCTAssertEqual(hits.count, 2)
         XCTAssertEqual(hits[0].candidate, "src/main.rs")
         XCTAssertTrue(hits.allSatisfy { $0.candidate != "README.md" })
     }
 
-    // fuzzy.rs property tests: match_is_optimal, match_indices_form_subsequence, match_iff_subsequence
+    // fuzzy.rs::match_is_optimal
+    // fuzzy.rs::match_indices_form_subsequence
+    // fuzzy.rs::match_iff_subsequence
     func testPropertyAlignmentOptimalAndSubsequence() {
         var rng = SplitMixLite(seed: 0xABCDE)
         let alphabet: [Character] = ["a", "b", "m", "r", "s", "A", "M", "/", "_", ".", " "]
@@ -208,7 +222,8 @@ final class FuzzyTests: XCTestCase {
             return s
         }
         for _ in 0..<300 {
-            let q = randString(5), c = randString(9)
+            let q = randString(5)
+            let c = randString(9)
             let m = fuzzyMatch(q, c)
             if let m = m {
                 XCTAssertEqual(m.indices.count, q.unicodeScalars.count)
@@ -220,12 +235,14 @@ final class FuzzyTests: XCTestCase {
                 }
             }
             // Brute force best for small strings
-            let qc = Array(q), cc = Array(c)
+            let qc = Array(q)
+            let cc = Array(c)
             if qc.isEmpty {
                 XCTAssertEqual(fuzzyMatch(q, c)?.score, 0)
             } else if !qc.isEmpty && qc.count <= 3 {
                 let cs = q.unicodeScalars.contains { $0.properties.isUppercase }
-                let qs = Array(q.unicodeScalars), csArr = Array(c.unicodeScalars)
+                let qs = Array(q.unicodeScalars)
+                let csArr = Array(c.unicodeScalars)
                 let start = csArr.lastIndex(where: { $0 == "/" || $0 == "\\" }).map { $0 + 1 } ?? 0
                 func alignScore(_ positions: [Int]) -> Int32 {
                     var total: Int32 = 0
@@ -258,7 +275,10 @@ final class FuzzyTests: XCTestCase {
                         return
                     }
                     for pos in from..<csArr.count {
-                        let eq = cs ? csArr[pos] == qs[qi] : String(csArr[pos]).lowercased() == String(qs[qi]).lowercased()
+                        let eq =
+                            cs
+                            ? csArr[pos] == qs[qi]
+                            : String(csArr[pos]).lowercased() == String(qs[qi]).lowercased()
                         if eq {
                             chosen.append(pos)
                             enumerate(qi + 1, pos + 1, &chosen)
@@ -278,10 +298,10 @@ private struct SplitMixLite {
     var state: UInt64
     init(seed: UInt64) { state = seed }
     mutating func next() -> UInt64 {
-        state &+= 0x9E3779B97F4A7C15
+        state &+= 0x9E37_79B9_7F4A_7C15
         var z = state
-        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
-        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
         return z ^ (z >> 31)
     }
 }

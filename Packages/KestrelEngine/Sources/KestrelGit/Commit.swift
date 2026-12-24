@@ -3,16 +3,16 @@
 import Foundation
 
 public let defaultCommitTemplateText: String = """
-# Kestrel commit message
-#
-# First line: short summary of the change.
-# Blank line, then optional body: why the change was made, and
-# anything a reviewer needs that the diff does not show.
-#
-# Lines starting with # are comments and are removed before
-# committing. Git hooks are not run by Kestrel on iPadOS.
+    # Kestrel commit message
+    #
+    # First line: short summary of the change.
+    # Blank line, then optional body: why the change was made, and
+    # anything a reviewer needs that the diff does not show.
+    #
+    # Lines starting with # are comments and are removed before
+    # committing. Git hooks are not run by Kestrel on iPadOS.
 
-"""
+    """
 
 public func defaultCommitTemplate() -> String {
     defaultCommitTemplateText
@@ -120,7 +120,8 @@ func validateNameEmail(name: String, email: String, role: CommitRole) throws {
     for value in [name, email] {
         for scalar in value.unicodeScalars {
             if scalar == "\n" || scalar == "\r" || scalar == "<" || scalar == ">"
-                || scalar.value < 0x20 {
+                || scalar.value < 0x20
+            {
                 throw bad("field", value)
             }
         }
@@ -163,60 +164,149 @@ func resolveCommitMessage(_ options: CommitOptions, fallback: String?) throws ->
     throw GitError.emptyCommitMessage
 }
 
-func decodeCommit(oid: String, data: Data) throws -> DecodedCommit {
-    let text = String(decoding: data, as: UTF8.self)
-    let headerText: String
-    let message: String
-    if let separator = text.range(of: "\n\n") {
-        headerText = String(text[..<separator.lowerBound])
-        message = String(text[separator.upperBound...])
-    } else {
-        headerText = text
-        message = ""
-    }
-    var treeOid = ""
-    var parents: [String] = []
-    var author = Identity(name: "", email: "")
-    var authorTime = ""
-    var committer = Identity(name: "", email: "")
-    var committerTime = ""
+func isValidGitHeaderKey(_ key: String) -> Bool {
+    !key.isEmpty
+        && key.unicodeScalars.allSatisfy {
+            $0.isASCII
+                && (($0.value >= 48 && $0.value <= 57)
+                    || ($0.value >= 65 && $0.value <= 90)
+                    || ($0.value >= 97 && $0.value <= 122)
+                    || $0 == "-")
+        }
+}
 
-    func parseSignature(_ value: String) -> (Identity, String)? {
-        guard let open = value.firstIndex(of: "<"),
-              let close = value.firstIndex(of: ">"),
-              open < close else { return nil }
-        let name = trimEndWhitespace(String(value[..<open]))
-        let email = String(value[value.index(after: open)..<close])
-        let rest = String(value[value.index(after: close)...])
-            .trimmingCharacters(in: .whitespaces)
-        return (Identity(name: name, email: email), rest)
-    }
-
-    for rawLine in headerText.components(separatedBy: "\n") {
-        if rawLine.hasPrefix(" ") { continue }
-        if rawLine.hasPrefix("tree ") {
-            treeOid = String(rawLine.dropFirst(5))
-        } else if rawLine.hasPrefix("parent ") {
-            parents.append(String(rawLine.dropFirst(7)))
-        } else if rawLine.hasPrefix("author ") {
-            if let (identity, time) = parseSignature(String(rawLine.dropFirst(7))) {
-                author = identity
-                authorTime = time
-            }
-        } else if rawLine.hasPrefix("committer ") {
-            if let (identity, time) = parseSignature(String(rawLine.dropFirst(10))) {
-                committer = identity
-                committerTime = time
-            }
+func parseGitSignature(_ value: String) -> (Identity, String)? {
+    guard let open = value.firstIndex(of: "<"),
+        let close = value[value.index(after: open)...].firstIndex(of: ">")
+    else { return nil }
+    let rawName = String(value[..<open])
+    let email = String(value[value.index(after: open)..<close])
+    for scalar in rawName.unicodeScalars {
+        if scalar.value < 0x20 || scalar.value == 0x7F || scalar == "<" || scalar == ">" {
+            return nil
         }
     }
-    guard !treeOid.isEmpty else {
+    for scalar in email.unicodeScalars {
+        if scalar.value < 0x20 || scalar.value == 0x7F
+            || scalar == "<" || scalar == ">" || scalar == " "
+        {
+            return nil
+        }
+    }
+    let name = trimEndWhitespace(rawName)
+    guard !name.isEmpty, !email.isEmpty else { return nil }
+    let rest = String(value[value.index(after: close)...])
+    guard rest.first == " " else { return nil }
+    let tokens = rest.split(whereSeparator: { $0 == " " || $0 == "\t" })
+    guard tokens.count == 2 else { return nil }
+    let timestamp = String(tokens[0])
+    let timezone = String(tokens[1])
+    guard !timestamp.isEmpty,
+        timestamp.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 })
+    else { return nil }
+    let timezoneBytes = Array(timezone.utf8)
+    guard timezoneBytes.count == 5,
+        timezoneBytes[0] == 43 || timezoneBytes[0] == 45,
+        timezoneBytes[1...4].allSatisfy({ $0 >= 48 && $0 <= 57 }),
+        let hours = Int(String(decoding: timezoneBytes[1...2], as: UTF8.self)),
+        let minutes = Int(String(decoding: timezoneBytes[3...4], as: UTF8.self)),
+        hours <= 23, minutes <= 59
+    else { return nil }
+    return (Identity(name: name, email: email), "\(timestamp) \(timezone)")
+}
+
+func decodeCommit(oid: String, data: Data) throws -> DecodedCommit {
+    let text = String(decoding: data, as: UTF8.self)
+    guard let separator = text.range(of: "\n\n") else {
+        throw GitError.object("commit \(oid) has malformed header: missing blank line")
+    }
+    let headerText = String(text[..<separator.lowerBound])
+    let message = String(text[separator.upperBound...])
+    guard !headerText.isEmpty else {
+        throw GitError.object("commit \(oid) has an empty header")
+    }
+    let lines = headerText.components(separatedBy: "\n")
+    guard let firstLine = lines.first, firstLine.hasPrefix("tree ") else {
+        throw GitError.object(
+            "commit \(oid) has malformed header: first line must be a tree header")
+    }
+
+    var treeOid: String?
+    var parents: [String] = []
+    var author: (identity: Identity, time: String)?
+    var committer: (identity: Identity, time: String)?
+    var previousKey: String?
+
+    for (index, rawLine) in lines.enumerated() {
+        if rawLine.hasPrefix(" ") {
+            guard index > 0, let previousKey else {
+                throw GitError.object("commit \(oid) has a continuation line without a header")
+            }
+            guard !["tree", "parent", "author", "committer", "encoding"].contains(previousKey)
+            else {
+                throw GitError.object(
+                    "commit \(oid) has an unexpected continuation line after \(previousKey)")
+            }
+            continue
+        }
+        guard let space = rawLine.firstIndex(of: " "), space > rawLine.startIndex else {
+            throw GitError.object("commit \(oid) has a malformed header line")
+        }
+        let key = String(rawLine[..<space])
+        let value = String(rawLine[rawLine.index(after: space)...])
+        guard isValidGitHeaderKey(key), !value.isEmpty else {
+            throw GitError.object("commit \(oid) has a malformed header field \(key)")
+        }
+        previousKey = key
+        switch key {
+        case "tree":
+            guard treeOid == nil else {
+                throw GitError.object("commit \(oid) has duplicate tree headers")
+            }
+            guard GitHash.isHexOid(value), !GitHash.isZeroId(value) else {
+                throw GitError.object("commit \(oid) has an invalid tree object id \"\(value)\"")
+            }
+            treeOid = value.lowercased()
+        case "parent":
+            guard GitHash.isHexOid(value), !GitHash.isZeroId(value) else {
+                throw GitError.object("commit \(oid) has an invalid parent object id \"\(value)\"")
+            }
+            parents.append(value.lowercased())
+        case "author":
+            guard author == nil else {
+                throw GitError.object("commit \(oid) has duplicate author headers")
+            }
+            guard let parsed = parseGitSignature(value) else {
+                throw GitError.object("commit \(oid) has a malformed author identity")
+            }
+            author = parsed
+        case "committer":
+            guard committer == nil else {
+                throw GitError.object("commit \(oid) has duplicate committer headers")
+            }
+            guard let parsed = parseGitSignature(value) else {
+                throw GitError.object("commit \(oid) has a malformed committer identity")
+            }
+            committer = parsed
+        default:
+            // Preserve valid optional headers (encoding, gpgsig, mergetag,
+            // and any syntactically valid extension headers).
+            break
+        }
+    }
+    guard let treeOid else {
         throw GitError.object("commit \(oid) has no tree")
+    }
+    guard let author else {
+        throw GitError.object("commit \(oid) is missing an author identity")
+    }
+    guard let committer else {
+        throw GitError.object("commit \(oid) is missing a committer identity")
     }
     return DecodedCommit(
         oid: oid, treeOid: treeOid, parents: parents,
-        author: author, authorTime: authorTime,
-        committer: committer, committerTime: committerTime,
+        author: author.identity, authorTime: author.time,
+        committer: committer.identity, committerTime: committer.time,
         message: message)
 }
 
@@ -276,7 +366,8 @@ extension Repository {
         let author: OwnedSignature
         if let override = options.author {
             let normalized = try normalizeIdentity(override, role: .author)
-            author = OwnedSignature(name: normalized.name, email: normalized.email, time: old.authorTime)
+            author = OwnedSignature(
+                name: normalized.name, email: normalized.email, time: old.authorTime)
         } else {
             author = OwnedSignature(
                 name: old.author.name, email: old.author.email, time: old.authorTime)
@@ -325,7 +416,9 @@ extension Repository {
         return try decodeCommit(oid: oid, data: object.data).details
     }
 
-    private func resolveConfigOrOverride(_ override: Identity?, role: CommitRole) throws -> OwnedSignature {
+    private func resolveConfigOrOverride(_ override: Identity?, role: CommitRole) throws
+        -> OwnedSignature
+    {
         if let id = override {
             let normalized = try normalizeIdentity(id, role: role)
             return OwnedSignature(
@@ -333,10 +426,12 @@ extension Repository {
         }
         let values = configValues()
         let env = ProcessInfo.processInfo.environment
-        let name = env[role.envNameKey]
+        let name =
+            env[role.envNameKey]
             ?? values[role.configNameKey]
             ?? values["user.name"]
-        let email = env[role.envEmailKey]
+        let email =
+            env[role.envEmailKey]
             ?? values[role.configEmailKey]
             ?? values["user.email"]
         guard let name, !name.isEmpty, let email, !email.isEmpty else {
@@ -356,51 +451,62 @@ extension Repository {
     /// Writes the tree objects for the index state and returns the root
     /// tree id. Intent-to-add entries contribute an empty blob; sparse
     /// directory cones are skipped; unmerged entries are an error.
+    /// Paths and names are handled as raw bytes so non-UTF-8 names and
+    /// gitlinks (mode 160000) are preserved exactly in tree objects.
     func writeIndexTree(_ state: GitIndex) throws -> String {
         final class Node {
-            var files: [(nameBytes: [UInt8], name: String, mode: UInt32, oid: String)] = []
-            var dirs: [String: Node] = [:]
+            var files: [(nameBytes: [UInt8], mode: UInt32, oid: String)] = []
+            var dirs: [[UInt8]: Node] = [:]
         }
         let emptyBlob = try writeBlob([])
 
-        func insert(_ node: Node, parts: [[UInt8]], mode: UInt32, oid: String, path: String) throws {
+        func insert(
+            _ node: Node,
+            parts: [[UInt8]],
+            mode: UInt32,
+            oid: String,
+            pathBytes: [UInt8]
+        ) throws {
             guard let first = parts.first else {
-                throw GitError.object("invalid index path \(path)")
+                throw GitError.object("invalid index path \(displayPath(pathBytes))")
             }
-            let firstName = String(decoding: first, as: UTF8.self)
             if parts.count == 1 {
                 if node.files.contains(where: { $0.nameBytes == first }) {
-                    throw GitError.object("duplicate index entry for \(path)")
+                    throw GitError.object(
+                        "duplicate index entry for \(displayPath(pathBytes))")
                 }
-                node.files.append((first, firstName, mode, oid))
+                node.files.append((first, mode, oid))
                 return
             }
             let child: Node
-            if let existing = node.dirs[firstName] {
+            if let existing = node.dirs[first] {
                 child = existing
             } else {
                 child = Node()
-                node.dirs[firstName] = child
+                node.dirs[first] = child
             }
-            try insert(child, parts: Array(parts.dropFirst()), mode: mode, oid: oid, path: path)
+            try insert(
+                child, parts: Array(parts.dropFirst()),
+                mode: mode, oid: oid, pathBytes: pathBytes)
         }
 
         func writeNode(_ node: Node) throws -> String {
-            var entries: [(sortKey: [UInt8], mode: UInt32, name: String, nameBytes: [UInt8], oid: String)] = []
+            var entries: [(sortKey: [UInt8], mode: UInt32, nameBytes: [UInt8], oid: String)] = []
             for file in node.files {
-                entries.append((file.nameBytes, file.mode, file.name, file.nameBytes, file.oid))
+                entries.append((file.nameBytes, file.mode, file.nameBytes, file.oid))
             }
-            for (name, child) in node.dirs {
+            for (nameBytes, child) in node.dirs {
                 let oid = try writeNode(child)
-                let nameBytes = Array(name.utf8)
                 var sortKey = nameBytes
                 sortKey.append(UInt8(ascii: "/"))
-                entries.append((sortKey, 0o40000, name, nameBytes, oid))
+                entries.append((sortKey, 0o40000, nameBytes, oid))
             }
             entries.sort { lexicographicallyPrecedesBytes($0.sortKey, $1.sortKey) }
             var data = Data()
             for entry in entries {
-                data.append(Data("\(String(entry.mode, radix: 8)) \(entry.name)\0".utf8))
+                data.append(Data("\(String(entry.mode, radix: 8)) ".utf8))
+                data.append(Data(entry.nameBytes))
+                data.append(0)
                 guard let oidData = GitHash.hexToData(entry.oid) else {
                     throw GitError.object("invalid entry oid \(entry.oid)")
                 }
@@ -416,19 +522,22 @@ extension Repository {
         let root = Node()
         for entry in state.entries {
             if entry.stage != 0 {
-                throw GitError.unmergedEntries(entry.path)
+                throw GitError.unmergedEntries(displayPath(entry.pathBytes))
             }
             let kind = entry.mode & 0o170000
             if kind == 0o040000 { continue }
             let oid = entry.intentToAdd ? emptyBlob : entry.oidHex
-            let parts = entry.path.split(separator: "/", omittingEmptySubsequences: false)
-                .map { Array($0.utf8) }
-            if parts.isEmpty || parts.contains(where: { part in
-                part.isEmpty || part == [UInt8(ascii: ".")] || part == [UInt8(ascii: "."), UInt8(ascii: ".")]
-            }) {
-                throw GitError.object("invalid index path \(entry.path)")
+            let parts = splitPathComponentsBytes(entry.pathBytes)
+            if parts.isEmpty
+                || parts.contains(where: { part in
+                    part.isEmpty || part == [UInt8(ascii: ".")]
+                        || (part.count == 2 && part[0] == UInt8(ascii: ".")
+                            && part[1] == UInt8(ascii: "."))
+                })
+            {
+                throw GitError.object("invalid index path \(displayPath(entry.pathBytes))")
             }
-            try insert(root, parts: parts, mode: entry.mode, oid: oid, path: entry.path)
+            try insert(root, parts: parts, mode: entry.mode, oid: oid, pathBytes: entry.pathBytes)
         }
         return try writeNode(root)
     }

@@ -21,24 +21,36 @@ extension MetalEditorView {
     /// windows that never enable Vim pay nothing at launch (#9).
     func handleVimEnabledChanged(from oldValue: Bool) {
         guard vimEnabled != oldValue else { return }
+        let preservedSelection = document?.primarySelection
         pendingMarkLanding = false
         revealNextLanding = false
         if vimEnabled {
-            installVimControllerIfNeeded()
-            if let controller = vimController {
-                // Resync after a disabled period: the shell text is
-                // authoritative again. A refused sync (interior NUL,
-                // issue #104) drops the engine instead of letting a
-                // later key apply the stale snapshot over the text.
-                if let snapshot = controller.syncExternalText(
-                    text, caretCharacterIndex: caretCharIndex) {
-                    applyVimSnapshot(snapshot)
-                } else {
-                    fallBackToPlainSwiftEditing()
-                }
-                // Bounds/font may have changed while disabled.
-                syncVimViewportIfNeeded(force: true)
+            // Never install/apply the Vim mirror while an IME
+            // composition is active; the controller installs after
+            // commit/cancel so marked preview text never reaches Vim.
+            guard !isMarkedTextComposing else {
+                setNeedsLayout()
+                return
             }
+            withSuppressedHostUpdates {
+                installVimControllerIfNeeded()
+                if let controller = vimController {
+                    // Resync after a disabled period: the shell text is
+                    // authoritative again. A refused sync (interior NUL,
+                    // issue #104) drops the engine instead of letting a
+                    // later key apply the stale snapshot over the text.
+                    if let snapshot = controller.syncExternalText(
+                        text, caretCharacterIndex: caretCharIndex) {
+                        applyVimSnapshot(snapshot)
+                    } else {
+                        fallBackToPlainSwiftEditing()
+                    }
+                    // Bounds/font may have changed while disabled.
+                    syncVimViewportIfNeeded(force: true)
+                }
+                restoreVimPreservedSelection(preservedSelection)
+            }
+            emitHostDocumentChange()
         } else {
             stopVimPollTimer()
         }
@@ -50,6 +62,8 @@ extension MetalEditorView {
 
     func installVimControllerIfNeeded() {
         guard vimController == nil else { return }
+        guard !isMarkedTextComposing else { return }
+        let preservedSelection = document?.primarySelection
         let controller = VimController(text: text, filename: vimFilename)
         vimController = controller
         guard controller.isAlive, let snapshot = controller.lastSnapshot else {
@@ -58,7 +72,14 @@ extension MetalEditorView {
             vimController = nil
             return
         }
-        applyVimSnapshot(snapshot)
+        // Seed the engine cursor from the document's authoritative
+        // selection before applying the snapshot so attaching/re-enabling
+        // Vim never resets a preserved caret or selection anchor to
+        // offset 0 / collapsed.
+        _ = controller.syncExternalCursor(caretCharIndex, in: text)
+        let seeded = controller.refresh() ?? snapshot
+        applyVimSnapshot(seeded)
+        restoreVimPreservedSelection(preservedSelection)
         // Issue #56: seed the workspace root for `gf`
         // resolution (core #617); later changes arrive via the
         // `vimWorkspaceRoot` didSet.
@@ -101,7 +122,11 @@ extension MetalEditorView {
     /// defaults) and returns its parse diagnostics.
     @discardableResult
     public func loadVimrc(_ text: String?) -> [VimDiagnostic] {
-        installVimControllerIfNeeded()
+        let preservedSelection = document?.primarySelection
+        let composing = isMarkedTextComposing
+        if !composing {
+            installVimControllerIfNeeded()
+        }
         guard let controller = vimController else { return [] }
         // Core's shipped config loads cleanly in every mode (the
         // #131 raw-feed corruption is gone), and core's status JSON
@@ -112,9 +137,20 @@ extension MetalEditorView {
         // a shipped reset.
         let diagnostics = text.map { controller.loadIdeavimrc($0) }
             ?? controller.loadShippedIdeavimrc()
-        if let snapshot = controller.refresh() {
-            pendingMarkLanding = snapshot.pendingMark != nil
-            applyVimSnapshot(snapshot)
+        if !composing, let snapshot = controller.refresh() {
+            withSuppressedHostUpdates {
+                pendingMarkLanding = snapshot.pendingMark != nil
+                applyVimSnapshot(snapshot)
+                restoreVimPreservedSelection(preservedSelection)
+                updateAccessibility()
+                refreshTouchOverlays()
+                requestRedraw(.full)
+            }
+            emitHostDocumentChange()
+        } else if composing {
+            // Keep engine config options but never apply a Vim
+            // snapshot over an active composition; commit/cancel syncs.
+            _ = controller.refresh()
         }
         if text == nil {
             revealNextLanding = false
@@ -156,7 +192,9 @@ extension MetalEditorView {
     /// choices). Returns whether Vim handled it.
     @discardableResult
     public func feedVimKey(_ key: VimKey) -> Bool {
-        guard vimEnabled, vimController != nil else { return false }
+        guard vimEnabled, vimController != nil, !isMarkedTextComposing else {
+            return false
+        }
         feedKeysToVim([key])
         return true
     }
@@ -167,19 +205,23 @@ extension MetalEditorView {
         VimRouteContext(
             vimEnabled: vimEnabled,
             snapshot: vimController?.lastSnapshot,
-            hasMarkedText: markedComposition != nil)
+            hasMarkedText: isMarkedTextComposing)
     }
 
     /// `insertText` interception. True when Vim consumed the event.
     func handleVimInsertTextIfNeeded(_ textToInsert: String) -> Bool {
-        guard vimEnabled, vimController != nil else { return false }
+        guard vimEnabled, vimController != nil, !isMarkedTextComposing else {
+            return false
+        }
         return executeVimRoute(VimKeyPlanner.routeInsertText(
             textToInsert, context: vimRouteContext()))
     }
 
     /// `deleteBackward` interception.
     func handleVimDeleteBackwardIfNeeded() -> Bool {
-        guard vimEnabled, vimController != nil else { return false }
+        guard vimEnabled, vimController != nil, !isMarkedTextComposing else {
+            return false
+        }
         return executeVimRoute(VimKeyPlanner.routeDeleteBackward(context: vimRouteContext()))
     }
 
@@ -188,9 +230,15 @@ extension MetalEditorView {
     func handleVimPress(_ press: UIPress) -> Bool {
         guard vimEnabled, vimController != nil else { return false }
         let characters = press.key?.charactersIgnoringModifiers ?? ""
+        let isControl = press.key?.modifierFlags.contains(.control) ?? false
+        if isMarkedTextComposing {
+            // Swallow Esc-family presses while composing so the IME
+            // keeps its marked span; never feed Vim mid-composition.
+            return characters == "\u{1B}" || (isControl && characters == "[")
+        }
         return executeVimRoute(VimKeyPlanner.routePress(
             charactersIgnoringModifiers: characters,
-            isControl: press.key?.modifierFlags.contains(.control) ?? false,
+            isControl: isControl,
             isCommand: press.key?.modifierFlags.contains(.command) ?? false,
             context: vimRouteContext()))
     }
@@ -200,6 +248,12 @@ extension MetalEditorView {
     /// to the existing dispatch untouched).
     func handleVimKeyCommandIfNeeded(_ sender: UIKeyCommand) -> Bool {
         guard vimEnabled, vimController != nil else { return false }
+        if isMarkedTextComposing {
+            // Swallow non-Cmd hardware keys while the IME composes:
+            // no Vim route, no snapshot apply, and no pre-dispatch
+            // composition commit in `handleEditorKeyCommand`.
+            return !sender.modifierFlags.contains(.command)
+        }
         let context = vimRouteContext()
         let modifiers = Self.vimModifiers(from: sender.modifierFlags)
         if let binding = EditorKeyCommands.binding(for: sender) {
@@ -264,7 +318,7 @@ extension MetalEditorView {
     }
 
     private func feedKeysToVim(_ keys: [VimKey]) {
-        guard let controller = vimController else { return }
+        guard !isMarkedTextComposing, let controller = vimController else { return }
         var effects: [VimEffect] = []
         var last: VimSnapshot?
         for key in keys {
@@ -345,6 +399,11 @@ extension MetalEditorView {
     /// shape, clipboard sync, poll-timer upkeep, and publishing to
     /// the SwiftUI chrome and effect handler.
     func applyVimSnapshot(_ snapshot: VimSnapshot, accumulatedEffects: [VimEffect] = []) {
+        // Never apply a Vim snapshot while IME marked text is active:
+        // the mirror is deliberately stale during composition, and
+        // both text replacement and selection sync would commit/overwrite
+        // the composition.
+        guard !isMarkedTextComposing else { return }
         let interval = vimSignposter.beginInterval("VimApply")
         defer { vimSignposter.endInterval("VimApply", interval) }
         applyingVimSync = true
@@ -358,8 +417,8 @@ extension MetalEditorView {
         revealNextLanding = false
 
         _ = syncFoldsForCurrentText()
-        let (oldLogicalLine, oldDisplayColumn) = builder.lineAndDisplayColumn(
-            forCharIndex: caretCharIndex, in: text)
+        let (oldLogicalLine, oldDisplayColumn) = geometry.lineAndDisplayColumn(
+            forCharacterIndex: caretCharIndex)
 
         var appliedTextEdit = false
         if snapshot.text != text,
@@ -388,8 +447,9 @@ extension MetalEditorView {
         // closed fold to the next visible display row; any other
         // motion snaps to the closed fold's header line start.
         let currentMap = foldMap
-        let (rawLogicalLine, _) = builder.lineAndDisplayColumn(
-            forCharIndex: caret, in: snapshot.text)
+        let currentGeometry = self.geometry
+        let (rawLogicalLine, _) = currentGeometry.lineAndDisplayColumn(
+            forCharacterIndex: caret)
         if currentMap.hasFolds {
             if revealLanding, currentMap.closedHeader(covering: rawLogicalLine) != nil {
                 // Core's class-B reveal (`reveal_line`) opens every
@@ -410,20 +470,22 @@ extension MetalEditorView {
                             // Keep the pre-motion goal column: the
                             // hidden line core landed on may be
                             // shorter or tabbed differently than the
-                            // visible target row.
-                            caret = builder.charIndex(
+                            // visible target row. Display column and
+                            // Character conversion stay on the shared
+                            // engine geometry (wide clusters/tabs).
+                            caret = currentGeometry.charIndex(
                                 forLine: targetLogical,
-                                displayColumn: Double(oldDisplayColumn), in: text)
+                                displayColumn: Double(oldDisplayColumn))
                         }
                     } else if let headerRow = currentMap.displayRow(
                         forLogicalLine: rawLogicalLine),
                         let header = currentMap.logicalLine(forDisplayRow: headerRow) {
-                        caret = builder.splitLines(text)[header].startCharIndex
+                        caret = currentGeometry.lineCharacterRange(at: header)?.lowerBound ?? 0
                     }
                 } else if let headerRow = currentMap.displayRow(
                     forLogicalLine: rawLogicalLine),
                     let header = currentMap.logicalLine(forDisplayRow: headerRow) {
-                    caret = builder.splitLines(text)[header].startCharIndex
+                    caret = currentGeometry.lineCharacterRange(at: header)?.lowerBound ?? 0
                 }
             }
         }
@@ -571,7 +633,7 @@ extension MetalEditorView {
         vimPollTimer = timer
     }
 
-    private func stopVimPollTimer() {
+    func stopVimPollTimer() {
         vimPollTimer?.invalidate()
         vimPollTimer = nil
     }
@@ -584,6 +646,9 @@ extension MetalEditorView {
     /// texts already agree.
     func syncTextToVimIfNeeded() {
         guard vimEnabled, let controller = vimController, !applyingVimSync else { return }
+        // IME marked-text preview stays out of the Vim mirror; commit
+        // syncs the committed buffer once.
+        guard !isMarkedTextComposing else { return }
         guard controller.lastSnapshot?.text != text else { return }
         if let snapshot = controller.syncExternalText(
             text, caretCharacterIndex: caretCharIndex) {
@@ -606,6 +671,22 @@ extension MetalEditorView {
             // path with the full text intact.
             fallBackToPlainSwiftEditing()
         }
+    }
+
+    /// Installs the Vim engine after an IME composition ends when the
+    /// host enabled Vim while composing. Preserves the selection
+    /// anchor and refreshes presentation/host state.
+    func ensureVimControllerAfterCompositionIfNeeded() {
+        guard vimEnabled, vimController == nil, !isMarkedTextComposing else { return }
+        let preservedSelection = document?.primarySelection
+        withSuppressedHostUpdates {
+            installVimControllerIfNeeded()
+            restoreVimPreservedSelection(preservedSelection)
+            updateAccessibility()
+            refreshTouchOverlays()
+            requestRedraw(.full)
+        }
+        emitHostDocumentChange()
     }
 
     /// Leaves Vim for plain Swift editing with the document text
@@ -649,6 +730,7 @@ extension MetalEditorView {
     /// engine and re-applies so visual selections track the head.
     func syncCursorToVimIfNeeded() {
         guard vimEnabled, let controller = vimController, !applyingVimSync else { return }
+        guard !isMarkedTextComposing else { return }
         guard let last = controller.lastSnapshot else { return }
         let coreCaret = VimOffsetConverter.characterOffset(
             forScalarOffset: last.cursor, in: last.text)

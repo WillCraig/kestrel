@@ -1,10 +1,11 @@
+import Foundation
+import KestrelRemoteProto
 // Tasks-domain portions of core/crates/tasks/tests/aoc_e2e.rs.
 // The Rust file also drives Vim/editor/LSP/capi/Terminal/FinderIndex; those
 // cross-module slices live outside KestrelTasks' test target and are flagged
 // as gaps in the port report.
 import XCTest
-import Foundation
-import KestrelRemoteProto
+
 @testable import KestrelTasks
 
 final class AocE2ETests: XCTestCase {
@@ -54,7 +55,8 @@ final class AocE2ETests: XCTestCase {
         now += 1
         guard case .finished(let summary) = runner.apply(.exit(id: id, code: exitCode), nowMs: now)
         else {
-            throw NSError(domain: "aoc", code: 1, userInfo: [NSLocalizedDescriptionKey: "expected Finished"])
+            throw NSError(
+                domain: "aoc", code: 1, userInfo: [NSLocalizedDescriptionKey: "expected Finished"])
         }
         return summary
     }
@@ -111,7 +113,8 @@ final class AocE2ETests: XCTestCase {
             + "BUILD FAILED in 2s\n"
     }
 
-    private let successOutput = "> Task :compileJava\n"
+    private let successOutput =
+        "> Task :compileJava\n"
         + "> Task :processResources NO-SOURCE\n"
         + "> Task :classes\n"
         + "> Task :compileTestJava\n"
@@ -119,7 +122,8 @@ final class AocE2ETests: XCTestCase {
         + "BUILD SUCCESSFUL in 2s\n"
         + "5 actionable tasks: 5 executed\n"
 
-    private let appCrashOutput = "> Task :run FAILED\n"
+    private let appCrashOutput =
+        "> Task :run FAILED\n"
         + "Exception in thread \"main\" java.lang.NullPointerException: Cannot invoke \"String.trim()\" because \"data\" is null\n"
         + "\tat aoc.day01.Day01.solve(Day01.java:16)\n"
         + "\tat aoc.day01.Day01.main(Day01.java:12)\n\n"
@@ -216,6 +220,119 @@ final class AocE2ETests: XCTestCase {
         XCTAssertEqual(runSummary.problems[1].code, ":run")
     }
 
+    private let day01Broken = """
+        package aoc.day01;
+
+        import java.io.IOException;
+        import java.nio.file.Files;
+        import java.nio.file.Path;
+        import java.util.List;
+
+        public final class Day01 {
+            public static void main(String[] args) throws IOException {
+                Path input = Path.of("inputs/day01.txt");
+                String data = Files.readString(input);
+                System.out.println("part 1: " + solve(data));
+            }
+
+            static int solve(String data) {
+                int totl = 0;
+                for (String token : data.trim().split("\\\\s+")) {
+                    int value = Integer.parseInt(token);
+                    totl += value;
+                }
+                return totl
+            }
+        }
+
+        """
+
+    // core/crates/tasks/tests/aoc_e2e.rs::capi_editor_drives_like_the_shell
+    // Tasks-expressive slice: text fix, atomic save, byte-exact readback,
+    // javac caret/problem anchoring, and JUnit console anchoring. The
+    // C-API handle/selection/frame/event journey needs app C-API +
+    // KestrelEditor/KestrelRender/KestrelVim test dependencies.
+    func testCapiEditorTextFixSaveAndProblemAnchors() throws {
+        let fixture = Fixture()
+        let mainRel = "src/main/java/aoc/day01/Day01.java"
+        let testRel = "src/test/java/aoc/day01/Day01Test.java"
+        let mainPath = fixture.root + "/" + mainRel
+        let testPath = fixture.root + "/" + testRel
+        fixture.write(mainRel, day01Broken)
+        fixture.write(
+            testRel,
+            "class Day01Test {\n"
+                + "    void part1() {\n"
+                + "        assertEquals(41, Day01.solve(\"42\\n\"));\n"
+                + "    }\n}\n")
+
+        // Javac caret problem on the broken line 21 (1-based), caret under
+        // the end of `return totl` derives 1-based char column 20.
+        let javac =
+            "\(mainPath):21: error: ';' expected\n"
+            + "        return totl\n"
+            + "                   ^\n"
+            + "1 error\n"
+        let compileProblems = parseProblems(javac)
+        XCTAssertEqual(compileProblems.count, 1, "\(compileProblems)")
+        XCTAssertEqual(compileProblems[0].file, mainPath)
+        XCTAssertEqual(compileProblems[0].line, 21)
+        XCTAssertEqual(compileProblems[0].col, 20)
+        XCTAssertEqual(compileProblems[0].severity, .error)
+        XCTAssertEqual(compileProblems[0].kind, .java)
+        XCTAssertTrue(compileProblems[0].message.contains("';' expected"))
+
+        // The shell's editor fix: append the missing semicolon.
+        var fixed = day01Broken.replacingOccurrences(of: "int totl = 0;", with: "int total = 0;")
+        fixed = fixed.replacingOccurrences(of: "totl += value;", with: "total += value;")
+        fixed = fixed.replacingOccurrences(of: "return totl\n", with: "return total;\n")
+        XCTAssertFalse(fixed.contains("totl"))
+        XCTAssertTrue(fixed.contains("        return total;\n"))
+        try Data(fixed.utf8).write(to: URL(fileURLWithPath: mainPath), options: .atomic)
+        XCTAssertEqual(try String(contentsOfFile: mainPath, encoding: .utf8), fixed)
+
+        // The editor selection fix on the test expectation: 41 -> 42.
+        let fixedTest = try String(contentsOfFile: testPath, encoding: .utf8)
+            .replacingOccurrences(of: "assertEquals(41,", with: "assertEquals(42,")
+        XCTAssertTrue(fixedTest.contains("assertEquals(42,"))
+        try Data(fixedTest.utf8).write(to: URL(fileURLWithPath: testPath), options: .atomic)
+        XCTAssertEqual(try String(contentsOfFile: testPath, encoding: .utf8), fixedTest)
+
+        // JUnit console output on the failing expectation anchors at the
+        // user frame (line 10) with the failure exception as the code.
+        let junit =
+            "Day01Test > part1() FAILED\n"
+            + "    org.opentest4j.AssertionFailedError: expected: <41> but was: <42>\n"
+            + "        at org.junit.jupiter.api.AssertionUtils.fail(AssertionUtils.java:55)\n"
+            + "        at aoc.day01.Day01Test.part1(Day01Test.java:10)\n\n"
+            + "1 test completed, 1 failed\n"
+        let junitProblems = parseProblems(junit)
+        XCTAssertEqual(junitProblems.count, 1, "\(junitProblems)")
+        XCTAssertEqual(junitProblems[0].file, "Day01Test.java")
+        XCTAssertEqual(junitProblems[0].line, 10)
+        XCTAssertEqual(junitProblems[0].code, "org.opentest4j.AssertionFailedError")
+        XCTAssertTrue(junitProblems[0].message.contains("expected: <41> but was: <42>"))
+    }
+
+    // core/crates/tasks/tests/aoc_e2e.rs::terminal_links_the_javac_line
+    // Tasks-expressive slice: parseProblems locates the javac path/line the
+    // terminal grid would link. Rendering links via Terminal.grid requires
+    // the KestrelTerminal test-target dependency.
+    func testTerminalJavacLineProblemAnchor() {
+        let fixture = Fixture()
+        let mainRel = "src/main/java/aoc/day01/Day01.java"
+        let mainPath = fixture.root + "/" + mainRel
+        fixture.write(mainRel, day01Broken)
+        let line = "\(mainPath):21: error: ';' expected\n"
+        let problems = parseProblems(line)
+        XCTAssertEqual(problems.count, 1, "\(problems)")
+        XCTAssertEqual(problems[0].file, mainPath)
+        XCTAssertTrue(problems[0].file?.contains(mainRel) ?? false)
+        XCTAssertTrue(problems[0].file?.hasSuffix("Day01.java") ?? false)
+        XCTAssertEqual(problems[0].line, 21)
+        XCTAssertNil(problems[0].col)
+    }
+
     // core/crates/tasks/tests/aoc_e2e.rs::kotlin_dsl_error_maps_to_build_script
     // (tasks slice: Build task expansion + matcher anchors the Kotlin DSL error)
     func testKotlinDSLErrorMapsToBuildScript() throws {
@@ -229,7 +346,8 @@ final class AocE2ETests: XCTestCase {
             XCTFail("exec request")
             return
         }
-        let stderr = "e: file://\(fixture.root)/build.gradle.kts:12:5: Unresolved reference: repositories\n"
+        let stderr =
+            "e: file://\(fixture.root)/build.gradle.kts:12:5: Unresolved reference: repositories\n"
         let summary = try replay(
             &runner, id: id, stdout: "", stderr: stderr, exitCode: 1, now: &now)
         XCTAssertEqual(summary.exitCode(), 1)

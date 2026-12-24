@@ -1,12 +1,53 @@
 import XCTest
+import KestrelBuffer
+import KestrelEditor
+import KestrelProject
 
 @testable import Kestrel
 
 /// Issue #50: unsaved-change indicators (saved-baseline dirty
 /// semantics), external-change classification (Swift planner and
-/// the real core oracle agreeing), and the crash-recovery swap
-/// store round-trip through the pinned kestrel-core C ABI.
+/// the native editor oracle agreeing), and the crash-recovery swap
+/// store round-trip. S4-T migrated the former KestrelEditorHandle
+/// C-ABI oracle assertions onto KestrelEditor.Editor /
+/// KestrelBuffer.Buffer and LocalFs atomic saves.
+@MainActor
 final class UnsavedChangesTests: XCTestCase {
+
+    // MARK: - Native editor helpers (shared with the former C-ABI oracle)
+
+    private func openedEditor(_ text: String) throws -> KestrelEditor.Editor {
+        KestrelEditor.Editor(
+            buffer: try KestrelBuffer.Buffer.load(bytes: [UInt8](text.utf8)))
+    }
+
+    private func selectAllAndPaste(
+        _ editor: KestrelEditor.Editor, _ text: String
+    ) throws {
+        let all = KestrelEditor.SelectionSet([
+            KestrelEditor.Selection(anchor: 0, head: editor.buffer.lenChars),
+        ])
+        _ = try editor.handle(.setSelections(all))
+        _ = try editor.handle(.paste(text))
+    }
+
+    /// Native equivalent of `kestrel_editor_save_to_path`: serialize the
+    /// buffer in its loaded encoding/BOM/line endings and atomically write
+    /// it via KestrelProject.LocalFs (temp sibling + fsync + rename,
+    /// permissions preserved), then mark the editor saved. A failed write
+    /// throws before `markSaved`, leaving dirty untouched. The native engine
+    /// has no single `Editor.saveToPath` method; the shell composes these
+    /// three steps, which this helper pins.
+    private func save(_ editor: KestrelEditor.Editor, to path: String) -> Bool {
+        do {
+            let fs = try KestrelProject.LocalFs(root: "/")
+            try fs.writeAtomic(path, editor.buffer.toBytes())
+            editor.markSaved()
+            return true
+        } catch {
+            return false
+        }
+    }
 
     // MARK: - Planner truth table
 
@@ -47,33 +88,36 @@ final class UnsavedChangesTests: XCTestCase {
         XCTAssertEqual(ContentHash.recoveryID(forKey: "a"), "af63dc4c8601ec8c")
     }
 
-    // MARK: - Core bridge: dirty tracking + classification oracle
+    // MARK: - Native editor: dirty tracking + classification oracle
 
-    func testCoreIsDirtyLifecycle() {
-        let handle = KestrelEditorHandle(bytes: [UInt8]("hello\n".utf8))
-        XCTAssertTrue(handle.isOpen)
-        XCTAssertEqual(handle.isDirty, false)
+    func testCoreIsDirtyLifecycle() throws {
+        // S4-T: ported from KestrelEditorHandle(bytes:) onto
+        // KestrelBuffer.Buffer.load + KestrelEditor.Editor. Bytes load into
+        // the buffer as its saved baseline, so isDirty reads clean until an
+        // edit diverges.
+        let editor = try openedEditor("hello\n")
+        XCTAssertFalse(editor.isDirty)
 
         // Replay an edit: select-all + paste diverges from saved.
-        XCTAssertTrue(handle.selectAll())
-        XCTAssertTrue(handle.pasteBytes([UInt8]("hello world\n".utf8)))
-        XCTAssertEqual(handle.isDirty, true)
+        try selectAllAndPaste(editor, "hello world\n")
+        XCTAssertTrue(editor.isDirty)
 
         // Editing back to the exact saved content cleans again
         // (core #450 contract).
-        XCTAssertTrue(handle.selectAll())
-        XCTAssertTrue(handle.pasteBytes([UInt8]("hello\n".utf8)))
-        XCTAssertEqual(handle.isDirty, false)
+        try selectAllAndPaste(editor, "hello\n")
+        XCTAssertFalse(editor.isDirty)
 
-        // mark_saved re-baselines after a durable write.
-        XCTAssertTrue(handle.selectAll())
-        XCTAssertTrue(handle.pasteBytes([UInt8]("changed\n".utf8)))
-        XCTAssertEqual(handle.isDirty, true)
-        XCTAssertTrue(handle.markSaved())
-        XCTAssertEqual(handle.isDirty, false)
+        // markSaved re-baselines after a durable write.
+        try selectAllAndPaste(editor, "changed\n")
+        XCTAssertTrue(editor.isDirty)
+        editor.markSaved()
+        XCTAssertFalse(editor.isDirty)
     }
 
-    func testCoreClassifierAgreesWithPlanner() {
+    func testCoreClassifierAgreesWithPlanner() throws {
+        // S4-T: the oracle is now KestrelEditor.Editor.checkExternalChange
+        // directly (the same native path CoreExternalClassifier wraps),
+        // seeded by selecting all and pasting the live buffer text.
         let cases: [(saved: String, buffer: String, disk: String?, ExternalChangeVerdict)] = [
             ("a\n", "a\n", "a\n", .unchanged),
             ("a\n", "a\n", "b\n", .externalOnly),
@@ -89,7 +133,7 @@ final class UnsavedChangesTests: XCTestCase {
         ]
         for (saved, buffer, disk, expected) in cases {
             let diskBytes = disk.map { [UInt8]($0.utf8) }
-            let core = CoreExternalClassifier.classify(
+            let core = try nativeExternalVerdict(
                 savedText: saved, bufferText: buffer, diskBytes: diskBytes)
             XCTAssertEqual(
                 core, expected,
@@ -102,29 +146,44 @@ final class UnsavedChangesTests: XCTestCase {
         }
     }
 
+    private func nativeExternalVerdict(
+        savedText: String, bufferText: String, diskBytes: [UInt8]?
+    ) throws -> ExternalChangeVerdict {
+        let editor = KestrelEditor.Editor.fromText(savedText)
+        try selectAllAndPaste(editor, bufferText)
+        switch editor.checkExternalChange(diskBytes: diskBytes) {
+        case .unchanged: return .unchanged
+        case .externalOnly: return .externalOnly
+        case .localOnly: return .localOnly
+        case .conflict: return .conflict
+        case .deleted: return .deleted
+        }
+    }
+
     func testCoreSaveBytesAndSaveToPath() throws {
+        // S4-T: ported off KestrelEditorHandle(bytes:) / saveBytes /
+        // saveToPath onto Buffer.load/toBytes + LocalFs.writeAtomic +
+        // Editor.markSaved composition (see `save(_:to:)`).
         let directory = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
 
-        let handle = KestrelEditorHandle(bytes: [UInt8]("one\n".utf8))
-        XCTAssertTrue(handle.isOpen)
-        XCTAssertEqual(handle.saveBytes, [UInt8]("one\n".utf8))
+        let editor = try openedEditor("one\n")
+        XCTAssertEqual(editor.buffer.toBytes(), [UInt8]("one\n".utf8))
 
-        XCTAssertTrue(handle.selectAll())
-        XCTAssertTrue(handle.pasteBytes([UInt8]("two\n".utf8)))
-        XCTAssertEqual(handle.isDirty, true)
+        try selectAllAndPaste(editor, "two\n")
+        XCTAssertTrue(editor.isDirty)
 
         let target = directory.appendingPathComponent("Day01.java")
-        XCTAssertTrue(handle.saveToPath(target.path))
-        XCTAssertEqual(handle.isDirty, false)
+        XCTAssertTrue(save(editor, to: target.path))
+        XCTAssertFalse(editor.isDirty)
         XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "two\n")
 
         // A failed save (missing parent) leaves dirty untouched.
-        XCTAssertTrue(handle.selectAll())
-        XCTAssertTrue(handle.pasteBytes([UInt8]("three\n".utf8)))
-        XCTAssertFalse(handle.saveToPath(
-            directory.appendingPathComponent("missing/Day01.java").path))
-        XCTAssertEqual(handle.isDirty, true)
+        try selectAllAndPaste(editor, "three\n")
+        XCTAssertFalse(save(
+            editor,
+            to: directory.appendingPathComponent("missing/Day01.java").path))
+        XCTAssertTrue(editor.isDirty)
     }
 
     // MARK: - Recovery store round-trip

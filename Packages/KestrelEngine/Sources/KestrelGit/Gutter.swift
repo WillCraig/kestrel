@@ -146,7 +146,8 @@ public struct BufferGutter: Sendable {
         let upper = min(range.upperBound, newLineCount)
         for hunk in differ.hunks {
             if let line = hunk.gutterLine(newLineCount: newLineCount),
-               line >= range.lowerBound, line < upper {
+                line >= range.lowerBound, line < upper
+            {
                 lines.append(line)
             }
         }
@@ -393,8 +394,9 @@ extension Repository {
         switch source {
         case .index:
             let index = try loadIndexState()
+            let wanted = Array(path.utf8)
             var found: String? = nil
-            for entry in index.entries where entry.path == path {
+            for entry in index.entries where entry.pathBytes == wanted {
                 if entry.mode == 0o160000 { return nil }
                 found = entry.oidHex
                 break

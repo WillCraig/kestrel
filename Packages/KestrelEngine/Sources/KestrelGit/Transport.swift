@@ -80,30 +80,29 @@ public func writePackHeader(typeCode: UInt8, size: UInt64) -> [UInt8] {
 // MARK: - Push report parsing
 
 public func parsePushReport(_ response: String) -> (unpackOk: Bool, messages: [String: String]) {
-    var unpackOk = false
+    var lines = response.components(separatedBy: "\n")
+    while let last = lines.last, last.isEmpty { lines.removeLast() }
+    lines = lines.map { line in
+        var trimmed = line
+        if trimmed.hasSuffix("\r") { trimmed.removeLast() }
+        return trimmed
+    }
+    guard let parsed = try? parsePushReportLines(lines) else {
+        return (false, [:])
+    }
     var messages: [String: String] = [:]
-    for raw in response.components(separatedBy: "\n") {
-        var line = raw
-        while line.hasSuffix("\n") || line.hasSuffix("\r") { line.removeLast() }
-        if line == "unpack ok" {
-            unpackOk = true
-        } else if line.hasPrefix("unpack ") {
-            messages["*unpack*"] = String(line.dropFirst("unpack ".count))
-        } else if line.hasPrefix("ok ") {
-            let rest = String(line.dropFirst(3))
-            if messages[rest] == nil { messages[rest] = "" }
-        } else if line.hasPrefix("ng ") {
-            let rest = String(line.dropFirst(3))
-            if let space = rest.firstIndex(of: " ") {
-                let name = String(rest[..<space])
-                let message = String(rest[rest.index(after: space)...])
-                messages[name] = message
-            } else {
-                messages[rest] = "rejected"
-            }
+    for (name, status) in parsed.statuses {
+        switch status {
+        case .ok:
+            messages[name] = ""
+        case .ng(let reason):
+            messages[name] = sanitizedPushReportMessage(reason)
         }
     }
-    return (unpackOk, messages)
+    if let unpackMessage = parsed.unpackMessage {
+        messages["*unpack*"] = unpackMessage
+    }
+    return (parsed.unpackOk, messages)
 }
 
 // MARK: - Credentials (gix credential-helper bridge equivalent)
@@ -246,6 +245,13 @@ public struct PushUpdate: Equatable, Sendable {
     }
 }
 
+/// Git's default fetch refspecs are forced (`+`).
+///
+/// Parity decision: forced updates intentionally bypass commit/fast-forward
+/// validation and may point refs at any existing object, including
+/// non-commit (tag/tree/blob) or malformed objects, matching Git `+`
+/// refspec semantics. Non-force refspecs strictly require a valid commit
+/// tip and fast-forward ancestry. Do not tighten forced behavior silently.
 public let defaultFetchRefspecStrings: [String] = [
     "+refs/heads/*:refs/remotes/origin/*",
     "+refs/tags/*:refs/tags/*",
@@ -269,15 +275,38 @@ func parsePushRefspecs(repo: Repository, refspecs: [String]) throws -> [PushSpec
             throw GitError.object("invalid refspec \"\(raw)\"")
         }
         let dstFull = dst.hasPrefix("refs/") ? dst : "refs/heads/\(dst)"
+        guard Repository.isValidRefFullName(dstFull) else {
+            throw GitError.invalidRefName(
+                "push destination \"\(dst)\" is not a valid full ref name")
+        }
         let srcOid: String?
         if src.isEmpty {
             srcOid = nil
         } else {
+            try validatePushSourceName(src)
             srcOid = try resolvePushSrc(repo: repo, src: src)
         }
         out.append(PushSpec(srcOid: srcOid, dst: dstFull, force: force))
     }
     return out
+}
+
+func validatePushSourceName(_ src: String) throws {
+    if src == "HEAD" { return }
+    if src.count == 40, GitHash.isHexOid(src) { return }
+    if src.hasPrefix("refs/") {
+        guard Repository.isValidRefFullName(src) else {
+            throw GitError.invalidRefName(
+                "push source \"\(src)\" is not a valid full ref name")
+        }
+    } else {
+        guard Repository.isValidBranchName(src),
+              Repository.isValidRefFullName("refs/heads/\(src)")
+        else {
+            throw GitError.invalidRefName(
+                "push source \"\(src)\" is not a valid branch/tag name")
+        }
+    }
 }
 
 func resolvePushSrc(repo: Repository, src: String) throws -> String {
@@ -341,15 +370,15 @@ func defaultPushSpec(repo: Repository) throws -> PushSpec {
 
 func peelToCommitId(repo: Repository, _ id: String) -> String? {
     var current = id
-    for _ in 0..<8 {
+    // Up to 16 tag objects may wrap the target commit.
+    for _ in 0..<17 {
         guard let object = try? repo.objectStore.readObject(current) else { return nil }
         if object.type == "commit" { return current }
         if object.type == "tag" {
-            let text = String(decoding: object.data, as: UTF8.self)
-            guard let line = text.components(separatedBy: "\n").first(where: { $0.hasPrefix("object ") }) else {
+            guard let next = try? parseTagTargetOid(tagOid: current, data: object.data) else {
                 return nil
             }
-            current = String(line.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+            current = next
             continue
         }
         return nil
@@ -361,8 +390,10 @@ func collectTree(
     repo: Repository,
     treeId: String,
     seen: inout Set<String>,
-    ordered: inout [String]
+    ordered: inout [String],
+    cancel: CancelToken? = nil
 ) throws {
+    try cancel?.check()
     if !seen.insert(treeId).inserted { return }
     ordered.append(treeId)
     let entries: [GitTreeEntry]
@@ -372,10 +403,12 @@ func collectTree(
         throw GitError.object("\(error)")
     }
     for entry in entries {
+        try cancel?.check()
         let kind = entry.mode & 0o170000
         if kind == 0o160000 { continue }
         if kind == 0o040000 {
-            try collectTree(repo: repo, treeId: entry.oidHex, seen: &seen, ordered: &ordered)
+            try collectTree(
+                repo: repo, treeId: entry.oidHex, seen: &seen, ordered: &ordered, cancel: cancel)
         } else if seen.insert(entry.oidHex).inserted {
             ordered.append(entry.oidHex)
         }
@@ -385,8 +418,10 @@ func collectTree(
 func collectPushObjects(
     repo: Repository,
     tips: [String],
-    hide: [String]
+    hide: [String],
+    cancel: CancelToken? = nil
 ) throws -> [String] {
+    try cancel?.check()
     var seen = Set<String>()
     var ordered: [String] = []
     let commitTips = tips.compactMap { peelToCommitId(repo: repo, $0) }
@@ -394,12 +429,20 @@ func collectPushObjects(
     let hideCommits = hide.compactMap { peelToCommitId(repo: repo, $0) }
     var hidden = Set<String>()
     for hideTip in hideCommits {
-        if let ancestors = try? repo.ancestorSet(hideTip) {
+        try cancel?.check()
+        do {
+            let ancestors = try repo.ancestorSet(hideTip, cancel: cancel)
             hidden.formUnion(ancestors)
+        } catch let error as GitError where error == .cancelled {
+            throw error
+        } catch {
+            // Best-effort hide-set traversal preserves the previous fallback
+            // for malformed/unwalkable remote tips; cancellation still wins.
         }
     }
     var stack = commitTips
     while let commitId = stack.popLast() {
+        try cancel?.check()
         if hidden.contains(commitId) || seen.contains(commitId) { continue }
         seen.insert(commitId)
         ordered.append(commitId)
@@ -410,7 +453,8 @@ func collectPushObjects(
             throw GitError.walk("\(error)")
         }
         let treeId = try repo.peelToTree(commitId)
-        try collectTree(repo: repo, treeId: treeId, seen: &seen, ordered: &ordered)
+        try collectTree(
+            repo: repo, treeId: treeId, seen: &seen, ordered: &ordered, cancel: cancel)
         for parent in details.parents.reversed() where !seen.contains(parent) && !hidden.contains(parent) {
             stack.append(parent)
         }
@@ -418,9 +462,16 @@ func collectPushObjects(
     return ordered
 }
 
-func collectTagChain(repo: Repository, id: String, ordered: inout [String]) throws {
+func collectTagChain(
+    repo: Repository,
+    id: String,
+    ordered: inout [String],
+    cancel: CancelToken? = nil
+) throws {
     var current = id
-    for _ in 0..<16 {
+    var tagDepth = 0
+    while true {
+        try cancel?.check()
         let object: GitObject
         do {
             object = try repo.objectStore.readObject(current)
@@ -428,13 +479,13 @@ func collectTagChain(repo: Repository, id: String, ordered: inout [String]) thro
             throw GitError.object("\(error)")
         }
         if object.type != "tag" { return }
+        tagDepth += 1
+        guard tagDepth <= 16 else {
+            throw GitError.object("tag chain too deep at \(id) (limit 16 tags)")
+        }
         if ordered.contains(current) { return }
         ordered.append(current)
-        let text = String(decoding: object.data, as: UTF8.self)
-        guard let line = text.components(separatedBy: "\n").first(where: { $0.hasPrefix("object ") }) else {
-            throw GitError.object("tag \(current) has no object line")
-        }
-        current = String(line.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+        current = try parseTagTargetOid(tagOid: current, data: object.data)
     }
 }
 
@@ -454,7 +505,12 @@ func isAncestorOf(repo: Repository, ancestor: String, descendant: String) -> Boo
 }
 
 /// Builds a packfile v2 (no deltas) containing `objects`.
-func buildPack(repo: Repository, objects: [String]) throws -> [UInt8] {
+func buildPack(
+    repo: Repository,
+    objects: [String],
+    cancel: CancelToken? = nil
+) throws -> [UInt8] {
+    try cancel?.check()
     var pack: [UInt8] = []
     pack.append(contentsOf: Array("PACK".utf8))
     pack.append(contentsOf: [0, 0, 0, 2])
@@ -464,6 +520,7 @@ func buildPack(repo: Repository, objects: [String]) throws -> [UInt8] {
         UInt8((count >> 8) & 0xFF), UInt8(count & 0xFF),
     ])
     for id in objects {
+        try cancel?.check()
         let object: GitObject
         do {
             object = try repo.objectStore.readObject(id)
@@ -509,7 +566,7 @@ public func parseAdvertisedRefs(_ refLines: [String]) -> [String: String] {
         }
         if name == "HEAD" { continue }
         name = name.trimmingCharacters(in: .whitespaces)
-        if name.hasPrefix("refs/") {
+        if name.hasPrefix("refs/"), Repository.isValidRefFullName(name) {
             out[name] = oid
         }
     }

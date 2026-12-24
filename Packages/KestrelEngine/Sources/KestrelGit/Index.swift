@@ -1,6 +1,6 @@
+import Darwin
 // Git index v2/v3/v4 parse and serialize (DIRC format).
 import Foundation
-import Darwin
 
 public struct GitIndexEntry: Equatable, Sendable {
     public var ctimeSec: UInt32 = 0
@@ -20,7 +20,14 @@ public struct GitIndexEntry: Equatable, Sendable {
     public var assumeValid: Bool = false
     public var skipWorktree: Bool = false
     public var intentToAdd: Bool = false
-    public var path: String
+    /// Raw path bytes (lossless for non-UTF-8 file names).
+    public var pathBytes: [UInt8]
+
+    /// Lossy display view; use `pathBytes` for lossless non-UTF-8 names.
+    public var path: String {
+        get { String(decoding: pathBytes, as: UTF8.self) }
+        set { pathBytes = Array(newValue.utf8) }
+    }
 
     public init(
         oidHex: String,
@@ -29,7 +36,19 @@ public struct GitIndexEntry: Equatable, Sendable {
         stage: Int = 0
     ) {
         self.oidHex = oidHex
-        self.path = path
+        self.pathBytes = Array(path.utf8)
+        self.mode = mode
+        self.stage = max(0, min(3, stage))
+    }
+
+    public init(
+        oidHex: String,
+        pathBytes: [UInt8],
+        mode: UInt32 = 0o100644,
+        stage: Int = 0
+    ) {
+        self.oidHex = oidHex
+        self.pathBytes = pathBytes
         self.mode = mode
         self.stage = max(0, min(3, stage))
     }
@@ -127,32 +146,48 @@ public struct GitIndex: Equatable, Sendable {
     }
 
     public func entry(forPath path: String) -> GitIndexEntry? {
-        entries.first { $0.path == path && $0.stage == 0 }
+        entry(forPathBytes: Array(path.utf8))
+    }
+
+    public func entry(forPathBytes pathBytes: [UInt8]) -> GitIndexEntry? {
+        entries.first { $0.pathBytes == pathBytes && $0.stage == 0 }
     }
 
     public func stages(forPath path: String) -> [GitIndexEntry] {
-        entries.filter { $0.path == path }
+        stages(forPathBytes: Array(path.utf8))
+    }
+
+    public func stages(forPathBytes pathBytes: [UInt8]) -> [GitIndexEntry] {
+        entries.filter { $0.pathBytes == pathBytes }
     }
 
     public func isConflicted(path: String) -> Bool {
-        entries.contains { $0.path == path && $0.stage > 0 }
+        isConflicted(pathBytes: Array(path.utf8))
+    }
+
+    public func isConflicted(pathBytes: [UInt8]) -> Bool {
+        entries.contains { $0.pathBytes == pathBytes && $0.stage > 0 }
     }
 
     public mutating func upsert(_ entry: GitIndexEntry) {
-        entries.removeAll { $0.path == entry.path }
+        entries.removeAll { $0.pathBytes == entry.pathBytes }
         entries.append(entry)
         sortEntries()
     }
 
     public mutating func removeAll(forPath path: String) {
-        entries.removeAll { $0.path == path }
+        removeAll(forPathBytes: Array(path.utf8))
+    }
+
+    public mutating func removeAll(forPathBytes pathBytes: [UInt8]) {
+        entries.removeAll { $0.pathBytes == pathBytes }
     }
 
     public mutating func sortEntries() {
         entries.sort { a, b in
-            let ab = Array(a.path.utf8)
-            let bb = Array(b.path.utf8)
-            if ab != bb { return lexicographicallyPrecedesBytes(ab, bb) }
+            if a.pathBytes != b.pathBytes {
+                return lexicographicallyPrecedesBytes(a.pathBytes, b.pathBytes)
+            }
             return a.stage < b.stage
         }
     }
@@ -170,7 +205,8 @@ public struct GitIndex: Equatable, Sendable {
         }
         let bytes = [UInt8](body)
         guard bytes.count >= 12,
-              bytes[0] == 0x44, bytes[1] == 0x49, bytes[2] == 0x52, bytes[3] == 0x43 else {
+            bytes[0] == 0x44, bytes[1] == 0x49, bytes[2] == 0x52, bytes[3] == 0x43
+        else {
             throw GitError.index("index does not start with DIRC")
         }
         func be32(_ offset: Int) -> Int {
@@ -251,7 +287,7 @@ public struct GitIndex: Equatable, Sendable {
                 var full = Array(previousPathBytes.prefix(keepCount))
                 full.append(contentsOf: suffix)
                 pathBytes = full
-                entry.path = String(decoding: full, as: UTF8.self)
+                entry.pathBytes = full
                 previousPathBytes = full
                 offset = suffixEnd + 1
             } else {
@@ -265,7 +301,7 @@ public struct GitIndex: Equatable, Sendable {
                     pathEnd = try nulTerminatedEnd(bytes, from: offset)
                 }
                 pathBytes = Array(bytes[offset..<pathEnd])
-                entry.path = String(decoding: pathBytes, as: UTF8.self)
+                entry.pathBytes = pathBytes
                 previousPathBytes = pathBytes
                 var consumed = pathEnd - entryStart
                 var padding = 8 - (consumed % 8)
@@ -304,7 +340,7 @@ public struct GitIndex: Equatable, Sendable {
         if !(2...4).contains(version) { version = 2 }
 
         var out = Data()
-        out.append(contentsOf: [0x44, 0x49, 0x52, 0x43]) // DIRC
+        out.append(contentsOf: [0x44, 0x49, 0x52, 0x43])  // DIRC
         out.appendBigEndian(UInt32(version))
         out.appendBigEndian(UInt32(sorted.entries.count))
         var previousPathBytes: [UInt8] = []
@@ -323,7 +359,7 @@ public struct GitIndex: Equatable, Sendable {
             fixed.appendBigEndian(entry.size)
             fixed.append(GitHash.hexToData(entry.oidHex) ?? Data(count: 20))
 
-            let pathBytes = Array(entry.path.utf8)
+            let pathBytes = entry.pathBytes
             let hasExtended = version >= 3 && entry.needsExtendedFlags
             var flags = entry.stage << 12
             if entry.assumeValid { flags |= 0x8000 }
@@ -340,7 +376,9 @@ public struct GitIndex: Equatable, Sendable {
             if version == 4 {
                 var common = 0
                 let limit = min(previousPathBytes.count, pathBytes.count)
-                while common < limit && previousPathBytes[common] == pathBytes[common] { common += 1 }
+                while common < limit && previousPathBytes[common] == pathBytes[common] {
+                    common += 1
+                }
                 let strip = previousPathBytes.count - common
                 fixed.append(contentsOf: Self.encodeVarint(strip))
                 fixed.append(contentsOf: pathBytes[common...])
