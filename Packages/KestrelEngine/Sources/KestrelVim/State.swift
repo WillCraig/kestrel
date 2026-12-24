@@ -212,6 +212,10 @@ public final class VimState {
     var nowMs: UInt64 = 0
     var mappingDepth = 0
     public var appliedConfig: VimConfig?
+    /// When set by `EditorVimSession`, undo/redo route to the host
+    /// `Editor`'s undo tree instead of this state's private snapshot
+    /// stacks. The handler returns true when it handled the request.
+    var externalUndoHandler: ((Bool) -> Bool)?
     var insertTimeout: Bool?
     var normalTimeout: Bool?
     var pendingCtrlW = false
@@ -410,7 +414,7 @@ public final class VimState {
             working.replaceSubrange(ls..<le, with: newLine)
             changed = true
         }
-        if changed { chars = working }
+        if changed { assignText(working) }
         return changed
     }
 

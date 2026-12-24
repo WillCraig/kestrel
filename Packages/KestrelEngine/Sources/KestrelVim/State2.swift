@@ -768,9 +768,28 @@ extension VimState {
         case ">": doVisualOperator(.indentRight)
         case "<": doVisualOperator(.indentLeft)
         case "=":
-            exitVisual()
-            count = nil
-            effects.append(.command("lsp.format"))
+            if indentProvider != nil {
+                guard let v = visual else { return }
+                let sel = expandVisualSelectionOverFolds(
+                    chars, v.selection(chars, cursor), effectiveHiddenLines())
+                noteLastVisual(v)
+                let pre = (chars, cursor, undoSeq)
+                let changed = reindentRangeWithProvider(sel.opRange(chars))
+                if changed {
+                    bumpTextVersion()
+                    modified = true
+                    pushUndoSnapshotTaken(pre)
+                }
+                visual = nil
+                mode = .normal
+                count = nil
+                syncGoal()
+                clampCursor()
+            } else {
+                exitVisual()
+                count = nil
+                effects.append(.command("lsp.format"))
+            }
         case "u": doVisualOperator(.lowercase)
         case "U": doVisualOperator(.uppercase)
         case "~": doVisualOperator(.toggleCase)
@@ -1634,6 +1653,7 @@ extension VimState {
     }
 
     func doUndo() {
+        if let handler = externalUndoHandler, handler(false) { return }
         if let (text, cur, seq) = undoStack.popLast() {
             redoStack.append((chars, cursor, undoSeq))
             undoSeq = seq
@@ -1648,6 +1668,7 @@ extension VimState {
     }
 
     func doRedo() {
+        if let handler = externalUndoHandler, handler(true) { return }
         if let (text, cur, seq) = redoStack.popLast() {
             undoStack.append((chars, cursor, undoSeq))
             undoSeq = seq
@@ -2322,6 +2343,8 @@ extension VimState {
                 effects.append(.message("E477: No ! allowed: \(namePart)"))
             } else if !args.isEmpty {
                 effects.append(.message("E488: Trailing characters: \(args)"))
+            } else if let handler = externalUndoHandler, handler(true) {
+                // Editor-backed undo authority handled the redo.
             } else if redoStack.isEmpty {
                 effects.append(.message("Already at newest change"))
             } else {
@@ -2353,7 +2376,9 @@ extension VimState {
             }
             return
         }
-        if undoStack.isEmpty {
+        if let handler = externalUndoHandler, handler(false) {
+            // Editor-backed undo authority handled the undo.
+        } else if undoStack.isEmpty {
             effects.append(.message("Already at oldest change"))
         } else {
             doUndo()
@@ -2361,6 +2386,9 @@ extension VimState {
     }
 
     func undoToSeq(_ target: Int) -> Bool {
+        let savedHandler = externalUndoHandler
+        externalUndoHandler = nil
+        defer { externalUndoHandler = savedHandler }
         if target == undoSeq { return true }
         let budget = undoStack.count + redoStack.count + 1
         if target < undoSeq {

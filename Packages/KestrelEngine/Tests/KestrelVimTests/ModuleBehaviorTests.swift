@@ -1,19 +1,28 @@
 // Additional module behaviour tests ported from core/crates/vim/src.
 import XCTest
+
 @testable import KestrelVim
 
 final class OptionsModuleTests: XCTestCase {
     // core/crates/vim/src/options.rs::tests::set_forms
     func testSetForms() throws {
         var o = VimOptions()
-        try o.applyToken("number"); XCTAssertTrue(o.number)
-        try o.applyToken("nonumber"); XCTAssertFalse(o.number)
-        try o.applyToken("number!"); XCTAssertTrue(o.number)
-        try o.applyToken("nowrap"); XCTAssertFalse(o.wrap)
-        try o.applyToken("wrap!"); XCTAssertTrue(o.wrap)
-        try o.applyToken("scrolloff=4"); XCTAssertEqual(o.scrolloff, 4)
-        try o.applyToken("rnu"); XCTAssertTrue(o.relativenumber)
-        try o.applyToken("timeoutlen=500"); XCTAssertEqual(o.timeoutlen, 500)
+        try o.applyToken("number")
+        XCTAssertTrue(o.number)
+        try o.applyToken("nonumber")
+        XCTAssertFalse(o.number)
+        try o.applyToken("number!")
+        XCTAssertTrue(o.number)
+        try o.applyToken("nowrap")
+        XCTAssertFalse(o.wrap)
+        try o.applyToken("wrap!")
+        XCTAssertTrue(o.wrap)
+        try o.applyToken("scrolloff=4")
+        XCTAssertEqual(o.scrolloff, 4)
+        try o.applyToken("rnu")
+        XCTAssertTrue(o.relativenumber)
+        try o.applyToken("timeoutlen=500")
+        XCTAssertEqual(o.timeoutlen, 500)
     }
 
     // core/crates/vim/src/options.rs::tests::clipboard_and_ignored_idea_options
@@ -22,7 +31,8 @@ final class OptionsModuleTests: XCTestCase {
         try o.applyToken("clipboard=unnamedplus,ideaput")
         XCTAssertTrue(o.unnamedplus && o.ideaput)
         try o.applyToken("clipboard-=unnamedplus")
-        XCTAssertFalse(o.unnamedplus); XCTAssertTrue(o.ideaput)
+        XCTAssertFalse(o.unnamedplus)
+        XCTAssertTrue(o.ideaput)
         try o.applyToken("ideajoin")
         try o.applyToken("idearefactormode=select")
         XCTAssertTrue(o.ideajoin)
@@ -36,20 +46,27 @@ final class OptionsModuleTests: XCTestCase {
             try o.applyToken(token)
         }
         XCTAssertTrue(o.commentary && o.surround && o.miniAI && o.argtextobj)
-        try o.applyToken("which-key"); XCTAssertTrue(o.whichKey)
-        try o.applyToken("nowhich-key"); XCTAssertFalse(o.whichKey)
-        try o.applyToken("nerdtree"); XCTAssertTrue(o.nerdtree)
+        try o.applyToken("which-key")
+        XCTAssertTrue(o.whichKey)
+        try o.applyToken("nowhich-key")
+        XCTAssertFalse(o.whichKey)
+        try o.applyToken("nerdtree")
+        XCTAssertTrue(o.nerdtree)
     }
 
     // core/crates/vim/src/options.rs::tests::highlightedyank_toggle_forms
     func testHighlightedyank() throws {
         var o = VimOptions()
         XCTAssertFalse(o.highlightedyank)
-        try o.applyToken("highlightedyank"); XCTAssertTrue(o.highlightedyank)
+        try o.applyToken("highlightedyank")
+        XCTAssertTrue(o.highlightedyank)
         XCTAssertEqual(try o.queryToken("highlightedyank?"), "highlightedyank")
-        try o.applyToken("highlightedyank!"); XCTAssertFalse(o.highlightedyank)
-        try o.applyToken("highlightedyank!"); XCTAssertTrue(o.highlightedyank)
-        try o.applyToken("nohighlightedyank"); XCTAssertFalse(o.highlightedyank)
+        try o.applyToken("highlightedyank!")
+        XCTAssertFalse(o.highlightedyank)
+        try o.applyToken("highlightedyank!")
+        XCTAssertTrue(o.highlightedyank)
+        try o.applyToken("nohighlightedyank")
+        XCTAssertFalse(o.highlightedyank)
     }
 
     // core/crates/vim/src/options.rs::tests::unknown_and_bad_values_error
@@ -114,14 +131,21 @@ final class OptionsModuleTests: XCTestCase {
         XCTAssertEqual(try o.queryToken("fdl?"), "foldlevel=99")
         XCTAssertTrue(isKnownOption("foldenable"))
         XCTAssertTrue(isKnownOption("fdl"))
-        try o.applyToken("nofoldenable"); XCTAssertFalse(o.foldenable)
+        try o.applyToken("nofoldenable")
+        XCTAssertFalse(o.foldenable)
         XCTAssertEqual(try o.queryToken("foldenable?"), "nofoldenable")
-        try o.applyToken("foldenable!"); XCTAssertTrue(o.foldenable)
-        try o.applyToken("fen"); XCTAssertTrue(o.foldenable)
-        try o.applyToken("foldlevel=0"); XCTAssertEqual(o.foldlevel, 0)
-        try o.applyToken("fdl=12"); XCTAssertEqual(o.foldlevel, 12)
-        try o.applyToken("foldlevel=200"); XCTAssertEqual(o.foldlevel, 99)
-        try o.applyToken("foldlevel=-3"); XCTAssertEqual(o.foldlevel, 0)
+        try o.applyToken("foldenable!")
+        XCTAssertTrue(o.foldenable)
+        try o.applyToken("fen")
+        XCTAssertTrue(o.foldenable)
+        try o.applyToken("foldlevel=0")
+        XCTAssertEqual(o.foldlevel, 0)
+        try o.applyToken("fdl=12")
+        XCTAssertEqual(o.foldlevel, 12)
+        try o.applyToken("foldlevel=200")
+        XCTAssertEqual(o.foldlevel, 99)
+        try o.applyToken("foldlevel=-3")
+        XCTAssertEqual(o.foldlevel, 0)
         XCTAssertThrowsError(try o.applyToken("foldlevel=loud"))
         XCTAssertThrowsError(try o.applyToken("foldenable=true"))
         XCTAssertThrowsError(try o.applyToken("frobnicate"))
@@ -131,10 +155,12 @@ final class OptionsModuleTests: XCTestCase {
 final class KeymapModuleTests: XCTestCase {
     // core/crates/vim/src/keymap_vim.rs::tests::lhs_leader_and_angles
     func testLhsLeaderAndAngles() throws {
-        XCTAssertEqual(try tokenizeLhs("<leader>ff", " ", "\\"), [.char(" "), .char("f"), .char("f")])
+        XCTAssertEqual(
+            try tokenizeLhs("<leader>ff", " ", "\\"), [.char(" "), .char("f"), .char("f")])
         XCTAssertEqual(try tokenizeLhs("<leader><Bar>", " ", "\\"), [.char(" "), .char("|")])
         XCTAssertEqual(try tokenizeLhs("<C-h>", " ", "\\"), [.ctrl("h")])
-        XCTAssertEqual(try tokenizeLhs("<leader>s\"", " ", "\\"), [.char(" "), .char("s"), .char("\"")])
+        XCTAssertEqual(
+            try tokenizeLhs("<leader>s\"", " ", "\\"), [.char(" "), .char("s"), .char("\"")])
         XCTAssertEqual(try tokenizeLhs("[b", " ", "\\"), [.char("["), .char("b")])
         XCTAssertEqual(try tokenizeLhs("<A-j>", " ", "\\"), [.alt("j")])
         XCTAssertThrowsError(try tokenizeLhs("<leader", " ", "\\"))
@@ -166,8 +192,9 @@ final class KeymapModuleTests: XCTestCase {
     func testTableInsertReplaceAndPrefix() {
         var table = MappingTable()
         table.setLeader([.char(" ")])
-        let m = Mapping(scopes: SCOPE_NORMAL, lhs: [.char(" "), .char("f")],
-                        lhsDisplay: "<leader>f", rhs: [.nop], expr: nil, recursive: false, line: 1)
+        let m = Mapping(
+            scopes: SCOPE_NORMAL, lhs: [.char(" "), .char("f")],
+            lhsDisplay: "<leader>f", rhs: [.nop], expr: nil, recursive: false, line: 1)
         table.insert(m)
         XCTAssertTrue(table.hasLonger(SCOPE_NORMAL, []))
         XCTAssertNotNil(table.exact(SCOPE_NORMAL, m.lhs))
@@ -187,9 +214,11 @@ final class KeymapModuleTests: XCTestCase {
         XCTAssertFalse(actionToCommand("Stop")?.stub == true)
         XCTAssertNil(actionToCommand("NoSuchAction"))
         let ids = ideavimCommandSpecs().map { $0.id }
-        for expected in ["editor.saveAll", "finder.show", "buffer.close", "git.toggleBlame",
-                         "debug.resume", "ai.chat", "completion.accept", "window.splitBelow",
-                         "vim.listMappings"] {
+        for expected in [
+            "editor.saveAll", "finder.show", "buffer.close", "git.toggleBlame",
+            "debug.resume", "ai.chat", "completion.accept", "window.splitBelow",
+            "vim.listMappings",
+        ] {
             XCTAssertTrue(ids.contains(expected), "\(expected) missing")
         }
         XCTAssertEqual(Set(ids).count, ids.count)
@@ -228,7 +257,9 @@ final class ConfigModuleTests: XCTestCase {
         let seqs = cfg.mappings.leaderSequences()
         XCTAssertEqual(seqs.count, 87, "leader sequences: \(seqs.count)")
         for seq in seqs {
-            XCTAssertTrue(cfg.whichKey.hasDescription(seq), "no WhichKeyDesc for \(MappingTable.notation(seq))")
+            XCTAssertTrue(
+                cfg.whichKey.hasDescription(seq),
+                "no WhichKeyDesc for \(MappingTable.notation(seq))")
         }
         XCTAssertGreaterThan(cfg.mappings.count, 120)
         XCTAssertEqual(cfg.mappings.leader, [.char(" ")])
@@ -251,7 +282,9 @@ final class ConfigModuleTests: XCTestCase {
 
     // core/crates/vim/src/config.rs::tests::unsupported_lines_diagnose_but_load_continues
     func testUnsupportedLinesDiagnoseButLoadContinues() {
-        let cfg = VimConfig.load("set number\nfrobnicate this\nset notanumber=3\nlet mapleader = \",\"\nnnoremap <leader>x <Nop>\n")
+        let cfg = VimConfig.load(
+            "set number\nfrobnicate this\nset notanumber=3\nlet mapleader = \",\"\nnnoremap <leader>x <Nop>\n"
+        )
         XCTAssertEqual(cfg.diagnostics.count, 2)
         XCTAssertEqual(cfg.diagnostics[0].line, 2)
         XCTAssertTrue(cfg.options.number)
@@ -261,13 +294,17 @@ final class ConfigModuleTests: XCTestCase {
 
     // core/crates/vim/src/config.rs::tests::try_catch_and_if_else
     func testTryCatchAndIfElse() {
-        let cfg = VimConfig.load("let g:flag = 1\ntry\n  if g:flag\n    set number\n  else\n    set relativenumber\n  endif\ncatch /E518/\n  set nonumber\nendtry\n")
+        let cfg = VimConfig.load(
+            "let g:flag = 1\ntry\n  if g:flag\n    set number\n  else\n    set relativenumber\n  endif\ncatch /E518/\n  set nonumber\nendtry\n"
+        )
         XCTAssertTrue(cfg.diagnostics.isEmpty)
         XCTAssertTrue(cfg.options.number && !cfg.options.relativenumber)
-        let cfg2 = VimConfig.load("try\n  set which-key\ncatch /E518/\n  let g:lazyvim_which_key = 0\nendtry\n")
+        let cfg2 = VimConfig.load(
+            "try\n  set which-key\ncatch /E518/\n  let g:lazyvim_which_key = 0\nendtry\n")
         XCTAssertTrue(cfg2.options.whichKey)
         XCTAssertNil(cfg2.globals["lazyvim_which_key"])
-        let cfg3 = VimConfig.load("try\n  set nosuchoption\ncatch /E518/\n  let g:caught = 1\nendtry\n")
+        let cfg3 = VimConfig.load(
+            "try\n  set nosuchoption\ncatch /E518/\n  let g:caught = 1\nendtry\n")
         XCTAssertTrue(cfg3.diagnostics.isEmpty)
         XCTAssertEqual(cfg3.globals["caught"], .int(1))
     }
@@ -281,7 +318,9 @@ final class ConfigModuleTests: XCTestCase {
 
     // core/crates/vim/src/config.rs::tests::augroup_autocmd_timeout_derivation
     func testAugroupAutocmdTimeoutDerivation() {
-        let cfg = VimConfig.load("augroup T\n  autocmd!\naugroup END\nset notimeout\naugroup T\n  autocmd InsertEnter * set timeout\n  autocmd InsertLeave * set notimeout\naugroup END\n")
+        let cfg = VimConfig.load(
+            "augroup T\n  autocmd!\naugroup END\nset notimeout\naugroup T\n  autocmd InsertEnter * set timeout\n  autocmd InsertLeave * set notimeout\naugroup END\n"
+        )
         XCTAssertEqual(cfg.insertTimeout, true)
         XCTAssertEqual(cfg.normalTimeout, false)
         XCTAssertEqual(cfg.autocmds.count, 2)
@@ -295,9 +334,11 @@ final class ConfigModuleTests: XCTestCase {
 
     // core/crates/vim/src/config.rs::tests::never_panics_on_garbage
     func testNeverPanicsOnGarbage() {
-        for text in ["", "\" just a comment", "let", "let mapleader =", "nnoremap <leader",
-                     "<Action>(\nnmap ", "if\nelse\nendif\nendif\ntry\ncatch\nendtry\nendtry\n",
-                     "set =\nset !\nlet g:x = \"unterminated\n", "\u{0}\u{fffd} set number"] {
+        for text in [
+            "", "\" just a comment", "let", "let mapleader =", "nnoremap <leader",
+            "<Action>(\nnmap ", "if\nelse\nendif\nendif\ntry\ncatch\nendtry\nendtry\n",
+            "set =\nset !\nlet g:x = \"unterminated\n", "\u{0}\u{fffd} set number",
+        ] {
             _ = VimConfig.load(text)
         }
     }
@@ -372,8 +413,12 @@ final class SneakEasymotionTests: XCTestCase {
     // core/crates/vim/src/easymotion.rs::tests::two_char_matches_are_labelled_nearest_first
     func testTwoCharMatchesLabelledNearestFirst() {
         let hits = easymotionCandidates("one two one two one", 0, "on", .twoChar)
-        XCTAssertEqual(hits, [EasymotionCandidate(offset: 8, label: "a"),
-                              EasymotionCandidate(offset: 16, label: "s")])
+        XCTAssertEqual(
+            hits,
+            [
+                EasymotionCandidate(offset: 8, label: "a"),
+                EasymotionCandidate(offset: 16, label: "s"),
+            ])
     }
 
     // core/crates/vim/src/easymotion.rs::tests::one_char_matches_skip_the_cursor_char
@@ -385,7 +430,8 @@ final class SneakEasymotionTests: XCTestCase {
 
 final class SearchModuleTests: XCTestCase {
     private func opts() -> SearchOptions {
-        SearchOptions(ignorecase: true, smartcase: true, wrapscan: true, hlsearch: true, incsearch: true)
+        SearchOptions(
+            ignorecase: true, smartcase: true, wrapscan: true, hlsearch: true, incsearch: true)
     }
 
     // core/crates/vim/src/search.rs::tests::forward_and_backward_repeat_property
@@ -421,7 +467,8 @@ final class SearchModuleTests: XCTestCase {
     func testSmartcaseRules() {
         XCTAssertEqual(caseSensitivity("one", opts()), .insensitive)
         XCTAssertEqual(caseSensitivity("One", opts()), .sensitive)
-        var o = opts(); o.smartcase = false
+        var o = opts()
+        o.smartcase = false
         XCTAssertEqual(caseSensitivity("One", o), .insensitive)
         o.ignorecase = false
         XCTAssertEqual(caseSensitivity("one", o), .sensitive)
@@ -461,21 +508,24 @@ final class SearchModuleTests: XCTestCase {
 
     // core/crates/vim/src/search.rs::tests::wrapscan_off_stops_at_end
     func testWrapscanOff() throws {
-        var o = opts(); o.wrapscan = false
+        var o = opts()
+        o.wrapscan = false
         let s = SearchState(options: o)
         try s.setPattern("one", .forward)
         XCTAssertNil(s.next("one", 0, 1))
         let s2 = SearchState(options: opts())
         try s2.setPattern("one", .forward)
         XCTAssertEqual(s2.next("one", 0, 1)?.0, 0)
-        var o2 = opts(); o2.wrapscan = false
+        var o2 = opts()
+        o2.wrapscan = false
         s2.setOptions(o2)
         XCTAssertNil(s2.next("one", 0, 1))
     }
 
     // core/crates/vim/src/search.rs::tests::cursor_inside_match_semantics_preserved
     func testCursorInsideMatch() throws {
-        var o = opts(); o.wrapscan = false
+        var o = opts()
+        o.wrapscan = false
         let s = SearchState(options: o)
         try s.setPattern("foobar", .forward)
         XCTAssertNil(s.next("foobar", 2, 1))
@@ -527,9 +577,15 @@ final class SearchModuleTests: XCTestCase {
 
     // core/crates/vim/src/search.rs::tests::compiled_cache_respects_case_option_changes
     func testCaseOptionChangesRecompile() throws {
-        let s = SearchState(options: SearchOptions(ignorecase: false, smartcase: false, wrapscan: true, hlsearch: true, incsearch: true))
+        let s = SearchState(
+            options: SearchOptions(
+                ignorecase: false, smartcase: false, wrapscan: true, hlsearch: true, incsearch: true
+            ))
         XCTAssertNil(s.incsearchMatch("one two", 0, "ONE", .forward))
-        s.setOptions(SearchOptions(ignorecase: true, smartcase: false, wrapscan: true, hlsearch: true, incsearch: true))
+        s.setOptions(
+            SearchOptions(
+                ignorecase: true, smartcase: false, wrapscan: true, hlsearch: true, incsearch: true)
+        )
         XCTAssertEqual(s.incsearchMatch("one two", 0, "ONE", .forward)?.0, 0)
         XCTAssertEqual(s.incsearchMatch("one two", 0, "ONE", .forward)?.0, 0)
         try s.setPattern("two", .forward)
