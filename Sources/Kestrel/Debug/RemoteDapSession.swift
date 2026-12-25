@@ -109,6 +109,11 @@ final class RemoteDapSession: ObservableObject {
     private var canSendBreakpoints = false
     private var consolePartials: [DAPConsoleStream: String] = [:]
     private var nextConsoleLineID = 1
+    #if DEBUG
+    /// UI-test seam (issue #194 phase 2): populated demo state renders the
+    /// Debug tab without a remote host; release builds never compile this.
+    private var uiTestDemoMode = false
+    #endif
 
     init(client: RemoteDaemonClient) {
         self.client = client
@@ -144,7 +149,12 @@ final class RemoteDapSession: ObservableObject {
     /// a core request, and adapters that lack it answer with a failed
     /// response which surfaces as an inline error/console line. Requests
     /// are still gated on a live session.
-    var canEvaluate: Bool { adapterSessionID != nil && state.isActive }
+    var canEvaluate: Bool {
+        #if DEBUG
+        if uiTestDemoMode { return true }
+        #endif
+        return adapterSessionID != nil && state.isActive
+    }
 
     /// Seeds breakpoints for the initial configuration handshake. Only
     /// meaningful before `start`; later edits go through
@@ -924,6 +934,59 @@ final class RemoteDapSession: ObservableObject {
         guard adapterSessionID != nil else { return }
         state = .failed(sessionError.localizedDescription)
     }
+
+    #if DEBUG
+    /// UI-test seam: a non-networked, stopped demo session with threads,
+    /// frames, scopes, watches and console lines for UI screenshots.
+    static func uiTestDemoSession() -> RemoteDapSession {
+        let demo = RemoteDapSession(client: RemoteDaemonClient())
+        demo.uiTestDemoMode = true
+        demo.state = .stopped(reason: "breakpoint", threadID: 1, location: nil)
+        demo.capabilities = DAPCapabilities(body: .object([
+            "supportsConfigurationDoneRequest": .bool(true),
+            "supportsConditionalBreakpoints": .bool(true),
+            "supportsExceptionInfoRequest": .bool(true),
+        ]))
+        demo.threads = [
+            DAPThread(id: 1, name: "main"),
+            DAPThread(id: 2, name: "worker"),
+        ]
+        demo.selectedThreadID = 1
+        let source = DAPSource(name: "main.c", path: "/host/workspace/src/main.c")
+        demo.stackFrames = [
+            DAPStackFrame(id: 100, name: "add", source: source, line: 3, column: 15),
+            DAPStackFrame(id: 101, name: "main", source: source, line: 7, column: 18),
+        ]
+        demo.selectedFrameID = 100
+        demo.scopes = [
+            DAPScope(name: "Locals", variablesReference: 1000, expensive: false),
+            DAPScope(name: "Globals", variablesReference: 0, expensive: false),
+        ]
+        demo.variablesByReference = [
+            1000: [
+                DAPVariable(name: "a", value: "40", type: "int", variablesReference: 0),
+                DAPVariable(name: "b", value: "2", type: "int", variablesReference: 0),
+                DAPVariable(name: "obj", value: "Object", type: "Obj", variablesReference: 1001),
+            ],
+            1001: [
+                DAPVariable(name: "field", value: "7", type: "int", variablesReference: 0),
+            ],
+        ]
+        demo.watches = [
+            DAPWatch(expression: "a + b", result: "42", type: "int"),
+            DAPWatch(expression: "obj.field", result: "7", type: "int"),
+        ]
+        demo.consoleLines = [
+            DAPConsoleLine(id: 1, stream: .console, text: "> a + b"),
+            DAPConsoleLine(id: 2, stream: .stdout, text: "42"),
+            DAPConsoleLine(id: 3, stream: .stdout, text: "result=42"),
+            DAPConsoleLine(id: 4, stream: .stderr, text: "warning: sample debuggee stderr"),
+            DAPConsoleLine(id: 5, stream: .adapter, text: "lldb-dap: adapter ready"),
+        ]
+        demo.nextConsoleLineID = 6
+        return demo
+    }
+    #endif
 
     private static func mapStartError(_ error: Error) -> DAPSessionError {
         if let error = error as? DAPSessionError { return error }

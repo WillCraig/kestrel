@@ -40,8 +40,12 @@ struct DebugPanelView: View {
                 Text(model.statusText)
                     .font(.caption.weight(.medium))
                     .lineLimit(1)
+                    .layoutPriority(1)
                     .accessibilityIdentifier("debug.panel.status")
-                Spacer()
+                Spacer(minLength: 6)
+                if !session.threads.isEmpty {
+                    threadPicker(session)
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
@@ -98,64 +102,48 @@ struct DebugPanelView: View {
     // MARK: - Left column: threads, stack, watches
 
     private func leftColumn(_ session: RemoteDapSession) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            threadPickerRow(session)
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    callStackSection(session)
-                    watchSection(session)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 6) {
+                callStackSection(session)
+                watchSection(session)
             }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
         }
     }
 
-    private func threadPickerRow(_ session: RemoteDapSession) -> some View {
-        HStack(spacing: 6) {
+    private func threadPicker(_ session: RemoteDapSession) -> some View {
+        HStack(spacing: 4) {
             Image(systemName: "point.3.connected.trianglepath.dotted")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
-            Text("Thread")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
-            if session.threads.isEmpty {
-                Text("none")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                Spacer()
-            } else {
-                Picker(
-                    "Thread",
-                    selection: Binding<Int>(
-                        get: {
-                            session.selectedThreadID ?? session.threads.first?.id ?? 0
-                        },
-                        set: { threadID in
-                            Task { await model.selectThread(threadID) }
-                        })
-                ) {
-                    ForEach(session.threads) { thread in
-                        Text(thread.name).tag(thread.id)
-                    }
-                }
-                .pickerStyle(.menu)
-                .labelsHidden()
-                .disabled(!session.isStopped || session.threads.count < 2)
-                .accessibilityLabel("Debugger thread")
-                .accessibilityIdentifier("debug.threadPicker")
-                Spacer()
-                if session.threads.count > 1 {
-                    Text("\(session.threads.count)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.tertiary)
+            Picker(
+                "Thread",
+                selection: Binding<Int>(
+                    get: {
+                        session.selectedThreadID ?? session.threads.first?.id ?? 0
+                    },
+                    set: { threadID in
+                        Task { await model.selectThread(threadID) }
+                    })
+            ) {
+                ForEach(session.threads) { thread in
+                    Text(thread.name).tag(thread.id)
                 }
             }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .font(.caption)
+            .disabled(!session.isStopped || session.threads.count < 2)
+            .accessibilityLabel("Debugger thread")
+            .accessibilityIdentifier("debug.threadPicker")
+            if session.threads.count > 1 {
+                Text("\(session.threads.count)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+            }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
     }
 
     private func callStackSection(_ session: RemoteDapSession) -> some View {
@@ -201,7 +189,7 @@ struct DebugPanelView: View {
                 Spacer()
             }
             .padding(.horizontal, 4)
-            .padding(.vertical, 2)
+            .padding(.vertical, 1)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 selected ? Color.accentColor.opacity(0.16) : Color.clear,
@@ -246,21 +234,18 @@ struct DebugPanelView: View {
                 ForEach(session.watches) { watch in
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
                         Text(watch.expression)
-                            .font(.system(.caption, design: .monospaced))
+                            .font(.system(.caption2, design: .monospaced))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                        Text("=")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
                         if watch.isLoading {
                             ProgressView()
                                 .controlSize(.mini)
                         } else {
                             Text(watch.displayValue)
-                                .font(.system(.caption, design: .monospaced))
+                                .font(.system(.caption2, design: .monospaced))
                                 .foregroundStyle(
                                     watch.error == nil ? Color.secondary : Color.orange)
-                                .lineLimit(2)
+                                .lineLimit(1)
                         }
                         Spacer(minLength: 2)
                         Button {
@@ -298,7 +283,7 @@ struct DebugPanelView: View {
                 .accessibilityIdentifier("debug.watch.add")
             }
             .padding(.horizontal, 6)
-            .padding(.vertical, 3)
+            .padding(.vertical, 2)
             .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
         }
     }
@@ -318,30 +303,34 @@ struct DebugPanelView: View {
     // MARK: - Right column: variables + console
 
     private func rightColumn(_ session: RemoteDapSession) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    sectionTitle("Variables")
-                    if session.scopes.isEmpty {
-                        Text(emptyDescription(for: model.state))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    } else {
-                        ForEach(session.scopes) { scope in
-                            scopeView(scope, session: session)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-            }
-            .frame(maxHeight: .infinity)
+        HStack(spacing: 0) {
+            variablesPane(session)
+                .frame(width: 200)
             Divider()
             consoleSection(session)
-                .frame(height: 112)
         }
+    }
+
+    private func variablesPane(_ session: RemoteDapSession) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 4) {
+                sectionTitle("Variables")
+                if session.scopes.isEmpty {
+                    Text(emptyDescription(for: model.state))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ForEach(session.scopes) { scope in
+                        scopeView(scope, session: session)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+        }
+        .frame(maxHeight: .infinity)
     }
 
     private func consoleSection(_ session: RemoteDapSession) -> some View {
@@ -361,9 +350,9 @@ struct DebugPanelView: View {
                 .accessibilityLabel("Clear debug console")
                 .accessibilityIdentifier("debug.console.clear")
             }
-            .padding(.horizontal, 10)
-            .padding(.top, 4)
-            .padding(.bottom, 2)
+            .padding(.horizontal, 8)
+            .padding(.top, 2)
+            .padding(.bottom, 1)
             HStack(spacing: 4) {
                 TextField("Evaluate expression…", text: $consoleInput)
                     .textFieldStyle(.plain)
@@ -385,10 +374,10 @@ struct DebugPanelView: View {
                 .accessibilityIdentifier("debug.console.evaluate")
             }
             .padding(.horizontal, 6)
-            .padding(.vertical, 3)
+            .padding(.vertical, 2)
             .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
-            .padding(.horizontal, 10)
-            .padding(.bottom, 3)
+            .padding(.horizontal, 8)
+            .padding(.bottom, 2)
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 1) {
@@ -408,9 +397,10 @@ struct DebugPanelView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 1)
                 }
+                .defaultScrollAnchor(.bottom)
                 .onChange(of: session.consoleLines.count) { _, _ in
                     if let last = session.consoleLines.last {
                         withAnimation(.easeOut(duration: 0.12)) {
@@ -422,6 +412,7 @@ struct DebugPanelView: View {
             .accessibilityLabel("Debug console")
             .accessibilityIdentifier("debug.console")
         }
+        .frame(maxHeight: .infinity, alignment: .top)
     }
 
     private func consoleColor(_ stream: DAPConsoleStream) -> Color {
@@ -521,7 +512,7 @@ struct DebugPanelView: View {
             .accessibilityLabel("Scope \(scope.name)")
             .accessibilityIdentifier("debug.scope")
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 0)
     }
 }
 

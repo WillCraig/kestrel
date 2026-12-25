@@ -427,6 +427,33 @@ final class RemoteDapSessionTests: XCTestCase {
         await client.disconnect()
     }
 
+    func testExceptionInfoIsFetchedOnlyForExceptionStopWithCapability() async throws {
+        let (client, fake) = try await makeClient()
+        let session = RemoteDapSession(client: client)
+        session.seedBreakpoints([sourcePath: [7]])
+        try await session.start(launch: try resolvedFakeLaunch())
+        let stopped = await waitUntil { session.isStopped && session.scopes.isEmpty == false }
+        XCTAssertTrue(stopped)
+        XCTAssertTrue(session.capabilities?.supportsExceptionInfoRequest == true)
+        XCTAssertNil(session.exceptionInfo)
+        XCTAssertFalse(fake.dapCommandsReceived().contains("exceptionInfo"))
+
+        fake.emitDapStopped(reason: "exception", threadID: 1)
+        let exception = await waitUntil {
+            if case .stopped(let reason, _, _) = session.state {
+                return reason == "exception" && session.exceptionInfo != nil
+            }
+            return false
+        }
+        XCTAssertTrue(exception, "state \(session.state), info \(String(describing: session.exceptionInfo))")
+        XCTAssertEqual(session.exceptionInfo?.exceptionID, "TestException")
+        XCTAssertEqual(session.exceptionInfo?.detailMessage, "boom at line 7")
+        XCTAssertTrue(fake.dapCommandsReceived().contains("exceptionInfo"))
+
+        await session.stop()
+        await client.disconnect()
+    }
+
     // MARK: - Window model + remote workspace discovery
 
     func testDebugWorkspaceModelDiscoversLaunchJSONAndDrivesSession() async throws {
@@ -536,5 +563,69 @@ final class RemoteDapSessionTests: XCTestCase {
             model.notice?.contains("Connect to a remote host") == true,
             model.notice ?? "nil notice")
         XCTAssertEqual(model.statusText, "No debug session")
+    }
+
+    @MainActor
+    func testDebugWorkspaceModelStoresWatchesAndDelegatesConsoleAndEvaluate() async throws {
+        let launchJSON = """
+        {"configurations": [{
+          "name": "Fake App", "type": "fake", "request": "launch",
+          "program": "${workspaceRoot}/src/main.swift",
+          "adapter": "python3", "adapterArgs": ["fake.py"]
+        }]}
+        """
+        let fake = ScriptedDaemonChannel(
+            root: root,
+            files: [sourcePath: "line1\nline2\nline3\nline4\nline5\nline6\nline7\n",
+                    root + "/.kestrel/launch.json": launchJSON],
+            dirs: [root, root + "/src", root + "/.kestrel"])
+        let remoteSession = RemoteWorkspaceSession()
+        let host = RemoteHost(
+            name: "Fake Host", host: "fake.local", username: "will", roots: [root])
+        await remoteSession.connect(host: host, channelFactory: { _, _ in fake })
+        await remoteSession.openFolder(at: root)
+        let suiteName = "com.willcraig.kestrel.tests.debugmodel.watches.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let model = DebugWorkspaceModel(
+            breakpoints: BreakpointStore(defaults: defaults, scopeKey: "watches"))
+
+        // Watches added before a session persist on the model and seed the
+        // next started session, evaluating as soon as it stops.
+        XCTAssertTrue(model.addWatch("x + 1"))
+        XCTAssertFalse(model.addWatch("x + 1"))
+        XCTAssertEqual(model.watchExpressions, ["x + 1"])
+        await model.refreshLaunchConfigurations(using: remoteSession)
+        let config = try XCTUnwrap(
+            model.launchConfigurations.first { $0.name == "Fake App" })
+        _ = await model.startDebugging(
+            configuration: config, remoteSession: remoteSession, activeFile: sourcePath)
+        let stopped = await waitUntil {
+            model.session?.watches.first?.result == "43"
+        }
+        XCTAssertTrue(stopped, "watches: \(String(describing: model.session?.watches))")
+
+        XCTAssertTrue(model.addWatch("counter"))
+        let second = await waitUntil {
+            model.session?.watches.count == 2
+                && model.session?.watches.last?.result == "7"
+        }
+        XCTAssertTrue(second)
+        model.removeWatch("counter")
+        XCTAssertEqual(model.watchExpressions, ["x + 1"])
+        XCTAssertEqual(model.session?.watches.map(\.expression), ["x + 1"])
+
+        let outcome = await model.evaluateConsole("x + 1")
+        XCTAssertEqual(outcome?.result, "43")
+        let consoleCount = model.session?.consoleLines.count ?? 0
+        XCTAssertGreaterThan(consoleCount, 0)
+        model.clearConsole()
+        XCTAssertEqual(model.session?.consoleLines.count, 0)
+
+        // Selecting a thread through the model delegates to the session.
+        await model.selectThread(1)
+        await model.stopDebugging()
+        remoteSession.disconnect()
+        try? await Task.sleep(nanoseconds: 20_000_000)
     }
 }

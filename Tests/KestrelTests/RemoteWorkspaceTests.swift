@@ -550,6 +550,16 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
         }
     }
 
+    /// Emits a DAP `stopped` event directly (e.g. an exception stop).
+    func emitDapStopped(reason: String, threadID: Int = 1) {
+        queue.async { [weak self] in
+            guard let self, let id = dapLastSessionID else { return }
+            sendDapEvent(sessionID: id, name: "stopped", body: [
+                "reason": reason, "threadId": threadID, "allThreadsStopped": true,
+            ])
+        }
+    }
+
     // MARK: Frame handling
 
     private func handle(_ json: [String: Any]) {
@@ -804,6 +814,7 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
                 "supportsConfigurationDoneRequest": true,
                 "supportsConditionalBreakpoints": true,
                 "supportsTerminateRequest": true,
+                "supportsExceptionInfoRequest": true,
             ])
             sendDapEvent(sessionID: sessionID, name: "initialized")
         case "launch", "attach":
@@ -919,6 +930,13 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
                     sessionID: sessionID, request: message, success: false,
                     message: "unknown variablesReference")
             }
+        case "exceptionInfo":
+            sendDapResponse(sessionID: sessionID, request: message, body: [
+                "exceptionId": "TestException",
+                "description": "test exception description",
+                "breakMode": "always",
+                "details": ["message": "boom at line 7"],
+            ])
         case "evaluate":
             dapEvaluateArguments.append(arguments)
             let expression = arguments["expression"] as? String ?? ""

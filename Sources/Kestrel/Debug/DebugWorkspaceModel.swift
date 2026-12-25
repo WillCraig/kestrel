@@ -350,6 +350,18 @@ final class DebugWorkspaceModel: ObservableObject {
         await session.stop()
     }
 
+    #if DEBUG
+    /// UI-test seam (issue #194 phase 2): installs a populated demo
+    /// session so Debug-tab UI tests can render console/watches/scopes
+    /// without a remote host. Release builds never compile this.
+    func installUITestDemoSession() {
+        let demo = RemoteDapSession.uiTestDemoSession()
+        observe(demo)
+        watchExpressions = demo.watches.map(\.expression)
+        session = demo
+    }
+    #endif
+
     /// Drops the session when the remote workspace disconnects.
     func connectionLost() {
         guard let session else { return }

@@ -515,6 +515,11 @@ public struct EditorWindowView: View {
                 scheduleDeferredStartupIfNeeded()
                 wireRemoteSession()
                 wireDirectoryWatcher()
+                #if DEBUG
+                if ProcessInfo.processInfo.arguments.contains("--kestrel-uitest-debug-demo") {
+                    debug.installUITestDemoSession()
+                }
+                #endif
                 // Issue #73: resolve the Scratchpad once so the pin,
                 // autosave, and recency ordering know its root; an
                 // autosave refused over an external edit surfaces
