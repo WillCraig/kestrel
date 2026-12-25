@@ -4,14 +4,15 @@ Kestrel is an iPad code editor (iOS 17+, iPad only) for hardware-keyboard
 editing, touch and Pencil, and developing against a Mac or Linux host over
 SSH. MIT licensed. In active development (0.1.0).
 
-This repository is the **Kestrel monorepo**: the **iPadOS app shell**
-(SwiftUI/UIKit, Metal) lives at the repository root, and the **engine** —
-rope buffer, editing model, tree-sitter syntax, LSP plumbing, search, Vim,
-tasks and problem matching, the remote wire protocol, crash recovery, and
-the `kestrel-remote` daemon — lives in **[`core/`](core/README.md)**
-(formerly `WillCraig/kestrel-core`, merged with full history preserved).
-The shell reaches the engine through a C ABI (`kestrel-capi`, linked as
-`Frameworks/KestrelCore.xcframework`).
+This repository is the **Swift-only Kestrel monorepo**: the **iPadOS app
+shell** (SwiftUI/UIKit, Metal) lives in `Sources/Kestrel/`, and the **engine**
+— rope buffer, text shaping, editing model, tree-sitter syntax, search,
+regex, Vim, commands, settings, LSP, tasks and problem matching, pure-Swift
+SSH, remote wire protocol, crash recovery, git, and terminal — lives in the
+local Swift package **[`Packages/KestrelEngine/`](Packages/KestrelEngine/)**.
+The macOS host daemon (`kestrel-remote`) is the separate Swift package
+**[`Packages/KestrelRemoteDaemon/`](Packages/KestrelRemoteDaemon/)**. The app
+links the engine modules directly through SwiftPM (`project.yml`).
 
 On the iPad you edit, navigate and review; builds, tests and language
 servers execute on a remote host. Toolchains by file type include Swift,
@@ -19,95 +20,142 @@ Rust, C/C++, Python, TypeScript/JavaScript, Java (Gradle/`jdtls`) and Go.
 
 ## Architecture
 
-**Swift owns the text, layout, drawing and platform APIs; kestrel-core is
-used as libraries** underneath them:
+Everything is Swift end to end: the UIKit/Metal app shell sits on the
+`Packages/KestrelEngine` Swift package, whose modules are platform-neutral
+(except CoreText/Metal-facing pieces) and unit-testable with `swift test`:
 
-- **Vim semantics** — the standalone `kestrel_vim_*` handle API
-  (`Bridge` → `Editor/Vim/VimBridge.swift`): the shell feeds hardware-key
-  notation and applies the returned text, status, effects and
-  Which-Key hints. Swift owns only key routing, the status bar, the ex
-  line and effect execution (`:w`, `:q`, `:e`, listings).
-- **Syntax colours** — each document is mirrored into a shadow core editor
-  (`Bridge/KestrelEditorHandle.swift`); the language is installed with
-  `kestrel_editor_set_language` and per-glyph colours are read back from
-  core `kestrel_frame` blobs (`Editor/Render/SyntaxHighlighting.swift`),
-  then remapped onto the active theme. The editor handle is a highlighting
-  oracle today — Swift still owns the displayed string and editing.
-- **Find/replace** — in-file find runs the core find/replace C ABI through
-  `Bridge/CoreFindEngine.swift` over a shadow editor, falling back to the
-  Swift mirror (`Search/FindReplaceEngine.swift`) when core cannot run.
-  Project search walks files (locally) or runs on the host (remote).
-- **Remote workspaces and tasks** — pure frame state machines in core
-  (`kestrel_remote_workspace_*`, `kestrel_task_runner_*`): core builds every
-  `remote-proto` v2 frame and routes responses by request id; Swift owns
-  only the byte transport (`RemoteFrameChannel`), session/gating policy and
-  UI. Core performs no I/O on these paths.
-- **Crash recovery** — recovery entries come from core
-  (`Bridge/CoreRecoveryStore.swift`, `kestrel_recovery_list`).
-
-Git is the exception today: the Source Control panel mirrors kestrel-core's
-`kestrel-git` contracts in Swift (object store, index, diff) behind the same
-types the future C ABI will fill, because the git engine is not exported
-yet. Push/pull/fetch hang off a transport seam and stay disabled meanwhile
-(see Known limits).
+- **Engine modules** — `KestrelBuffer` (piece-rope text, indices, anchors,
+  load/encoding), `KestrelText` (CoreText shaping/layout/wrap), `KestrelTheme`
+  (palettes, scope resolution), `KestrelRender` (frame primitives, KDL1
+  codec, encoded-frame builder), `KestrelEditor` (one `Editor` per document:
+  selections, undo tree, movement, find/replace, folds, dirty state,
+  layout/frame), `KestrelSyntax` (vendored tree-sitter C runtime behind a
+  Swift interface + MIT grammars, queries, incremental highlight, fold,
+  indent, brackets, outline, Blood fallback lexer), `KestrelVim` (state
+  machine, motions/operators, ex, search, registers, mappings, ideavimrc,
+  Which-Key), `KestrelCommands` (registry, keymaps, palette), `KestrelSettings`
+  (JSONC, layers), `KestrelSearch` (fuzzy matcher, finder index, project
+  search), `KestrelProject` (fs abstraction, scan/ignore, recovery store),
+  `KestrelRegex` (linear-time regex engine), `KestrelLsp` (JSON-RPC,
+  diagnostics, completion, registry), `KestrelRemoteProto` (length+JSON
+  framing, handshake/capabilities, v1/v2 messages), `KestrelSSH` (pure-Swift
+  SSH client: KEX, auth, channels, host-key verification), `KestrelRemote`
+  (client channel/bootstrap/exec/fs/search), `KestrelTasks` (task specs,
+  defaults, run plans, `TaskRunner`, problem matchers, JUnit/Gradle results),
+  `KestrelGit` (loose+pack object store, index, diff, status, stage, commit,
+  branch, log, local/smart-HTTP/SSH transports), and `KestrelTerminal` (VT
+  parser, styled grid, scrollback).
+- **Documents** — each open document has a `NativeEditorDocument`
+  (`Editor/Native/NativeEditorDocument.swift`) owning one
+  `KestrelEditor.Editor`: the single authority for text, selections, undo,
+  folds, saved baseline, syntax highlights and composition. The Metal editor
+  renders live frames built from that engine layout (`LiveEditorFrameSource`
+  → `KestrelRender` → `MetalEditorRenderer`); the older `EditorFrameBuilder`
+  + KDL1 `DisplayListCodec` path is retained as a legacy fallback/parity
+  path (the same wire format `KestrelRender` ports).
+- **Vim semantics** — `KestrelVim` drives modes, motions, operators, ex,
+  search, registers and Which-Key. Today the shell calls `KestrelVim.VimState`
+  through `Editor/Vim/VimBridge.swift` in a feed/apply loop; the engine also
+  carries `EditorVimSession` (an Editor-backed single-authority session), and
+  moving the app onto it is in progress (#183).
+- **Syntax colours** — `Editor/Render/SyntaxHighlighting.swift` uses the
+  native `KestrelSyntax` tree-sitter engine and `KestrelTheme` scope colours.
+  The document-backed live path over the visible line window is merged but
+  not yet verified in the running app (#182, in progress).
+- **Find/replace** — in-file find runs `Bridge/CoreFindEngine.swift` over
+  `KestrelEditor`'s find/replace on `KestrelRegex` (linear-time,
+  Rust-compatible dialect), with the older ICU-backed Swift mirror
+  (`Search/FindReplaceEngine.swift`) as fallback. Project search walks files
+  locally with the Swift mirror or runs on the host (remote); consolidating
+  both onto `KestrelEditor`/`KestrelSearch`/`KestrelRegex` is in progress
+  (#184).
+- **Remote workspaces and tasks** — pure state machines in
+  `KestrelRemoteProto`/`KestrelRemote`/`KestrelTasks` wrapped by
+  `Bridge/CoreRemoteWorkspace.swift` and `Bridge/CoreTaskRunner.swift`: they
+  build every wire frame, route responses by request id and do no I/O
+  themselves. The shell owns the byte transport (`RemoteFrameChannel`,
+  `TCPRemoteFrameChannel`, native `KestrelSSH`-backed
+  `SSHRemoteFrameChannel`), session/gating policy and UI. The macOS daemon
+  `kestrel-remote` lives in `Packages/KestrelRemoteDaemon/`.
+- **Crash recovery** — recovery entries come from
+  `KestrelProject.RecoveryStore` through `Bridge/CoreRecoveryStore.swift`
+  (format v3 write, v1–v3 read).
+- **Source control** — `KestrelGit` is the single engine behind
+  `SourceControlModel`: object store, index, diff, status, stage, commit,
+  branch, log, and fetch/pull/push over local, smart-HTTP and SSH transports
+  with Keychain HTTPS credentials and fail-closed SSH host-key prompts.
+  Clone, remote URL editing, in-app Git identity and a credentials UI are in
+  progress (#185, see Known limits).
 
 ## Build
 
-Prerequisites: Xcode, XcodeGen (`brew install xcodegen`), and the Rust iOS
-targets:
+Prerequisites: Xcode (iOS 17+ SDK), XcodeGen (`brew install xcodegen`), and
+an iPad simulator runtime (none ships preinstalled with Xcode; install one
+with `xcodebuild -downloadPlatform iOS` if `xcrun simctl list devices
+available` shows no iPad). No extra toolchain setup is needed:
 
 ```sh
-rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
-scripts/build-core-xcframework.sh   # builds the in-repo core/ into Frameworks/KestrelCore.xcframework
 xcodegen generate
 open Kestrel.xcodeproj
 ```
 
-`scripts/build-core-xcframework.sh` builds the in-repo `core/` directory
-directly — no clone, network fetch, or pinned `CORE_REF`. The built core
-revision is simply the `core/` tree checked out in this repository; update
-`core/` and re-run the script to pick up engine changes. Set
-`KESTREL_CORE_DIR=<checkout>` to build a separate kestrel-core checkout or
-worktree instead. The XCFramework is gitignored — regenerate it after
-cloning or after pulling core changes. Never commit the generated
-`Kestrel.xcodeproj`; edit `project.yml` instead.
+`Kestrel.xcodeproj` and `Sources/Kestrel/Info.plist` are generated from
+`project.yml` and gitignored. Never commit them; edit `project.yml` instead.
 
-The engine's own Rust gate runs from `core/` (`cargo test --workspace`,
-`cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all
---check`); see [`core/CONTRIBUTING.md`](core/CONTRIBUTING.md).
+### Local gates
 
-CI (`.github/workflows/ci.yml`, `macos-latest`) builds for the iOS Simulator
-with `CODE_SIGNING_ALLOWED=NO`, then runs the unit tests (`KestrelTests`) and
-the UI smoke test (`KestrelUITests`, serial — never parallel) on an iPad
-simulator. Mirror those gates locally by picking the first available iPad
-simulator UDID from `xcrun simctl list devices available`, then:
+CI (`.github/workflows/ci.yml`, `macos-latest`) is **manual-only**
+(`workflow_dispatch`) while GitHub-hosted runners are unreliable; local gates
+are the gate. From the repository root:
 
 ```sh
+# Engine and host-daemon package tests (macOS, no simulator needed)
+swift test --package-path Packages/KestrelEngine
+swift test --package-path Packages/KestrelRemoteDaemon
+
+# License/provenance check for vendored tree-sitter sources and resources
+scripts/check-vendored-licenses.sh
+
+# App: generate, then unit tests on an iPad simulator
+xcodegen generate
+UDID=$(xcrun simctl list devices available | /usr/bin/grep -F iPad \
+  | /usr/bin/grep -oE '[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}' | head -n 1)
 xcodebuild test -project Kestrel.xcodeproj -scheme Kestrel \
-  -destination "platform=iOS Simulator,id=<UDID>" -configuration Debug \
+  -destination "platform=iOS Simulator,id=$UDID" -configuration Debug \
   CODE_SIGNING_ALLOWED=NO -only-testing:KestrelTests
-# UI smoke test: add -only-testing:KestrelUITests -parallel-testing-enabled NO
+
+# UI smoke test, one test at a time (never parallel)
+xcodebuild test -project Kestrel.xcodeproj -scheme Kestrel \
+  -destination "platform=iOS Simulator,id=$UDID" -configuration Debug \
+  CODE_SIGNING_ALLOWED=NO -only-testing:KestrelUITests -parallel-testing-enabled NO
+
+# Generic iOS device build (compile/link gate, no signing)
+xcodebuild build -project Kestrel.xcodeproj -scheme Kestrel \
+  -destination 'generic/platform=iOS' -configuration Debug CODE_SIGNING_ALLOWED=NO
 ```
+
+Serialize heavy local builds/tests under `/tmp/kestrel-shell-gate.lock`
+(`shlock`; see `scripts/swift-rewrite-gate.sh` and `CONTRIBUTING.md`).
 
 ## The editor surface
 
 The editor pane is a `CAMetalLayer` view (`Editor/Render/MetalEditorView`):
 a 120 Hz `CADisplayLink` encodes a frame only when something changed
 (edit, scroll, selection, caret blink, resize), with damage-rect partial
-redraws into a retained backing texture. The renderer walks the
-kestrel-core display-list wire format v1 (`KDL1`, `DisplayListCodec`) and
-rasterizes glyph runs with CoreText into a glyph atlas. Swift shapes and
-paints every frame (`EditorFrameBuilder`); core supplies the syntax
-colours described above. When Metal is unavailable, a plain `TextEditor`
+redraws into a retained backing texture. Live frames come from the
+`NativeEditorDocument` engine layout (CoreText shaping in `KestrelText` /
+`KestrelRender` via `LiveEditorFrameSource`) into `MetalEditorRenderer` and
+a glyph atlas. The older `EditorFrameBuilder` + KDL1 display-list wire
+format (`DisplayListCodec`, ported from the deleted core) remains as a
+legacy fallback/parity path. When Metal is unavailable, a plain `TextEditor`
 fallback remains.
 
 Text input (`Editor/Input/`) implements the `UITextInput` contract in
 UTF-16 via a cached, boundary-snapping `UTF16OffsetMap`, with IME marked
 text handled by a pure `MarkedTextState` machine (dictation arrives through
 the same path), autocorrection/smart punctuation off for code, and a
-data-driven hardware keymap (`EditorKeyCommands`, in kestrel-core's
-keystroke grammar) that generates the `UIKeyCommand`s and their dispatch
-from one table.
+data-driven hardware keymap (`EditorKeyCommands`) that generates the
+`UIKeyCommand`s and their dispatch from one table.
 
 Touch and Pencil (`Editor/Touch/`, pure `TouchSelectionPlanner` + UIKit
 glue): tap places the caret, double-tap selects a word, triple-tap a line,
@@ -128,7 +176,7 @@ context menu. Pointer decisions are pure planners
 
 Settings → Theme picks the palette: fresh installs default to **Dracula
 Colorful**; Automatic (Dracula, switching to high-contrast under Increase
-Contrast), classic Dracula, **Light** (core's Kestrel Day values) and
+Contrast), classic Dracula, **Light** (Kestrel Day values) and
 **High Contrast** are one tap away. Per-mode Vim colours (NORMAL pink,
 INSERT green, VISUAL purple, REPLACE red) paint from the same palette.
 Settings → Editor Font picks the (monospace) family and size — including the
@@ -141,19 +189,22 @@ gutter width the builder paints.
 ## Vim mode
 
 `Editor/Vim/` puts a full Vim UI on the Metal editor (default ON; toggle
-in the inspector). All semantics live in the core engine; Swift is
-platform glue: key routing (`VimKeyPlanner`, pure and unit-tested), status
-bar, Which-Key popup, ex line, output panel, and effect execution.
+in the inspector). All semantics live in the `KestrelVim` engine package;
+Swift is platform glue: key routing (`VimKeyPlanner`, pure and unit-tested),
+status bar, Which-Key popup, ex line, output panel, and effect execution.
+The shell currently drives `VimState` through `VimBridge`'s text mirror;
+moving onto the engine's Editor-backed `EditorVimSession` is in progress
+(#183).
 
 Routing while Vim is on: plain/Shift/Ctrl/Alt keys and sequences go to the
 engine; any Cmd chord stays on the app keymap. Esc arrives from the Esc
 key, Ctrl-[, or a Caps Lock remapped to Escape in iPadOS Settings. Arrows,
 Home/End and paging are engine keys per mode. The status bar shows the
-core-driven mode and `showcmd`; the caret changes shape by mode. After the
-leader (Space), Which-Key appears at the core's configured delay.
+engine-driven mode and `showcmd`; the caret changes shape by mode. After the
+leader (Space), Which-Key appears at the engine's configured delay.
 `:`/`/`/`?` open the ex line with incsearch, history recall and Tab
 completion; `:registers`/`:marks` output lands in a panel above the status
-bar. With `clipboard=unnamedplus`, core clipboard callbacks bridge yanks
+bar. With `clipboard=unnamedplus`, engine clipboard callbacks bridge yanks
 to `UIPasteboard` both ways. `gf`/`gF` resolve through the engine's
 `open_file` effect against the current file, else the workspace root (a
 `:line` suffix jumps there); `ZZ`/`ZQ`, ranged `:bd`, and cmdline
@@ -175,11 +226,13 @@ patterns show no count (see Known limits).
 **⌘F** opens the in-file find bar: query and replace fields with
 match-case, whole-word and regex toggles (`^`/`$` anchors,
 `$1`/`${name}`/`$$` capture expansion in replacements), an `N of M`
-counter, previous/next (**⌘G** / **⌘⇧G**), Replace and Replace All — every
-match painted in the editor, the current one selected, each replace one
-undoable edit. In-file find runs on the core C ABI (above) with the Swift
-mirror as fallback; note the engines differ: core's Rust regex rejects
-lookaround/backreferences that the ICU-backed mirror accepts.
+counter, previous/next (**⌘G** / **⌘⇧G**), Replace and Replace All, each
+replace one undoable edit. In-file find runs on `CoreFindEngine` over
+`KestrelEditor`/`KestrelRegex` with the ICU-backed Swift mirror as
+fallback; the two engines differ — `KestrelRegex` rejects
+lookaround/backreferences that ICU accepts. Unifying find and project search
+onto one engine, and verifying highlight painting in the running editor, are
+in progress (#182, #184).
 
 **⌘⇧F** opens project search: results grouped by file with the match
 highlighted, tap to jump, an optional include glob (`*.py`, `src/**/*.py`),
@@ -204,8 +257,8 @@ outside Kestrel (clean documents reload in place). Saves are atomic
 (temp sibling, fsync, rename; permissions preserved). Saving over a file
 that changed on disk pauses for an explicit overwrite/reload choice, and
 switching or closing a workspace with unsaved changes prompts first.
-Crash-recovery entries from core can be restored or discarded on launch
-(`Scenes/UnsavedChangeViews.swift`).
+Crash-recovery entries from the `KestrelProject` recovery store can be
+restored or discarded on launch (`Scenes/UnsavedChangeViews.swift`).
 
 **Scratchpad** (`Scratchpad/`): a pinned sidebar row (plus a “+” for a new
 timestamped file) rooted at an iCloud Drive › Kestrel folder when the
@@ -241,13 +294,14 @@ the inspector, completions at the caret. By extension: Java → `jdtls`,
 Python → `pyright-langserver`, TypeScript/JavaScript →
 `typescript-language-server`, Swift → `sourcekit-lsp`, Rust →
 `rust-analyzer`, C/C++ → `clangd`, Go → `gopls`. The wire protocol is
-`remote-proto` v2; design background is in
+`KestrelRemoteProto` (protocol v2); design background is in
 [`docs/remote-security-design.md`](docs/remote-security-design.md).
 
 **SSH (hosts with a key — the default setup).** When a host has an SSH key
-configured, framed bytes ride one russh session channel in core
-(`kestrel_remote_ssh_*`, `Remote/SSHRemoteFrameChannel.swift`) that execs
-`kestrel-remote --stdio` on the host. Install the daemon binary at
+configured, framed bytes ride one session channel of the pure-Swift
+`KestrelSSH` client (`KestrelRemote` client transport,
+`Remote/SSHRemoteFrameChannel.swift`) that execs `kestrel-remote --stdio` on
+the host. Install the daemon binary at
 `~/.kestrel/bin/kestrel-remote` on the host (`chmod +x`), add this iPad's
 public key (Remote Hosts → Copy Key) to `~/.ssh/authorized_keys`, and
 connect: the first connection asks you to trust the host's key (SHA256
@@ -284,7 +338,7 @@ failures called out distinctly.
 
 ## Run, build and test on a remote host
 
-`Tasks/` wires kestrel-core's task model into the window. The toolbar
+`Tasks/` wires the `KestrelTasks` engine into the window. The toolbar
 **Run** menu runs the first build/run/test task (**⌘B / ⌘R / ⌘U**),
 **Rerun Last Task** (**⌘⇧R**) repeats the last expanded command, **⌘J**
 toggles the bottom run panel, and **⌘⇧P** opens a command palette over
@@ -300,17 +354,18 @@ The panel footer picks the remote host and workspace folder tasks run in.
 Runs stream into the panel's **Output** tab and are parsed live into the
 **Problems** tab (Swift/clang/GCC/Rust/TypeScript/Python/Java diagnostic
 shapes, ANSI-stripped, chunk-split safe); tapping a problem opens its file
-at the reported line/column. Execution is live through kestrel-capi:
-`CapiExecTransport` drives the core task runner, which expands the task,
-builds the daemon `Exec` frame, streams output and matched problems back,
-and finishes with a run summary; cancel sends the core `Cancel` frame.
-Frames travel over a `RemoteFrameChannel` to `kestrel-remote` on the
-selected host (SSH when the host has a key, plaintext TCP otherwise);
-hosts without a reachable endpoint finish with an honest `unavailable`
-naming the exact command that would run. Task config/defaults and the
-problem-matcher mirror stay Swift-side for discovery/UI continuity, with
-the core-ABI path pinned against a fake daemon speaking the genuine wire
-format (`CoreTaskRunnerTests`).
+at the reported line/column. Execution is live through `CapiExecTransport`
+(legacy name), which drives `CoreTaskRunner` over the native `KestrelTasks`
+`TaskRunner`: expands the task, builds the daemon `Exec` frame through
+`KestrelRemoteProto`, streams output and matched problems back, and
+finishes with a run summary; cancel sends the `Cancel` frame. Frames travel
+over a `RemoteFrameChannel` to `kestrel-remote` on the selected host (SSH
+when the host has a key, plaintext TCP otherwise); hosts without a reachable
+endpoint finish with an honest `unavailable` naming the exact command that
+would run. Task config/defaults and the shell-side problem-matcher mirror
+stay in `Tasks/` for discovery/UI continuity; the engine path is pinned
+against a fake daemon speaking the genuine wire format
+(`CoreTaskRunnerTests`).
 
 **Run what you're looking at** (`Tasks/RunConfig.swift`): ⌘R follows the
 open file, not just the first task in a group. In a Gradle project
@@ -339,12 +394,13 @@ Diagnostics rotor (VoiceOver). The next successful run clears them.
 with status badges, tap-through unified diffs with per-hunk stage /
 unstage / discard, stage/unstage by file or swipe, commit with message and
 amend (reword included), and a branch picker (checkout, create, delete,
-ahead/behind against the configured upstream). As noted under
-Architecture, the engine is a Swift mirror of kestrel-core's git contracts
-(loose + packed objects, delta chains, index v2/v3/v4) until the C ABI
-exports it; push/pull/fetch stay disabled with an in-app explanation until
-the core transport lands, and no hooks, filters or EOL conversion are
-applied — blobs are hashed raw.
+ahead/behind against the configured upstream). The engine is the native
+Swift `KestrelGit` package (loose + packed objects, delta chains, index
+v2/v3/v4, diff): fetch/pull/push select a real transport by remote URL
+(local, smart HTTP(S) with Keychain credentials, or SSH with fail-closed
+host-key prompts). Clone, remote URL editing, in-app author identity and a
+credentials screen are in progress (#185); no hooks, filters or EOL
+conversion are applied — blobs are hashed raw.
 
 ## Keyboard-first daily use
 
@@ -385,34 +441,42 @@ banner says which features are paused. See `LargeFileTests` for the table.
 
 ## Known limits
 
-- **Swift still owns editing.** Documents live in the shell's view; core
-  editor handles act as oracles for syntax colours and find. Vim uses the
-  standalone-handle loop (feed notation, read text/status back) until the
-  view moves onto `kestrel_editor_open`.
-- **Git sync is not wired.** Push/pull/fetch are disabled (in-app message
-  included) pending kestrel-core #192; sync the folder from your Mac or
-  another Git app meanwhile. No hooks, filters or EOL conversion — blobs
-  are hashed raw.
-- **Two regex dialects.** Core find uses Rust `regex` (no lookaround or
-  backreferences); the Swift mirror fallback uses ICU and accepts them —
-  a pattern can be valid in one path and invalid in the other.
+- **Editor surface work is in progress (#182).** Wrap-aware live geometry,
+  live syntax highlighting and find highlight painting are merged as a
+  checkpoint with unit tests, but have not been verified in the running
+  iPad app yet; treat wrap/syntax/find display as in progress.
+- **Vim session migration is in progress (#183).** The shell still drives
+  `VimBridge`'s copy of the text through `KestrelVim.VimState`; the engine's
+  single-authority `EditorVimSession` is not wired into `Sources/Kestrel`
+  yet, so the Vim text copy can drift from the document.
+- **Search has two engines for now (#184).** In-file find uses
+  `CoreFindEngine` over `KestrelEditor`/`KestrelRegex` (linear-time
+  Rust-compatible dialect: no lookaround or backreferences) with the
+  NSRegularExpression/ICU-backed Swift mirror (`FindReplaceEngine`) as
+  fallback; local project search still uses that mirror. A pattern can be
+  valid on one path and invalid on the other. Unifying onto
+  `KestrelEditor`/`KestrelSearch`/`KestrelRegex` is in progress.
+- **Source control is missing clone and setup (#185).** Fetch/pull/push
+  work over local/smart-HTTP/SSH, but there is no clone action (open a
+  folder that already contains `.git`), no remote-URL editor, no in-app
+  `user.name`/`user.email` setup (commit needs identity in `.git/config`),
+  and no credentials-entry UI yet. No hooks, filters or EOL conversion —
+  blobs are hashed raw.
 - **Vim search count is literal-only.** The status-bar `N of M` hides for
   regex patterns, unaligned previews, and very large buffers rather than
   showing a wrong number.
 - **Vim marks/jumps** print to the panel, but there is no tracked jumplist
   state in the shell yet.
+- **Interactive terminal is not wired.** `KestrelTerminal` exists in the
+  engine package with tests, but no app view imports it yet (#192).
 - **Plaintext TCP is not encrypted.** File contents, output and the daemon
   token cross the wire readable/replayable by anyone on the path. Prefer
   SSH; see Remote workspaces above.
-- **Paste sync refuses an interior NUL.** Cmd-V syncs via `set_text`, a
-  C-string export with no length-prefixed sibling yet, so the bridge refuses
-  to sync text containing an interior NUL instead of truncating it; the view
-  then drops the buffer's Vim engine and keeps the full text on the plain
-  Swift path (the next key cannot replay the stale snapshot over the paste)
-  until kestrel-core grows `kestrel_vim_set_text_bytes`; issue #104. The
-  other core text paths are length-prefixed and keep NULs whole: editor
-  seed/insert/paste (`*_bytes` exports), clipboard puts via the
-  length-prefixed pasteboard-get callback, and remote `fs_write`.
+- **Vim refuses an interior NUL.** `VimBridge` will not seed `KestrelVim`
+  with text containing an interior NUL; the view drops the Vim engine and
+  keeps editing the full text on the plain Swift path rather than risking
+  truncation. Other text paths keep NULs whole (buffer `Buffer` is
+  length-prefixed, and remote `fs_write` is length-prefixed).
 - **Blood** is a reserved task kind with no compiler/tasks yet.
 - **Simulator Scratchpad is local-only** (no iCloud entitlement in
   simulator builds); device builds use the iCloud container when enabled.
@@ -421,27 +485,36 @@ banner says which features are paused. See `LargeFileTests` for the table.
 
 ```text
 Sources/Kestrel/
-  Bridge/        C ABI bridges: editor handle, Vim, tasks, remote, find, recovery
-  Editor/        Render (Metal), Input, Touch, Pointer, Vim, LargeFile
+  Bridge/        native Swift engine adapters: buffer, find, Vim, tasks, remote, recovery
+  Editor/        Native document facade, Render (Metal), Input, Touch, Pointer, Vim, LargeFile, Folds
   Workspace/     local folders, file tree, file operations, watcher
   Scratchpad/    iCloud/local scratch folder, hot action, App Intents
   Remote/        hosts, SSH/TCP carriers, daemon client, LSP sessions
   Tasks/         run panel, task specs/defaults, run plans, problems
-  Search/        find bar + project search (core + Swift mirror)
-  SourceControl/ Swift git mirror: object store, index, diff, panel
+  Search/        find bar + project search
+  SourceControl/ Git panel + KestrelGit wiring (model, diff view)
   Commands/      Quick Open, command palette, recents
   Settings/      theme/font/settings store + UI
   Accessibility/ VoiceOver reading, rotors, planners, announcer
   Perf/          launch profiler/budget, memory watchdog, deferred work
   Scenes/        windows, adaptive layout, external display, recovery UI
   KestrelApp.swift / ContentView.swift   app + scene entry points
-Tests/KestrelTests/     unit tests (pure planners + bridge fakes)
+Packages/KestrelEngine/
+  Package.swift  SwiftPM engine package (iOS 17+ / macOS 14+)
+  Sources/       KestrelBuffer, KestrelText, KestrelTheme, KestrelRender, KestrelEditor,
+                 KestrelSyntax (+ vendored CTreeSitter tree-sitter runtime/grammars),
+                 KestrelCommands, KestrelSettings, KestrelSearch, KestrelProject, KestrelRegex,
+                 KestrelVim, KestrelLsp, KestrelRemoteProto, KestrelSSH, KestrelRemote,
+                 KestrelTasks, KestrelGit, KestrelTerminal, KestrelTestSupport, KestrelEngineBench
+  Tests/         engine unit/integration tests (run with swift test)
+Packages/KestrelRemoteDaemon/
+  Sources/kestrel-remote/ macOS host daemon (stdio server, roots, token, exec/pty/lsp/fs/search)
+  Tests/         daemon stdio/wire tests
+Tests/KestrelTests/     app unit tests (pure planners + engine adapters)
 UITests/KestrelUITests/ UI smoke test (serial)
-scripts/                core XCFramework build (from core/), app icon generation
-docs/                   remote-security-design.md (SSH carrier + token floor)
-core/                   Rust engine (kestrel-core history): crates/, tests/, fuzz/,
-                        ARCHITECTURE.md, docs/, Cargo.toml, Cargo.lock
-project.yml             XcodeGen source of truth (never commit the .xcodeproj)
+scripts/                app icon generation, license check, Swift gate/bench scripts
+docs/                   remote-security-design.md (SSH carrier + token floor), screenshots
+project.yml             XcodeGen source of truth (never commit the .xcodeproj or Info.plist)
 ```
 
 ## Contributing and license
