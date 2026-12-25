@@ -599,6 +599,7 @@ final class FindReplaceTests: XCTestCase {
         XCTAssertEqual(view.text, "foo bar baz")
     }
 
+    @MainActor
     func testFindReplaceRequestForAnotherDocumentIsIgnored() {
         let first = NativeEditorDocument(
             path: "/tmp/FindReplaceFirst.txt", text: "first buffer", baseline: .currentText)
