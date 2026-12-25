@@ -598,4 +598,39 @@ final class FindReplaceTests: XCTestCase {
         view.undoManager?.undo()
         XCTAssertEqual(view.text, "foo bar baz")
     }
+
+    @MainActor
+    func testFindReplaceRequestForAnotherDocumentIsIgnored() {
+        let first = NativeEditorDocument(
+            path: "/tmp/FindReplaceFirst.txt", text: "first buffer", baseline: .currentText)
+        let second = NativeEditorDocument(
+            path: "/tmp/FindReplaceSecond.txt", text: "second buffer", baseline: .currentText)
+        let view = MetalEditorView(document: first)
+        let stale = EditorFindReplaceRequest(
+            range: 0..<first.text.count,
+            insertion: "first replaced",
+            targetPath: first.path)
+        view.applyFindReplace(stale)
+        XCTAssertEqual(first.text, "first replaced")
+
+        view.attach(document: second)
+        // The deferred request from the old document must not land here.
+        view.applyFindReplace(stale)
+        XCTAssertEqual(second.text, "second buffer")
+        XCTAssertFalse(second.isDirty)
+    }
+
+    @MainActor
+    func testCoordinatorKeepsOneShotTokensAcrossDocumentSwitch() {
+        let coordinator = MetalEditorRepresentable.Coordinator()
+        let findToken = UUID()
+        let revealToken = UUID()
+        coordinator.lastFindReplaceToken = findToken
+        coordinator.lastRevealToken = revealToken
+        coordinator.resetForDocumentSwitch()
+        // Stale one-shot requests stay marked consumed, so the
+        // representable never replays them against a new document.
+        XCTAssertEqual(coordinator.lastFindReplaceToken, findToken)
+        XCTAssertEqual(coordinator.lastRevealToken, revealToken)
+    }
 }

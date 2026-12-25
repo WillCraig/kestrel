@@ -326,8 +326,12 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         /// state reset, while view-level theme/font/Vim settings stay.
         func resetForDocumentSwitch() {
             lastAppliedVimrcID = nil
-            lastRevealToken = nil
-            lastFindReplaceToken = nil
+            // Keep the reveal/find-replace tokens: those one-shot
+            // requests are stale once the document changes, and
+            // clearing the tokens would make the representable replay
+            // them against the newly attached document (a whole-document
+            // Replace All from the old buffer would overwrite the new
+            // one — issue #188). A fresh request carries a fresh UUID.
             vimSwitchInstallScheduled = false
         }
 

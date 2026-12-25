@@ -3087,7 +3087,8 @@ public struct EditorWindowView: View {
     /// plain `TextEditor` fallback.
     private func applyFindReplaceEdit(range: Range<Int>, insertion: String, in document: EditorDocument) {
         if MetalEditorAvailability.isAvailable {
-            findReplaceRequest = EditorFindReplaceRequest(range: range, insertion: insertion)
+            findReplaceRequest = EditorFindReplaceRequest(
+                range: range, insertion: insertion, targetPath: document.path)
         } else if let native = model.nativeDocument(forPath: document.path),
                   !native.isPreviewOnly {
             let text = native.text
@@ -3203,7 +3204,8 @@ public struct EditorWindowView: View {
                        MetalEditorAvailability.isAvailable,
                        !openDocument.isPreviewOnly {
                         findReplaceRequest = EditorFindReplaceRequest(
-                            range: 0..<currentText.count, insertion: planned.text)
+                            range: 0..<currentText.count, insertion: planned.text,
+                            targetPath: openDocument.path)
                     } else if let native = model.nativeDocument(forPath: group.filePath),
                               !native.isPreviewOnly {
                         _ = try? native.setText(planned.text)
