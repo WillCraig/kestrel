@@ -64,6 +64,55 @@ final class MetalEditorDirectRendererTests: XCTestCase {
         CTFontCreateWithName("Menlo-Regular" as CFString, size, nil)
     }
 
+    private func cjkFont(_ size: CGFloat = 17) throws -> CTFont {
+        let font = CTFontCreateWithName("PingFangSC-Regular" as CFString, size, nil)
+        guard (CTFontCopyPostScriptName(font) as String) == "PingFangSC-Regular"
+        else { throw XCTSkip("PingFangSC-Regular not installed") }
+        return font
+    }
+
+    private func uniqueCJKGlyphs(font: CTFont, count: Int) -> [CGGlyph] {
+        var glyphs: [CGGlyph] = []
+        var seen = Set<CGGlyph>()
+        var scalarValue: UInt32 = 0x4E00
+        while glyphs.count < count && scalarValue < 0x9FFF {
+            if let scalar = Unicode.Scalar(scalarValue) {
+                var utf16 = Array(String(scalar).utf16)
+                var mapped = [CGGlyph](repeating: 0, count: utf16.count)
+                if CTFontGetGlyphsForCharacters(
+                    font, &utf16, &mapped, utf16.count)
+                {
+                    for glyph in mapped
+                    where glyph != 0 && !seen.contains(glyph) {
+                        seen.insert(glyph)
+                        glyphs.append(glyph)
+                        if glyphs.count == count { break }
+                    }
+                }
+            }
+            scalarValue += 1
+        }
+        return glyphs
+    }
+
+    private func readArraySlice(
+        _ texture: MTLTexture, slice: Int, entry: GlyphAtlasEntry
+    ) -> [UInt8] {
+        let bytesPerRow = entry.width
+        let rowCount = entry.height
+        var bytes = [UInt8](repeating: 0, count: bytesPerRow * rowCount)
+        bytes.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            texture.getBytes(
+                base, bytesPerRow: bytesPerRow,
+                bytesPerImage: bytesPerRow * rowCount,
+                from: MTLRegionMake2D(
+                    entry.x, entry.y, entry.width, entry.height),
+                mipmapLevel: 0, slice: slice)
+        }
+        return bytes
+    }
+
     private func glyphRecords(in frame: EncodedFrame) -> [RunGlyphRecord] {
         var records: [RunGlyphRecord] = []
         for primitive in frame.primitives {
@@ -1400,6 +1449,341 @@ final class MetalEditorDirectRendererTests: XCTestCase {
         XCTAssertLessThan(
             clearPixels, pixelCount / 4,
             "painted frame must cover the target, not leave it mostly cleared")
+    }
+
+    // MARK: - Multi-page atlas, eviction policy, color emoji
+
+    func testAtlasOverflowPastOnePageKeepsEarlierGlyphsAndEvictsAtFrameBoundary() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let font = try cjkFont(17)
+        let atlas = MetalEditorGlyphAtlas(
+            device: device, textureSize: 96, maxPages: 2, maxColorPages: 1)
+        let handle = atlas.fontHandle(for: font, scale: 2)
+        let glyphs = uniqueCJKGlyphs(font: font, count: 32)
+        XCTAssertGreaterThanOrEqual(glyphs.count, 20, "test needs enough unique CJK glyphs")
+
+        // Frame 1: fill page 0 and let the first glyph of page 1 allocate a
+        // second bounded page. No eviction may occur inside the frame.
+        atlas.beginFrame()
+        var cursor = 0
+        var frame1: [(glyph: CGGlyph, entry: GlyphAtlasEntry)] = []
+        while cursor < glyphs.count {
+            let glyph = glyphs[cursor]
+            guard let entry = atlas.entry(glyph: glyph, font: handle) else { break }
+            frame1.append((glyph, entry))
+            cursor += 1
+            if entry.pageIndex == 1 { break }
+        }
+        let page0Entries = frame1.filter { $0.entry.pageIndex == 0 }
+        let page1Entry = try XCTUnwrap(frame1.first { $0.entry.pageIndex == 1 })
+        XCTAssertFalse(page0Entries.isEmpty)
+        XCTAssertEqual(atlas.coveragePageCount, 2)
+        XCTAssertEqual(atlas.evictionCount, 0)
+        XCTAssertFalse(atlas.hasPendingEviction)
+
+        let texture = try XCTUnwrap(atlas.coverageTexture)
+        let firstPage0 = page0Entries[0]
+        let firstRaster = try XCTUnwrap(
+            GlyphRasterizer().rasterizeAlpha(
+                glyph: firstPage0.glyph, font: handle.font, scale: handle.scale))
+        XCTAssertEqual(
+            readArraySlice(
+                texture, slice: 0, entry: firstPage0.entry),
+            firstRaster.alpha,
+            "page 0 slice must contain the first glyph's coverage")
+
+        // Frame 2: page 1 takes more glyphs; the first glyph that cannot
+        // fit either page marks the LRU page (page 0, last used in frame 1)
+        // for eviction and is skipped for this frame. It must NOT recycle
+        // page 0 or alter its texture mid-frame.
+        atlas.endFrame()
+        atlas.beginFrame()
+        var page1Added = 0
+        var overflowGlyph: CGGlyph?
+        while cursor < glyphs.count {
+            let glyph = glyphs[cursor]
+            cursor += 1
+            if let entry = atlas.entry(glyph: glyph, font: handle) {
+                XCTAssertEqual(entry.pageIndex, 1)
+                page1Added += 1
+            } else {
+                overflowGlyph = glyph
+                break
+            }
+        }
+        let overflow = try XCTUnwrap(overflowGlyph, "atlas must overflow its two bounded pages")
+        XCTAssertGreaterThan(page1Added, 0)
+        XCTAssertEqual(atlas.evictionCount, 0, "eviction must wait for a frame boundary")
+        XCTAssertTrue(atlas.hasPendingEviction)
+        let cachedAtFrameEnd = atlas.cachedGlyphCount
+        XCTAssertEqual(cachedAtFrameEnd, frame1.count + page1Added)
+        XCTAssertEqual(
+            readArraySlice(texture, slice: 0, entry: firstPage0.entry),
+            firstRaster.alpha,
+            "mid-frame overflow must not zero or overwrite page 0")
+
+        // Still inside the same frame the earlier entries stay cached and
+        // the overflow glyph remains skipped (no eviction has occurred).
+        XCTAssertEqual(atlas.evictionCount, 0)
+        XCTAssertEqual(atlas.cachedGlyphCount, cachedAtFrameEnd)
+
+        // Eviction happens only at the next beginFrame boundary: page 0
+        // (LRU) is recycled and its cached entries are dropped.
+        atlas.endFrame()
+        atlas.beginFrame()
+        XCTAssertEqual(atlas.evictionCount, 1)
+        XCTAssertFalse(atlas.hasPendingEviction)
+        let cachedAfterEviction = atlas.cachedGlyphCount
+        XCTAssertEqual(cachedAfterEviction, cachedAtFrameEnd - page0Entries.count)
+
+        // Page 1 entries survive and stay cached.
+        let page1Cached = try XCTUnwrap(
+            atlas.entry(glyph: page1Entry.glyph, font: handle))
+        XCTAssertEqual(page1Cached, page1Entry.entry)
+        XCTAssertEqual(atlas.cachedGlyphCount, cachedAfterEviction)
+
+        // The formerly overflowed glyph now places into the recycled page 0
+        // with the correct texture upload; the evicted earlier glyph
+        // re-rasterizes on demand.
+        let placed = try XCTUnwrap(atlas.entry(glyph: overflow, font: handle))
+        XCTAssertEqual(placed.pageIndex, 0)
+        XCTAssertEqual(atlas.cachedGlyphCount, cachedAfterEviction + 1)
+        let overflowRaster = try XCTUnwrap(
+            GlyphRasterizer().rasterizeAlpha(
+                glyph: overflow, font: handle.font, scale: handle.scale))
+        XCTAssertEqual(
+            readArraySlice(texture, slice: 0, entry: placed),
+            overflowRaster.alpha,
+            "recycled page must contain the new glyph's coverage")
+        let reloaded = try XCTUnwrap(
+            atlas.entry(glyph: firstPage0.glyph, font: handle))
+        XCTAssertEqual(reloaded.pageIndex, 0)
+        XCTAssertEqual(atlas.cachedGlyphCount, cachedAfterEviction + 2)
+        XCTAssertEqual(atlas.evictionCount, 1)
+    }
+
+    func testMultiPageAtlasOverflowRendersIdenticalPixelsAcrossFontSizes() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let small = try XCTUnwrap(
+            MetalEditorRenderer(
+                device: device, atlasTextureSize: 128, atlasMaxPages: 6,
+                atlasMaxColorPages: 2))
+        let reference = try XCTUnwrap(MetalEditorRenderer(device: device))
+
+        let sizes: [CGFloat] = [9, 11, 13]
+        var primitives: [KestrelRender.EncodedPrimitive] = [
+            .rect(x: 0, y: 0, w: 320, h: 200, rgba: 0x101010FF)
+        ]
+        var expectedGlyphs = 0
+        var gridIndex = 0
+        var identities: [(GlyphFaceIdentity, [CGGlyph])] = []
+        for size in sizes {
+            let font = try cjkFont(size)
+            let identity = GlyphFaceIdentity(font: font)
+            let glyphs = uniqueCJKGlyphs(font: font, count: 18)
+            XCTAssertGreaterThanOrEqual(glyphs.count, 18)
+            identities.append((identity, glyphs))
+            for glyph in glyphs {
+                let column = gridIndex % 12
+                let row = gridIndex / 12
+                primitives.append(
+                    .glyphRun(
+                        x: Float(6 + column * 26), y: Float(28 + row * 32),
+                        rgba: 0xFFFFFFFF,
+                        glyphs: [
+                            KestrelRender.EncodedGlyph(
+                                glyphID: UInt32(glyph), dx: 0, dy: 0,
+                                faceIdentity: identity)
+                        ]))
+                gridIndex += 1
+                expectedGlyphs += 1
+            }
+        }
+        let frame = EncodedFrame(primitives: primitives)
+        let scale: CGFloat = 2
+        let targetWidth = 640
+        let targetHeight = 400
+        let smallTarget = try makeTarget(
+            device: device, width: targetWidth, height: targetHeight)
+        let referenceTarget = try makeTarget(
+            device: device, width: targetWidth, height: targetHeight)
+        let clear = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        guard
+            renderDirectAndWait(
+                small, frame: frame, into: smallTarget, font: monoFont(14),
+                scale: scale, clearColor: clear),
+            renderDirectAndWait(
+                reference, frame: frame, into: referenceTarget,
+                font: monoFont(14), scale: scale, clearColor: clear)
+        else { return }
+
+        XCTAssertGreaterThanOrEqual(
+            small.atlas.coveragePageCount, 2,
+            "test must overflow a single 128px atlas page")
+        XCTAssertEqual(
+            small.atlas.evictionCount, 0,
+            "a frame that fits its bounded pages must not evict mid-frame")
+        XCTAssertGreaterThanOrEqual(small.atlas.cachedGlyphCount, expectedGlyphs)
+
+        let smallPixels = readbackFull(smallTarget)
+        let referencePixels = readbackFull(referenceTarget)
+        XCTAssertEqual(
+            smallPixels, referencePixels,
+            "earlier and later glyphs across multiple atlas pages must match a single-page render")
+
+        var pages = Set<Int>()
+        for (identity, glyphs) in identities {
+            let handle = try XCTUnwrap(
+                small.atlas.fontHandle(for: identity, scale: CGFloat(scale)))
+            for glyph in glyphs {
+                let entry = try XCTUnwrap(
+                    small.atlas.entry(glyph: glyph, font: handle))
+                pages.insert(entry.pageIndex)
+            }
+        }
+        XCTAssertTrue(pages.contains(0))
+        XCTAssertGreaterThanOrEqual(
+            pages.count, 2, "later glyphs must reside on non-zero atlas pages")
+
+        // Sanity check that the frame actually painted ink in the first
+        // cell as well as across the target.
+        var firstCellBright = 0
+        for y in 30..<70 {
+            for x in 8..<48 {
+                let offset = (y * targetWidth + x) * 4
+                if smallPixels[offset] > 120 || smallPixels[offset + 1] > 120
+                    || smallPixels[offset + 2] > 120
+                {
+                    firstCellBright += 1
+                }
+            }
+        }
+        XCTAssertGreaterThan(firstCellBright, 10)
+    }
+
+    func testEmojiRendersColorInkNextToTintedCJKFallback() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let renderer = try XCTUnwrap(MetalEditorRenderer(device: device))
+        let primary = monoFont(14)
+        let editor = Editor.fromText("😀中")
+        editor.setFontSize(14)
+        editor.config.showGutter = false
+        let result = editor.frameWithCoreTextResult(
+            Viewport(0, 3, 120), font: primary, perFaceGlyphs: true)
+        XCTAssertFalse(result.hasUnsupportedFallback)
+        let frame = result.frame
+        let damage = try XCTUnwrap(frame.damage.first)
+        let scale: CGFloat = 2
+        let width = max(1, Int((damage.w * Float(scale)).rounded(.up)))
+        let height = max(1, Int((damage.h * Float(scale)).rounded(.up)))
+        let target = try makeTarget(
+            device: device, width: width, height: height)
+        let clear = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        guard
+            renderDirectAndWait(
+                renderer, frame: frame, into: target, font: primary,
+                scale: scale, clearColor: clear)
+        else { return }
+
+        XCTAssertGreaterThanOrEqual(
+            renderer.atlas.colorPageCount, 1,
+            "emoji must allocate a color/bitmap atlas page")
+        XCTAssertNotNil(renderer.atlas.colorTexture)
+
+        let records = glyphRecords(in: frame)
+        var colorCell: (entry: GlyphAtlasEntry, rect: (x0: Int, y0: Int, x1: Int, y1: Int))?
+        var cjkCell: (entry: GlyphAtlasEntry, rect: (x0: Int, y0: Int, x1: Int, y1: Int))?
+        for record in records {
+            guard record.glyph.glyphID <= UInt32(UInt16.max) else { continue }
+            let handle: MetalEditorGlyphAtlas.FontHandle?
+            if let identity = record.glyph.faceIdentity {
+                handle = renderer.atlas.fontHandle(
+                    for: identity, scale: CGFloat(scale))
+            } else {
+                handle = renderer.atlas.fontHandle(
+                    for: primary, scale: CGFloat(scale))
+            }
+            guard let handle,
+                let entry = renderer.atlas.entry(
+                    glyph: CGGlyph(record.glyph.glyphID), font: handle),
+                !entry.isEmpty
+            else { continue }
+            let glyphX = record.x + record.glyph.dx
+            let glyphY = record.y + record.glyph.dy
+            let x0 = Int(((glyphX + Float(entry.offsetX)) * Float(scale)).rounded())
+            let y0 = Int(((glyphY - Float(entry.topAboveBaseline)) * Float(scale)).rounded())
+            let rect = (x0: x0, y0: y0, x1: x0 + entry.width, y1: y0 + entry.height)
+            if entry.isColor {
+                if colorCell == nil { colorCell = (entry, rect) }
+            } else if record.glyph.faceIdentity != nil {
+                // Fallback (CJK) alpha glyph: must remain foreground-tinted.
+                if cjkCell == nil { cjkCell = (entry, rect) }
+            }
+        }
+        let emojiCell = try XCTUnwrap(colorCell, "emoji glyph must use a color entry")
+        let cjk = try XCTUnwrap(cjkCell, "CJK fallback glyph must be an alpha entry")
+        XCTAssertTrue(emojiCell.entry.isColor)
+        XCTAssertFalse(cjk.entry.isColor)
+        XCTAssertTrue(records.contains { record in
+            record.glyph.faceIdentity?.postScriptName.contains("Emoji") == true
+        }, "CoreText fallback must resolve emoji to a color emoji face")
+
+        let pixels = readbackFull(target)
+        func channelSpread(_ r: Int, _ g: Int, _ b: Int) -> Int {
+            max(r, g, b) - min(r, g, b)
+        }
+        func clipped(_ rect: (x0: Int, y0: Int, x1: Int, y1: Int)) -> (Int, Int, Int, Int) {
+            let x0 = max(0, min(rect.x0, width))
+            let x1 = max(x0, min(rect.x1, width))
+            let y0 = max(0, min(rect.y0, height))
+            let y1 = max(y0, min(rect.y1, height))
+            return (x0, y0, x1, y1)
+        }
+
+        var emojiColoredPixels = 0
+        var emojiInkPixels = 0
+        let er = clipped(emojiCell.rect)
+        for y in er.1..<er.3 {
+            for x in er.0..<er.2 {
+                let offset = (y * width + x) * 4
+                let b = Int(pixels[offset])
+                let g = Int(pixels[offset + 1])
+                let r = Int(pixels[offset + 2])
+                if max(r, g, b) > 60 { emojiInkPixels += 1 }
+                if max(r, g, b) >= 80, channelSpread(r, g, b) >= 30 {
+                    emojiColoredPixels += 1
+                }
+            }
+        }
+        XCTAssertGreaterThan(
+            emojiInkPixels, 100, "emoji cell must contain rendered ink")
+        XCTAssertGreaterThan(
+            emojiColoredPixels, 50,
+            "emoji must render colored ink (channel spread >= 30), not foreground-tinted alpha")
+
+        var cjkInkPixels = 0
+        var cjkMaxSpread = 0
+        let cr = clipped(cjk.rect)
+        for y in cr.1..<cr.3 {
+            for x in cr.0..<cr.2 {
+                let offset = (y * width + x) * 4
+                let b = Int(pixels[offset])
+                let g = Int(pixels[offset + 1])
+                let r = Int(pixels[offset + 2])
+                if max(r, g, b) > 100 { cjkInkPixels += 1 }
+                cjkMaxSpread = max(cjkMaxSpread, channelSpread(r, g, b))
+            }
+        }
+        XCTAssertGreaterThan(cjkInkPixels, 10, "CJK fallback cell must contain ink")
+        XCTAssertLessThanOrEqual(
+            cjkMaxSpread, 24,
+            "alpha/CJK glyph must stay foreground-tinted (no colored emoji ink)")
     }
 
     // MARK: - Renderer live path, retention, failure, backpressure

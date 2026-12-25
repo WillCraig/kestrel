@@ -3,8 +3,13 @@
 // Xcode; there is no runtime `makeLibrary(source:)` path.
 //
 // One pipeline draws both solid quads (rects and carets) and
-// atlas-textured glyph coverage quads. Positions arrive in pixels with
+// atlas-textured glyph quads. Positions arrive in pixels with
 // a top-left origin (y down) and are converted to Metal NDC here.
+// Multi-page atlases are bound as texture2d_array:
+//   texture 0: r8Unorm coverage array (alpha glyphs, foreground-tinted)
+//   texture 1: rgba8Unorm color array (color/emoji glyphs, drawn as-is)
+// `textured` is 0 = solid, 1 = coverage, 2 = color; `layer` is the page
+// (array slice) index.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -18,6 +23,7 @@ struct MetalEditorRendererVertexIn {
     float u;
     float v;
     float textured;
+    float layer;
 };
 
 struct MetalEditorRendererVertexOut {
@@ -25,6 +31,7 @@ struct MetalEditorRendererVertexOut {
     float4 color;
     float2 uv;
     float textured;
+    float layer;
 };
 
 struct MetalEditorRendererUniformsIn {
@@ -45,14 +52,28 @@ vertex MetalEditorRendererVertexOut metalEditorVertex(
     out.color = float4(in.r, in.g, in.b, in.a);
     out.uv = float2(in.u, in.v);
     out.textured = in.textured;
+    out.layer = in.layer;
     return out;
 }
 
 fragment float4 metalEditorFragment(
     MetalEditorRendererVertexOut in [[stage_in]],
-    texture2d<float> atlas [[texture(0)]],
+    texture2d_array<float> coverageAtlas [[texture(0)]],
+    texture2d_array<float> colorAtlas [[texture(1)]],
     sampler atlasSampler [[sampler(0)]]
 ) {
-    float coverage = mix(1.0, atlas.sample(atlasSampler, in.uv).r, in.textured);
-    return float4(in.color.rgb, in.color.a * coverage);
+    if (in.textured < 0.5) {
+        return in.color;
+    }
+    uint layer = uint(in.layer);
+    if (in.textured < 1.5) {
+        float coverage = coverageAtlas.sample(atlasSampler, in.uv, layer).r;
+        return float4(in.color.rgb, in.color.a * coverage);
+    }
+    // Color/bitmap glyph (emoji): draw its own RGB as-is, with coverage
+    // from the glyph alpha and any foreground alpha (selection/opacity).
+    // The atlas stores straight RGBA; the pipeline's source-alpha blend
+    // applies alpha once.
+    float4 sample = colorAtlas.sample(atlasSampler, in.uv, layer);
+    return float4(sample.rgb, sample.a * in.color.a);
 }
