@@ -1,5 +1,6 @@
 import CoreText
 import Foundation
+import KestrelEditor
 import KestrelRender
 import Metal
 import QuartzCore
@@ -226,12 +227,13 @@ struct MetalEditorVertexEncoder {
 ///   vertex encoder calls `atlas.beginFrame()`/`endFrame()` around each
 ///   encoded frame, so a page referenced by any vertex emitted in the
 ///   current frame is never zeroed, repacked or recycled mid-frame.
-/// - Frames with empty damage are full redraws (clear + unclipped);
-///   frames with damage load the retained target and replay vertices
-///   under a scissor rect per damage region. The retained backing
-///   texture forces a full redraw when it is first created or resized,
-///   and any failed render (including a missing blit encoder) re-arms
-///   that full-redraw flag without presenting the failed drawable.
+/// - Frames with empty damage (or an engine `EditorFrameDamage.fullRedraw`
+///   policy) are full redraws (clear + unclipped); frames with damage rects
+///   load the retained target and replay vertices under a scissor rect per
+///   damage region. The retained backing texture forces a full redraw when
+///   it is first created or resized, and any failed/dropped render
+///   (backpressure, encode failure, missing blit encoder) re-arms that
+///   full-redraw flag without presenting the failed drawable.
 ///
 /// Known follow-ups (NOT solved in this slice):
 /// - Per-frame `MTLCommandBuffer`, render encoder, blit encoder and
@@ -283,6 +285,10 @@ final class MetalEditorRenderer {
     /// Whether the most recent live `render` handed the drawable to
     /// Metal for presentation. False on any skipped/failed frame.
     private(set) var lastRenderPresented = false
+    /// Engine damage policy supplied to the most recent live `render`
+    /// (tests/telemetry): `.fullRedraw` or `.rects` drives retained-target
+    /// reuse; `.none` is never treated as a skip on this path.
+    private(set) var lastFrameDamage: EditorFrameDamage?
 
     /// Test seam only: forces `render(frame:to: CAMetalDrawable)` to see
     /// a missing blit encoder so the failure path can be exercised on
@@ -574,17 +580,22 @@ final class MetalEditorRenderer {
     @discardableResult
     func render(
         frame: EncodedFrame,
+        damage: EditorFrameDamage? = nil,
         to drawable: CAMetalDrawable,
         font: CTFont,
         scale: CGFloat,
         clearColor: MTLClearColor
     ) -> Bool {
         lastRenderPresented = false
+        lastFrameDamage = damage
         let drawableSize = CGSize(
             width: drawable.texture.width, height: drawable.texture.height)
         guard let backing = backingTextureInSize(drawableSize) else { return false }
         guard let commandBuffer = commandQueue.makeCommandBuffer() else { return false }
-        let forceFull = backingNeedsFullRedraw
+        // `.fullRedraw` from the engine (theme/font/fold/wrap/resize
+        // structural changes or a retry after a dropped frame) always
+        // clears the retained backing; `.rects` keeps scissored reuse.
+        let forceFull = backingNeedsFullRedraw || (damage?.isFullRedraw ?? false)
         let ok = encode(
             frame: frame,
             into: backing,
@@ -596,7 +607,10 @@ final class MetalEditorRenderer {
         guard ok else {
             // No render encoder/handler was attached (encode releases the
             // slot itself on failure), or the frame was dropped for
-            // backpressure. Nothing was committed or presented.
+            // backpressure. Nothing was committed or presented. Re-arm the
+            // backing for a full redraw so the next attempt cannot depend
+            // on stale scissored content.
+            backingNeedsFullRedraw = true
             return false
         }
 
@@ -641,6 +655,7 @@ final class MetalEditorRenderer {
     @discardableResult
     func render(
         frame: EncodedFrame,
+        damage: EditorFrameDamage? = nil,
         to layer: CAMetalLayer,
         font: CTFont,
         scale: CGFloat,
@@ -649,7 +664,8 @@ final class MetalEditorRenderer {
         lastRenderPresented = false
         guard let drawable = layer.nextDrawable() else { return false }
         return render(
-            frame: frame, to: drawable, font: font, scale: scale, clearColor: clearColor)
+            frame: frame, damage: damage, to: drawable, font: font, scale: scale,
+            clearColor: clearColor)
     }
 
     // MARK: - Hit / ring helpers

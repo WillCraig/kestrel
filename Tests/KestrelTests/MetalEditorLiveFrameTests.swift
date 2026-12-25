@@ -521,15 +521,18 @@ final class MetalEditorLiveFrameTests: XCTestCase {
         let partial = LiveEditorFrameSource.makeFrame(input)
         XCTAssertEqual(partial.frame.damage, [damage])
         XCTAssertFalse(partial.frame.isFullRedraw)
+        XCTAssertEqual(partial.damage, .rects([damage]))
         input.damage = .fullRedraw
-        XCTAssertTrue(
-            LiveEditorFrameSource.makeFrame(input).frame.isFullRedraw)
+        let full = LiveEditorFrameSource.makeFrame(input)
+        XCTAssertTrue(full.frame.isFullRedraw)
+        XCTAssertEqual(full.damage, .fullRedraw)
         input.damage = nil
         XCTAssertTrue(
             LiveEditorFrameSource.makeFrame(input).frame.isFullRedraw)
         input.damage = .rects([])
-        XCTAssertTrue(
-            LiveEditorFrameSource.makeFrame(input).frame.isFullRedraw)
+        let empty = LiveEditorFrameSource.makeFrame(input)
+        XCTAssertTrue(empty.frame.isFullRedraw)
+        XCTAssertEqual(empty.damage, .fullRedraw)
         input.damage = nil
     }
 
@@ -1031,7 +1034,7 @@ final class MetalEditorLiveFrameTests: XCTestCase {
 
     // MARK: - M2: dropped direct frames retry
 
-    func testViewRetriesDroppedDirectFrameWithoutLosingDamage() throws {
+    func testViewRetriesDroppedDirectFrameWithFullRedraw() throws {
         let view = MetalEditorView(text: "retry me")
         view.frame = CGRect(x: 0, y: 0, width: 400, height: 200)
         let renderer = try XCTUnwrap(view.directRenderer)
@@ -1060,10 +1063,9 @@ final class MetalEditorLiveFrameTests: XCTestCase {
         XCTAssertTrue(view.pendingDamage.isEmpty)
         XCTAssertTrue(view.didRenderFirstFrame)
 
-        // Partial damage survives a failed frame and is consumed once a
-        // retry presents. The failed encodes can also backpressure the
-        // three-slot ring, so retry across ticks (preserving state until
-        // the GPU completion handlers release slots).
+        // A dropped partial frame must never skip or replay stale damage:
+        // the next tick retries as a full redraw, and the renderer clears
+        // its retained backing (never scissors a recovery frame).
         let rect = DisplayListDamageRect(x: 0, y: 20, w: 400, h: 18)
         view.requestRedraw(.damage([rect]))
         XCTAssertTrue(view.needsFrame)
@@ -1071,8 +1073,9 @@ final class MetalEditorLiveFrameTests: XCTestCase {
         renderer.simulateBlitEncoderFailureForTesting = true
         XCTAssertFalse(view.renderNextFrameForTesting(drawable: drawable))
         XCTAssertTrue(view.needsFrame)
-        XCTAssertEqual(view.pendingDamage.count, 1)
-        XCTAssertEqual(view.fullRedrawPending, false)
+        XCTAssertTrue(view.fullRedrawPending,
+                      "dropped frame must escalate the next attempt to full redraw")
+        XCTAssertTrue(view.pendingDamage.isEmpty)
         renderer.simulateBlitEncoderFailureForTesting = false
         var presented = false
         let deadline = Date().addingTimeInterval(2)
@@ -1082,13 +1085,217 @@ final class MetalEditorLiveFrameTests: XCTestCase {
                 XCTAssertTrue(
                     view.needsFrame,
                     "a dropped/backpressured frame must stay pending")
-                XCTAssertEqual(view.pendingDamage.count, 1)
+                XCTAssertTrue(view.fullRedrawPending)
+                XCTAssertTrue(view.pendingDamage.isEmpty)
                 RunLoop.main.run(until: Date().addingTimeInterval(0.01))
             }
         }
-        XCTAssertTrue(presented, "retried partial frame must present")
+        XCTAssertTrue(presented, "retried frame must present")
+        XCTAssertTrue(renderer.didUseFullRedrawLastFrame,
+                      "retry after a dropped frame must be a full redraw")
+        XCTAssertEqual(renderer.lastFrameDamage, .fullRedraw)
         XCTAssertFalse(view.needsFrame)
+        XCTAssertFalse(view.fullRedrawPending)
         XCTAssertTrue(view.pendingDamage.isEmpty)
+    }
+
+    // MARK: - Engine damage adoption
+
+    // Typing one character damages only the edited row band.
+    func testTypingCharacterDamagesOnlyAffectedRows() throws {
+        let text = "let a = 1\nlet b = 2\nlet c = 3\nlet d = 4"
+        let document = NativeEditorDocument(
+            path: "", text: text, baseline: .currentText)
+        let view = MetalEditorView(document: document)
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 240)
+        let renderer = try XCTUnwrap(view.directRenderer)
+        let scale = max(1, view.displayScale)
+        let drawable = try makeLiveDrawable(
+            device: renderer.device,
+            width: max(1, Int(400 * scale)),
+            height: max(1, Int(240 * scale)))
+        XCTAssertTrue(view.renderNextFrameForTesting(drawable: drawable))
+
+        // Put the caret mid-way through logical line 2 and consume the
+        // caret-move frame so only the edit's damage is inspected.
+        let caret = 24 // "let b = 2": line 2 starts at 20, column 4.
+        view.applyCaretSelection(index: caret, anchor: nil)
+        XCTAssertTrue(view.renderNextFrameForTesting(drawable: drawable))
+        XCTAssertTrue(view.pendingDamage.isEmpty)
+        XCTAssertFalse(view.fullRedrawPending)
+
+        view.performEdit(range: caret..<caret, insertion: "x")
+        XCTAssertFalse(view.fullRedrawPending,
+                       "single-line typing must not request a full redraw")
+        let geometry = view.geometry
+        XCTAssertEqual(view.pendingDamage.count, 1)
+        let rect = view.pendingDamage[0]
+        XCTAssertEqual(CGFloat(rect.x), 0, accuracy: 0.01)
+        XCTAssertEqual(
+            CGFloat(rect.y),
+            geometry.contentInsetTop + 2 * geometry.lineHeight,
+            accuracy: 0.6)
+        XCTAssertEqual(CGFloat(rect.w), 400, accuracy: 0.01)
+        XCTAssertEqual(CGFloat(rect.h), geometry.lineHeight, accuracy: 0.6)
+        XCTAssertLessThan(CGFloat(rect.h), view.bounds.height)
+    }
+
+    // Wrapped lines and folded layouts damage exact visual display rows.
+    func testWrappedAndFoldedEditsDamageVisualRows() throws {
+        // Wrapped line 0 (multiple visual rows) followed by flat lines.
+        let config = EditorConfig(
+            wrapEnabled: true, fontSize: 14, showGutter: false)
+        let wrappedText = "abcdefghijklmnopqrst\nsecond\nthird"
+        let document = NativeEditorDocument(
+            path: "", text: wrappedText, baseline: .currentText, config: config)
+        let view = MetalEditorView(document: document)
+        view.preferredPointSize = 14
+        let advance = view.geometry.charAdvance
+        let columns = 6
+        view.frame = CGRect(
+            x: 0, y: 0, width: ceil(advance * CGFloat(columns)) + advance * 0.1,
+            height: 240)
+        let renderer = try XCTUnwrap(view.directRenderer)
+        let scale = max(1, view.displayScale)
+        let drawable = try makeLiveDrawable(
+            device: renderer.device,
+            width: max(1, Int(view.bounds.width * scale)),
+            height: max(1, Int(view.bounds.height * scale)))
+        XCTAssertTrue(view.renderNextFrameForTesting(drawable: drawable))
+
+        let width = Float(view.bounds.width)
+        let totalRows = document.editor.displayRowCount(widthPoints: width)
+        let line0Rows = (0..<totalRows).filter {
+            document.editor.logicalLineForDisplayRow($0, widthPoints: width) == 0
+        }
+        XCTAssertGreaterThanOrEqual(line0Rows.count, 2,
+                                    "line 0 must wrap across visual rows")
+        XCTAssertEqual(Array(line0Rows), Array(0..<line0Rows.count))
+
+        view.applyCaretSelection(index: 1, anchor: nil)
+        XCTAssertTrue(view.renderNextFrameForTesting(drawable: drawable))
+        XCTAssertTrue(view.pendingDamage.isEmpty)
+
+        view.performEdit(range: 1..<2, insertion: "Z")
+        XCTAssertFalse(view.fullRedrawPending)
+        let geometry = view.geometry
+        XCTAssertEqual(view.pendingDamage.count, 1)
+        let wrapRect = view.pendingDamage[0]
+        XCTAssertEqual(
+            CGFloat(wrapRect.y), geometry.contentInsetTop, accuracy: 0.6)
+        XCTAssertEqual(
+            CGFloat(wrapRect.h),
+            CGFloat(line0Rows.count) * geometry.lineHeight,
+            accuracy: 0.6)
+        XCTAssertEqual(CGFloat(wrapRect.x), 0, accuracy: 0.01)
+        XCTAssertEqual(CGFloat(wrapRect.w), view.bounds.width, accuracy: 0.01)
+
+        // Folded Java file: a closed method fold hides its body; the line
+        // after the fold occupies visual row 2 (not logical row 5).
+        let javaText = """
+        class A {
+            void f() {
+                int x = 1;
+                int y = 2;
+            }
+            int z = 3;
+        }
+        """
+        let foldDoc = NativeEditorDocument(
+            path: "Test.java", text: javaText, baseline: .currentText)
+        let foldView = MetalEditorView(document: foldDoc)
+        foldView.highlightFilename = "Test.java"
+        foldView.frame = CGRect(x: 0, y: 0, width: 400, height: 240)
+        _ = foldView.syncFoldsForCurrentText()
+        let methodFold = try XCTUnwrap(
+            foldDoc.foldRanges.first { $0.startRow == 1 && $0.endRow >= 4 })
+        XCTAssertTrue(foldView.applyFoldActionInView("close", line: 1))
+        let foldedRowCount = foldDoc.displayRowCount(widthPoints: 400)
+        XCTAssertLessThan(
+            foldedRowCount, foldDoc.editor.buffer.lineCount,
+            "closed fold must hide lines")
+        let targetLine = methodFold.endRow + 1
+        let foldedRow = try XCTUnwrap(
+            (0..<foldedRowCount).first {
+                foldDoc.editor.logicalLineForDisplayRow($0, widthPoints: 400)
+                    == targetLine
+            },
+            "target line after the fold must be visible")
+        let foldRenderer = try XCTUnwrap(foldView.directRenderer)
+        let foldDrawable = try makeLiveDrawable(
+            device: foldRenderer.device,
+            width: max(1, Int(400 * max(1, foldView.displayScale))),
+            height: max(1, Int(240 * max(1, foldView.displayScale))))
+        XCTAssertTrue(foldView.renderNextFrameForTesting(drawable: foldDrawable))
+
+        let targetStart = Int(foldDoc.editor.buffer.lineStartChar(targetLine))
+        let column = 8
+        foldView.applyCaretSelection(index: targetStart + column, anchor: nil)
+        XCTAssertTrue(foldView.renderNextFrameForTesting(drawable: foldDrawable))
+        XCTAssertTrue(foldView.pendingDamage.isEmpty)
+
+        foldView.performEdit(
+            range: (targetStart + column)..<(targetStart + column + 1),
+            insertion: "4")
+        XCTAssertFalse(foldView.fullRedrawPending)
+        let foldGeometry = foldView.geometry
+        XCTAssertEqual(foldView.pendingDamage.count, 1)
+        let foldRect = foldView.pendingDamage[0]
+        XCTAssertEqual(
+            CGFloat(foldRect.y),
+            foldGeometry.contentInsetTop
+                + CGFloat(foldedRow) * foldGeometry.lineHeight,
+            accuracy: 0.6)
+        XCTAssertEqual(
+            CGFloat(foldRect.h), foldGeometry.lineHeight, accuracy: 0.6)
+
+        // Consume the partial frame, then edit a hidden line inside the
+        // closed fold: the fold reveals (structural change) -> full redraw.
+        XCTAssertTrue(foldView.renderNextFrameForTesting(drawable: foldDrawable))
+        let hiddenLine = methodFold.startRow + 1
+        let hiddenStart = Int(foldDoc.editor.buffer.lineStartChar(hiddenLine))
+        foldView.performEdit(
+            range: hiddenStart..<(hiddenStart + 1), insertion: "I")
+        XCTAssertTrue(foldView.fullRedrawPending,
+                      "editing inside a closed fold changes fold structure")
+    }
+
+    // Theme, font size, wrap toggle, resize and composition force full redraw
+    // even when only partial damage was requested.
+    func testStructuralChangesForceFullRedraw() {
+        let config = EditorConfig(
+            wrapEnabled: true, fontSize: 14, showGutter: false)
+        let document = NativeEditorDocument(
+            path: "", text: "one two three four\nsecond\nthird",
+            baseline: .currentText, config: config)
+        let view = MetalEditorView(document: document)
+        view.preferredPointSize = 14
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 240)
+        let partial = [DisplayListDamageRect(x: 0, y: 10, w: 100, h: 20)]
+
+        func partialIsFull() -> Bool {
+            view.makeDirectFrame(fullRedraw: false, damage: partial).frame.isFullRedraw
+        }
+        XCTAssertTrue(view.makeDirectFrame(fullRedraw: true, damage: []).frame.isFullRedraw)
+        XCTAssertFalse(partialIsFull(), "unchanged structure keeps partial damage")
+
+        view.theme = .kestrelDay
+        XCTAssertTrue(view.fullRedrawPending)
+        XCTAssertTrue(partialIsFull(), "theme change must force full redraw")
+
+        view.preferredPointSize = 20
+        XCTAssertTrue(view.fullRedrawPending)
+        XCTAssertTrue(partialIsFull(), "font size change must force full redraw")
+
+        view.document?.editor.setWrapEnabled(false)
+        XCTAssertTrue(partialIsFull(), "wrap toggle must force full redraw")
+
+        view.frame = CGRect(x: 0, y: 0, width: 320, height: 240)
+        XCTAssertTrue(partialIsFull(), "resize must force full redraw")
+
+        view.setMarkedText("あ", selectedRange: NSRange(location: 1, length: 0))
+        XCTAssertTrue(partialIsFull(), "composition change must force full redraw")
+        view.cancelMarkedText()
     }
 
     // MARK: - Actual display-link drawable

@@ -1141,6 +1141,23 @@ public struct EditorWindowView: View {
             .keyboardShortcut("n", modifiers: [.control, .command])
             .hidden()
             .accessibilityHidden(true)
+            if ProcessInfo.processInfo.arguments.contains("--kestrel-uitest-wrap-toggle") {
+                // UI-test seam (issue #181): toggle the selected document's
+                // engine soft-wrap flag so the live wrap-toggle full-redraw
+                // path can be driven through the real app.
+                Button {
+                    guard let path = model.selectedFileID,
+                          let document = model.nativeDocument(forPath: path)
+                    else { return }
+                    document.editor.setWrapEnabled(
+                        !document.editor.config.wrapEnabled)
+                } label: {
+                    Label("Toggle Wrap", systemImage: "arrow.triangle.swap")
+                }
+                .keyboardShortcut("t", modifiers: [.command, .option])
+                .hidden()
+                .accessibilityHidden(true)
+            }
         }
         .frame(width: 0, height: 0)
         .clipped()

@@ -14,6 +14,13 @@ struct LiveEditorFrameResult {
     var unsupportedFallbackSpans: [FrameFallbackSpan]
     var visibleRows: Range<Int>
     var visibleLogicalLines: Range<Int>
+    /// Engine frame damage policy derived from the encoded frame's damage
+    /// rects: `.rects` for partial repaint regions (already translated
+    /// into viewport coordinates) or `.fullRedraw` when the engine emitted
+    /// an empty damage list (KDL1 full-redraw semantics). `.none` is never
+    /// produced here because KDL1 cannot encode a skipped frame; hosts
+    /// gate `.none` before building a frame.
+    var damage: EditorFrameDamage
 }
 
 /// Bridges the live `MetalEditorView` presentation state onto the
@@ -38,6 +45,9 @@ struct LiveEditorFrameResult {
 ///   wrap segmentation (which stays viewport-width based).
 /// - Folds, per-face CoreText glyphs, theme/overlay colours, caret
 ///   shape/colour, and damage come from the single `Editor` authority.
+///   `LiveEditorFrameResult.damage` exposes the engine frame's explicit
+///   damage policy (`.fullRedraw` for an empty damage list, `.rects` for
+///   viewport-space bands) to the view/renderer redraw decisions.
 ///   Stage U3 moved live view geometry/accessibility/touch/pointer onto
 ///   the engine layout facade (`EditorGeometryAdapter`), sharing this
 ///   request's synchronized CoreText layout context; `EditorFrameBuilder`
@@ -111,7 +121,8 @@ enum LiveEditorFrameSource {
                     ]),
                 unsupportedFallbackSpans: [],
                 visibleRows: 0..<0,
-                visibleLogicalLines: 0..<0)
+                visibleLogicalLines: 0..<0,
+                damage: .fullRedraw)
         }
 
         guard let document = request.document else {
@@ -126,7 +137,8 @@ enum LiveEditorFrameSource {
                     ]),
                 unsupportedFallbackSpans: [],
                 visibleRows: 0..<0,
-                visibleLogicalLines: 0..<0)
+                visibleLogicalLines: 0..<0,
+                damage: .fullRedraw)
         }
 
         let editor = document.editor
@@ -252,11 +264,14 @@ enum LiveEditorFrameSource {
             lineHeight: context.lineHeight,
             gutterWidth: context.gutterWidth,
             contentInsetLeft: insetLeft)
+        let frameDamage: EditorFrameDamage =
+            frame.damage.isEmpty ? .fullRedraw : .rects(frame.damage)
         return LiveEditorFrameResult(
             frame: frame,
             unsupportedFallbackSpans: result.unsupportedFallbackSpans,
             visibleRows: rows,
-            visibleLogicalLines: logicalLines)
+            visibleLogicalLines: logicalLines,
+            damage: frameDamage)
     }
 
     // MARK: - Theme / overlay mapping
