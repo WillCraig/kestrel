@@ -92,18 +92,21 @@ public final class EditorVimSession {
         self.vimState = VimState(editor.buffer.text)
         self.vimState.setOptions(options)
         if let filename = filename { self.vimState.setFilename(filename) }
-        if let existing = editor.indentLanguage { _ = existing }
         self.vimState.modified = editor.isDirty
+        // Seed the Vim cursor from the Editor's existing selection head
+        // without mutating the Editor: attaching Vim to an editor with a
+        // preserved selection must not collapse that selection at init.
+        let initialHead = editor.buffer.clampCharOffset(
+            editor.selections.asSlice.first?.head ?? 0)
+        if initialHead > 0 {
+            self.vimState.setCursor(initialHead)
+        }
         self.lastSeenEditorVersion = editor.buffer.version
         self.lastSeenEditorEpoch = editor.bufferEpoch
         self.vimState.externalUndoHandler = { [weak self] redo in
             guard let self = self else { return false }
             return self.handleExternalUndo(redo: redo)
         }
-        syncEditorSelection()
-        // Do not write Editor selections at init if already at cursor 0.
-        lastSeenEditorVersion = editor.buffer.version
-        lastSeenEditorEpoch = editor.bufferEpoch
     }
 
     // MARK: - Public pass-through configuration
@@ -154,6 +157,30 @@ public final class EditorVimSession {
     public func setFilename(_ name: String) { vimState.setFilename(name) }
     public func setShiftwidth(_ n: Int) { vimState.setShiftwidth(n) }
     public func setCommentstring(_ value: String) { vimState.setCommentstring(value) }
+    public func setWorkspaceRoot(_ root: String?) {
+        vimState.setWorkspaceRoot(root ?? "")
+    }
+
+    @discardableResult
+    public func setPageLines(_ lines: Int) -> Bool {
+        guard lines > 0 else { return false }
+        vimState.setPageLines(lines)
+        return true
+    }
+
+    @discardableResult
+    public func setWrapWidthColumns(_ columns: Int) -> Bool {
+        guard columns >= 0 else { return false }
+        vimState.setWrapWidth(columns)
+        return true
+    }
+
+    public func setEasymotionOverlay(_ enabled: Bool) {
+        vimState.setEasymotionOverlay(enabled)
+    }
+
+    public func markSaved() { vimState.markSaved() }
+    public func markModified() { vimState.markModified() }
 
     // MARK: - Cursor / coordinate helpers
 
