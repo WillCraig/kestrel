@@ -1,7 +1,20 @@
 import CoreTransferable
+import KestrelLsp
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+
+/// Snapshot of the caret symbol when the rename prompt opens, so the
+/// sheet's async callback always renames the position the user asked
+/// about even if the editor selection changes behind it.
+private struct RemoteRenameContext: Identifiable {
+    let id = UUID()
+    var path: String
+    var line: Int
+    var column: Int
+    var symbol: String
+    var initialName: String
+}
 
 /// Root view for one editor window scene.
 ///
@@ -220,6 +233,13 @@ public struct EditorWindowView: View {
     @State private var showRemoteSearch = false
     @State private var showCompletions = false
     @State private var completionItems: [RemoteCompletionItem] = []
+    @State private var hoverCard: RemoteHoverInfo?
+    @State private var hoverCardAnchor: CGPoint = .zero
+    @State private var referenceItems: [RemoteReferenceItem] = []
+    @State private var referenceSymbol = "References"
+    @State private var showReferences = false
+    @State private var renameContext: RemoteRenameContext?
+    @State private var lspNotice: String?
     @State private var lspChangeTask: Task<Void, Never>?
     @State private var didScheduleDeferredStartup = false
     private let core = EngineBuffer()
@@ -613,6 +633,16 @@ public struct EditorWindowView: View {
         .sheet(isPresented: $showCompletions) {
             RemoteCompletionSheet(items: completionItems) { item in
                 insertCompletion(item)
+            }
+        }
+        .sheet(isPresented: $showReferences) {
+            RemoteReferencesView(symbol: referenceSymbol, items: referenceItems) { item in
+                jumpToRemoteReference(item)
+            }
+        }
+        .sheet(item: $renameContext) { context in
+            RemoteRenameSheet(symbol: context.symbol, initialName: context.initialName) { newName in
+                await performRename(context: context, newName: newName)
             }
         }
         .fileImporter(
@@ -1077,6 +1107,38 @@ public struct EditorWindowView: View {
                 Label("Toggle Run Panel", systemImage: "terminal")
             }
             .keyboardShortcut("j", modifiers: .command)
+            .hidden()
+            .accessibilityHidden(true)
+            Button {
+                requestHover()
+            } label: {
+                Label("Show Hover", systemImage: "text.bubble")
+            }
+            .keyboardShortcut("h", modifiers: [.control, .command])
+            .hidden()
+            .accessibilityHidden(true)
+            Button {
+                goToDefinition()
+            } label: {
+                Label("Go to Definition", systemImage: "arrow.turn.down.right")
+            }
+            .keyboardShortcut("d", modifiers: [.control, .command])
+            .hidden()
+            .accessibilityHidden(true)
+            Button {
+                requestReferences()
+            } label: {
+                Label("Find References", systemImage: "link")
+            }
+            .keyboardShortcut("r", modifiers: [.control, .command])
+            .hidden()
+            .accessibilityHidden(true)
+            Button {
+                requestRename()
+            } label: {
+                Label("Rename Symbol", systemImage: "pencil")
+            }
+            .keyboardShortcut("n", modifiers: [.control, .command])
             .hidden()
             .accessibilityHidden(true)
         }
@@ -1610,8 +1672,51 @@ public struct EditorWindowView: View {
                 )
                 Divider()
             }
+            if let notice = lspNotice {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle")
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    Text(notice)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button {
+                        lspNotice = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss language server message")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .accessibilityIdentifier("remote.lsp.notice")
+                Divider()
+            }
             editorContent
+                .overlay(alignment: .topLeading) {
+                    if let hoverCard {
+                        RemoteHoverCardView(info: hoverCard) {
+                            self.hoverCard = nil
+                        }
+                        .padding(.leading, hoverCardOffset.width)
+                        .padding(.top, hoverCardOffset.height)
+                        .transition(.opacity)
+                    }
+                }
         }
+    }
+
+    /// Positions the hover card just below the caret, clamped into the
+    /// window so long documentation never lands off-screen.
+    private var hoverCardOffset: CGSize {
+        let screen = UIScreen.main.bounds.size
+        let x = max(8, min(hoverCardAnchor.x, max(8, screen.width - 360)))
+        let y = max(8, min(hoverCardAnchor.y + 10, max(8, screen.height - 240)))
+        return CGSize(width: x, height: y)
     }
 
     @ViewBuilder
@@ -1766,6 +1871,10 @@ public struct EditorWindowView: View {
                     lsp: lsp,
                     documentPath: document.path,
                     onRequestCompletions: requestCompletions,
+                    onRequestHover: requestHover,
+                    onGoToDefinition: goToDefinition,
+                    onRequestReferences: requestReferences,
+                    onRequestRename: requestRename,
                     onSelectDiagnostic: jumpToRemoteDiagnostic)
             }
             Divider()
@@ -2558,6 +2667,45 @@ public struct EditorWindowView: View {
             shortcutDisplay: "⌘⇧F",
             category: "Editor",
             action: { showProjectSearch = true }))
+        registry.register(EditorCommand(
+            id: "lsp-hover",
+            title: "Show Hover",
+            subtitle: "Language server documentation at the cursor",
+            systemImage: "text.bubble",
+            shortcutDisplay: "⌃⌘H",
+            category: "Language Server",
+            action: { requestHover() }))
+        registry.register(EditorCommand(
+            id: "lsp-definition",
+            title: "Go to Definition",
+            subtitle: "Jump to the symbol declaration",
+            systemImage: "arrow.turn.down.right",
+            shortcutDisplay: "⌃⌘D",
+            category: "Language Server",
+            action: { goToDefinition() }))
+        registry.register(EditorCommand(
+            id: "lsp-type-definition",
+            title: "Go to Type Definition",
+            subtitle: "Jump to the symbol's type declaration",
+            systemImage: "arrow.turn.down.right",
+            category: "Language Server",
+            action: { goToTypeDefinition() }))
+        registry.register(EditorCommand(
+            id: "lsp-references",
+            title: "Find References",
+            subtitle: "List every use of the symbol on the host",
+            systemImage: "link",
+            shortcutDisplay: "⌃⌘R",
+            category: "Language Server",
+            action: { requestReferences() }))
+        registry.register(EditorCommand(
+            id: "lsp-rename",
+            title: "Rename Symbol…",
+            subtitle: "Apply the language server's workspace edit",
+            systemImage: "pencil",
+            shortcutDisplay: "⌃⌘N",
+            category: "Language Server",
+            action: { requestRename() }))
         return registry.search("").map { command in
             PaletteCommand(
                 id: command.id,
@@ -3843,43 +3991,15 @@ public struct EditorWindowView: View {
 
     /// Reads a remote file into the editor (bounded preview for
     /// preview-tier sizes, mirroring local large files) and syncs it
-    /// with the workspace language server.
+    /// with the workspace language server. The session owns the
+    /// host-only read path (#186/#193): no local FileManager access.
     private func openRemoteFileAsync(_ path: String) async {
         guard let workspace = remoteSession.openWorkspace else { return }
-        let alreadyOpen = model.document(forPath: path) != nil
-        do {
-            let stat = try await remoteSession.stat(at: path)
-            let fileBytes = stat.size ?? 0
-            model.memoryWatchdog.pollOnce()
-            let assessment = LargeFileAssessor.assess(
-                fileBytes: fileBytes,
-                availableBytes: model.memoryWatchdog.availableBytes,
-                thresholds: model.memoryWatchdog.thresholds,
-                limits: model.largeFileLimits)
-            let text: String
-            let holdsFullText: Bool
-            if assessment.degradation == .previewOnly {
-                text = try await remoteSession.readText(
-                    at: path, maxBytes: assessment.previewByteLimit).text
-                holdsFullText = false
-            } else {
-                text = try await remoteSession.readText(at: path)
-                holdsFullText = true
-            }
-            model.openRemoteTextFile(
-                atRemotePath: path,
-                text: text,
-                hostID: workspace.host.id,
-                hostName: workspace.host.displayName,
-                fileBytes: fileBytes,
-                degradation: holdsFullText ? assessment.degradation : .previewOnly,
-                largeFileAssessment: assessment,
-                holdsFullText: holdsFullText)
-            if !alreadyOpen, let lsp = await remoteSession.ensureLsp(forFileAt: path) {
-                try? await lsp.didOpen(path: path, text: text)
-            }
-        } catch {
-            workspaceSession.errorMessage = "Couldn't open “\(RemoteWorkspaceSession.baseName(path))” on \(workspace.host.displayName). \(error.localizedDescription)"
+        if await remoteSession.openRemoteFile(at: path, into: model) { return }
+        if let message = remoteSession.errorMessage {
+            workspaceSession.errorMessage = message
+        } else {
+            workspaceSession.errorMessage = "Couldn't open “\(RemoteWorkspaceSession.baseName(path))” on \(workspace.host.displayName)."
         }
     }
 
@@ -3931,6 +4051,219 @@ public struct EditorWindowView: View {
            !native.isPreviewOnly {
             _ = try? native.setText(newText)
         }
+    }
+
+    // MARK: - Remote LSP navigation (issue #193)
+
+    private func remoteLspContext() -> (document: EditorDocument, lsp: RemoteLspSession)? {
+        guard let document = model.selectedDocument,
+              document.isRemote, !document.isPreviewOnly else {
+            lspNotice = "Open a remote file to use language-server navigation."
+            return nil
+        }
+        guard let lsp = remoteSession.lspSession, lsp.isReady else {
+            lspNotice = "No language server is running for this file."
+            return nil
+        }
+        return (document, lsp)
+    }
+
+    private func requireLspCapability(
+        _ lsp: RemoteLspSession, _ feature: NavigationFeature, label: String
+    ) -> Bool {
+        guard lsp.supports(feature) else {
+            lspNotice = "The language server doesn't support \(label)."
+            return false
+        }
+        return true
+    }
+
+    /// Shows the hover card anchored at the editor caret.
+    private func requestHover() {
+        guard let (document, lsp) = remoteLspContext(),
+              requireLspCapability(lsp, .hover, label: "hover") else { return }
+        let path = document.path
+        let line = model.cursorLine
+        let column = model.cursorColumn
+        let caret = metalEditorRef.view?.caretRectInBounds()
+        hoverCardAnchor = caret.map { CGPoint(x: $0.minX, y: $0.maxY) }
+            ?? CGPoint(x: 24, y: 24)
+        Task { @MainActor in
+            do {
+                let info = try await remoteSession.hover(
+                    atPath: path, line: line, column: column)
+                if let info {
+                    hoverCard = info
+                    lspNotice = nil
+                } else {
+                    hoverCard = nil
+                    lspNotice = "No hover information at the cursor."
+                }
+            } catch {
+                hoverCard = nil
+                workspaceSession.errorMessage = "Hover failed. \(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// Go-to-definition: jumps through the same host-only open path
+    /// as problem taps, never touching local FileManager.
+    private func goToDefinition() {
+        guard let (document, lsp) = remoteLspContext(),
+              requireLspCapability(lsp, .definition, label: "go-to-definition") else { return }
+        let path = document.path
+        let line = model.cursorLine
+        let column = model.cursorColumn
+        Task { @MainActor in
+            do {
+                let targets = try await remoteSession.definition(
+                    atPath: path, line: line, column: column)
+                guard let first = targets.first else {
+                    lspNotice = "No definition found at the cursor."
+                    return
+                }
+                await jumpToRemoteTarget(first)
+            } catch {
+                workspaceSession.errorMessage = "Go to Definition failed. \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func goToTypeDefinition() {
+        guard let (document, lsp) = remoteLspContext(),
+              requireLspCapability(lsp, .typeDefinition, label: "go-to-type-definition") else { return }
+        let path = document.path
+        let line = model.cursorLine
+        let column = model.cursorColumn
+        Task { @MainActor in
+            do {
+                let targets = try await remoteSession.typeDefinition(
+                    atPath: path, line: line, column: column)
+                guard let first = targets.first else {
+                    lspNotice = "No type definition found at the cursor."
+                    return
+                }
+                await jumpToRemoteTarget(first)
+            } catch {
+                workspaceSession.errorMessage = "Go to Type Definition failed. \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func requestReferences() {
+        guard let (document, lsp) = remoteLspContext(),
+              requireLspCapability(lsp, .references, label: "find references") else { return }
+        let path = document.path
+        let line = model.cursorLine
+        let column = model.cursorColumn
+        let symbol = currentWord(in: document.text, line: line, column: column)
+        Task { @MainActor in
+            do {
+                let items = try await remoteSession.references(
+                    atPath: path, line: line, column: column)
+                referenceSymbol = symbol.isEmpty ? "References" : symbol
+                referenceItems = items
+                showReferences = true
+                if items.isEmpty {
+                    lspNotice = "No references found for \(symbol.isEmpty ? "this symbol" : symbol)."
+                } else {
+                    lspNotice = nil
+                }
+            } catch {
+                workspaceSession.errorMessage = "Find References failed. \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func requestRename() {
+        guard let (document, lsp) = remoteLspContext(),
+              requireLspCapability(lsp, .rename, label: "rename") else { return }
+        let path = document.path
+        let line = model.cursorLine
+        let column = model.cursorColumn
+        let fallback = currentWord(in: document.text, line: line, column: column)
+        Task { @MainActor in
+            var placeholder: String?
+            if let prepared = try? await remoteSession.prepareRename(
+                atPath: path, line: line, column: column) {
+                placeholder = prepared.placeholder
+            }
+            let initial = (placeholder?.isEmpty == false ? placeholder : nil) ?? fallback
+            let symbol = initial.isEmpty ? "Symbol" : initial
+            renameContext = RemoteRenameContext(
+                path: path, line: line, column: column,
+                symbol: symbol, initialName: initial)
+        }
+    }
+
+    @MainActor
+    private func performRename(context: RemoteRenameContext, newName: String) async -> String? {
+        do {
+            guard let edit = try await remoteSession.renameSymbol(
+                atPath: context.path, line: context.line, column: context.column,
+                newName: newName) else {
+                lspNotice = "The language server doesn't support rename."
+                return nil
+            }
+            guard !edit.isEmpty else {
+                lspNotice = "The language server returned no rename edits."
+                return nil
+            }
+            let outcome = try await remoteSession.applyWorkspaceEdit(edit, updating: model)
+            let files = outcome.changedPaths.count
+            let edits = outcome.editCount
+            lspNotice = "Renamed to \(newName): \(edits) edit\(edits == 1 ? "" : "s") in \(files) file\(files == 1 ? "" : "s")."
+            hoverCard = nil
+            return nil
+        } catch {
+            return "Rename failed. \(error.localizedDescription)"
+        }
+    }
+
+    private func jumpToRemoteReference(_ item: RemoteReferenceItem) {
+        let target = item.target
+        Task { @MainActor in
+            await jumpToRemoteTarget(target)
+        }
+    }
+
+    /// Opens/focuses the target host file through the remote session
+    /// and reveals its 1-based line/column.
+    @MainActor
+    private func jumpToRemoteTarget(_ target: RemoteNavigationTarget) async {
+        guard await openRemoteDocument(target.path) else {
+            let name = RemoteWorkspaceSession.baseName(target.path)
+            lspNotice = "Couldn't open \(name) on the host."
+            return
+        }
+        model.select(path: target.path)
+        model.cursorLine = target.line
+        model.cursorColumn = target.column
+        revealRequest = EditorRevealRequest(line: target.line, column: target.column)
+        hoverCard = nil
+    }
+
+    /// Identifier around a 1-based editor position, used for rename
+    /// prefill and panel headings when the server offers no placeholder.
+    private func currentWord(in text: String, line: Int, column: Int) -> String {
+        let lines = text.components(separatedBy: "\n")
+        guard lines.indices.contains(line - 1) else { return "" }
+        let characters = Array(lines[line - 1])
+        guard !characters.isEmpty else { return "" }
+        func isWordCharacter(_ character: Character) -> Bool {
+            character.isLetter || character.isNumber || character == "_" || character == "$"
+        }
+        var index = min(max(0, column - 1), characters.count - 1)
+        if !isWordCharacter(characters[index]), index > 0,
+           isWordCharacter(characters[index - 1]) {
+            index -= 1
+        }
+        guard isWordCharacter(characters[index]) else { return "" }
+        var lower = index
+        var upper = index
+        while lower > 0, isWordCharacter(characters[lower - 1]) { lower -= 1 }
+        while upper + 1 < characters.count, isWordCharacter(characters[upper + 1]) { upper += 1 }
+        return String(characters[lower...upper])
     }
 
     private func restoreIfNeeded() {

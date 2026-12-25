@@ -1,9 +1,11 @@
 import Foundation
+import KestrelLsp
 
 /// Failures from a remote language-server session.
 enum RemoteLspError: Error, Equatable, LocalizedError {
     case notStarted
     case server(String)
+    case rpc(code: Int64, message: String)
     case closed
     case malformed(String)
 
@@ -11,9 +13,25 @@ enum RemoteLspError: Error, Equatable, LocalizedError {
         switch self {
         case .notStarted: return "No language server is running for this workspace."
         case .server(let message): return message
+        case .rpc(_, let message): return message
         case .closed: return "The language server session closed."
         case .malformed(let detail): return "Malformed LSP message: \(detail)"
         }
+    }
+}
+
+/// Bridges `RemoteLspSession`'s JSON-RPC channel to the engine's
+/// `NavigationService` transport seam. Methods hop back onto the main
+/// actor, where the session's pending-request map lives.
+private struct RemoteLspRequester: LspRequester {
+    let send: @MainActor (String, LspJSON) async throws -> LspJSON
+
+    func requestValue(
+        method: String,
+        params: LspJSON,
+        timeout: Duration
+    ) async throws -> LspJSON {
+        try await send(method, params)
     }
 }
 
@@ -233,6 +251,10 @@ final class RemoteLspSession: ObservableObject {
     @Published private(set) var isReady = false
     @Published private(set) var serverName: String?
     @Published private(set) var failureMessage: String?
+    /// Capabilities advertised in the `initialize` response. Nil until
+    /// the handshake succeeds; navigation requests are guarded against
+    /// these so an absent provider is a graceful no-op.
+    private(set) var serverCapabilities: ServerCapabilities?
 
     private let client: RemoteDaemonClient
     private var sessionID: UInt64?
@@ -290,9 +312,16 @@ final class RemoteLspSession: ObservableObject {
             ]],
         ]
         let result = try await request(method: "initialize", params: params)
-        if let result = result as? [String: Any],
-           let info = result["serverInfo"] as? [String: Any] {
-            serverName = info["name"] as? String
+        serverCapabilities = nil
+        if let result = result as? [String: Any] {
+            if let info = result["serverInfo"] as? [String: Any] {
+                serverName = info["name"] as? String
+            }
+            if let rawCapabilities = result["capabilities"],
+               let data = try? JSONSerialization.data(withJSONObject: rawCapabilities),
+               let json = parseLSPJSON(String(decoding: data, as: UTF8.self)) {
+                serverCapabilities = ServerCapabilities(raw: json)
+            }
         }
         try await notify(method: "initialized", params: [String: Any]())
         isReady = true
@@ -307,6 +336,7 @@ final class RemoteLspSession: ObservableObject {
         try? await client.closeLsp(id: id)
         sessionID = nil
         isReady = false
+        serverCapabilities = nil
         eventsTask?.cancel()
         eventsTask = nil
         failPending(with: RemoteLspError.closed)
@@ -382,6 +412,240 @@ final class RemoteLspSession: ObservableObject {
     /// Diagnostics currently published for one remote document.
     func diagnostics(forPath path: String) -> [RemoteDiagnostic] {
         diagnosticsByPath[path] ?? []
+    }
+
+    // MARK: - Navigation (issue #193)
+
+    /// Whether the server advertised `feature` during `initialize`.
+    /// Callers use this to show a graceful no-op state instead of
+    /// sending a request the server never offered.
+    func supports(_ feature: NavigationFeature) -> Bool {
+        guard let serverCapabilities else { return false }
+        return providerSupported(serverCapabilities, feature)
+    }
+
+    /// `renameProvider` can be `true` or `{prepareProvider: true}`;
+    /// prepareRename is only meaningful when the object form opts in.
+    var supportsPrepareRename: Bool {
+        guard let raw = serverCapabilities?.raw.value(forKey: "renameProvider") else {
+            return false
+        }
+        guard case .object = raw else { return false }
+        return raw.value(forKey: "prepareProvider")?.asBool == true
+    }
+
+    /// Hover docs at an LSP position (0-based line/character). Returns
+    /// nil when the capability is absent or the server has no info.
+    func hover(path: String, line: Int, character: Int) async throws -> RemoteHoverInfo? {
+        guard isReady else { throw RemoteLspError.notStarted }
+        guard supports(.hover) else { return nil }
+        let uri = RemoteURI.uri(forRemotePath: path)
+        return try await mapNavigationErrors {
+            let info = try await navigationService().hover(
+                uri, Position(line: line, character: character))
+            guard let info else { return nil }
+            return RemoteHoverInfo(
+                markdown: info.markdown,
+                range: info.range.map(Self.sourceRange))
+        }
+    }
+
+    /// Go-to-definition targets, normalized from scalar / array /
+    /// LocationLink responses and resolved to host paths.
+    func definition(path: String, line: Int, character: Int) async throws -> [RemoteNavigationTarget] {
+        try await goto(feature: .definition, path: path, line: line, character: character)
+    }
+
+    func typeDefinition(path: String, line: Int, character: Int) async throws -> [RemoteNavigationTarget] {
+        try await goto(feature: .typeDefinition, path: path, line: line, character: character)
+    }
+
+    /// All references at an LSP position, resolved to host paths.
+    func references(
+        path: String, line: Int, character: Int, includeDeclaration: Bool = true
+    ) async throws -> [RemoteNavigationTarget] {
+        guard isReady else { throw RemoteLspError.notStarted }
+        guard supports(.references) else { return [] }
+        let uri = RemoteURI.uri(forRemotePath: path)
+        return try await mapNavigationErrors {
+            let locations = try await navigationService().references(
+                uri, Position(line: line, character: character),
+                includeDeclaration: includeDeclaration)
+            return locations.compactMap { location in
+                guard let targetPath = RemoteURI.remotePath(forURI: location.uri) else {
+                    return nil
+                }
+                return Self.navigationTarget(path: targetPath, range: location.range)
+            }
+        }
+    }
+
+    /// `textDocument/prepareRename`, when advertised. Nil means the
+    /// server has no rename placeholder (or no prepare support).
+    func prepareRename(
+        path: String, line: Int, character: Int
+    ) async throws -> RemoteRenamePlaceholder? {
+        guard isReady else { throw RemoteLspError.notStarted }
+        guard supports(.rename), supportsPrepareRename else { return nil }
+        let uri = RemoteURI.uri(forRemotePath: path)
+        return try await mapNavigationErrors {
+            let info = try await navigationService().prepareRename(
+                uri, Position(line: line, character: character))
+            switch info {
+            case .range(let range, let placeholder):
+                return RemoteRenamePlaceholder(
+                    range: Self.sourceRange(range), placeholder: placeholder)
+            case .defaultBehavior:
+                return RemoteRenamePlaceholder(range: nil, placeholder: nil)
+            case .notAvailable:
+                return nil
+            }
+        }
+    }
+
+    /// Requests a rename and normalizes its `WorkspaceEdit` into host
+    /// text edits. Returns nil when rename is not advertised; an empty
+    /// edit when the server returned no changes.
+    func rename(
+        path: String, line: Int, character: Int, newName: String
+    ) async throws -> RemoteWorkspaceEdit? {
+        guard isReady else { throw RemoteLspError.notStarted }
+        guard supports(.rename) else { return nil }
+        let uri = RemoteURI.uri(forRemotePath: path)
+        return try await mapNavigationErrors {
+            let plan = try await navigationService().rename(
+                uri, Position(line: line, character: character), newName)
+            return try Self.remoteWorkspaceEdit(from: plan)
+        }
+    }
+
+    /// Sends didChange only for a document this session opened, so a
+    /// rename that touched a closed host file doesn't confuse the
+    /// server with a change for an unopened document.
+    func didChangeIfOpen(path: String, text: String) async {
+        guard isReady, documentVersions[path] != nil else { return }
+        try? await didChange(path: path, text: text)
+    }
+
+    private func goto(
+        feature: NavigationFeature,
+        path: String,
+        line: Int,
+        character: Int
+    ) async throws -> [RemoteNavigationTarget] {
+        guard isReady else { throw RemoteLspError.notStarted }
+        guard supports(feature) else { return [] }
+        let uri = RemoteURI.uri(forRemotePath: path)
+        let position = Position(line: line, character: character)
+        return try await mapNavigationErrors {
+            let service = navigationService()
+            let targets: [NavigationTarget]
+            switch feature {
+            case .definition:
+                targets = try await service.definition(uri, position)
+            case .typeDefinition:
+                targets = try await service.typeDefinition(uri, position)
+            default:
+                return []
+            }
+            return targets.compactMap { target in
+                guard let targetPath = RemoteURI.remotePath(forURI: target.uri) else {
+                    return nil
+                }
+                return Self.navigationTarget(path: targetPath,
+                                             range: target.selectionRange())
+            }
+        }
+    }
+
+    private func navigationService() -> NavigationService<RemoteLspRequester> {
+        let transport = RemoteLspRequester { [weak self] method, params in
+            guard let self else { throw RemoteLspError.closed }
+            return try await self.requestValue(method: method, params: params)
+        }
+        return NavigationService(transport: transport, capabilities: serverCapabilities)
+    }
+
+    private func mapNavigationErrors<T>(
+        _ body: () async throws -> T
+    ) async throws -> T {
+        do {
+            return try await body()
+        } catch let error as NavigationError {
+            throw RemoteLspError.server(error.description)
+        }
+    }
+
+    /// Sends an engine `LspJSON` request over the existing JSON-RPC
+    /// channel, preserving RPC error codes so the engine maps
+    /// method-not-found to unsupported.
+    private func requestValue(method: String, params: LspJSON) async throws -> LspJSON {
+        guard let data = params.serialized().data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) else {
+            throw RemoteLspError.malformed("request params could not be encoded")
+        }
+        do {
+            let raw = try await request(method: method, params: object)
+            guard let raw, !(raw is NSNull) else { return .null }
+            guard JSONSerialization.isValidJSONObject(raw),
+                  let responseData = try? JSONSerialization.data(withJSONObject: raw),
+                  let json = parseLSPJSON(String(decoding: responseData, as: UTF8.self)) else {
+                throw RemoteLspError.malformed("\(method) response could not be read")
+            }
+            return json
+        } catch let error as RemoteLspError {
+            if case .rpc(let code, let message) = error {
+                throw LspError.rpc(code: code, message: message, data: nil)
+            }
+            throw error
+        }
+    }
+
+    private static func sourceRange(_ range: LspRange) -> RemoteSourceRange {
+        RemoteSourceRange(
+            startLine: range.start.line + 1,
+            startColumn: range.start.character + 1,
+            endLine: range.end.line + 1,
+            endColumn: range.end.character + 1)
+    }
+
+    private static func navigationTarget(
+        path: String, range: LspRange
+    ) -> RemoteNavigationTarget {
+        let source = sourceRange(range)
+        return RemoteNavigationTarget(
+            path: path,
+            line: source.startLine,
+            column: source.startColumn,
+            endLine: source.endLine,
+            endColumn: source.endColumn)
+    }
+
+    private static func remoteWorkspaceEdit(
+        from plan: WorkspaceEditPlan
+    ) throws -> RemoteWorkspaceEdit {
+        var editsByPath: [String: [RemoteTextEdit]] = [:]
+        for operation in plan.operations {
+            switch operation {
+            case .edit(let document):
+                guard let path = RemoteURI.remotePath(forURI: document.uri) else {
+                    throw NavigationError.invalidWorkspaceEdit(
+                        "workspace edit URI is not a file URI: \(document.uri)")
+                }
+                editsByPath[path, default: []].append(contentsOf: document.edits.map { edit in
+                    RemoteTextEdit(
+                        startLine: edit.range.start.line,
+                        startCharacter: edit.range.start.character,
+                        endLine: edit.range.end.line,
+                        endCharacter: edit.range.end.character,
+                        newText: edit.newText)
+                })
+            case .createFile, .renameFile, .deleteFile:
+                throw NavigationError.invalidWorkspaceEdit(
+                    "the workspace edit includes file operations this shell does not apply")
+            }
+        }
+        return RemoteWorkspaceEdit(editsByPath: editsByPath)
     }
 
     // MARK: - JSON-RPC plumbing
@@ -472,7 +736,8 @@ final class RemoteLspSession: ObservableObject {
         guard let id = (message["id"] as? NSNumber)?.intValue else { return }
         if let error = message["error"] as? [String: Any] {
             let text = (error["message"] as? String) ?? "Language server request failed."
-            resumePending(id: id, throwing: RemoteLspError.server(text))
+            let code = (error["code"] as? NSNumber)?.int64Value ?? -32603
+            resumePending(id: id, throwing: RemoteLspError.rpc(code: code, message: text))
         } else {
             resumePending(id: id, returning: message["result"])
         }

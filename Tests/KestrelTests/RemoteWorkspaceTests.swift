@@ -276,12 +276,26 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
     private var watchers: [(id: UInt64, path: String, recursive: Bool)] = []
     private var activeSearches: Set<UInt64> = []
     private var lspBuffers: [UInt64: Data] = [:]
+    private var lspOpenDocs: [UInt64: [String: String]] = [:]
+    private let lspCapabilities: [String: Any]
+    private var recordedLspMethods: [String] = []
     private(set) var receivedCancels: [UInt64] = []
 
-    init(root: String, files: [String: String], dirs: Set<String>) {
+    init(root: String, files: [String: String], dirs: Set<String>,
+         lspCapabilities: [String: Any]? = nil) {
         self.root = root
         self.files = files
         self.dirs = dirs
+        let defaultCapabilities: [String: Any] = [
+            "textDocumentSync": 1,
+            "completionProvider": [String: Any](),
+            "hoverProvider": true,
+            "definitionProvider": true,
+            "typeDefinitionProvider": true,
+            "referencesProvider": true,
+            "renameProvider": ["prepareProvider": true] as [String: Any],
+        ]
+        self.lspCapabilities = lspCapabilities ?? defaultCapabilities
     }
 
     func sendFrame(_ frame: Data) {
@@ -312,6 +326,10 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
 
     func watcherCount() -> Int {
         queue.sync { watchers.count }
+    }
+
+    func lspMethods() -> [String] {
+        queue.sync { recordedLspMethods }
     }
 
     // MARK: Frame handling
@@ -524,11 +542,13 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
 
     private func handleLspMessage(sessionID: UInt64, message: [String: Any]) {
         let method = message["method"] as? String
+        if let method { recordedLspMethods.append(method) }
         let requestID = message["id"]
+        let params = (message["params"] as? [String: Any]) ?? [:]
         switch method {
         case "initialize":
             respondLsp(sessionID: sessionID, id: requestID, result: [
-                "capabilities": ["textDocumentSync": 1, "completionProvider": [String: Any]()],
+                "capabilities": lspCapabilities,
                 "serverInfo": ["name": "FakeLS", "version": "1.0"],
             ])
         case "shutdown":
@@ -536,26 +556,288 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
         case "exit":
             send(["type": "exit", "id": sessionID, "code": 0])
             lspBuffers.removeValue(forKey: sessionID)
+            lspOpenDocs.removeValue(forKey: sessionID)
         case "textDocument/didOpen":
-            let doc = ((message["params"] as? [String: Any])?["textDocument"] as? [String: Any]) ?? [:]
-            publishDiagnostics(sessionID: sessionID, uri: doc["uri"] as? String ?? "",
-                               text: doc["text"] as? String ?? "")
+            let doc = (params["textDocument"] as? [String: Any]) ?? [:]
+            let uri = doc["uri"] as? String ?? ""
+            let text = doc["text"] as? String ?? ""
+            lspOpenDocs[sessionID, default: [:]][uri] = text
+            publishDiagnostics(sessionID: sessionID, uri: uri, text: text)
         case "textDocument/didChange":
-            let params = (message["params"] as? [String: Any]) ?? [:]
             let uri = ((params["textDocument"] as? [String: Any])?["uri"] as? String) ?? ""
             let changes = params["contentChanges"] as? [[String: Any]]
             let text = (changes?.first?["text"] as? String) ?? ""
+            lspOpenDocs[sessionID, default: [:]][uri] = text
             publishDiagnostics(sessionID: sessionID, uri: uri, text: text)
+        case "textDocument/didClose":
+            let uri = ((params["textDocument"] as? [String: Any])?["uri"] as? String) ?? ""
+            lspOpenDocs[sessionID]?.removeValue(forKey: uri)
         case "textDocument/completion":
             respondLsp(sessionID: sessionID, id: requestID, result: [
                 ["label": "print", "insertText": "print(${1:value})", "detail": "Built-in function"],
                 ["label": "TODO", "detail": "Marker comment"],
             ])
+        case "textDocument/hover":
+            guard lspCapabilityEnabled("hoverProvider") else {
+                respondLspMethodNotFound(sessionID: sessionID, id: requestID, method: method ?? "")
+                return
+            }
+            let (uri, line, character) = lspTextPosition(params)
+            let text = lspText(sessionID: sessionID, uri: uri)
+            guard let word = lspWordAt(text: text, line: line, character: character) else {
+                respondLsp(sessionID: sessionID, id: requestID, result: NSNull())
+                return
+            }
+            respondLsp(sessionID: sessionID, id: requestID, result: [
+                "contents": [
+                    "kind": "markdown",
+                    "value": "**\(word.word)**\n\nDocs for \(word.word).",
+                ],
+                "range": lspRangeDict(line: line, start: word.start, end: word.end),
+            ])
+        case "textDocument/definition":
+            guard lspCapabilityEnabled("definitionProvider") else {
+                respondLspMethodNotFound(sessionID: sessionID, id: requestID, method: method ?? "")
+                return
+            }
+            guard let location = lspDeclaration(for: params, sessionID: sessionID) else {
+                respondLsp(sessionID: sessionID, id: requestID, result: NSNull())
+                return
+            }
+            respondLsp(sessionID: sessionID, id: requestID, result: location)
+        case "textDocument/typeDefinition":
+            guard lspCapabilityEnabled("typeDefinitionProvider") else {
+                respondLspMethodNotFound(sessionID: sessionID, id: requestID, method: method ?? "")
+                return
+            }
+            guard let location = lspDeclaration(for: params, sessionID: sessionID),
+                  let uri = location["uri"],
+                  let range = location["range"] else {
+                respondLsp(sessionID: sessionID, id: requestID, result: NSNull())
+                return
+            }
+            respondLsp(sessionID: sessionID, id: requestID, result: [[
+                "targetUri": uri,
+                "targetRange": range,
+                "targetSelectionRange": range,
+            ]])
+        case "textDocument/references":
+            guard lspCapabilityEnabled("referencesProvider") else {
+                respondLspMethodNotFound(sessionID: sessionID, id: requestID, method: method ?? "")
+                return
+            }
+            let (uri, line, character) = lspTextPosition(params)
+            let text = lspText(sessionID: sessionID, uri: uri)
+            guard let word = lspWordAt(text: text, line: line, character: character) else {
+                respondLsp(sessionID: sessionID, id: requestID, result: [])
+                return
+            }
+            var locations: [[String: Any]] = []
+            let docs = lspWorkspaceDocs(sessionID: sessionID)
+            for path in docs.keys.sorted() {
+                guard let contents = docs[path] else { continue }
+                for occurrence in lspOccurrences(of: word.word, in: contents) {
+                    locations.append(lspLocation(path: path, line: occurrence.line,
+                                                 start: occurrence.start, end: occurrence.end))
+                }
+            }
+            respondLsp(sessionID: sessionID, id: requestID, result: locations)
+        case "textDocument/prepareRename":
+            guard lspPrepareRenameEnabled() else {
+                respondLspMethodNotFound(sessionID: sessionID, id: requestID, method: method ?? "")
+                return
+            }
+            let (uri, line, character) = lspTextPosition(params)
+            let text = lspText(sessionID: sessionID, uri: uri)
+            guard let word = lspWordAt(text: text, line: line, character: character) else {
+                respondLsp(sessionID: sessionID, id: requestID, result: NSNull())
+                return
+            }
+            respondLsp(sessionID: sessionID, id: requestID, result: [
+                "range": lspRangeDict(line: line, start: word.start, end: word.end),
+                "placeholder": word.word,
+            ])
+        case "textDocument/rename":
+            guard lspCapabilityEnabled("renameProvider") else {
+                respondLspMethodNotFound(sessionID: sessionID, id: requestID, method: method ?? "")
+                return
+            }
+            let newName = params["newName"] as? String ?? ""
+            let (uri, line, character) = lspTextPosition(params)
+            let text = lspText(sessionID: sessionID, uri: uri)
+            guard let word = lspWordAt(text: text, line: line, character: character) else {
+                respondLsp(sessionID: sessionID, id: requestID, result: NSNull())
+                return
+            }
+            var changes: [String: Any] = [:]
+            let docs = lspWorkspaceDocs(sessionID: sessionID)
+            for path in docs.keys.sorted() {
+                guard let contents = docs[path] else { continue }
+                let occurrences = lspOccurrences(of: word.word, in: contents)
+                guard !occurrences.isEmpty else { continue }
+                changes[RemoteURI.uri(forRemotePath: path)] = occurrences.map { occurrence in
+                    [
+                        "range": lspRangeDict(line: occurrence.line,
+                                              start: occurrence.start, end: occurrence.end),
+                        "newText": newName,
+                    ]
+                }
+            }
+            respondLsp(sessionID: sessionID, id: requestID, result: ["changes": changes])
         default:
             if let requestID = requestID {
                 respondLsp(sessionID: sessionID, id: requestID, result: NSNull())
             }
         }
+    }
+
+    // MARK: Fake LSP navigation helpers
+
+    private func lspCapabilityEnabled(_ key: String) -> Bool {
+        guard let value = lspCapabilities[key] else { return false }
+        if let flag = value as? Bool { return flag }
+        if let number = value as? NSNumber { return number.boolValue }
+        return value is [String: Any]
+    }
+
+    private func lspPrepareRenameEnabled() -> Bool {
+        guard let options = lspCapabilities["renameProvider"] as? [String: Any] else {
+            return false
+        }
+        if let flag = options["prepareProvider"] as? Bool { return flag }
+        if let number = options["prepareProvider"] as? NSNumber { return number.boolValue }
+        return false
+    }
+
+    private func lspTextPosition(_ params: [String: Any]) -> (uri: String, line: Int, character: Int) {
+        let uri = ((params["textDocument"] as? [String: Any])?["uri"] as? String) ?? ""
+        let position = (params["position"] as? [String: Any]) ?? [:]
+        let line = (position["line"] as? NSNumber)?.intValue ?? 0
+        let character = (position["character"] as? NSNumber)?.intValue ?? 0
+        return (uri, line, character)
+    }
+
+    private func lspText(sessionID: UInt64, uri: String) -> String {
+        if let open = lspOpenDocs[sessionID]?[uri] { return open }
+        if let path = RemoteURI.remotePath(forURI: uri), let contents = files[path] {
+            return contents
+        }
+        return ""
+    }
+
+    private func lspWorkspaceDocs(sessionID: UInt64) -> [String: String] {
+        var docs = files
+        for (uri, text) in lspOpenDocs[sessionID] ?? [:] {
+            if let path = RemoteURI.remotePath(forURI: uri) { docs[path] = text }
+        }
+        return docs
+    }
+
+    private func lspIsWordUnit(_ unit: UInt16) -> Bool {
+        (unit >= 48 && unit <= 57) || (unit >= 65 && unit <= 90)
+            || (unit >= 97 && unit <= 122) || unit == 95 || unit == 36
+    }
+
+    private func lspWordAt(
+        text: String, line: Int, character: Int
+    ) -> (word: String, start: Int, end: Int)? {
+        let lines = text.components(separatedBy: "\n")
+        guard line >= 0, line < lines.count else { return nil }
+        let units = Array(lines[line].utf16)
+        guard !units.isEmpty, character >= 0 else { return nil }
+        var index = min(character, units.count - 1)
+        if !lspIsWordUnit(units[index]), index > 0, lspIsWordUnit(units[index - 1]) {
+            index -= 1
+        }
+        guard lspIsWordUnit(units[index]) else { return nil }
+        var start = index
+        var end = index
+        while start > 0, lspIsWordUnit(units[start - 1]) { start -= 1 }
+        while end + 1 < units.count, lspIsWordUnit(units[end + 1]) { end += 1 }
+        let word = String(decoding: units[start..<(end + 1)], as: UTF16.self)
+        return (word, start, end + 1)
+    }
+
+    private func lspOccurrences(
+        of word: String, in text: String
+    ) -> [(line: Int, start: Int, end: Int)] {
+        let target = Array(word.utf16)
+        guard !target.isEmpty else { return [] }
+        var result: [(line: Int, start: Int, end: Int)] = []
+        for (lineNumber, line) in text.components(separatedBy: "\n").enumerated() {
+            let units = Array(line.utf16)
+            var index = 0
+            while index + target.count <= units.count {
+                if Array(units[index..<(index + target.count)]) == target {
+                    let beforeOK = index == 0 || !lspIsWordUnit(units[index - 1])
+                    let afterIndex = index + target.count
+                    let afterOK = afterIndex == units.count || !lspIsWordUnit(units[afterIndex])
+                    if beforeOK && afterOK {
+                        result.append((lineNumber, index, afterIndex))
+                        index = afterIndex
+                        continue
+                    }
+                }
+                index += 1
+            }
+        }
+        return result
+    }
+
+    private func lspRangeDict(line: Int, start: Int, end: Int) -> [String: Any] {
+        [
+            "start": ["line": line, "character": start],
+            "end": ["line": line, "character": end],
+        ]
+    }
+
+    private func lspLocation(
+        path: String, line: Int, start: Int, end: Int
+    ) -> [String: Any] {
+        [
+            "uri": RemoteURI.uri(forRemotePath: path),
+            "range": lspRangeDict(line: line, start: start, end: end),
+        ]
+    }
+
+    private func lspDeclaration(
+        for params: [String: Any], sessionID: UInt64
+    ) -> [String: Any]? {
+        let (uri, line, character) = lspTextPosition(params)
+        let text = lspText(sessionID: sessionID, uri: uri)
+        guard let word = lspWordAt(text: text, line: line, character: character) else {
+            return nil
+        }
+        let docs = lspWorkspaceDocs(sessionID: sessionID)
+        for path in docs.keys.sorted() {
+            guard let contents = docs[path] else { continue }
+            let lines = contents.components(separatedBy: "\n")
+            for (lineIndex, textLine) in lines.enumerated() {
+                let declarations = [
+                    "class \(word.word)", "int \(word.word)",
+                    "void \(word.word)", "def \(word.word)",
+                    "fn \(word.word)", "func \(word.word)",
+                ]
+                for declaration in declarations {
+                    guard let range = textLine.range(of: declaration) else { continue }
+                    let prefixLength = declaration.dropLast(word.word.count).utf16.count
+                    let start = textLine.utf16.distance(from: textLine.startIndex, to: range.lowerBound)
+                        + prefixLength
+                    return lspLocation(path: path, line: lineIndex,
+                                       start: start, end: start + word.word.utf16.count)
+                }
+            }
+        }
+        return nil
+    }
+
+    private func respondLspMethodNotFound(sessionID: UInt64, id: Any?, method: String) {
+        guard let id else { return }
+        sendLsp(sessionID: sessionID, message: [
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": ["code": -32601, "message": "method not found: \(method)"],
+        ])
     }
 
     private func publishDiagnostics(sessionID: UInt64, uri: String, text: String) {
@@ -1081,9 +1363,13 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
                           roots: ["/remote/ws"])
     }
 
-    private func makeSession(files: [String: String]) -> (RemoteWorkspaceSession, ScriptedDaemonChannel) {
+    private func makeSession(
+        files: [String: String],
+        lspCapabilities: [String: Any]? = nil
+    ) -> (RemoteWorkspaceSession, ScriptedDaemonChannel) {
         let fake = ScriptedDaemonChannel(root: root, files: files,
-                                     dirs: [root, "/remote/ws/lib"])
+                                     dirs: [root, "/remote/ws/lib"],
+                                     lspCapabilities: lspCapabilities)
         let session = RemoteWorkspaceSession()
         return (session, fake)
     }
@@ -1361,6 +1647,236 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
         let lsp = await session.ensureLsp(forFileAt: "/remote/ws/input.txt")
         XCTAssertNil(lsp)
         session.disconnect()
+    }
+
+    // MARK: - Remote LSP navigation (issue #193)
+
+    private func navigationFiles() -> [String: String] {
+        [
+            "/remote/ws/lib/Day01.java":
+                "class Day01 {\n  Util u;\n  void run() { Util.helper(); }\n}\n",
+            "/remote/ws/lib/Util.java":
+                "final class Util {\n  static int helper() { return 1; }\n}\n",
+        ]
+    }
+
+    func testRemoteLspNavigationHoverDefinitionTypeAndReferences() async throws {
+        let (session, fake) = makeSession(files: navigationFiles())
+        await connectSession(session, fake: fake)
+        await session.openFolder(at: root)
+
+        let model = EditorWindowModel(memoryWatchdog: MemoryWatchdog())
+        let opened = await session.openRemoteFile(
+            at: "/remote/ws/lib/Day01.java", into: model)
+        XCTAssertTrue(opened)
+        XCTAssertEqual(model.selectedDocument?.path, "/remote/ws/lib/Day01.java")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: "/remote/ws/lib/Day01.java"))
+        let lsp = try XCTUnwrap(session.lspSession)
+        let ready = await waitUntil { lsp.isReady }
+        XCTAssertTrue(ready, "LSP never became ready: \(lsp.failureMessage ?? "")")
+
+        XCTAssertTrue(lsp.supports(.hover))
+        XCTAssertTrue(lsp.supports(.definition))
+        XCTAssertTrue(lsp.supports(.typeDefinition))
+        XCTAssertTrue(lsp.supports(.references))
+        XCTAssertTrue(lsp.supports(.rename))
+        XCTAssertTrue(lsp.supportsPrepareRename)
+
+        // Cursor on `Util` in line 2 ("  Util u;"), 1-based column 3.
+        let hover = try await withTimeout {
+            try await session.hover(
+                atPath: "/remote/ws/lib/Day01.java", line: 2, column: 3)
+        }
+        let hoverInfo = try XCTUnwrap(hover)
+        XCTAssertTrue(hoverInfo.markdown.contains("**Util**"))
+        XCTAssertTrue(hoverInfo.markdown.contains("Docs for Util."))
+        XCTAssertEqual(hoverInfo.range?.startLine, 2)
+
+        let definitions = try await withTimeout {
+            try await session.definition(
+                atPath: "/remote/ws/lib/Day01.java", line: 2, column: 3)
+        }
+        let definition = try XCTUnwrap(definitions.first)
+        XCTAssertEqual(definitions.count, 1)
+        XCTAssertEqual(definition.path, "/remote/ws/lib/Util.java")
+        XCTAssertEqual(definition.line, 1)
+        XCTAssertEqual(definition.column, 13)
+
+        // Landing opens the host file through RemoteWorkspaceSession —
+        // no local file is created at the host path.
+        let landed = await session.openRemoteFile(at: definition.path, into: model)
+        XCTAssertTrue(landed)
+        XCTAssertEqual(model.selectedDocument?.path, "/remote/ws/lib/Util.java")
+        XCTAssertEqual(model.selectedDocument?.text, navigationFiles()[definition.path])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: "/remote/ws/lib/Util.java"))
+
+        let typeDefinitions = try await withTimeout {
+            try await session.typeDefinition(
+                atPath: "/remote/ws/lib/Day01.java", line: 2, column: 3)
+        }
+        let typeDefinition = try XCTUnwrap(typeDefinitions.first)
+        XCTAssertEqual(typeDefinition.path, "/remote/ws/lib/Util.java")
+        XCTAssertEqual(typeDefinition.line, 1)
+        XCTAssertEqual(typeDefinition.column, 13)
+
+        let references = try await withTimeout {
+            try await session.references(
+                atPath: "/remote/ws/lib/Day01.java", line: 2, column: 3)
+        }
+        XCTAssertEqual(references.count, 3)
+        XCTAssertEqual(Set(references.map(\.path)),
+                       ["/remote/ws/lib/Day01.java", "/remote/ws/lib/Util.java"])
+        XCTAssertTrue(references.allSatisfy {
+            $0.preview?.contains("Util") == true
+        })
+        session.disconnect()
+    }
+
+    func testRemoteLspRenameAppliesWorkspaceEditAcrossHostFiles() async throws {
+        let (session, fake) = makeSession(files: navigationFiles())
+        await connectSession(session, fake: fake)
+        await session.openFolder(at: root)
+
+        let model = EditorWindowModel(memoryWatchdog: MemoryWatchdog())
+        let openedDay = await session.openRemoteFile(
+            at: "/remote/ws/lib/Day01.java", into: model)
+        let openedUtil = await session.openRemoteFile(
+            at: "/remote/ws/lib/Util.java", into: model)
+        XCTAssertTrue(openedDay)
+        XCTAssertTrue(openedUtil)
+        let lsp = try XCTUnwrap(session.lspSession)
+        let ready = await waitUntil { lsp.isReady }
+        XCTAssertTrue(ready, "LSP never became ready: \(lsp.failureMessage ?? "")")
+
+        let prepared = try await withTimeout {
+            try await session.prepareRename(
+                atPath: "/remote/ws/lib/Day01.java", line: 2, column: 3)
+        }
+        XCTAssertEqual(prepared?.placeholder, "Util")
+
+        let maybeEdit = try await withTimeout {
+            try await session.renameSymbol(
+                atPath: "/remote/ws/lib/Day01.java", line: 2, column: 3,
+                newName: "Helper")
+        }
+        let edit = try XCTUnwrap(maybeEdit)
+        XCTAssertEqual(edit.fileCount, 2)
+        XCTAssertEqual(edit.editCount, 3)
+
+        let outcome = try await withTimeout {
+            try await session.applyWorkspaceEdit(edit, updating: model)
+        }
+        XCTAssertEqual(outcome.changedPaths,
+                       ["/remote/ws/lib/Day01.java", "/remote/ws/lib/Util.java"])
+        XCTAssertEqual(outcome.editCount, 3)
+
+        let expectedDay = "class Day01 {\n  Helper u;\n  void run() { Helper.helper(); }\n}\n"
+        let expectedUtil = "final class Helper {\n  static int helper() { return 1; }\n}\n"
+        XCTAssertEqual(fake.fileContents("/remote/ws/lib/Day01.java"), expectedDay)
+        XCTAssertEqual(fake.fileContents("/remote/ws/lib/Util.java"), expectedUtil)
+        XCTAssertEqual(model.document(forPath: "/remote/ws/lib/Day01.java")?.text, expectedDay)
+        XCTAssertEqual(model.document(forPath: "/remote/ws/lib/Util.java")?.text, expectedUtil)
+        XCTAssertEqual(model.document(forPath: "/remote/ws/lib/Day01.java")?.isDirty, false)
+        XCTAssertEqual(model.document(forPath: "/remote/ws/lib/Util.java")?.isDirty, false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: "/remote/ws/lib/Day01.java"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: "/remote/ws/lib/Util.java"))
+        session.disconnect()
+    }
+
+    func testRemoteLspNavigationCapabilityAbsentIsGracefulNoOp() async throws {
+        let (session, fake) = makeSession(
+            files: navigationFiles(),
+            lspCapabilities: [
+                "textDocumentSync": 1,
+                "completionProvider": [String: Any](),
+            ])
+        await connectSession(session, fake: fake)
+        await session.openFolder(at: root)
+
+        let model = EditorWindowModel(memoryWatchdog: MemoryWatchdog())
+        let opened = await session.openRemoteFile(
+            at: "/remote/ws/lib/Day01.java", into: model)
+        XCTAssertTrue(opened)
+        let lsp = try XCTUnwrap(session.lspSession)
+        let ready = await waitUntil { lsp.isReady }
+        XCTAssertTrue(ready, "LSP never became ready: \(lsp.failureMessage ?? "")")
+
+        XCTAssertFalse(lsp.supports(.hover))
+        XCTAssertFalse(lsp.supports(.definition))
+        XCTAssertFalse(lsp.supports(.typeDefinition))
+        XCTAssertFalse(lsp.supports(.references))
+        XCTAssertFalse(lsp.supports(.rename))
+        XCTAssertFalse(lsp.supportsPrepareRename)
+        XCTAssertTrue(lsp.supports(.documentSymbol) == false)
+
+        let path = "/remote/ws/lib/Day01.java"
+        let hover = try await withTimeout {
+            try await session.hover(atPath: path, line: 2, column: 3)
+        }
+        XCTAssertNil(hover)
+        let definitions = try await withTimeout {
+            try await session.definition(atPath: path, line: 2, column: 3)
+        }
+        XCTAssertTrue(definitions.isEmpty)
+        let typeDefinitions = try await withTimeout {
+            try await session.typeDefinition(atPath: path, line: 2, column: 3)
+        }
+        XCTAssertTrue(typeDefinitions.isEmpty)
+        let references = try await withTimeout {
+            try await session.references(atPath: path, line: 2, column: 3)
+        }
+        XCTAssertTrue(references.isEmpty)
+        let prepared = try await withTimeout {
+            try await session.prepareRename(atPath: path, line: 2, column: 3)
+        }
+        XCTAssertNil(prepared)
+        let rename = try await withTimeout {
+            try await session.renameSymbol(
+                atPath: path, line: 2, column: 3, newName: "Helper")
+        }
+        XCTAssertNil(rename)
+
+        // Capability guards mean no navigation request was sent at all.
+        let methods = fake.lspMethods()
+        for forbidden in [
+            "textDocument/hover", "textDocument/definition",
+            "textDocument/typeDefinition", "textDocument/references",
+            "textDocument/prepareRename", "textDocument/rename",
+        ] {
+            XCTAssertFalse(methods.contains(forbidden),
+                           "unexpected LSP request: \(forbidden)")
+        }
+        session.disconnect()
+    }
+
+    func testRemoteTextEditApplierUsesUTF16Positions() throws {
+        let text = "class Day01 {\n  Util u;\n}\n"
+        let updated = try RemoteTextEditApplier.apply([
+            RemoteTextEdit(startLine: 0, startCharacter: 6, endLine: 0, endCharacter: 11,
+                           newText: "Helper"),
+            RemoteTextEdit(startLine: 1, startCharacter: 2, endLine: 1, endCharacter: 6,
+                           newText: "Helper"),
+        ], to: text)
+        XCTAssertEqual(updated, "class Helper {\n  Helper u;\n}\n")
+
+        // Non-ASCII text: LSP columns are UTF-16 units.
+        let emoji = "let x = \"😀\"; Util\n"
+        let edited = try RemoteTextEditApplier.apply([
+            RemoteTextEdit(startLine: 0, startCharacter: 14, endLine: 0, endCharacter: 18,
+                           newText: "Helper"),
+        ], to: emoji)
+        XCTAssertEqual(edited, "let x = \"😀\"; Helper\n")
+
+        XCTAssertThrowsError(try RemoteTextEditApplier.apply([
+            RemoteTextEdit(startLine: 9, startCharacter: 0, endLine: 9, endCharacter: 1,
+                           newText: "x"),
+        ], to: text))
+        XCTAssertThrowsError(try RemoteTextEditApplier.apply([
+            RemoteTextEdit(startLine: 0, startCharacter: 0, endLine: 1, endCharacter: 0,
+                           newText: "x"),
+            RemoteTextEdit(startLine: 0, startCharacter: 2, endLine: 0, endCharacter: 4,
+                           newText: "y"),
+        ], to: text))
     }
 
     // MARK: - Remote gf / :e (wave 2d)

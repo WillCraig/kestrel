@@ -1911,6 +1911,17 @@ public final class MetalEditorView: UIView {
 
     // MARK: - Caret / selection mutation
 
+    /// Caret rectangle in this view's bounds, for host overlays such as
+    /// the remote LSP hover card. Nil when the caret is scrolled out of
+    /// view or layout has no line metrics yet.
+    public func caretRectInBounds() -> CGRect? {
+        let geometry = self.geometry
+        guard geometry.lineHeight > 0 else { return nil }
+        let rect = geometry.caretRect(
+            forCharacterIndex: caretCharIndex, scrollOffset: scrollOffset)
+        return rect.intersection(bounds).isNull ? nil : rect
+    }
+
     /// The selected character range (collapsed at the caret when there
     /// is no anchor).
     public var selectedRange: Range<Int> {

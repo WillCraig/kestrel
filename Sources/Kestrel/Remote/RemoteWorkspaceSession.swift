@@ -422,6 +422,192 @@ final class RemoteWorkspaceSession: ObservableObject {
         }
     }
 
+    /// Opens or focuses a host file in `model`, reading it only through
+    /// this remote session (never local FileManager) and syncing it with
+    /// the workspace language server. Returns false (with `errorMessage`)
+    /// when the file cannot be read or is a directory.
+    @discardableResult
+    func openRemoteFile(at path: String, into model: EditorWindowModel) async -> Bool {
+        guard let workspace = openWorkspace else { return false }
+        if let existing = model.document(forPath: path) {
+            model.select(path: existing.path)
+            return true
+        }
+        do {
+            let stat = try await stat(at: path)
+            guard stat.kind != .directory else { return false }
+            let fileBytes = stat.size ?? 0
+            model.memoryWatchdog.pollOnce()
+            let assessment = LargeFileAssessor.assess(
+                fileBytes: fileBytes,
+                availableBytes: model.memoryWatchdog.availableBytes,
+                thresholds: model.memoryWatchdog.thresholds,
+                limits: model.largeFileLimits)
+            let text: String
+            let holdsFullText: Bool
+            if assessment.degradation == .previewOnly {
+                text = try await readText(
+                    at: path, maxBytes: assessment.previewByteLimit).text
+                holdsFullText = false
+            } else {
+                text = try await readText(at: path)
+                holdsFullText = true
+            }
+            model.openRemoteTextFile(
+                atRemotePath: path,
+                text: text,
+                hostID: workspace.host.id,
+                hostName: workspace.host.displayName,
+                fileBytes: fileBytes,
+                degradation: holdsFullText ? assessment.degradation : .previewOnly,
+                largeFileAssessment: assessment,
+                holdsFullText: holdsFullText)
+            if let lsp = await ensureLsp(forFileAt: path) {
+                try? await lsp.didOpen(path: path, text: text)
+            }
+            return true
+        } catch {
+            errorMessage = "Couldn't open “\(Self.baseName(path))” on \(workspace.host.displayName). \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    // MARK: - Language server navigation (issue #193)
+
+    /// Hover at a 1-based editor position. Nil when no server is
+    /// running, the server doesn't advertise hover, or it has no info.
+    func hover(atPath path: String, line: Int, column: Int) async throws -> RemoteHoverInfo? {
+        guard let lsp = lspSession else { return nil }
+        return try await lsp.hover(
+            path: path, line: max(0, line - 1), character: max(0, column - 1))
+    }
+
+    /// Definition targets at a 1-based editor position, resolved to
+    /// host paths.
+    func definition(
+        atPath path: String, line: Int, column: Int
+    ) async throws -> [RemoteNavigationTarget] {
+        guard let lsp = lspSession else { return [] }
+        return try await lsp.definition(
+            path: path, line: max(0, line - 1), character: max(0, column - 1))
+    }
+
+    func typeDefinition(
+        atPath path: String, line: Int, column: Int
+    ) async throws -> [RemoteNavigationTarget] {
+        guard let lsp = lspSession else { return [] }
+        return try await lsp.typeDefinition(
+            path: path, line: max(0, line - 1), character: max(0, column - 1))
+    }
+
+    /// References at a 1-based editor position, with host line
+    /// previews read through the remote session for the result rows.
+    func references(
+        atPath path: String, line: Int, column: Int,
+        includeDeclaration: Bool = true
+    ) async throws -> [RemoteReferenceItem] {
+        guard let lsp = lspSession else { return [] }
+        let targets = try await lsp.references(
+            path: path, line: max(0, line - 1), character: max(0, column - 1),
+            includeDeclaration: includeDeclaration)
+        var lineCache: [String: [String]] = [:]
+        var items: [RemoteReferenceItem] = []
+        items.reserveCapacity(targets.count)
+        for target in targets {
+            if lineCache[target.path] == nil {
+                if let text = try? await readText(at: target.path) {
+                    lineCache[target.path] = text.components(separatedBy: "\n")
+                } else {
+                    lineCache[target.path] = []
+                }
+            }
+            let lines = lineCache[target.path] ?? []
+            let index = target.line - 1
+            let preview = lines.indices.contains(index)
+                ? lines[index].trimmingCharacters(in: .whitespaces)
+                : nil
+            items.append(RemoteReferenceItem(target: target, preview: preview))
+        }
+        return items
+    }
+
+    func prepareRename(
+        atPath path: String, line: Int, column: Int
+    ) async throws -> RemoteRenamePlaceholder? {
+        guard let lsp = lspSession else { return nil }
+        return try await lsp.prepareRename(
+            path: path, line: max(0, line - 1), character: max(0, column - 1))
+    }
+
+    /// Renames the symbol at a 1-based editor position, returning the
+    /// host-path workspace edit (nil when rename isn't advertised).
+    func renameSymbol(
+        atPath path: String, line: Int, column: Int, newName: String
+    ) async throws -> RemoteWorkspaceEdit? {
+        guard let lsp = lspSession else { return nil }
+        return try await lsp.rename(
+            path: path, line: max(0, line - 1), character: max(0, column - 1),
+            newName: newName)
+    }
+
+    /// Applies a workspace edit through the remote write path: every
+    /// affected host file is read, patched, and written atomically
+    /// through the daemon (never local FileManager). Open remote
+    /// documents update in place, and the language server receives
+    /// didChange for documents it has open. If a later write fails,
+    /// already-written host files are restored.
+    func applyWorkspaceEdit(
+        _ edit: RemoteWorkspaceEdit,
+        updating model: EditorWindowModel? = nil
+    ) async throws -> RemoteRenameOutcome {
+        guard !edit.isEmpty else {
+            return RemoteRenameOutcome(changedPaths: [], editCount: 0)
+        }
+        let paths = edit.editsByPath.keys.sorted()
+        var originals: [String: String] = [:]
+        var updates: [(path: String, text: String)] = []
+        for path in paths {
+            guard let edits = edit.editsByPath[path], !edits.isEmpty else { continue }
+            let hostText = try await readText(at: path)
+            let openDirtyText = model?.document(forPath: path).flatMap { document -> String? in
+                guard document.isRemote, document.holdsFullText,
+                      !document.isPreviewOnly, document.isDirty else { return nil }
+                return document.text
+            }
+            let base = openDirtyText ?? hostText
+            let newText = try RemoteTextEditApplier.apply(edits, to: base)
+            originals[path] = hostText
+            updates.append((path, newText))
+        }
+        var written: [String] = []
+        do {
+            for update in updates {
+                try await writeText(update.text, at: update.path)
+                written.append(update.path)
+            }
+        } catch {
+            for path in written.reversed() {
+                if let original = originals[path] {
+                    try? await writeText(original, at: path)
+                }
+            }
+            throw error
+        }
+        if let model {
+            for update in updates {
+                _ = model.applyRemoteHostText(update.text, forPath: update.path)
+            }
+        }
+        if let lsp = lspSession {
+            for update in updates {
+                await lsp.didChangeIfOpen(path: update.path, text: update.text)
+            }
+        }
+        return RemoteRenameOutcome(
+            changedPaths: updates.map(\.path),
+            editCount: edit.editCount)
+    }
+
     // MARK: - Tasks and run plans on the host
 
     /// Whether `path` exists on the host (file or directory).
