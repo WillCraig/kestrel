@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 @testable import Kestrel
@@ -602,6 +603,63 @@ final class ScratchpadSidebarTests: XCTestCase {
 
         XCTAssertTrue(restored.openTextFile(at: file))
         XCTAssertEqual(restored.document(forPath: file.path)?.text, "on disk\n")
+    }
+
+    // MARK: - Lead bug regression (issue #188): stale find/replace on switch
+
+    /// Dirty Test.swift open, Switch Without Saving into the Scratchpad:
+    /// a whole-document Replace All request deferred from the previous
+    /// document must never be applied to the newly selected scratch
+    /// document (which previously overwrote the scratch file on disk
+    /// via autosave with Test.swift's buffer).
+    func testSwitchingToScratchDocNeverReplaysPreviousDocumentsReplaceAll() throws {
+        let root = try makeScratchpad()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scratchFile = try seedScratchFile(
+            in: root, name: "Scratch 2026-12-25 13.46.txt", text: "scratch original\n")
+        let elsewhere = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Workspace188-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: elsewhere, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: elsewhere) }
+        let testFile = elsewhere.appendingPathComponent("Test.swift")
+        try "struct Greeter {}\n".write(to: testFile, atomically: true, encoding: .utf8)
+
+        let model = scratchModel(root: root, debounce: 60)
+        XCTAssertTrue(model.openTextFile(at: testFile))
+        model.updateText("struct shouter {}\n", forPath: testFile.path)
+        XCTAssertTrue(model.openTextFile(at: scratchFile))
+        model.select(path: testFile.path)
+        XCTAssertEqual(try String(contentsOf: testFile, encoding: .utf8), "struct Greeter {}\n")
+
+        let testDocument = try XCTUnwrap(model.nativeDocument(forPath: testFile.path))
+        let scratchDocument = try XCTUnwrap(model.nativeDocument(forPath: scratchFile.path))
+        let view = MetalEditorView(document: testDocument)
+
+        // Replace All computes a whole-document request against Test.swift.
+        let replaced = "struct shouter {}\n"
+        let staleRequest = EditorFindReplaceRequest(
+            range: 0..<testDocument.text.count,
+            insertion: replaced,
+            targetPath: testFile.path)
+        view.applyFindReplace(staleRequest)
+        XCTAssertEqual(testDocument.text, replaced)
+
+        // Switch to the scratch file (as the workspace switch does).
+        model.select(path: scratchFile.path)
+        view.attach(document: scratchDocument)
+
+        // A deferred replay of the old document's request must be refused.
+        view.applyFindReplace(staleRequest)
+        XCTAssertEqual(scratchDocument.text, "scratch original\n")
+        XCTAssertEqual(model.document(forPath: scratchFile.path)?.isDirty, false)
+
+        // Autosave/flush must leave the scratch file on disk untouched.
+        XCTAssertEqual(model.flushAutosave(), [])
+        XCTAssertEqual(
+            try String(contentsOf: scratchFile, encoding: .utf8), "scratch original\n")
+        XCTAssertEqual(
+            try String(contentsOf: testFile, encoding: .utf8), "struct Greeter {}\n")
     }
 
     func testRestoredMissingScratchDocStaysEmptyPlaceholder() throws {

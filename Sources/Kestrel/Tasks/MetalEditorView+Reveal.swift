@@ -29,11 +29,25 @@ public struct EditorFindReplaceRequest: Equatable {
     public var range: Range<Int>
     public var insertion: String
     public var token: UUID
+    /// Path of the document this edit was computed against. A pending
+    /// request can outlive a tab/document switch (the representable
+    /// defers application to the next main turn), so the view refuses
+    /// to apply it once a different document is attached — a whole-
+    /// document Replace All range from the previous document must
+    /// never land in the new one (issue #188). Nil keeps the legacy
+    /// unrestricted behavior for direct view tests/callers.
+    public var targetPath: String?
 
-    public init(range: Range<Int>, insertion: String, token: UUID = UUID()) {
+    public init(
+        range: Range<Int>,
+        insertion: String,
+        token: UUID = UUID(),
+        targetPath: String? = nil
+    ) {
         self.range = range
         self.insertion = insertion
         self.token = token
+        self.targetPath = targetPath
     }
 }
 
@@ -107,6 +121,10 @@ extension MetalEditorView {
     /// All passes the whole document range, so it is exactly one
     /// undo step like the core's one-transaction `replace_all`.
     public func applyFindReplace(_ request: EditorFindReplaceRequest) {
+        guard let document, !document.isPreviewOnly else { return }
+        if let targetPath = request.targetPath, document.path != targetPath {
+            return
+        }
         performEdit(range: request.range, insertion: request.insertion)
     }
 }
