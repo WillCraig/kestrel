@@ -3,7 +3,7 @@ import XCTest
 @testable import Kestrel
 
 /// Issue #741 shell slice S: usable editor-owned folds through the
-/// shell's core fold authority (real KestrelCore.xcframework), pure
+/// shell's engine fold authority, pure
 /// display-row mapping, fold-aware rendering hit-testing, Vim fold
 /// keys, navigation never resting on hidden lines, and edit/undo
 /// around closed folds without text or fold corruption.

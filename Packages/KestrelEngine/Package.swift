@@ -91,7 +91,7 @@ let package = Package(
         .testTarget(name: "KestrelRemoteTests", dependencies: ["KestrelRemote", "KestrelTestSupport"], path: "Tests/KestrelRemoteTests"),
         .testTarget(name: "KestrelTasksTests", dependencies: ["KestrelTasks", "KestrelTestSupport"], path: "Tests/KestrelTasksTests"),
         .testTarget(name: "KestrelGitTests", dependencies: ["KestrelGit", "KestrelSSH", "KestrelTestSupport"], path: "Tests/KestrelGitTests"),
-        .testTarget(name: "KestrelTerminalTests", dependencies: ["KestrelTerminal", "KestrelTestSupport"], path: "Tests/KestrelTerminalTests"),
+        .testTarget(name: "KestrelTerminalTests", dependencies: ["KestrelTerminal", "KestrelTestSupport"], path: "Tests/KestrelTerminalTests", resources: [.copy("Fixtures")]),
         .testTarget(
             name: "KestrelIntegrationTests",
             dependencies: [

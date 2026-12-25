@@ -1,4 +1,0 @@
-Traceback (most recent call last):
-  File "day01.py", line 9, in <module>
-    run()
-ZeroDivisionError: division by zero

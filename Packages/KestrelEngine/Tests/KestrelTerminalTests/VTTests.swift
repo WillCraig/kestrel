@@ -399,13 +399,10 @@ final class VTTests: XCTestCase {
     // core/crates/terminal/src/vt.rs::fuzz_seed_corpus_replays_without_panic
     func testFuzzSeedCorpusReplaysWithoutPanic() throws {
         let testFile = URL(fileURLWithPath: #filePath)
-        let repoRoot = testFile
+        let corpus = testFile
             .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let corpus = repoRoot.appendingPathComponent("core/fuzz/corpus/terminal")
+            .appendingPathComponent("Fixtures")
+            .appendingPathComponent("terminal-fuzz")
         let fm = FileManager.default
         var isDir: ObjCBool = false
         XCTAssertTrue(fm.fileExists(atPath: corpus.path, isDirectory: &isDir), "fuzz seed corpus exists")

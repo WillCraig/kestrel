@@ -3,10 +3,9 @@ import XCTest
 
 /// Issue #30: live remote task execution through kestrel-capi.
 ///
-/// `CoreTaskRunner` talks to the real linked core (the unit-test
-/// host links `KestrelCore.xcframework` rebuilt from current
-/// kestrel-core main), so start/feed/cancel/problems are exercised
-/// against the genuine `kestrel_task_runner_*` state machine and
+/// `CoreTaskRunner` talks to the pure-Swift task runner in the
+/// engine, so start/feed/cancel/problems are exercised
+/// against the genuine task-runner state machine and
 /// genuine `kestrel-remote-proto` frames. The transport tests drive
 /// that machine through `CapiExecTransport` + `TaskRunViewModel`
 /// with `FakeDaemonChannel` — a scripted daemon speaking the real
