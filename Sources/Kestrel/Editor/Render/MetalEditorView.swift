@@ -23,6 +23,27 @@ struct DocumentBufferKey: Equatable {
     var version: UInt64
 }
 
+/// Presentation inputs whose change invalidates every retained pixel:
+/// theme, font, viewport size, wrap mode, fold layout and IME composition.
+/// A change forces a full redraw even when the view only queued partial
+/// damage (issue #181 safety rule).
+struct FrameStructureKey: Equatable {
+    var theme: EditorFrameBuilder.Theme
+    var fontName: String
+    var fontSize: CGFloat
+    var boundsSize: CGSize
+    var wrapEnabled: Bool
+    var foldVersion: UInt64
+    var isComposing: Bool
+}
+
+/// One viewport geometry snapshot for engine damage calculation.
+struct EngineDamageSnapshot {
+    var state: EditorFrameDamageState
+    var offsetY: Float
+    var width: Float
+}
+
 /// Routes `UIView`/edit-menu undo/redo to the attached document's single
 /// Editor undo tree instead of a view-local snapshot stack.
 final class DocumentUndoManager: UndoManager {
@@ -530,6 +551,9 @@ public final class MetalEditorView: UIView {
     private(set) var didRenderFirstFrame = false
     private(set) var pendingDamage: [DisplayListDamageRect] = []
     private(set) var fullRedrawPending = true
+    /// Structural presentation key of the last built frame; a change
+    /// forces `.fullRedraw` regardless of queued partial damage.
+    private var lastFrameStructure: FrameStructureKey?
     private var caretBlinkVisible = true
     /// Text snapshot cache keyed by buffer identity (never authority;
     /// dropped on every buffer mutation).
@@ -1256,6 +1280,15 @@ public final class MetalEditorView: UIView {
             pendingDamage.removeAll()
             needsFrame = true
         }
+        // Structural changes that bypass view setters (e.g. an editor wrap
+        // toggle) still must repaint the whole viewport on the next tick.
+        if lastFrameStructure != nil,
+           currentFrameStructure() != lastFrameStructure
+        {
+            fullRedrawPending = true
+            pendingDamage.removeAll()
+            needsFrame = true
+        }
         guard needsFrame,
               directRenderer != nil || legacyRenderer != nil,
               let metalLayer,
@@ -1277,12 +1310,14 @@ public final class MetalEditorView: UIView {
     }
 
     /// Encodes/renders one pending frame. If the renderer drops or fails
-    /// the frame (ring backpressure, backing/blit failure), pending
-    /// damage, full-redraw state and `needsFrame` are preserved so the
-    /// next display-link tick retries instead of leaving stale pixels.
+    /// the frame (ring backpressure, backing/blit failure), no pixels were
+    /// presented or retained: the view keeps `needsFrame` set and escalates
+    /// the retry to a full redraw so the next display-link tick cannot skip
+    /// a redraw or reuse stale scissored damage.
     @discardableResult
     private func renderDisplayFrame(drawable: CAMetalDrawable) -> Bool {
         var shouldConsume = false
+        var droppedFrame = false
         let interval = signposter.beginInterval("EditorFrame")
         defer {
             signposter.endInterval("EditorFrame", interval)
@@ -1290,6 +1325,12 @@ public final class MetalEditorView: UIView {
                 needsFrame = false
                 pendingDamage.removeAll()
                 fullRedrawPending = false
+            } else if droppedFrame {
+                // Never skip a redraw after a dropped/backpressured frame;
+                // escalate the retry to a full redraw.
+                fullRedrawPending = true
+                pendingDamage.removeAll()
+                needsFrame = true
             }
         }
 
@@ -1304,9 +1345,10 @@ public final class MetalEditorView: UIView {
         case .direct(let result):
             if let directRenderer {
                 presented = directRenderer.render(
-                    frame: result.frame, to: drawable, font: ctFont,
-                    scale: displayScale, clearColor: clearColor)
+                    frame: result.frame, damage: result.damage, to: drawable,
+                    font: ctFont, scale: displayScale, clearColor: clearColor)
                 shouldConsume = presented
+                droppedFrame = !presented
             } else {
                 shouldConsume = true
             }
@@ -1316,6 +1358,7 @@ public final class MetalEditorView: UIView {
                     frameBytes: blob, drawable: drawable, font: ctFont,
                     scale: displayScale, clearColor: clearColor)
                 shouldConsume = presented
+                droppedFrame = !presented
             } else {
                 shouldConsume = true
             }
@@ -1334,6 +1377,28 @@ public final class MetalEditorView: UIView {
         return presented
     }
 
+    /// Current structural presentation inputs that must trigger a full
+    /// redraw when they change (theme/font/viewport/wrap/fold/composition).
+    private func currentFrameStructure() -> FrameStructureKey {
+        FrameStructureKey(
+            theme: theme,
+            fontName: uiFont.fontName,
+            fontSize: uiFont.pointSize,
+            boundsSize: bounds.size,
+            wrapEnabled: document?.editor.config.wrapEnabled ?? false,
+            foldVersion: document?.foldVersion ?? 0,
+            isComposing: document?.isComposingMarkedText ?? false)
+    }
+
+    /// Returns true exactly once when the structural key differs from the
+    /// last built frame, and records the new key.
+    private func consumeFrameStructureChange() -> Bool {
+        let current = currentFrameStructure()
+        defer { lastFrameStructure = current }
+        guard let lastFrameStructure else { return false }
+        return lastFrameStructure != current
+    }
+
     /// Builds one live direct CoreText/per-face frame through the attached
     /// document's single Editor authority. No `EditorFrameBuilder.build`
     /// layout and no KDL1 encode happen here; the result is consumed
@@ -1342,9 +1407,11 @@ public final class MetalEditorView: UIView {
         fullRedraw: Bool,
         damage: [DisplayListDamageRect]
     ) -> LiveEditorFrameResult {
+        let structureChanged = consumeFrameStructureChange()
+        let forceFullRedraw = fullRedraw || structureChanged
         let additional = (columnSelectionRanges ?? vimAdditionalSelectionRanges ?? [])
             + findHighlightRanges + (vimYankFlashRanges ?? [])
-        let explicitDamage: EditorFrameDamage = fullRedraw
+        let explicitDamage: EditorFrameDamage = forceFullRedraw
             ? .fullRedraw
             : .rects(damage.map {
                 DamageRect(x: $0.x, y: $0.y, w: $0.w, h: $0.h)
@@ -1387,13 +1454,16 @@ public final class MetalEditorView: UIView {
         fullRedraw: Bool,
         damage: [DisplayListDamageRect]
     ) -> PreparedDisplayFrame {
+        let structureChanged = consumeFrameStructureChange()
+        let effectiveFullRedraw = fullRedraw || structureChanged
         if usesDirectFramePath, directRenderer != nil {
-            return .direct(makeDirectFrame(fullRedraw: fullRedraw, damage: damage))
+            return .direct(
+                makeDirectFrame(fullRedraw: effectiveFullRedraw, damage: damage))
         }
         guard legacyRenderer != nil else { return .unavailable }
 
         let snapshotText = text
-        let frameDamage = fullRedraw ? [] : damage
+        let frameDamage = effectiveFullRedraw ? [] : damage
         let frameLines = builder.splitLines(snapshotText)
         let currentFoldMap = foldMap
         let visibleRows = builder.visibleLineRange(
@@ -1929,6 +1999,72 @@ public final class MetalEditorView: UIView {
         return min(anchor, caretCharIndex)..<max(anchor, caretCharIndex)
     }
 
+    /// Captures engine damage state and viewport mapping for the next
+    /// frame geometry (same font/width/gutter/scroll inputs as
+    /// `LiveEditorFrameSource`). Returns nil when the viewport is empty.
+    private func engineDamageSnapshot(
+        for document: NativeEditorDocument
+    ) -> EngineDamageSnapshot? {
+        guard bounds.width > 0, bounds.height > 0 else { return nil }
+        let width = Float(bounds.width)
+        let height = Float(bounds.height)
+        let configuration = EditorGeometrySupport.configuration(theme: theme)
+        EditorGeometrySupport.synchronize(
+            editor: document.editor, font: ctFont,
+            viewportWidth: width, configuration: configuration)
+        let options = EditorGeometrySupport.layoutOptions(for: configuration)
+        let rows = document.editor.visibleDisplayRows(
+            scrollOffsetY: Float(scrollOffset.y),
+            viewportHeight: height,
+            widthPoints: width,
+            options: options)
+        let viewport = Viewport(
+            firstRow: rows.lowerBound, rowCount: rows.count,
+            widthPoints: width)
+        let frameOptions = EditorFrameOptions(
+            showGutter: theme.showLineNumbers,
+            gutterStyle: .padded(),
+            contentInsetTop: Float(EditorGeometrySupport.defaultContentInsetTop),
+            contentInsetLeft: Float(EditorGeometrySupport.defaultContentInsetLeft))
+        let state = document.editor.frameDamageState(
+            for: viewport,
+            theme: LiveEditorFrameSource.frameTheme(theme),
+            options: frameOptions)
+        let lineHeight = document.editor.activeLayoutContext.lineHeight
+        let offsetY = Float(EditorGeometrySupport.defaultContentInsetTop)
+            + Float(rows.lowerBound) * lineHeight
+            - Float(scrollOffset.y)
+        return EngineDamageSnapshot(state: state, offsetY: offsetY, width: width)
+    }
+
+    /// Turns engine row-local damage into viewport-space redraw requests.
+    /// Engine `.fullRedraw`/`.none`/empty bands request a full repaint so a
+    /// committed edit can never leave stale pixels.
+    private func requestEngineDamage(
+        old: EngineDamageSnapshot?, new: EngineDamageSnapshot?
+    ) {
+        guard let old, let new else {
+            requestRedraw(.full)
+            return
+        }
+        let damage = EditorFrameDamageCalculator.compute(
+            old: old.state, new: new.state, viewportWidth: new.width)
+        switch damage {
+        case .fullRedraw, .none:
+            requestRedraw(.full)
+        case .rects(let rects):
+            guard !rects.isEmpty else {
+                requestRedraw(.full)
+                return
+            }
+            let offsetY = new.offsetY
+            requestRedraw(.damage(rects.map {
+                DisplayListDamageRect(
+                    x: $0.x, y: $0.y + offsetY, w: $0.w, h: $0.h)
+            }))
+        }
+    }
+
     private func caretDamageRect() -> DisplayListDamageRect {
         let geometry = self.geometry
         let rect = geometry.caretRect(
@@ -2021,6 +2157,7 @@ public final class MetalEditorView: UIView {
     ) {
         guard let document, !document.isPreviewOnly else { return }
         let oldText = text
+        let oldDamage = engineDamageSnapshot(for: document)
         let lower = max(0, min(range.lowerBound, oldText.count))
         let upper = max(lower, min(range.upperBound, oldText.count))
         let scalarRange = scalarRange(forCharRange: lower..<upper)
@@ -2039,25 +2176,11 @@ public final class MetalEditorView: UIView {
         columnSelectionRanges = nil
         clampScrollOffset()
 
-        let metrics = currentFontMetrics
-        let damage: [DisplayListDamageRect]
-        if document.editor.config.wrapEnabled
-            || !document.foldState.hiddenLines.isEmpty
-        {
-            // Wrapped/folded rows do not map 1:1 to logical lines; the
-            // legacy builder damage helper cannot band them safely.
-            damage = []
-        } else {
-            damage = builder.damageRects(oldText: oldText, newText: newText,
-                                         viewportSize: bounds.size,
-                                         scrollOffset: scrollOffset, metrics: metrics,
-                                         theme: theme, foldMap: foldMap)
-        }
-        if damage.isEmpty {
-            requestRedraw(.full)
-        } else {
-            requestRedraw(.damage(damage))
-        }
+        // Damage comes from the engine's display-row calculator, so wrapped
+        // and folded layouts get exact visual-row bands instead of the
+        // legacy builder's full-redraw fallback.
+        requestEngineDamage(
+            old: oldDamage, new: engineDamageSnapshot(for: document))
         updateAccessibility()
         refreshTouchOverlays()
         onTextChange?(newText, newCaret)
@@ -2444,6 +2567,7 @@ extension MetalEditorView {
         }
         let selectionAfter = SelectionSet([
             Selection(anchor: newCaretScalar, head: newCaretScalar)])
+        let oldDamage = engineDamageSnapshot(for: document)
         notifyTextInputDelegateTextWillChange()
         performViewDocumentMutation {
             _ = try? document.replaceHunks(
@@ -2454,25 +2578,8 @@ extension MetalEditorView {
         columnSelectionRanges = nil
         clampScrollOffset()
 
-        let metrics = currentFontMetrics
-        let damage: [DisplayListDamageRect]
-        if document.editor.config.wrapEnabled
-            || !document.foldState.hiddenLines.isEmpty
-        {
-            // Wrapped/folded rows do not map 1:1 to logical lines; the
-            // legacy builder damage helper cannot band them safely.
-            damage = []
-        } else {
-            damage = builder.damageRects(oldText: oldText, newText: newText,
-                                         viewportSize: bounds.size,
-                                         scrollOffset: scrollOffset, metrics: metrics,
-                                         theme: theme, foldMap: foldMap)
-        }
-        if damage.isEmpty {
-            requestRedraw(.full)
-        } else {
-            requestRedraw(.damage(damage))
-        }
+        requestEngineDamage(
+            old: oldDamage, new: engineDamageSnapshot(for: document))
         updateAccessibility()
         refreshTouchOverlays()
         onTextChange?(newText, newCaret)

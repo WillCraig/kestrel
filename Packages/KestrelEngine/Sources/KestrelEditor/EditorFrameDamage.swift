@@ -14,11 +14,12 @@
 // `firstRow` (slot = row - firstRow). The shell's `EditorFrameBuilder`
 // used points with content insets/scroll offset; the host maps its
 // scroll offset to `firstRow` before calling this helper. Folds or soft
-// wrap make logical lines and display rows diverge, so those layouts
-// fall back to a full redraw rather than guessing a band. Identical
-// snapshots return `.none` before that check, so hosts must force a full
-// redraw on any fold range/open-state change even when the snapshot is
-// otherwise unchanged.
+// wrap make logical lines and display rows diverge; when the state
+// carries `lineDisplayRowRanges` (populated by `Editor.frameDamageState`)
+// the calculator damages the exact visual rows, otherwise it falls back
+// to a full redraw rather than guessing a band. Identical snapshots
+// return `.none`, so hosts must still force a full redraw on any fold
+// range/open-state change even when the snapshot is otherwise unchanged.
 
 import Foundation
 import KestrelRender
@@ -73,11 +74,19 @@ public struct EditorFrameDamageState: Equatable, Sendable {
     public var gutterWidth: Float
     public var selections: [Range<Int>]
     /// True when folds or soft wrap are active (logical lines and
-    /// display rows no longer map 1:1). Any non-identical change then
-    /// reports a full redraw. Identical snapshots still return `.none`, so
+    /// display rows no longer map 1:1). When `lineDisplayRowRanges` is
+    /// supplied, changes damage the exact visual rows instead of falling
+    /// back to a full redraw. Identical snapshots still return `.none`, so
     /// the host must force full redraw on fold range/open-state changes
     /// regardless of equality.
     public var hasVariableRowLayout: Bool
+    /// Optional mapping from each logical line to the visible display-row
+    /// range it occupies (absolute 0-based document display rows). Hidden
+    /// lines map to the row range of the covering closed fold's header so
+    /// an edit inside a fold damages the visible header row. When this is
+    /// nil (or does not match `lines.count`) a variable-row layout still
+    /// falls back to `.fullRedraw`.
+    public var lineDisplayRowRanges: [Range<Int>]?
 
     public init(
         lines: [String],
@@ -87,7 +96,8 @@ public struct EditorFrameDamageState: Equatable, Sendable {
         lineHeight: Float = 0,
         gutterWidth: Float = 0,
         selections: [Range<Int>] = [],
-        hasVariableRowLayout: Bool = false
+        hasVariableRowLayout: Bool = false,
+        lineDisplayRowRanges: [Range<Int>]? = nil
     ) {
         self.lines = lines
         if let lineStarts, lineStarts.count == lines.count {
@@ -110,6 +120,7 @@ public struct EditorFrameDamageState: Equatable, Sendable {
         self.gutterWidth = gutterWidth
         self.selections = selections
         self.hasVariableRowLayout = hasVariableRowLayout
+        self.lineDisplayRowRanges = lineDisplayRowRanges
     }
 }
 
@@ -119,10 +130,13 @@ public struct EditorFrameDamageState: Equatable, Sendable {
 public enum EditorFrameDamageCalculator {
     /// Computes the minimum truthful damage between two editor frame
     /// states. Identical states return `.none`. Scroll/row-count/line
-    /// height/gutter-width changes, folds/soft wrap, or invalid geometry
+    /// height/gutter-width changes, variable-row layouts without a
+    /// display-row map, fold/wrap structural changes, or invalid geometry
     /// return `.fullRedraw`. Text edits return one band from the first
     /// differing row to the last (or to the viewport bottom when the
-    /// line count changed). Selection/caret changes add the affected
+    /// line count changed or a change reflows wrapped rows). With a
+    /// `lineDisplayRowRanges` mapping, wrapped and folded layouts damage
+    /// their exact visual rows. Selection/caret changes add the affected
     /// old and new rows. Offscreen edits/selections return `.none`.
     public static func compute(
         old: EditorFrameDamageState,
@@ -144,8 +158,21 @@ public enum EditorFrameDamageCalculator {
         {
             return .fullRedraw
         }
-        if old.hasVariableRowLayout || new.hasVariableRowLayout {
+        if old.hasVariableRowLayout != new.hasVariableRowLayout {
             return .fullRedraw
+        }
+        let variableRows = old.hasVariableRowLayout || new.hasVariableRowLayout
+        if variableRows {
+            guard let oldRows = old.lineDisplayRowRanges,
+                  let newRows = new.lineDisplayRowRanges,
+                  oldRows.count == old.lines.count,
+                  newRows.count == new.lines.count
+            else { return .fullRedraw }
+            // A fold open/close or wrap-width change with identical text
+            // reflows every row below it; repaint the whole viewport.
+            if old.lines == new.lines && oldRows != newRows {
+                return .fullRedraw
+            }
         }
         guard newGeo.rowCount > 0 else { return .none }
 
@@ -153,6 +180,25 @@ public enum EditorFrameDamageCalculator {
         let rowCount = newGeo.rowCount
         let lineHeight = newGeo.lineHeight
         var intervals: [Range<Int>] = []
+
+        func appendRows(_ rows: Range<Int>) {
+            let lo = max(rowTop, rows.lowerBound)
+            let hi = min(rowTop + rowCount, rows.upperBound)
+            guard lo < hi else { return }
+            intervals.append((lo - rowTop)..<(hi - rowTop))
+        }
+
+        func appendLine(_ line: Int, state: EditorFrameDamageState) {
+            appendRows(displayRowRange(for: line, state: state))
+        }
+
+        func appendToViewportBottom(fromLine line: Int, state: EditorFrameDamageState) {
+            let start = displayRowRange(for: line, state: state).lowerBound
+            let lo = max(rowTop, start)
+            let hi = rowTop + rowCount
+            guard lo < hi else { return }
+            intervals.append((lo - rowTop)..<(hi - rowTop))
+        }
 
         if old.lines != new.lines {
             let oldCount = old.lines.count
@@ -166,11 +212,10 @@ public enum EditorFrameDamageCalculator {
             if oldCount != newCount {
                 // Lines below the first difference shift: damage from
                 // that row to the viewport bottom. An insert entirely
-                // below the viewport changes nothing visible.
-                let lower = max(0, firstDiff - rowTop)
-                if lower < rowCount {
-                    intervals.append(lower..<rowCount)
-                }
+                // below the viewport changes nothing visible. Map both
+                // layouts because fold/wrap row mappings may differ.
+                appendToViewportBottom(fromLine: firstDiff, state: old)
+                appendToViewportBottom(fromLine: firstDiff, state: new)
             } else if firstDiff < shared {
                 var lastDiff = firstDiff
                 for index in stride(from: shared - 1, through: firstDiff, by: -1)
@@ -178,31 +223,59 @@ public enum EditorFrameDamageCalculator {
                     lastDiff = index
                     break
                 }
-                let lower = max(0, firstDiff - rowTop)
-                let upper = min(rowCount, lastDiff - rowTop + 1)
-                if lower < upper {
-                    intervals.append(lower..<upper)
+                var rowMapChanged = false
+                if variableRows {
+                    let oldRows = old.lineDisplayRowRanges ?? []
+                    let newRows = new.lineDisplayRowRanges ?? []
+                    for index in 0..<shared where oldRows[index] != newRows[index] {
+                        rowMapChanged = true
+                        break
+                    }
+                }
+                if rowMapChanged {
+                    // Reflow (e.g. a wrapped line gained/lost a visual
+                    // row) shifts every row below the edit.
+                    var earliest = firstDiff
+                    if variableRows,
+                       let oldRows = old.lineDisplayRowRanges,
+                       let newRows = new.lineDisplayRowRanges
+                    {
+                        for index in 0..<shared
+                        where old.lines[index] != new.lines[index]
+                            || oldRows[index] != newRows[index]
+                        {
+                            earliest = index
+                            break
+                        }
+                    }
+                    appendToViewportBottom(fromLine: earliest, state: old)
+                    appendToViewportBottom(fromLine: earliest, state: new)
+                } else {
+                    for line in firstDiff...lastDiff {
+                        appendLine(line, state: new)
+                    }
                 }
             }
         }
 
         if old.selections != new.selections {
-            var affectedLines = Set<Int>()
+            var affectedOld = Set<Int>()
             for range in old.selections {
                 for line in lineRange(for: range, state: old) {
-                    affectedLines.insert(line)
+                    affectedOld.insert(line)
                 }
             }
+            for line in affectedOld.sorted() {
+                appendLine(line, state: old)
+            }
+            var affectedNew = Set<Int>()
             for range in new.selections {
                 for line in lineRange(for: range, state: new) {
-                    affectedLines.insert(line)
+                    affectedNew.insert(line)
                 }
             }
-            for line in affectedLines.sorted() {
-                let slot = line - rowTop
-                if slot >= 0, slot < rowCount {
-                    intervals.append(slot..<(slot + 1))
-                }
+            for line in affectedNew.sorted() {
+                appendLine(line, state: new)
             }
         }
 
@@ -217,6 +290,25 @@ public enum EditorFrameDamageCalculator {
                 h: Float(rows.upperBound - rows.lowerBound) * lineHeight)
         }
         return .rects(rects)
+    }
+
+    /// Absolute display-row range occupied by logical line `line` in
+    /// `state`. Fixed-row layouts map one logical line to one display row;
+    /// layouts with an explicit map use the supplied ranges (and an empty
+    /// range at the end of the document for out-of-range insertion points).
+    private static func displayRowRange(
+        for line: Int, state: EditorFrameDamageState
+    ) -> Range<Int> {
+        if let map = state.lineDisplayRowRanges, map.count == state.lines.count {
+            if line < 0 { return 0..<0 }
+            if line >= map.count {
+                let end = map.last?.upperBound ?? map.count
+                return end..<end
+            }
+            return map[line]
+        }
+        let clamped = max(0, min(line, state.lines.count))
+        return clamped..<(clamped + 1)
     }
 
     private static func geometry(
@@ -292,7 +384,9 @@ extension Editor {
     /// Snapshots the current editor inputs for `EditorFrameDamageCalculator`.
     /// Uses the active layout context's advance/line height and the
     /// supplied theme/options gutter policy, matching the next frame
-    /// request's geometry when the same options are used. Call once
+    /// request's geometry when the same options are used. For wrap/fold
+    /// layouts the snapshot also carries each logical line's visible
+    /// display-row range so edits damage exact visual rows. Call once
     /// before an update and once after; the pair feeds `compute`.
     /// Overlay/theme/highlight/fold-content changes are not captured here;
     /// the host must request a full redraw for those (see
@@ -302,6 +396,7 @@ extension Editor {
         theme: EditorFrameTheme = .default,
         options: EditorFrameOptions = .frame
     ) -> EditorFrameDamageState {
+        ensureDisplayAt(viewport.widthPoints)
         let context = activeLayoutContext
         let advance = context.charAdvance
         let showGutter = options.showGutter ?? (config.showGutter && theme.showLineNumbers)
@@ -327,6 +422,16 @@ extension Editor {
             rangeList.append(lo..<hi)
         }
         let hasVariableRows = config.wrapEnabled || !foldState.hiddenLines.isEmpty
+        var displayRows: [Range<Int>]?
+        if hasVariableRows {
+            let map = displayMap()
+            var ranges: [Range<Int>] = []
+            ranges.reserveCapacity(lineCount)
+            for index in 0..<lineCount {
+                ranges.append(map.displayRowRange(for: index) ?? 0..<0)
+            }
+            displayRows = ranges
+        }
         return EditorFrameDamageState(
             lines: lines,
             lineStarts: starts,
@@ -335,6 +440,7 @@ extension Editor {
             lineHeight: context.lineHeight,
             gutterWidth: gutter,
             selections: rangeList,
-            hasVariableRowLayout: hasVariableRows)
+            hasVariableRowLayout: hasVariableRows,
+            lineDisplayRowRanges: displayRows)
     }
 }

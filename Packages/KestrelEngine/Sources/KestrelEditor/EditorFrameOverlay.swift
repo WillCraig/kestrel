@@ -108,12 +108,14 @@
 // - Easymotion labels are shaped with the active source and overwrite
 //   scalars one-for-one; a label crossing a soft-wrap segment boundary is
 //   clamped to its starting segment (shell had no soft wrap).
-// - Damage calculation is a pure row-band helper for host use; it is not
-//   wired into the renderer or `MetalEditorView` yet. Folds/soft wrap and
-//   scroll changes intentionally fall back to a full redraw. `.none` damage
-//   still encodes `damage: []` when passed to `frame(_:)`, which KDL1 treats
-//   as a full redraw, so a host that wants to skip rendering must check
-//   `damage == .none` before building/rendering.
+// - Damage calculation is a pure row-band helper wired into the live app
+//   path (`LiveEditorFrameSource` / `MetalEditorView` / `MetalEditorRenderer`).
+//   Wrapped/folded layouts damage exact visual rows through
+//   `Editor.frameDamageState`'s `lineDisplayRowRanges`; scroll changes and
+//   variable layouts without a display-row map intentionally fall back to a
+//   full redraw. `.none` damage still encodes `damage: []` when passed to
+//   `frame(_:)`, which KDL1 treats as a full redraw, so a host that wants to
+//   skip rendering must check `damage == .none` before building/rendering.
 // - The builder still allocates per frame; no zero-allocation or device
 //   frame-budget claim is made.
 

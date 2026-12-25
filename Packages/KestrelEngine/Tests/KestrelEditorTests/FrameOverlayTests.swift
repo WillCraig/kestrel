@@ -1585,6 +1585,145 @@ final class FrameOverlayTests: XCTestCase {
         XCTAssertEqual(rects[0].h, before.lineHeight, accuracy: 1e-3)
     }
 
+    // Wrapped and folded layouts use each logical line's visible display
+    // row range so edits damage exact visual rows instead of full redraw.
+    func testDamageStateUsesVisualRowsForWrappedAndFoldedEdits() throws {
+        let editor = Editor.fromText(
+            "a\nabcdefghijkl\nshort\ntail")
+        editor.setShowGutter(false)
+        let advance = editor.activeLayoutContext.charAdvance
+        let viewportWidth = advance * 6
+        let viewport = Viewport(0, 6, viewportWidth)
+        let lineHeight = editor.activeLayoutContext.lineHeight
+        editor.setWrapEnabled(true)
+
+        let baseline = editor.frameDamageState(for: viewport)
+        XCTAssertTrue(baseline.hasVariableRowLayout)
+        XCTAssertEqual(baseline.lineDisplayRowRanges?.count, 4)
+        let wrappedRows = try XCTUnwrap(baseline.lineDisplayRowRanges?[1])
+        XCTAssertGreaterThan(wrappedRows.count, 1,
+                             "12 chars at 6 columns must wrap into multiple rows")
+        let shortRow = try XCTUnwrap(baseline.lineDisplayRowRanges?[2].lowerBound)
+
+        // Edit a wrapped line in place: all of its visual rows are damaged,
+        // not a single logical row or the whole viewport.
+        let wrappedStart = editor.buffer.lineStartChar(1)
+        let beforeWrapped = baseline
+        _ = try editor.applyReplaceRange(
+            wrappedStart..<(wrappedStart + 12), "ABCDEFGHIJKL",
+            selectionsAfter: SelectionSet([Selection.cursor(0)]),
+            groupableTyping: false)
+        let afterWrapped = editor.frameDamageState(for: viewport)
+        let wrappedDamage = EditorFrameDamageCalculator.compute(
+            old: beforeWrapped, new: afterWrapped, viewportWidth: viewportWidth)
+        guard case .rects(let wrappedRects) = wrappedDamage else {
+            return XCTFail("expected wrapped edit rects, got \(wrappedDamage)")
+        }
+        XCTAssertEqual(wrappedRects, [
+            DamageRect(
+                x: 0, y: Float(wrappedRows.lowerBound) * lineHeight,
+                w: viewportWidth, h: Float(wrappedRows.count) * lineHeight)
+        ])
+
+        // Edit an unwrapped line below the wrapped one: only its own visual
+        // row (not its logical row index) is damaged.
+        let shortStart = editor.buffer.lineStartChar(2)
+        let beforeShort = editor.frameDamageState(for: viewport)
+        _ = try editor.applyReplaceRange(
+            shortStart..<(shortStart + 5), "SHORT",
+            selectionsAfter: SelectionSet([Selection.cursor(0)]),
+            groupableTyping: false)
+        let afterShort = editor.frameDamageState(for: viewport)
+        let shortDamage = EditorFrameDamageCalculator.compute(
+            old: beforeShort, new: afterShort, viewportWidth: viewportWidth)
+        XCTAssertEqual(shortDamage, .rects([
+            DamageRect(
+                x: 0, y: Float(shortRow) * lineHeight,
+                w: viewportWidth, h: lineHeight)
+        ]))
+
+        // Grow the short line so it wraps: rows below reflow, so damage
+        // covers from that visual row to the viewport bottom.
+        let growStart = editor.buffer.lineStartChar(2)
+        let beforeGrow = editor.frameDamageState(for: viewport)
+        _ = try editor.applyReplaceRange(
+            growStart..<(growStart + 5), "shortxyshortxy",
+            selectionsAfter: SelectionSet([Selection.cursor(0)]),
+            groupableTyping: false)
+        let afterGrow = editor.frameDamageState(for: viewport)
+        let growDamage = EditorFrameDamageCalculator.compute(
+            old: beforeGrow, new: afterGrow, viewportWidth: viewportWidth)
+        XCTAssertEqual(growDamage, .rects([
+            DamageRect(
+                x: 0, y: Float(shortRow) * lineHeight,
+                w: viewportWidth, h: Float(viewport.rowCount - shortRow) * lineHeight)
+        ]))
+
+        // Closed fold: hidden lines map to the fold header row, and editing
+        // the header / a visible row after the fold damages the right
+        // visual rows.
+        let folded = Editor.fromText("h0\nh1\nh2\nh3\nh4\nh5")
+        folded.setShowGutter(false)
+        fold(folded, headerLine: 1, hiddenThrough: 2)
+        let foldWidth: Float = 200
+        let foldViewport = Viewport(0, 5, foldWidth)
+        let foldHeight = folded.activeLayoutContext.lineHeight
+        let beforeFold = folded.frameDamageState(for: foldViewport)
+        XCTAssertTrue(beforeFold.hasVariableRowLayout)
+        XCTAssertEqual(beforeFold.lineDisplayRowRanges?[2], 1..<2,
+                       "hidden line maps to its closed fold header row")
+        let headerStart = folded.buffer.lineStartChar(1)
+        _ = try folded.applyReplaceRange(
+            headerStart..<(headerStart + 2), "H1",
+            selectionsAfter: SelectionSet([Selection.cursor(0)]),
+            groupableTyping: false)
+        let afterFold = folded.frameDamageState(for: foldViewport)
+        let headerDamage = EditorFrameDamageCalculator.compute(
+            old: beforeFold, new: afterFold, viewportWidth: foldWidth)
+        XCTAssertEqual(headerDamage, .rects([
+            DamageRect(x: 0, y: foldHeight, w: foldWidth, h: foldHeight)
+        ]))
+
+        // Editing a visible line after the fold uses its display row (2),
+        // not its logical row (3).
+        let afterFoldStart = folded.buffer.lineStartChar(3)
+        let beforeAfterFold = folded.frameDamageState(for: foldViewport)
+        _ = try folded.applyReplaceRange(
+            afterFoldStart..<(afterFoldStart + 2), "H3",
+            selectionsAfter: SelectionSet([Selection.cursor(0)]),
+            groupableTyping: false)
+        let afterAfterFold = folded.frameDamageState(for: foldViewport)
+        let afterFoldDamage = EditorFrameDamageCalculator.compute(
+            old: beforeAfterFold, new: afterAfterFold, viewportWidth: foldWidth)
+        XCTAssertEqual(afterFoldDamage, .rects([
+            DamageRect(x: 0, y: 2 * foldHeight, w: foldWidth, h: foldHeight)
+        ]))
+
+        // Editing a hidden line reveals the fold, which is a structural
+        // fold change -> full redraw.
+        let hiddenStart = folded.buffer.lineStartChar(2)
+        let beforeHidden = folded.frameDamageState(for: foldViewport)
+        _ = try folded.applyReplaceRange(
+            hiddenStart..<(hiddenStart + 2), "H2",
+            selectionsAfter: SelectionSet([Selection.cursor(0)]),
+            groupableTyping: false)
+        let afterHidden = folded.frameDamageState(for: foldViewport)
+        XCTAssertEqual(
+            EditorFrameDamageCalculator.compute(
+                old: beforeHidden, new: afterHidden, viewportWidth: foldWidth),
+            .fullRedraw)
+
+        // Opening the fold reflows rows with identical text -> full redraw.
+        folded.applyFoldAction(.close, line: 1)
+        let beforeOpen = folded.frameDamageState(for: foldViewport)
+        folded.applyFoldAction(.open, line: 1)
+        let afterOpen = folded.frameDamageState(for: foldViewport)
+        XCTAssertEqual(
+            EditorFrameDamageCalculator.compute(
+                old: beforeOpen, new: afterOpen, viewportWidth: foldWidth),
+            .fullRedraw)
+    }
+
     // Shell damage view wiring / KDL1 compatibility: explicit request
     // damage covers full-redraw vs rects; invalid damage falls back safely.
     func testRequestDamageExplicitFullRedrawAndInvalidInputs() throws {

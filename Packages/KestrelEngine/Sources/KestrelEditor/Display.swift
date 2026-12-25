@@ -186,6 +186,29 @@ public struct DisplayMap {
         let line = row + hiddenLinePrefix[gap]
         return line < lineCount ? line : nil
     }
+
+    /// Display-row range occupied by `line` in the visible layout. Hidden
+    /// lines map to their covering closed fold header's visible range so
+    /// edits inside a closed fold damage the row that represents them.
+    public func displayRowRange(for line: Int) -> Range<Int>? {
+        guard line >= 0, line < lineCount else { return nil }
+        if let idx = hiddenRangeIndex(line) {
+            let header = max(0, hidden[idx].lowerBound - 1)
+            return visibleDisplayRowRange(for: header)
+        }
+        return visibleDisplayRowRange(for: line)
+    }
+
+    private func visibleDisplayRowRange(for line: Int) -> Range<Int> {
+        if let map = wrap {
+            let rawStart = wrapRowStart(map, line, lineCount)
+            let count = map.rowCountForLine(line) ?? 1
+            let start = max(0, rawStart - hiddenRowsBefore(line))
+            return start..<(start + max(0, count))
+        }
+        let start = max(0, line - hiddenLinesBefore(line))
+        return start..<(start + 1)
+    }
 }
 
 extension Editor {
