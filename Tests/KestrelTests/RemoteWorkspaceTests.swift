@@ -233,6 +233,24 @@ final class RemoteHelpersTests: XCTestCase {
         XCTAssertEqual(RemoteLspConfiguration.languageID(forRemotePath: "/w/Day01.java"), "java")
         XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/solve.py")?.program,
                        "pyright-langserver")
+        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/solve.py")?.languageID, "python")
+        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/app.ts")?.program,
+                       "typescript-language-server")
+        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/app.ts")?.languageID, "typescript")
+        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/app.tsx")?.languageID, "typescriptreact")
+        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/app.js")?.languageID, "javascript")
+        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/app.jsx")?.languageID, "javascriptreact")
+        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.swift")?.program, "sourcekit-lsp")
+        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.swift")?.languageID, "swift")
+        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.rs")?.program, "rust-analyzer")
+        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.rs")?.languageID, "rust")
+        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.c")?.program, "clangd")
+        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.c")?.languageID, "c")
+        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.cpp")?.program, "clangd")
+        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.cpp")?.languageID, "cpp")
+        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.hpp")?.languageID, "cpp")
+        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.go")?.program, "gopls")
+        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.go")?.languageID, "go")
         XCTAssertNil(RemoteLspConfiguration.server(forRemotePath: "/w/input.txt"))
         XCTAssertEqual(RemoteLspConfiguration.languageID(forRemotePath: "/w/input.txt"), "plaintext")
     }
@@ -1146,6 +1164,158 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
         }
         XCTAssertTrue(refreshed)
         XCTAssertTrue(changed.contains("/remote/ws/Day02.java"))
+        session.disconnect()
+    }
+
+    func testRemoteTaskDiscoveryReadsHostTasksFile() async throws {
+        let tasksJSON = #"""
+        {"version":1,"tasks":[
+          {"label":"Host task","command":"echo","args":["hi"],"group":"run"}
+        ]}
+        """#
+        let fake = ScriptedDaemonChannel(
+            root: root,
+            files: ["/remote/ws/.kestrel/tasks.json": tasksJSON],
+            dirs: [root, "/remote/ws/.kestrel"])
+        let session = RemoteWorkspaceSession()
+        await connectSession(session, fake: fake)
+        await session.openFolder(at: root)
+
+        let discovered = await session.discoverTasks()
+        XCTAssertNil(discovered.error)
+        XCTAssertEqual(discovered.tasks.map(\.label), ["Host task"])
+        XCTAssertEqual(discovered.tasks.first?.command, "echo")
+        XCTAssertEqual(discovered.tasks.first?.group, .run)
+        session.disconnect()
+    }
+
+    func testRemoteTaskDiscoveryFallsBackToHostProjectMarkers() async {
+        let fake = ScriptedDaemonChannel(
+            root: root,
+            files: [
+                "/remote/ws/gradlew": "#!/bin/sh\n",
+                "/remote/ws/build.gradle.kts": "",
+                "/remote/ws/src/main/java/Day01.java": "class Day01 {}\n",
+            ],
+            dirs: [root, "/remote/ws/src", "/remote/ws/src/main/java"])
+        let session = RemoteWorkspaceSession()
+        await connectSession(session, fake: fake)
+        await session.openFolder(at: root)
+
+        let discovered = await session.discoverTasks()
+        XCTAssertNil(discovered.error)
+        XCTAssertEqual(discovered.tasks.map(\.label),
+                       defaultTasks(for: .gradle).map(\.label))
+        session.disconnect()
+    }
+
+    func testRemoteTaskDiscoveryReportsInvalidTasksFile() async {
+        let fake = ScriptedDaemonChannel(
+            root: root,
+            files: ["/remote/ws/.kestrel/tasks.json": "{ not valid json"],
+            dirs: [root, "/remote/ws/.kestrel"])
+        let session = RemoteWorkspaceSession()
+        await connectSession(session, fake: fake)
+        await session.openFolder(at: root)
+
+        let discovered = await session.discoverTasks()
+        XCTAssertNotNil(discovered.error)
+        XCTAssertTrue(discovered.tasks.isEmpty)
+        session.disconnect()
+    }
+
+    func testRemoteRunPlanForGradleDayProbesHostMarkers() async throws {
+        let fake = ScriptedDaemonChannel(
+            root: root,
+            files: [
+                "/remote/ws/gradlew": "#!/bin/sh\n",
+                "/remote/ws/build.gradle.kts": "",
+                "/remote/ws/src/main/java/Day07.java": "class Day07 {}\n",
+                "/remote/ws/inputs/day07.txt": "puzzle input\n",
+            ],
+            dirs: [root, "/remote/ws/src", "/remote/ws/src/main/java",
+                   "/remote/ws/inputs"])
+        let session = RemoteWorkspaceSession()
+        await connectSession(session, fake: fake)
+        await session.openFolder(at: root)
+
+        let result = await session.resolveRunPlan(
+            forFile: "/remote/ws/src/main/java/Day07.java", line: 2)
+        let planned = try XCTUnwrap(result)
+        XCTAssertEqual(planned.root, root)
+        XCTAssertEqual(planned.file, "/remote/ws/src/main/java/Day07.java")
+        XCTAssertNil(planned.plan.compile)
+        XCTAssertEqual(planned.plan.run.label, "Gradle: Run day7")
+        XCTAssertEqual(planned.plan.run.program, "./gradlew")
+        XCTAssertEqual(planned.plan.run.args, ["run", "-Pday=7"])
+        XCTAssertEqual(planned.plan.run.cwd, root)
+        XCTAssertNil(planned.plan.run.stdinFile)
+
+        let steps = expandedTasks(
+            for: planned.plan, root: planned.root, file: planned.file,
+            readStdinFile: { _ in nil })
+        XCTAssertEqual(steps.map(\.command), ["./gradlew"])
+        XCTAssertEqual(steps.first?.args, ["run", "-Pday=7"])
+        XCTAssertNil(steps.first?.cwd)
+        session.disconnect()
+    }
+
+    func testRemoteRunPlanSingleFileReadsPuzzleInputFromHost() async throws {
+        let fake = ScriptedDaemonChannel(
+            root: root,
+            files: [
+                "/remote/ws/Day03.py": "print(input())\n",
+                "/remote/ws/inputs/day03.txt": "7 8\n",
+            ],
+            dirs: [root, "/remote/ws/inputs"])
+        let session = RemoteWorkspaceSession()
+        await connectSession(session, fake: fake)
+        await session.openFolder(at: root)
+
+        let result = await session.resolveRunPlan(
+            forFile: "/remote/ws/Day03.py", line: 1)
+        let planned = try XCTUnwrap(result)
+        XCTAssertEqual(planned.plan.run.program, "python3")
+        XCTAssertEqual(planned.plan.run.stdinFile, "/remote/ws/inputs/day03.txt")
+        let input = await session.readTextForRunPlan("/remote/ws/inputs/day03.txt")
+        XCTAssertEqual(input, "7 8\n")
+
+        let steps = expandedTasks(
+            for: planned.plan, root: planned.root, file: planned.file,
+            readStdinFile: { path in
+                path == planned.plan.run.stdinFile ? input : nil
+            })
+        XCTAssertEqual(steps.first?.command, "python3")
+        XCTAssertEqual(steps.first?.args, ["-u", "Day03.py"])
+        XCTAssertEqual(steps.first?.stdin, "7 8\n")
+        XCTAssertNil(steps.first?.cwd)
+        session.disconnect()
+    }
+
+    func testRemoteResolveProblemPathUsesHostTree() async {
+        let fake = ScriptedDaemonChannel(
+            root: root,
+            files: [
+                "/remote/ws/src/main/java/Day01.java": "class Day01 {}\n",
+                "/remote/ws/scratch/Day01.java": "class Copy {}\n",
+                "/remote/ws/notes.txt": "notes\n",
+            ],
+            dirs: [root, "/remote/ws/src", "/remote/ws/src/main",
+                   "/remote/ws/src/main/java", "/remote/ws/scratch"])
+        let session = RemoteWorkspaceSession()
+        await connectSession(session, fake: fake)
+        await session.openFolder(at: root)
+
+        let byBase = await session.resolveProblemPath("Day01.java")
+        XCTAssertEqual(byBase, "/remote/ws/src/main/java/Day01.java")
+        let relative = await session.resolveProblemPath("scratch/Day01.java")
+        XCTAssertEqual(relative, "/remote/ws/scratch/Day01.java")
+        let absolute = await session.resolveProblemPath("/remote/ws/notes.txt")
+        XCTAssertEqual(absolute, "/remote/ws/notes.txt")
+        let missing = await session.resolveProblemPath("Missing.java")
+        XCTAssertNil(missing)
+        // Resolution stays on the host, never creating local files.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: "/remote/ws/notes.txt"))
         session.disconnect()
     }
 

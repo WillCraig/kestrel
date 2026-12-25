@@ -422,6 +422,159 @@ final class RemoteWorkspaceSession: ObservableObject {
         }
     }
 
+    // MARK: - Tasks and run plans on the host
+
+    /// Whether `path` exists on the host (file or directory).
+    func pathExists(at path: String) async -> Bool {
+        guard let client else { return false }
+        do {
+            _ = try await client.stat(path: path)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Discovers the tasks available in the open remote workspace:
+    /// the host's `.kestrel/tasks.json` when present, otherwise the
+    /// built-in defaults for the kinds detected from the host root
+    /// listing. Mirrors `discoveredTasks(in:)` for local folders so
+    /// a remote workspace offers the same task menu.
+    func discoverTasks() async -> (tasks: [TaskSpec], error: String?) {
+        guard let client, let workspace = openWorkspace else { return ([], nil) }
+        let tasksPath = Self.joined(workspace.rootPath, tasksFileRelativePath)
+        do {
+            let data = try await client.readFile(path: tasksPath).data
+            let parsed = try parseTasksFile(data)
+            return (parsed.tasks, nil)
+        } catch let error as TasksFileParseError {
+            return ([], error.localizedDescription)
+        } catch let error as RemoteClientError {
+            if case .daemon(let code, _) = error, code == .notFound {
+                // No tasks file on the host: fall through to marker detection.
+            } else {
+                return ([], "Couldn't read `.kestrel/tasks.json`: \(error.localizedDescription)")
+            }
+        } catch {
+            return ([], "Couldn't read `.kestrel/tasks.json`: \(error.localizedDescription)")
+        }
+        let names = ((try? await client.listDirectory(path: workspace.rootPath)) ?? [])
+            .map(\.name)
+        return (tasksFile(for: detectProjectKinds(paths: names)).tasks, nil)
+    }
+
+    /// Resolves the ⌘R "run what I'm looking at" plan for a file in
+    /// the open remote workspace, probing project markers and puzzle
+    /// inputs on the host (not on this device). The returned plan's
+    /// `root` is the host workspace root and `file` is the host path,
+    /// ready for `expandedTasks(for:root:file:readStdinFile:)`.
+    func resolveRunPlan(forFile file: String, line: Int? = nil) async
+        -> (plan: RunPlanConfig, root: String, file: String)? {
+        guard let workspace = openWorkspace else { return nil }
+        let root = workspace.rootPath
+        let context = DayRunContext(root: root, file: file, line: line)
+        let markerPaths = [
+            "gradlew", "build.gradle.kts", "build.gradle",
+            "Cargo.toml", "Package.swift",
+        ].map { Self.joined(root, $0) }
+        let inputPaths = inputCandidates(root: root, file: file)
+        var existing = Set<String>()
+        for path in markerPaths + inputPaths where await pathExists(at: path) {
+            existing.insert(path)
+        }
+        guard let plan = runPlan(context: context, exists: { existing.contains($0) }) else {
+            return nil
+        }
+        return (plan, root, file)
+    }
+
+    /// Reads a run-plan puzzle input from the host for inlining as
+    /// the run step's stdin. Returns nil when unreadable, mirroring
+    /// `expandedTasks`'s local `readStdinFile` failure behavior.
+    func readTextForRunPlan(_ path: String) async -> String? {
+        try? await readText(at: path)
+    }
+
+    /// Resolves a problem's file path on the host: absolute paths
+    /// pass through when they exist; root-relative paths join the
+    /// workspace root; bare stack-frame names (`Day01.java`) search
+    /// the host tree by basename with the same bounded ranking as the
+    /// local `resolveProblemFile`. Returns nil when nothing matches.
+    func resolveProblemPath(_ file: String) async -> String? {
+        guard let client, let workspace = openWorkspace else { return nil }
+        let root = Self.normalizedRoot(workspace.rootPath)
+        if file.hasPrefix("/") {
+            return await pathExists(at: file) ? file : nil
+        }
+        if file.contains("/") {
+            let direct = Self.joined(root, file)
+            if await pathExists(at: direct) { return direct }
+        }
+        let baseName = (file as NSString).lastPathComponent
+        guard !baseName.isEmpty else { return nil }
+        let skippedDirs: Set<String> = [
+            ".git", ".gradle", ".build", "build", "node_modules",
+        ]
+        let maxFiles = 5_000
+        let maxDepth = 12
+        var examined = 0
+        var stack: [(path: String, depth: Int)] = [(root, 0)]
+        var best: (rank: Int, depth: Int, path: String)?
+        while let next = stack.popLast() {
+            if examined >= maxFiles { break }
+            guard let entries = try? await client.listDirectory(path: next.path) else {
+                continue
+            }
+            for entry in entries {
+                if entry.kind == .directory {
+                    if next.depth + 1 < maxDepth && !skippedDirs.contains(entry.name) {
+                        stack.append((entry.path, next.depth + 1))
+                    }
+                    continue
+                }
+                examined += 1
+                if entry.name != baseName { continue }
+                let relative = String(entry.path.dropFirst(root.count))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let candidate = (rank: Self.problemRank(relative),
+                                 depth: next.depth + 1,
+                                 path: entry.path)
+                if let current = best {
+                    if (candidate.rank, candidate.depth, candidate.path)
+                        < (current.rank, current.depth, current.path) {
+                        best = candidate
+                    }
+                } else {
+                    best = candidate
+                }
+            }
+        }
+        return best?.path
+    }
+
+    private static func problemRank(_ relativePath: String) -> Int {
+        if relativePath.contains("/src/main/java/")
+            || relativePath.hasPrefix("src/main/java/") { return 0 }
+        if relativePath.contains("/src/test/java/")
+            || relativePath.hasPrefix("src/test/java/") { return 1 }
+        if relativePath.contains("/src/") || relativePath.hasPrefix("src/") { return 2 }
+        return 3
+    }
+
+    private static func joined(_ base: String, _ component: String) -> String {
+        if base.isEmpty { return component }
+        if base.hasSuffix("/") { return base + component }
+        return base + "/" + component
+    }
+
+    private static func normalizedRoot(_ root: String) -> String {
+        var value = root
+        while value.count > 1 && value.hasSuffix("/") {
+            value.removeLast()
+        }
+        return value
+    }
+
     // MARK: - Watch
 
     private func startWatching(rootPath: String) {
