@@ -303,6 +303,35 @@ final class EditorPolishTests: XCTestCase {
         XCTAssertEqual(model.selectedFileID, SampleProject.inputPath)
     }
 
+    func testTabDisplayNameDisambiguatesDuplicateFileNames() {
+        let model = makeModel()
+        XCTAssertEqual(
+            model.tabDisplayName(forPath: SampleProject.solutionPath), "solution.py",
+            "a unique file name stays unqualified")
+
+        // The starter sample solution.py plus a workspace copy in a
+        // different folder used to render as two indistinguishable tabs.
+        model.open(FileReference(path: "/workspace/solution.py"))
+        XCTAssertEqual(
+            model.tabDisplayName(forPath: SampleProject.solutionPath),
+            "day-01/solution.py")
+        XCTAssertEqual(
+            model.tabDisplayName(forPath: "/workspace/solution.py"),
+            "workspace/solution.py")
+        XCTAssertEqual(
+            model.tabDisplayName(forPath: SampleProject.inputPath), "input.txt",
+            "unrelated tabs keep their bare names")
+
+        // Same parent folder name under different roots still resolves.
+        model.open(FileReference(path: "/other/solution.py"))
+        XCTAssertEqual(
+            model.tabDisplayName(forPath: "/workspace/solution.py"),
+            "workspace/solution.py")
+        XCTAssertEqual(
+            model.tabDisplayName(forPath: "/other/solution.py"),
+            "other/solution.py")
+    }
+
     func testClosingTabsSelectsNeighborsAndHandlesLastTab() {
         let model = makeModel()
         // Close the middle tab while it is selected → right neighbour.

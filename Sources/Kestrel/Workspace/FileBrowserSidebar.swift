@@ -23,7 +23,8 @@ struct DirectoryEntry: Identifiable, Equatable {
 /// entries never stalls the main thread (issue #43).
 enum FileBrowserLoader {
     /// Direct children of `directory`, folders first, then name.
-    /// Dotfiles are included — editor users need e.g. `.gitignore`.
+    /// Dotfiles are included — editor users need e.g. `.gitignore` —
+    /// except the `.git` repository metadata directory itself.
     /// Returns an empty array if the directory can't be read.
     static func contents(
         of directory: URL,
@@ -52,6 +53,11 @@ enum FileBrowserLoader {
         var entries: [DirectoryEntry] = []
         entries.reserveCapacity(urls.count)
         for url in urls {
+            // Dotfiles such as `.gitignore` stay visible for editing,
+            // but the repository's `.git` metadata directory is not
+            // project content: hiding it also keeps it from being
+            // renamed or deleted from the file browser.
+            guard url.lastPathComponent != ".git" else { continue }
             let values = try? url.resourceValues(forKeys: [
                 .isDirectoryKey,
                 .contentModificationDateKey,
