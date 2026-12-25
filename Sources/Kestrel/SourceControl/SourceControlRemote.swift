@@ -268,7 +268,9 @@ final class SourceControlSSHAuthProvider: SshAuthProvider, @unchecked Sendable {
             preferredKeyID
             ?? defaults.string(forKey: Self.gitSSHKeyDefaultsKey)
                 .flatMap { $0.isEmpty ? nil : UUID(uuidString: $0) }
-        let preferredPEM = storedKeyID.flatMap { remoteStore.sshPrivateKeyPEM(forKeyID: $0) }
+        let preferredPEM: String? = storedKeyID.flatMap { id in
+            (try? remoteStore.loadPrivateKeyPEM(id: id)) ?? nil
+        }
         lock.lock()
         knownHosts = remoteStore.knownHostsStore
         pemProvider = { _, host in

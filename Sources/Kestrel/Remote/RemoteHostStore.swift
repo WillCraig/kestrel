@@ -115,17 +115,6 @@ final class RemoteHostStore: ObservableObject {
     /// published state. Returns nil for keyless hosts (plaintext
     /// TCP) and for a missing Keychain item (SSH then fails
     /// visibly — see `SSHRemoteFrameChannel`). Never log the value.
-    nonisolated func sshPrivateKeyPEM(forKeyID id: UUID) -> String? {
-        (try? keyStore.loadPrivateKey(id: id)) ?? nil
-    }
-
-    /// Loads a host's SSH identity PEM for the carrier, off the main
-    /// actor (the channel factories run on assorted queues). Like
-    /// the token accessors below this is `nonisolated`: it reads
-    /// only the host's `keyID` and the stateless key store, never
-    /// published state. Returns nil for keyless hosts (plaintext
-    /// TCP) and for a missing Keychain item (SSH then fails
-    /// visibly — see `SSHRemoteFrameChannel`). Never log the value.
     nonisolated func sshPrivateKeyPEM(for host: RemoteHost) -> String? {
         guard let keyID = host.keyID else { return nil }
         return (try? keyStore.loadPrivateKey(id: keyID)) ?? nil

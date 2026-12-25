@@ -278,10 +278,9 @@ final class SourceControlModel: ObservableObject {
         guard let repository else { return }
         // Ask for git identity once when user.name/user.email are missing,
         // instead of failing the commit with an engine error.
-        let hasIdentity =
-            (try? await Task.detached(priority: .userInitiated) {
-                repository.identity() != nil
-            }.value) ?? false
+        let hasIdentity = await Task.detached(priority: .userInitiated) {
+            repository.identity() != nil
+        }.value
         if !hasIdentity {
             pendingCommitAfterIdentity = true
             identityError = nil
