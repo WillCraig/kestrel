@@ -113,14 +113,16 @@ final class RemoteTerminalModelTests: XCTestCase {
 
         // Input flows to the shell and echoed output feeds the VT grid.
         model.send("echo hi\r")
-        XCTAssertTrue(await waitUntil { model.plainText.contains("echo hi") })
+        let echoed = await waitUntil { model.plainText.contains("echo hi") }
+        XCTAssertTrue(echoed)
         XCTAssertEqual(fake.ptyInputsReceived(), ["echo hi\r"])
 
         // Split/size change resizes both the engine grid and host PTY.
         model.resize(cols: 120, rows: 40)
-        XCTAssertTrue(await waitUntil {
+        let resized = await waitUntil {
             fake.ptyResizesReceived() == [RecordedPtyResize(cols: 120, rows: 40)]
-        })
+        }
+        XCTAssertTrue(resized)
         XCTAssertEqual(model.cols, 120)
         XCTAssertEqual(model.rows, 40)
 

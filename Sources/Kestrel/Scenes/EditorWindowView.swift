@@ -1144,6 +1144,14 @@ public struct EditorWindowView: View {
             .hidden()
             .accessibilityHidden(true)
             Button {
+                showTerminalPane.toggle()
+            } label: {
+                Label("Toggle Terminal", systemImage: "apple.terminal")
+            }
+            .keyboardShortcut("\\", modifiers: .command)
+            .hidden()
+            .accessibilityHidden(true)
+            Button {
                 requestHover()
             } label: {
                 Label("Show Hover", systemImage: "text.bubble")
@@ -2574,7 +2582,7 @@ public struct EditorWindowView: View {
             title: showTerminalPane ? "Hide Terminal" : "Show Terminal",
             subtitle: "Interactive shell on the connected remote host",
             systemImage: "terminal",
-            shortcutDisplay: "⌘`",
+            shortcutDisplay: "⌘` / ⌘\\",
             category: "Terminal",
             action: { showTerminalPane.toggle() }))
         registry.register(EditorCommand(

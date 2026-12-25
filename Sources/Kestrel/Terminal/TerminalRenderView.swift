@@ -1,5 +1,6 @@
 import CoreText
 import KestrelTerminal
+import SwiftUI
 import UIKit
 
 /// Cell metrics for a terminal font: monospace advance width, line
@@ -145,12 +146,6 @@ final class TerminalRenderView: UIView, UIKeyInput {
         backgroundColor = .clear
         isOpaque = true
         contentMode = .redraw
-        autocorrectionType = .no
-        autocapitalizationType = .none
-        spellCheckingType = .no
-        smartQuotesType = .no
-        smartDashesType = .no
-        smartInsertDeleteType = .no
         isMultipleTouchEnabled = false
     }
 
@@ -192,7 +187,9 @@ final class TerminalRenderView: UIView, UIKeyInput {
     }
 
     private func derivedFont(traits: UIFontDescriptor.SymbolicTraits) -> UIFont {
-        let descriptor = font.fontDescriptor.withSymbolicTraits(traits)
+        guard let descriptor = font.fontDescriptor.withSymbolicTraits(traits) else {
+            return font
+        }
         return UIFont(descriptor: descriptor, size: font.pointSize)
     }
 
@@ -315,7 +312,7 @@ final class TerminalRenderView: UIView, UIKeyInput {
         }
     }
 
-    private func rowForGlobal(_ globalRow: Int, grid: Grid) -> Row? {
+    private func rowForGlobal(_ globalRow: Int, grid: KestrelTerminal.Grid) -> KestrelTerminal.Row? {
         if globalRow < grid.scrollbackLen {
             return grid.scrollbackRow(globalRow)
         }
@@ -583,6 +580,21 @@ final class TerminalRenderView: UIView, UIKeyInput {
         selectionHead = GridPoint(row: totalRows - 1, col: grid.cols - 1)
         setNeedsDisplay()
     }
+}
+
+/// Terminal input traits: like the code editor, the terminal is not
+/// prose — autocorrection/smart punctuation must never rewrite shell
+/// input or escape sequences.
+extension TerminalRenderView: UITextInputTraits {
+    var autocorrectionType: UITextAutocorrectionType { get { .no } set {} }
+    var spellCheckingType: UITextSpellCheckingType { get { .no } set {} }
+    var smartQuotesType: UITextSmartQuotesType { get { .no } set {} }
+    var smartDashesType: UITextSmartDashesType { get { .no } set {} }
+    var smartInsertDeleteType: UITextSmartInsertDeleteType { get { .no } set {} }
+    var autocapitalizationType: UITextAutocapitalizationType { get { .none } set {} }
+    var textContentType: UITextContentType? { get { nil } set {} }
+    var keyboardType: UIKeyboardType { get { .default } set {} }
+    var keyboardAppearance: UIKeyboardAppearance { get { .dark } set {} }
 }
 
 /// SwiftUI wrapper around `TerminalRenderView`.

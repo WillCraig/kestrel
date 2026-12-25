@@ -157,6 +157,27 @@ final class EditorTextInputTests: XCTestCase {
             .fallThrough)
     }
 
+    /// Issue #192: ⌘` (the core keymap's Toggle Terminal binding) and
+    /// its ⌘\ alias both resolve to `.toggleTerminal` from the editor
+    /// keymap, and Vim falls through so the host toggles the pane.
+    func testCmdBacktickAndBackslashToggleTerminalBindings() {
+        for input in ["`", "\\"] {
+            let command = UIKeyCommand(
+                title: "", image: nil, action: #selector(UIView.resignFirstResponder),
+                input: input, modifierFlags: .command, propertyList: nil,
+                alternates: [], discoverabilityTitle: nil, attributes: [], state: .off)
+            XCTAssertEqual(
+                EditorKeyCommands.binding(for: command)?.action, .toggleTerminal,
+                "input \(input)")
+        }
+        XCTAssertEqual(
+            VimKeyPlanner.routeKeyBinding(
+                action: .toggleTerminal, modifiers: [.command],
+                context: VimRouteContext(
+                    vimEnabled: true, mode: .normal, hasMarkedText: false, cmdline: nil)),
+            .fallThrough)
+    }
+
     // MARK: - View: traits, marked text, positions, dispatch
 
     func testViewTraitsDisableProseFeaturesForCode() {

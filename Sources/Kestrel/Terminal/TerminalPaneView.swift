@@ -94,6 +94,7 @@ struct TerminalPaneView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(Color(red: 0x1e / 255, green: 0x1e / 255, blue: 0x2a / 255))
+        .foregroundStyle(.white)
         .labelStyle(.iconOnly)
         .buttonStyle(.borderless)
     }

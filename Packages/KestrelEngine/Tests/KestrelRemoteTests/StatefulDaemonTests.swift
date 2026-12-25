@@ -1226,7 +1226,7 @@
                 exec: true, pty: false, lsp: false, fsRead: false,
                 fsWrite: false, fsWatch: false, search: false, fsMutate: false)
             XCTAssertTrue(server2.handle(hello(
-                id: 1, token: "0123456789abcdef", caps: noPtyCaps)))
+                id: 1, caps: noPtyCaps, token: "0123456789abcdef")))
             _ = buffer2.collect(id: 1)
             server2.handle(.ptyOpen(
                 id: 2, command: "/bin/sh", args: [], cwd: nil, env: [], cols: 80, rows: 24))

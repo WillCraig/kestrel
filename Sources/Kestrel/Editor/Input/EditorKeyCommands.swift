@@ -236,8 +236,11 @@ public enum EditorKeyCommands {
         // Run panel (issue #85).
         RawBinding(keystroke: "cmd-j", action: .toggleRunPanel, title: "Toggle Run Panel"),
         // Remote terminal pane (issue #192): matches default.json's
-        // `cmd-\`` → `workbench.toggleTerminal`.
+        // `cmd-\`` → `workbench.toggleTerminal`, plus ⌘\ as a
+        // hardware-keyboard alias (some iPadOS keyboards/system
+        // shortcuts swallow ⌘` first; ⌘\ is otherwise unbound).
         RawBinding(keystroke: "cmd-`", action: .toggleTerminal, title: "Toggle Terminal"),
+        RawBinding(keystroke: "cmd-\\", action: .toggleTerminal, title: "Toggle Terminal"),
     ]
 
     /// Every binding in the keymap, parsed from core grammar. A raw
