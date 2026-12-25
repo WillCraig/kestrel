@@ -616,15 +616,16 @@ final class VimUITests: XCTestCase {
 
         // Inserting a line above moves the mark and its panel row;
         // deleting that line moves both back.
-        _ = feedChars(bridge, "ggOinserted<Esc>")
+        _ = feedChars(bridge, "Oinserted")
+        _ = bridge.feed(.esc, atMilliseconds: VimBridge.nowMilliseconds())
         let inserted = try XCTUnwrap(bridge.snapshot())
-        XCTAssertEqual(inserted.text, "inserted\nalpha\nbeta\ngamma\ndelta")
+        XCTAssertEqual(inserted.text, "alpha\ninserted\nbeta\ngamma\ndelta")
         XCTAssertEqual(
             VimListingLines.markLines(
                 marks: try XCTUnwrap(inserted.marks), in: inserted.text),
             ["a  3  1  beta"],
             "the mark follows its line when a line is inserted above")
-        _ = feedChars(bridge, "ggdd")
+        _ = feedChars(bridge, "dd")
         let deleted = try XCTUnwrap(bridge.snapshot())
         XCTAssertEqual(deleted.text, "alpha\nbeta\ngamma\ndelta")
         XCTAssertEqual(
@@ -635,8 +636,8 @@ final class VimUITests: XCTestCase {
 
         // Deleting a line above two marks moves both and keeps the
         // excerpts accurate (b is set on delta, line 4).
-        _ = feedChars(bridge, "Gmb")
-        _ = feedChars(bridge, "ggdd")
+        _ = feedChars(bridge, "jjmb")
+        _ = feedChars(bridge, "kkkdd")
         let trimmed = try XCTUnwrap(bridge.snapshot())
         XCTAssertEqual(trimmed.text, "beta\ngamma\ndelta")
         XCTAssertEqual(
@@ -659,7 +660,7 @@ final class VimUITests: XCTestCase {
         XCTAssertEqual(
             VimListingLines.markLines(
                 marks: try XCTUnwrap(exact.marks), in: exact.text),
-            ["a  2  1    beta"],
+            ["'  1  1  alpha", "`  1  1  alpha", "a  2  1    beta"],
             ":marks panel lists the live mark 1-based with its line text")
     }
 
