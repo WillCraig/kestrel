@@ -31,8 +31,9 @@ tests required, no Zed code (ideas yes, source no — see
   text-input protocols, scenes/windows, sidebar/inspector/find/tasks/
   source-control/settings UI, accessibility, performance plumbing, and
   platform APIs (Files, Keychain, pasteboard, iCloud). Engine-facing
-  adapters live in `Sources/Kestrel/Bridge/` (e.g. `CoreFindEngine`,
-  `CoreTaskRunner`, `CoreRemoteWorkspace`, `CoreRecoveryStore`).
+  adapters live in their feature folders under `Sources/Kestrel/` (e.g.
+  `Search/EditorFindEngine`, `Tasks/RemoteTaskRunner`,
+  `Remote/RemoteWorkspaceFrames`, `Workspace/EditorRecoveryStore`).
 - **Host daemon code belongs in `Packages/KestrelRemoteDaemon`**; keep it
   wire-compatible with `KestrelRemoteProto` and test it with its own tests.
 - Never commit the generated `Kestrel.xcodeproj` or

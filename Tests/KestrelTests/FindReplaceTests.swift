@@ -368,14 +368,14 @@ final class FindReplaceTests: XCTestCase {
 
     func testCoreFindAllLiteralCaseAndWholeWord() throws {
         let text = "Foo foo FOO food"
-        let sensitive = try CoreFindEngine.findAll(
+        let sensitive = try EditorFindEngine.findAll(
             query: "foo", options: AppFindOptions(caseSensitive: true), in: text)
         XCTAssertEqual(sensitive.map(\.range), [4..<7, 12..<15],
                        "the foo inside food matches case-sensitively")
-        let insensitive = try CoreFindEngine.findAll(
+        let insensitive = try EditorFindEngine.findAll(
             query: "foo", options: AppFindOptions(caseSensitive: false), in: text)
         XCTAssertEqual(insensitive.map(\.range), [0..<3, 4..<7, 8..<11, 12..<15])
-        let whole = try CoreFindEngine.findAll(
+        let whole = try EditorFindEngine.findAll(
             query: "foo",
             options: AppFindOptions(caseSensitive: false, wholeWord: true),
             in: text)
@@ -385,14 +385,14 @@ final class FindReplaceTests: XCTestCase {
 
     func testCoreFindAllLinesColumnsAndRegex() throws {
         let text = "ab\ncd ab\nab"
-        let matches = try CoreFindEngine.findAll(
+        let matches = try EditorFindEngine.findAll(
             query: "ab", options: AppFindOptions(caseSensitive: true), in: text)
         XCTAssertEqual(matches.map(\.range), [0..<2, 6..<8, 9..<11])
         XCTAssertEqual(matches.map(\.line), [0, 1, 2])
         XCTAssertEqual(matches.map(\.column), [0, 3, 0])
         XCTAssertEqual(matches.map(\.matchedText), ["ab", "ab", "ab"])
 
-        let regex = try CoreFindEngine.findAll(
+        let regex = try EditorFindEngine.findAll(
             query: "a.",
             options: AppFindOptions(caseSensitive: true, useRegex: true),
             in: text)
@@ -406,20 +406,20 @@ final class FindReplaceTests: XCTestCase {
         // insertions and deletions synced by diff.
         let options = AppFindOptions(caseSensitive: true)
         for text in ["foo foo", "xfoo foo", "foo", "foo bar foo foo", ""] {
-            let core = try CoreFindEngine.findAll(query: "foo", options: options, in: text)
+            let core = try EditorFindEngine.findAll(query: "foo", options: options, in: text)
             let mirror = try FindReplaceEngine.findAll(query: "foo", options: options, in: text)
             XCTAssertEqual(core.map(\.range), mirror.map(\.range), "text: \(text)")
             XCTAssertEqual(core.map(\.matchedText), mirror.map(\.matchedText), "text: \(text)")
         }
         // Repeat the first text: cache hit across the sequence.
-        let again = try CoreFindEngine.findAll(query: "foo", options: options, in: "foo foo")
+        let again = try EditorFindEngine.findAll(query: "foo", options: options, in: "foo foo")
         XCTAssertEqual(again.map(\.range), [0..<3, 4..<7])
     }
 
     func testCoreFindZeroLengthRegexMatchesTerminate() throws {
         // `x*` matches empty at every position; enumeration must
         // advance past each empty match instead of looping.
-        let matches = try CoreFindEngine.findAll(
+        let matches = try EditorFindEngine.findAll(
             query: "x*",
             options: AppFindOptions(caseSensitive: true, useRegex: true),
             in: "ab")
@@ -428,28 +428,28 @@ final class FindReplaceTests: XCTestCase {
 
     func testCoreFindInvalidRegexThrowsInvalidPattern() {
         XCTAssertThrowsError(
-            try CoreFindEngine.findAll(
+            try EditorFindEngine.findAll(
                 query: "[",
                 options: AppFindOptions(useRegex: true), in: "abc")
         ) { error in
-            XCTAssertEqual(error as? CoreFindError, .invalidPattern)
+            XCTAssertEqual(error as? EditorFindError, .invalidPattern)
         }
     }
 
     func testCoreReplaceAllCaptureExpansionAndNoMatch() throws {
-        let literal = try CoreFindEngine.replaceAll(
+        let literal = try EditorFindEngine.replaceAll(
             in: "foo foo", query: "foo", replacement: "bar",
             options: AppFindOptions(caseSensitive: true))
         XCTAssertEqual(literal.text, "bar bar")
         XCTAssertEqual(literal.count, 2)
 
-        let none = try CoreFindEngine.replaceAll(
+        let none = try EditorFindEngine.replaceAll(
             in: "foo", query: "z", replacement: "bar",
             options: AppFindOptions(caseSensitive: true))
         XCTAssertEqual(none.text, "foo")
         XCTAssertEqual(none.count, 0)
 
-        let swapped = try CoreFindEngine.replaceAll(
+        let swapped = try EditorFindEngine.replaceAll(
             in: "a1 b2", query: "([a-z])([0-9])", replacement: "$2$1",
             options: AppFindOptions(useRegex: true))
         XCTAssertEqual(swapped.text, "1a 2b")
@@ -459,7 +459,7 @@ final class FindReplaceTests: XCTestCase {
     func testCoreReplacementEditDiffsToSingleEdit() throws {
         let match = AppFindMatch(
             range: 4..<7, matchedText: "foo", line: 0, column: 4)
-        let edit = try CoreFindEngine.replacementEdit(
+        let edit = try EditorFindEngine.replacementEdit(
             for: match, in: "foo foo", query: "foo", replacement: "barbar",
             options: AppFindOptions(caseSensitive: true))
         XCTAssertEqual(edit?.range, 4..<7)

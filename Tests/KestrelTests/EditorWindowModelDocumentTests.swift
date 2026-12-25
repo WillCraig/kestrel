@@ -28,8 +28,8 @@ final class EditorWindowModelDocumentTests: XCTestCase {
         return url
     }
 
-    private func makeRecoveryStore() -> CoreRecoveryStore {
-        CoreRecoveryStore(directory: tempRoot.appendingPathComponent("Recovery"))
+    private func makeRecoveryStore() -> EditorRecoveryStore {
+        EditorRecoveryStore(directory: tempRoot.appendingPathComponent("Recovery"))
     }
 
     private final class MemoryBox {

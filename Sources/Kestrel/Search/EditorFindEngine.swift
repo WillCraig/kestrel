@@ -2,8 +2,8 @@ import Foundation
 import KestrelBuffer
 import KestrelEditor
 
-/// Errors `CoreFindEngine` reports to the find UI (issue #54).
-enum CoreFindError: Error, Equatable {
+/// Errors `EditorFindEngine` reports to the find UI (issue #54).
+enum EditorFindError: Error, Equatable {
     /// The engine could not run: the caller falls back to the Swift
     /// mirror engine.
     case unavailable
@@ -13,9 +13,9 @@ enum CoreFindError: Error, Equatable {
     case invalidPattern
 }
 
-/// Native Swift in-file find/replace over the shell document text,
-/// backed by `KestrelEditor`'s find/replace engine (Rust-compatible
-/// linear-time regex dialect). Translates the engine's scalar offsets
+/// In-file find/replace over the shell document text, backed by
+/// `KestrelEditor`'s find/replace engine (linear-time regex dialect).
+/// Translates the engine's scalar offsets
 /// back into the shell's `Character` ranges and `FindMatch` coordinates.
 ///
 /// The Swift `FindReplaceEngine` mirror stays as the fallback for
@@ -24,7 +24,7 @@ enum CoreFindError: Error, Equatable {
 /// linear-time engine rejects (lookaround, backreferences) are invalid
 /// here even though the ICU-backed mirror accepts them, and whole-word
 /// boundaries and capture expansion (`$1`, `${name}`, `$$`) follow it.
-enum CoreFindEngine {
+enum EditorFindEngine {
     private static func engineOptions(_ options: FindOptions) -> KestrelEditor.FindOptions {
         KestrelEditor.FindOptions(
             caseSensitive: options.caseSensitive,
@@ -32,7 +32,7 @@ enum CoreFindEngine {
             regex: options.useRegex)
     }
 
-    private static func mapError(_ error: Error) -> CoreFindError {
+    private static func mapError(_ error: Error) -> EditorFindError {
         if let findError = error as? KestrelEditor.FindError {
             switch findError {
             case .invalidRegex, .emptyQuery:

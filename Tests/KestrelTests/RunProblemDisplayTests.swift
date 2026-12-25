@@ -14,7 +14,7 @@ final class RunProblemDisplayTests: XCTestCase {
     // MARK: - Core bridge (kestrel_tasks_parse_problems)
 
     func testCoreParseProblemsFindsJavacError() throws {
-        let problems = try CoreTaskProblems.parseProblems(
+        let problems = try TaskProblemsParser.parseProblems(
             "src/main/java/aoc/Day01.java:14:17: error: ';' expected\n")
         XCTAssertEqual(problems.count, 1, "\(problems)")
         XCTAssertEqual(problems.first?.file, "src/main/java/aoc/Day01.java")
@@ -26,7 +26,7 @@ final class RunProblemDisplayTests: XCTestCase {
     }
 
     func testCoreParseProblemsEmptyOutput() throws {
-        let problems = try CoreTaskProblems.parseProblems("Part 1: 42\nBUILD SUCCESSFUL\n")
+        let problems = try TaskProblemsParser.parseProblems("Part 1: 42\nBUILD SUCCESSFUL\n")
         XCTAssertEqual(problems, [])
     }
 

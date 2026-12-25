@@ -6,7 +6,7 @@ import KestrelTheme
 /// One run of highlighted glyphs in a document: a `Character` range
 /// (the same unit the view's caret and `EditorFrameBuilder` use)
 /// plus a packed `0xRRGGBBAA` colour. Produced by
-/// `CoreHighlightExtractor` from a core `kestrel_frame` blob and
+/// `HighlightSpanExtractor` from a core `kestrel_frame` blob and
 /// consumed by `EditorFrameBuilder.build(highlightSpans:)` so the
 /// Metal renderer paints those glyphs in colour instead of the
 /// plain theme foreground.
@@ -100,7 +100,7 @@ public enum SyntaxPalette {
 /// the light theme those glyphs still fall back instead of
 /// being remapped into visibility-breaking near-white spans.
 /// Skipping also keeps the span list to actually-coloured runs.
-public enum CoreHighlightExtractor {
+public enum HighlightSpanExtractor {
     /// Spans for the rows of `text` starting at logical line
     /// `firstLine`, decoded from `frameBytes` (a `kestrel_frame`
     /// blob requested for exactly those rows), with core colours

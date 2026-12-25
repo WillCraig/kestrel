@@ -10,8 +10,8 @@ import Network
 /// itself. Both frame consumers in the app share this one carrier:
 ///
 /// - `RemoteDaemonClient` (issue #24) drives the core remote
-///   workspace (`CoreRemoteWorkspace`) over it;
-/// - `CapiExecTransport` (issue #34) drives the core task runner
+///   workspace (`RemoteWorkspaceFrames`) over it;
+/// - `RemoteExecTransportBridge` (issue #34) drives the core task runner
 ///   over a fresh channel per run.
 ///
 /// Frames sent before the connection reports ready are buffered

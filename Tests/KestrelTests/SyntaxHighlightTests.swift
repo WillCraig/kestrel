@@ -11,7 +11,7 @@ import enum KestrelRender.EncodedPrimitive
 /// Unit tests for syntax highlighting (issue #39): the native
 /// `KestrelEditor.Editor` highlight-install + frame paths migrated
 /// from the `KestrelEditorHandle` C ABI oracle (#329), the pure
-/// `CoreHighlightExtractor` / `SyntaxPalette` mapping, `SyntaxHighlighter`
+/// `HighlightSpanExtractor` / `SyntaxPalette` mapping, `SyntaxHighlighter`
 /// (document-open install path), and `EditorFrameBuilder` glyph-run
 /// colouring. No XCUITests.
 final class SyntaxHighlightTests: XCTestCase {
@@ -280,7 +280,7 @@ final class SyntaxHighlightTests: XCTestCase {
             (DraculaPalette.pink, [glyph(97), glyph(98, dx: 10)]),
             (DraculaPalette.foreground, [glyph(99, dx: 20)])
         ]])
-        let spans = CoreHighlightExtractor.spans(
+        let spans = HighlightSpanExtractor.spans(
             frameBytes: bytes, text: "abc", firstLine: 0)
         XCTAssertEqual(spans, [
             SyntaxHighlightSpan(range: 0..<2, rgba: DraculaPalette.pink),
@@ -294,7 +294,7 @@ final class SyntaxHighlightTests: XCTestCase {
             [],                     // empty line: gutter run only
             [(pink, [glyph(98)])], // "b"
         ])
-        let spans = CoreHighlightExtractor.spans(
+        let spans = HighlightSpanExtractor.spans(
             frameBytes: bytes, text: "a\n\nb", firstLine: 0)
         XCTAssertEqual(spans, [
             SyntaxHighlightSpan(range: 0..<1, rgba: pink),
@@ -307,16 +307,16 @@ final class SyntaxHighlightTests: XCTestCase {
         let bytes = try syntheticFrame(rows: [[
             (DraculaPalette.pink, [glyph(120), glyph(121)])
         ]])
-        XCTAssertEqual(CoreHighlightExtractor.spans(
+        XCTAssertEqual(HighlightSpanExtractor.spans(
             frameBytes: bytes, text: "ab", firstLine: 0), [])
         // Count disagrees (one glyph for two characters).
         let short = try syntheticFrame(rows: [[
             (DraculaPalette.pink, [glyph(97)])
         ]])
-        XCTAssertEqual(CoreHighlightExtractor.spans(
+        XCTAssertEqual(HighlightSpanExtractor.spans(
             frameBytes: short, text: "ab", firstLine: 0), [])
         // Garbage bytes never trap.
-        XCTAssertEqual(CoreHighlightExtractor.spans(
+        XCTAssertEqual(HighlightSpanExtractor.spans(
             frameBytes: [1, 2, 3], text: "ab", firstLine: 0), [])
     }
 
@@ -324,7 +324,7 @@ final class SyntaxHighlightTests: XCTestCase {
         let bytes = try syntheticFrame(rows: [[
             (DraculaPalette.pink, [glyph(98)]) // "b" on line 1
         ]])
-        let spans = CoreHighlightExtractor.spans(
+        let spans = HighlightSpanExtractor.spans(
             frameBytes: bytes, text: "a\nb", firstLine: 1)
         XCTAssertEqual(spans, [
             SyntaxHighlightSpan(range: 2..<3, rgba: DraculaPalette.pink),

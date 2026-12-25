@@ -76,7 +76,7 @@ public enum MemoryPressureLevel: Int, Comparable, CaseIterable {
 /// The sampler is injectable so unit tests drive thresholds
 /// deterministically without depending on the host Mac's memory.
 /// Not thread-safe: poll and read from the main thread, matching the
-/// single-threaded contract of `KestrelCore`.
+/// single-threaded contract of `EngineBuffer`.
 public final class MemoryWatchdog: ObservableObject {
     /// App-wide watchdog. Windows share it: every window polls the same
     /// process-wide `os_proc_available_memory()` value, so one timer and

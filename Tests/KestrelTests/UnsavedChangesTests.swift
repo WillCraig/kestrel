@@ -116,7 +116,7 @@ final class UnsavedChangesTests: XCTestCase {
 
     func testCoreClassifierAgreesWithPlanner() throws {
         // S4-T: the oracle is now KestrelEditor.Editor.checkExternalChange
-        // directly (the same native path CoreExternalClassifier wraps),
+        // directly (the same native path ExternalChangeClassifier wraps),
         // seeded by selecting all and pasting the live buffer text.
         let cases: [(saved: String, buffer: String, disk: String?, ExternalChangeVerdict)] = [
             ("a\n", "a\n", "a\n", .unchanged),
@@ -191,7 +191,7 @@ final class UnsavedChangesTests: XCTestCase {
     func testRecoveryStoreRoundTrip() throws {
         let directory = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
-        let store = CoreRecoveryStore(
+        let store = EditorRecoveryStore(
             directory: directory.appendingPathComponent("Recovery"))
 
         XCTAssertTrue(store.entries().isEmpty)
@@ -319,7 +319,7 @@ final class UnsavedChangesTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let file = directory.appendingPathComponent("Day01.java")
         try "saved\n".write(to: file, atomically: true, encoding: .utf8)
-        let store = CoreRecoveryStore(
+        let store = EditorRecoveryStore(
             directory: directory.appendingPathComponent("Recovery"))
 
         let model = EditorWindowModel(
@@ -354,7 +354,7 @@ final class UnsavedChangesTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let file = directory.appendingPathComponent("Day01.java")
         try "on disk\n".write(to: file, atomically: true, encoding: .utf8)
-        let store = CoreRecoveryStore(
+        let store = EditorRecoveryStore(
             directory: directory.appendingPathComponent("Recovery"))
 
         // Entry whose payload already equals the file: pruned.
@@ -396,7 +396,7 @@ final class UnsavedChangesTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let file = directory.appendingPathComponent("Day01.java")
         try "on disk\n".write(to: file, atomically: true, encoding: .utf8)
-        let store = CoreRecoveryStore(
+        let store = EditorRecoveryStore(
             directory: directory.appendingPathComponent("Recovery"))
         _ = store.save(
             key: file.path, targetPath: file.path,

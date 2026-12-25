@@ -53,10 +53,9 @@ public struct RecoveryEntry: Decodable, Equatable, Identifiable {
 }
 
 /// Crash-recovery swap store backed by `KestrelProject.RecoveryStore`
-/// (format v3 write, v1-v3 read; identical on-disk `.kestrel-recovery`
-/// files to the previous Rust bridge). The filesystem backend is rooted at
-/// `/` so absolute `target_path` values resolve for `differs_from_target`
-/// exactly as the Rust C ABI did.
+/// (format v3 write, v1-v3 read; `.kestrel-recovery` files on disk).
+/// The filesystem backend is rooted at `/` so absolute `target_path`
+/// values resolve for `differs_from_target`.
 ///
 /// The shell owns the flow: debounced saves while a buffer is dirty, a
 /// list on launch whose entries are restore candidates, restore feeding the
@@ -64,7 +63,7 @@ public struct RecoveryEntry: Decodable, Equatable, Identifiable {
 /// explicit save or a declined restore. Not thread-safe beyond the store's
 /// own atomic entry writes: call from the main thread like the rest of the
 /// window model.
-public final class CoreRecoveryStore {
+public final class EditorRecoveryStore {
     /// Directory holding the entry files. Created on first save; also
     /// created lazily here so tests can point a manager at it.
     public let directory: URL
@@ -80,11 +79,11 @@ public final class CoreRecoveryStore {
     /// `Application Support/Kestrel/Recovery`. Falls back to a
     /// temporary directory if the support directory is somehow
     /// unavailable — recovery failing open beats failing launch.
-    public static func defaultStore() -> CoreRecoveryStore {
+    public static func defaultStore() -> EditorRecoveryStore {
         let support = FileManager.default.urls(
             for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        return CoreRecoveryStore(
+        return EditorRecoveryStore(
             directory: support
                 .appendingPathComponent("Kestrel", isDirectory: true)
                 .appendingPathComponent("Recovery", isDirectory: true))

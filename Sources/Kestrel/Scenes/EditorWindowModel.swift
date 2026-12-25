@@ -221,8 +221,8 @@ public final class EditorWindowModel: ObservableObject {
     /// Crash-recovery swap store (issue #50): debounced writes of
     /// dirty buffers so a kill/crash loses nothing. Nil in tests
     /// and previews (no files touched); the window view installs
-    /// `CoreRecoveryStore.defaultStore()`.
-    public let recoveryStore: CoreRecoveryStore?
+    /// `EditorRecoveryStore.defaultStore()`.
+    public let recoveryStore: EditorRecoveryStore?
     /// Quiet period before an edit lands in the swap store.
     public let recoveryDebounce: TimeInterval
     private var recoveryTasks: [String: Task<Void, Never>] = [:]
@@ -281,7 +281,7 @@ public final class EditorWindowModel: ObservableObject {
         memoryWatchdog: MemoryWatchdog = .shared,
         largeFileLimits: LargeFileLimits = .default,
         recentFiles: RecentFilesStore = .shared,
-        recoveryStore: CoreRecoveryStore? = nil,
+        recoveryStore: EditorRecoveryStore? = nil,
         recoveryDebounce: TimeInterval = 1.5,
         autosaveDebounce: TimeInterval = ScratchpadAutosave.debounceInterval
     ) {

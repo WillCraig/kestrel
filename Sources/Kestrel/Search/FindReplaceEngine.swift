@@ -7,7 +7,7 @@ import Foundation
 ///
 /// Swift mirror, like `EditorKeyCommands` and the task model. The
 /// in-file find bar now runs on the core C ABI first (core #530,
-/// via `CoreFindEngine`, issue #54); this mirror remains the
+/// via `EditorFindEngine`, issue #54); this mirror remains the
 /// fallback when core cannot run and still backs project search
 /// (which walks files, not a buffer), on the same Character-index
 /// units the editor view uses. The semantics pinned by

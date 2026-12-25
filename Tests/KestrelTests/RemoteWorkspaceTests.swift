@@ -35,37 +35,35 @@ private func waitUntil(timeout: TimeInterval = 5,
     return condition()
 }
 
-// MARK: - Core bridge tests
+// MARK: - Frame state machine tests
 
-/// Pins the Swift side of the `kestrel_remote_workspace_*` C ABI:
-/// frame shapes the core builds, and the typed events the core
-/// queues for daemon response frames (the same wire shapes
-/// `ScriptedDaemonChannel` below speaks).
-final class CoreRemoteWorkspaceBridgeTests: XCTestCase {
+/// Pins the `RemoteWorkspaceFrames` state machine: frame shapes it
+/// builds, and the typed events it queues for daemon response frames
+/// (the same wire shapes `ScriptedDaemonChannel` below speaks).
+final class RemoteWorkspaceTests: XCTestCase {
     private func json(of frame: Data) throws -> [String: Any] {
         try XCTUnwrap(RemoteProtoFrame.decodeJSON(frame))
     }
 
     func testHelloFrameShape() throws {
-        let workspace = CoreRemoteWorkspace()
+        let workspace = RemoteWorkspaceFrames()
         let hello = try workspace.hello(version: "0.1.0", capabilitiesJSON: nil)
         XCTAssertNotEqual(hello.id, 0)
         let json = try self.json(of: hello.frame)
         XCTAssertEqual(json["type"] as? String, "hello")
         XCTAssertEqual((json["id"] as? NSNumber)?.uint64Value, hello.id)
-        // Core hello asks protocol 2 since the #56 pin bump
-        // (remote-proto v2, core #582); a v2 daemon answers a
-        // v1 hello at protocol 1, ours asks 2.
+        // Hello asks protocol 2 (remote-proto v2); a v2 daemon
+        // answers a v1 hello at protocol 1, ours asks 2.
         XCTAssertEqual((json["protocol"] as? NSNumber)?.intValue, 2)
         let caps = try XCTUnwrap(json["capabilities"] as? [String: Any])
-        // Nil capabilities advertises the core workspace surface set.
+        // Nil capabilities advertises the workspace surface set.
         XCTAssertEqual((caps["fs_read"] as? NSNumber)?.boolValue, true)
         XCTAssertEqual((caps["lsp"] as? NSNumber)?.boolValue, true)
         XCTAssertEqual((caps["pty"] as? NSNumber)?.boolValue, false)
     }
 
     func testHelloWithAuthTokenSendsTokenAndOmitsWhenAbsent() throws {
-        let workspace = CoreRemoteWorkspace()
+        let workspace = RemoteWorkspaceFrames()
         // No token: field absent (byte-identical to the plain hello).
         let plain = try workspace.hello(version: "0.1.0", capabilitiesJSON: nil)
         let plainJSON = try self.json(of: plain.frame)
@@ -83,7 +81,7 @@ final class CoreRemoteWorkspaceBridgeTests: XCTestCase {
     }
 
     func testFsWriteFrameShape() throws {
-        let workspace = CoreRemoteWorkspace()
+        let workspace = RemoteWorkspaceFrames()
         let built = try workspace.fsWrite(path: "/w/a.txt", data: "héllo", atomic: true)
         let json = try self.json(of: built.frame)
         XCTAssertEqual(json["type"] as? String, "fs_write")
@@ -93,11 +91,10 @@ final class CoreRemoteWorkspaceBridgeTests: XCTestCase {
     }
 
     func testFsWriteInteriorNulNotTruncated() throws {
-        // Issue #104 (core #738, pin bump #99): fsWrite goes
-        // through length-prefixed kestrel_remote_fs_write_bytes,
-        // so content past an interior NUL reaches the frame whole
-        // instead of truncating at the NUL (C-string builder).
-        let workspace = CoreRemoteWorkspace()
+        // Issue #104: fsWrite is length-prefixed, so content past an
+        // interior NUL reaches the frame whole instead of truncating
+        // at the NUL (C-string builder).
+        let workspace = RemoteWorkspaceFrames()
         let built = try workspace.fsWrite(path: "/w/a.txt", data: "a\u{0}b", atomic: true)
         let json = try self.json(of: built.frame)
         XCTAssertEqual(json["data"] as? String, "a\u{0}b")
@@ -105,7 +102,7 @@ final class CoreRemoteWorkspaceBridgeTests: XCTestCase {
     }
 
     func testFeedDecodesFsListResultAndStatusTracksPending() throws {
-        let workspace = CoreRemoteWorkspace()
+        let workspace = RemoteWorkspaceFrames()
         let built = try workspace.fsList(path: "/remote/ws", includeHidden: true)
         XCTAssertEqual(try workspace.status().pendingCount, 1)
         XCTAssertEqual(try workspace.status().nextID, built.id + 1)
@@ -134,7 +131,7 @@ final class CoreRemoteWorkspaceBridgeTests: XCTestCase {
     }
 
     func testFeedDecodesSearchHitAndRenamedWatchEvent() throws {
-        let workspace = CoreRemoteWorkspace()
+        let workspace = RemoteWorkspaceFrames()
         let search = try workspace.search(
             root: "/remote/ws", pattern: "TODO", regex: false,
             caseSensitive: true, glob: nil, maxResults: -1)
@@ -168,7 +165,7 @@ final class CoreRemoteWorkspaceBridgeTests: XCTestCase {
     }
 
     func testFeedIgnoresForeignIDAndRejectsGarbage() throws {
-        let workspace = CoreRemoteWorkspace()
+        let workspace = RemoteWorkspaceFrames()
         let foreign = RemoteProtoFrame.encode(json: [
             "type": "fs_list_result", "id": 999, "path": "/remote/ws", "entries": [],
         ])
@@ -177,7 +174,7 @@ final class CoreRemoteWorkspaceBridgeTests: XCTestCase {
     }
 
     func testFeedRejectsUnknownErrorCodeAndMapsKnownOnes() throws {
-        let workspace = CoreRemoteWorkspace()
+        let workspace = RemoteWorkspaceFrames()
         let built = try workspace.fsStat(path: "/remote/ws/Day01.java")
         // The proto error-code enum is closed: a frame from a newer
         // daemon is malformed input — feed throws and the handle is
@@ -248,7 +245,7 @@ final class RemoteHelpersTests: XCTestCase {
 /// host search, and a scripted fake LSP server (TODO-line
 /// diagnostics + fixed completions). Client frames are decoded as
 /// JSON and answered with genuine protocol v1 response frames, so
-/// the core workspace state machine is exercised end to end.
+/// the `RemoteWorkspaceFrames` state machine is exercised end to end.
 /// Lives only in tests; the app target contains no fake.
 final class ScriptedDaemonChannel: RemoteFrameChannel {
     var onData: ((Data) -> Void)?
@@ -314,8 +311,8 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
         switch type {
         case "hello":
             let proto = (json["protocol"] as? NSNumber)?.intValue ?? 0
-            // Protocol 2 since the #56 core pin (remote-proto
-            // v2): answer at the client's major, like the real
+            // Protocol 2 (remote-proto v2): answer at the client's
+            // major, like the real
             // daemon; anything newer is refused loudly.
             guard proto == 1 || proto == 2 else {
                 sendError(id: id, code: "unsupported_protocol", message: "unsupported protocol \(proto)")

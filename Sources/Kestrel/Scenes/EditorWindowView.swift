@@ -219,7 +219,7 @@ public struct EditorWindowView: View {
     @State private var completionItems: [RemoteCompletionItem] = []
     @State private var lspChangeTask: Task<Void, Never>?
     @State private var didScheduleDeferredStartup = false
-    private let core = KestrelCore()
+    private let core = EngineBuffer()
 
     // Vim mode (issue #16): UI mirror + settings, the live Metal
     // view, and the picked-vimrc store.
@@ -235,7 +235,7 @@ public struct EditorWindowView: View {
         // tests/previews construct the model directly without one.
         _model = StateObject(wrappedValue: EditorWindowModel(
             initialFile: initialFile,
-            recoveryStore: CoreRecoveryStore.defaultStore()))
+            recoveryStore: EditorRecoveryStore.defaultStore()))
     }
 
     public var body: some View {
@@ -1977,7 +1977,7 @@ public struct EditorWindowView: View {
     /// is unreachable finishes runs with an honest `unavailable`
     /// naming the exact command.
     private func makeExecTransport(host: RemoteHost) -> RemoteExecTransport {
-        CapiExecTransport(
+        RemoteExecTransportBridge(
             host: host,
             authTokenProvider: { remoteStore.daemonToken(for: $0) },
             channelProvider: remoteFrameChannel(for:))

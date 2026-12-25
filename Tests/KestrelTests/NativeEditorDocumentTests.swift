@@ -643,7 +643,7 @@ final class NativeEditorDocumentTests: XCTestCase {
         for (diskBytes, expected) in cases {
             XCTAssertEqual(document.checkExternalChange(diskBytes: diskBytes), expected)
             XCTAssertEqual(
-                CoreExternalClassifier.classify(
+                ExternalChangeClassifier.classify(
                     savedText: "carried", bufferText: "carried", diskBytes: diskBytes),
                 expected)
         }
@@ -670,7 +670,7 @@ final class NativeEditorDocumentTests: XCTestCase {
         for (diskBytes, expected) in dirtyCases {
             XCTAssertEqual(dirty.checkExternalChange(diskBytes: diskBytes), expected)
             XCTAssertEqual(
-                CoreExternalClassifier.classify(
+                ExternalChangeClassifier.classify(
                     savedText: "saved", bufferText: "mine", diskBytes: diskBytes),
                 expected)
         }

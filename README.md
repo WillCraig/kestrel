@@ -62,7 +62,7 @@ Everything is Swift end to end: the UIKit/Metal app shell sits on the
   native `KestrelSyntax` tree-sitter engine and `KestrelTheme` scope colours.
   The document-backed live path over the visible line window is merged but
   not yet verified in the running app (#182, in progress).
-- **Find/replace** — in-file find runs `Bridge/CoreFindEngine.swift` over
+- **Find/replace** — in-file find runs `Search/EditorFindEngine.swift` over
   `KestrelEditor`'s find/replace on `KestrelRegex` (linear-time,
   Rust-compatible dialect), with the older ICU-backed Swift mirror
   (`Search/FindReplaceEngine.swift`) as fallback. Project search walks files
@@ -71,14 +71,14 @@ Everything is Swift end to end: the UIKit/Metal app shell sits on the
   (#184).
 - **Remote workspaces and tasks** — pure state machines in
   `KestrelRemoteProto`/`KestrelRemote`/`KestrelTasks` wrapped by
-  `Bridge/CoreRemoteWorkspace.swift` and `Bridge/CoreTaskRunner.swift`: they
+  `Remote/RemoteWorkspaceFrames.swift` and `Tasks/RemoteTaskRunner.swift`: they
   build every wire frame, route responses by request id and do no I/O
   themselves. The shell owns the byte transport (`RemoteFrameChannel`,
   `TCPRemoteFrameChannel`, native `KestrelSSH`-backed
   `SSHRemoteFrameChannel`), session/gating policy and UI. The macOS daemon
   `kestrel-remote` lives in `Packages/KestrelRemoteDaemon/`.
 - **Crash recovery** — recovery entries come from
-  `KestrelProject.RecoveryStore` through `Bridge/CoreRecoveryStore.swift`
+  `KestrelProject.RecoveryStore` through `Workspace/EditorRecoveryStore.swift`
   (format v3 write, v1–v3 read).
 - **Source control** — `KestrelGit` is the single engine behind
   `SourceControlModel`: object store, index, diff, status, stage, commit,
@@ -227,7 +227,7 @@ patterns show no count (see Known limits).
 match-case, whole-word and regex toggles (`^`/`$` anchors,
 `$1`/`${name}`/`$$` capture expansion in replacements), an `N of M`
 counter, previous/next (**⌘G** / **⌘⇧G**), Replace and Replace All, each
-replace one undoable edit. In-file find runs on `CoreFindEngine` over
+replace one undoable edit. In-file find runs on `EditorFindEngine` over
 `KestrelEditor`/`KestrelRegex` with the ICU-backed Swift mirror as
 fallback; the two engines differ — `KestrelRegex` rejects
 lookaround/backreferences that ICU accepts. Unifying find and project search
@@ -354,8 +354,8 @@ The panel footer picks the remote host and workspace folder tasks run in.
 Runs stream into the panel's **Output** tab and are parsed live into the
 **Problems** tab (Swift/clang/GCC/Rust/TypeScript/Python/Java diagnostic
 shapes, ANSI-stripped, chunk-split safe); tapping a problem opens its file
-at the reported line/column. Execution is live through `CapiExecTransport`
-(legacy name), which drives `CoreTaskRunner` over the native `KestrelTasks`
+at the reported line/column. Execution is live through `RemoteExecTransportBridge`,
+which drives `RemoteTaskRunner` over the native `KestrelTasks`
 `TaskRunner`: expands the task, builds the daemon `Exec` frame through
 `KestrelRemoteProto`, streams output and matched problems back, and
 finishes with a run summary; cancel sends the `Cancel` frame. Frames travel
@@ -365,7 +365,7 @@ endpoint finish with an honest `unavailable` naming the exact command that
 would run. Task config/defaults and the shell-side problem-matcher mirror
 stay in `Tasks/` for discovery/UI continuity; the engine path is pinned
 against a fake daemon speaking the genuine wire format
-(`CoreTaskRunnerTests`).
+(`RemoteTaskRunnerTests`).
 
 **Run what you're looking at** (`Tasks/RunConfig.swift`): ⌘R follows the
 open file, not just the first task in a group. In a Gradle project
@@ -450,7 +450,7 @@ banner says which features are paused. See `LargeFileTests` for the table.
   single-authority `EditorVimSession` is not wired into `Sources/Kestrel`
   yet, so the Vim text copy can drift from the document.
 - **Search has two engines for now (#184).** In-file find uses
-  `CoreFindEngine` over `KestrelEditor`/`KestrelRegex` (linear-time
+  `EditorFindEngine` over `KestrelEditor`/`KestrelRegex` (linear-time
   Rust-compatible dialect: no lookaround or backreferences) with the
   NSRegularExpression/ICU-backed Swift mirror (`FindReplaceEngine`) as
   fallback; local project search still uses that mirror. A pattern can be
@@ -485,7 +485,6 @@ banner says which features are paused. See `LargeFileTests` for the table.
 
 ```text
 Sources/Kestrel/
-  Bridge/        native Swift engine adapters: buffer, find, Vim, tasks, remote, recovery
   Editor/        Native document facade, Render (Metal), Input, Touch, Pointer, Vim, LargeFile, Folds
   Workspace/     local folders, file tree, file operations, watcher
   Scratchpad/    iCloud/local scratch folder, hot action, App Intents

@@ -1,9 +1,9 @@
 import Foundation
 
-/// The framed byte channel between `CapiExecTransport` and the
+/// The framed byte channel between `RemoteExecTransportBridge` and the
 /// `kestrel-remote` daemon on the configured host (issue #30).
 ///
-/// The core task runner (`CoreTaskRunner`) is a pure state machine:
+/// The core task runner (`RemoteTaskRunner`) is a pure state machine:
 /// it turns a task spec into daemon `Exec` frame bytes and consumes
 /// daemon response frames, but performs no I/O — the shell owns the
 /// connection (see `crates/capi/src/tasks.rs` in kestrel-core). This
@@ -22,7 +22,7 @@ import Foundation
 /// host's daemon endpoint, shared with the remote workspace
 /// client; an SSH-carried channel drops in behind this same seam
 /// later. Until a provider returns a channel,
-/// `CapiExecTransport` reports the run as `unavailable` instead of
+/// `RemoteExecTransportBridge` reports the run as `unavailable` instead of
 /// faking output. `FakeDaemonChannel` below speaks the genuine wire
 /// format for tests and previews.
 public protocol RemoteFrameChannel: AnyObject {
@@ -165,7 +165,7 @@ enum RemoteHelloFrame {
 /// plays a scripted list of `Output`/`Exit`/`Error` steps for each
 /// `Exec`, and answers `Cancel` with `Ack` + a terminal
 /// `cancelled` error for the exec — the same shapes the real daemon
-/// sends, so the real `CoreTaskRunner` state machine is exercised
+/// sends, so the real `RemoteTaskRunner` state machine is exercised
 /// end to end. Steps deliver synchronously unless
 /// `autoDeliverSteps` is false, in which case call
 /// `deliverPending()` (lets tests cancel mid-run).
@@ -227,7 +227,7 @@ final class FakeDaemonChannel: RemoteFrameChannel {
         case "hello":
             handleHello(json)
         case "exec":
-            activeExecID = CoreTaskRunner.uint64(json["id"])
+            activeExecID = RemoteTaskRunner.uint64(json["id"])
             pendingSteps = execSteps
             finished = false
             cancelReceived = false
@@ -266,7 +266,7 @@ final class FakeDaemonChannel: RemoteFrameChannel {
     // MARK: - Daemon behaviour
 
     private func handleHello(_ json: [String: Any]) {
-        let id = CoreTaskRunner.uint64(json["id"])
+        let id = RemoteTaskRunner.uint64(json["id"])
         switch helloReply {
         case .pong:
             sendJSON([
@@ -299,7 +299,7 @@ final class FakeDaemonChannel: RemoteFrameChannel {
     }
 
     private func handleCancel(_ json: [String: Any]) {
-        let cancelID = CoreTaskRunner.uint64(json["id"])
+        let cancelID = RemoteTaskRunner.uint64(json["id"])
         sendJSON(["type": "ack", "id": cancelID])
         guard let execID = activeExecID, !finished else { return }
         cancelReceived = true

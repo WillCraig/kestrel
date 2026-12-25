@@ -7,7 +7,7 @@ import XCTest
 /// kestrel-core; these tests pin the Swift mirror (discovery,
 /// defaults, fallback parsing for scripted runs) to the core
 /// contract. The live core-ABI path is covered separately by
-/// `CoreTaskRunnerTests` (issue #30).
+/// `RemoteTaskRunnerTests` (issue #30).
 final class TaskRunnerTests: XCTestCase {
 
     // MARK: - Tasks file parsing
@@ -523,7 +523,7 @@ final class TaskRunnerTests: XCTestCase {
         let viewModel = TaskRunViewModel()
         let host = RemoteHost(
             name: "Builder", host: "builder.local", username: "will")
-        let transport = CapiExecTransport(host: host, channelProvider: { _ in nil })
+        let transport = RemoteExecTransportBridge(host: host, channelProvider: { _ in nil })
         viewModel.run(
             expanded: ExpandedTask(label: "Java: Test (Gradle)", command: "./gradlew", args: ["test"]),
             root: "~/aoc", transport: transport)

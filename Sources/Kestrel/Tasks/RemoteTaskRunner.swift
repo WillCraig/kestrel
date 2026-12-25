@@ -2,39 +2,39 @@ import Foundation
 import KestrelRemoteProto
 import KestrelTasks
 
-/// Native Swift remote-task runner (migrated off the `kestrel_task_runner_*`
-/// C ABI).
+/// Remote-task runner.
 ///
 /// Wraps `KestrelTasks.TaskRunner`: a pure frame state machine that turns a
 /// task spec / run plan into a daemon `Exec` request, consumes daemon
 /// response frames, matches problems with the `KestrelTasks` matchers, and
 /// produces run summaries. Frame bytes are encoded/decoded through
-/// `KestrelRemoteProto`; this bridge only maps task types and streamed events
+/// `KestrelRemoteProto`; this type only maps task types and streamed events
 /// onto the shell's panel models.
 ///
 /// Not thread-safe (like every runner): drive one runner from one
-/// thread/queue. `CapiExecTransport` serialises calls on its session queue.
-final class CoreTaskRunner {
+/// thread/queue. `RemoteExecTransportBridge` serialises calls on its
+/// session queue.
+final class RemoteTaskRunner {
     private var runner = TaskRunner()
-    private var pendingEvents: [CoreTaskEvent] = []
+    private var pendingEvents: [RemoteTaskEvent] = []
     private var lastError = ""
 
     init() {}
 
     var isValid: Bool { true }
 
-    // MARK: - Status codes (kept for bridge callers/tests)
+    // MARK: - Status codes
 
-    /// `KestrelStatus::Ok` as a raw value.
+    /// Success status code.
     static let statusOk: UInt32 = 0
-    /// `KestrelStatus::NoEvent` as a raw value (poll queue drained).
+    /// No-event status code (poll queue drained).
     static let statusNoEvent: UInt32 = 7
 
     /// Best-effort last error (empty after a successful call or when no
     /// error has occurred). Never throws.
     func lastErrorMessage() -> String { lastError }
 
-    private func recordFailure(_ message: String) -> CoreTaskRunnerError {
+    private func recordFailure(_ message: String) -> RemoteTaskRunnerError {
         lastError = message
         return .core(statusRaw: 1, message: message)
     }
@@ -134,7 +134,7 @@ final class CoreTaskRunner {
 
     /// Feeds exactly one daemon frame (prefix included) to the
     /// runner and drains the events it produced.
-    func feed(frame: Data) throws -> CoreTaskFeedResult {
+    func feed(frame: Data) throws -> RemoteTaskFeedResult {
         guard !frame.isEmpty else {
             throw recordFailure("frame bytes are empty")
         }
@@ -146,7 +146,7 @@ final class CoreTaskRunner {
                 throw recordFailure("incomplete frame")
             }
             response = decoded
-        } catch let error as CoreTaskRunnerError {
+        } catch let error as RemoteTaskRunnerError {
             throw error
         } catch {
             throw recordFailure(String(describing: error))
@@ -157,10 +157,10 @@ final class CoreTaskRunner {
 
         let beforeCount = runner.problems.count
         let outcome = runner.apply(response, nowMs: kestrelNowMs())
-        var events: [CoreTaskEvent] = []
-        var summary: CoreRunSummary?
+        var events: [RemoteTaskEvent] = []
+        var summary: RemoteRunSummary?
         var nextFrame: Data?
-        var resultOutcome: CoreTaskFeedResult.Outcome = .ignored
+        var resultOutcome: RemoteTaskFeedResult.Outcome = .ignored
 
         if outcome != .ignored {
             if case .output(_, let stream, let data) = response {
@@ -185,17 +185,17 @@ final class CoreTaskRunner {
             nextFrame = try encodeFrame(request)
         case .finished(let runSummary):
             resultOutcome = .finished
-            let mapped = CoreRunSummary(summary: runSummary)
+            let mapped = RemoteRunSummary(summary: runSummary)
             summary = mapped
             events.append(.finished(mapped))
         }
         pendingEvents.append(contentsOf: events)
-        var drained: [CoreTaskEvent] = []
+        var drained: [RemoteTaskEvent] = []
         while let event = try nextEvent() {
             drained.append(event)
         }
         lastError = ""
-        return CoreTaskFeedResult(
+        return RemoteTaskFeedResult(
             outcome: resultOutcome,
             summary: summary,
             nextFrame: nextFrame,
@@ -203,7 +203,7 @@ final class CoreTaskRunner {
     }
 
     /// Pops the oldest queued event, or `nil` when drained.
-    func nextEvent() throws -> CoreTaskEvent? {
+    func nextEvent() throws -> RemoteTaskEvent? {
         guard !pendingEvents.isEmpty else { return nil }
         return pendingEvents.removeFirst()
     }
@@ -217,14 +217,14 @@ final class CoreTaskRunner {
     }
 
     /// The last finished run's summary, or `nil` when no run has finished.
-    func lastSummary() throws -> CoreRunSummary? {
-        runner.lastSummary.map(CoreRunSummary.init(summary:))
+    func lastSummary() throws -> RemoteRunSummary? {
+        runner.lastSummary.map(RemoteRunSummary.init(summary:))
     }
 
     /// Runner status snapshot (running?, active id, problem and queued-event
     /// counts).
-    func status() throws -> CoreTaskRunnerStatus {
-        CoreTaskRunnerStatus(
+    func status() throws -> RemoteTaskRunnerStatus {
+        RemoteTaskRunnerStatus(
             running: runner.isRunning,
             activeID: runner.activeId,
             hasLast: runner.lastSummary != nil,
@@ -262,13 +262,13 @@ final class CoreTaskRunner {
     }
 }
 
-/// Current monotonic time in milliseconds (the `now_ms` clock the
-/// core ABI expects; uptime-based, so it never runs backwards).
+/// Current monotonic time in milliseconds (the `now_ms` clock expected;
+/// uptime-based, so it never runs backwards).
 func kestrelNowMs() -> UInt64 {
     DispatchTime.now().uptimeNanoseconds / 1_000_000
 }
 
-extension CoreRunSummary {
+extension RemoteRunSummary {
     /// Maps one `KestrelTasks.RunSummary` onto the panel summary.
     init(summary: RunSummary) {
         let mappedOutcome: TaskRunOutcome
@@ -310,15 +310,15 @@ extension TaskProblem {
     }
 }
 
-/// Failures from `CoreTaskRunner` calls. `message` is the core's
-/// sticky `last_error` for the handle (for example "task command
-/// is empty"), suitable for showing in the run panel verbatim.
-enum CoreTaskRunnerError: Error, Equatable {
+/// Failures from `RemoteTaskRunner` calls. `message` is the runner's
+/// sticky last error (for example "task command is empty"), suitable
+/// for showing in the run panel verbatim.
+enum RemoteTaskRunnerError: Error, Equatable {
     case nullHandle
     case core(statusRaw: UInt32, message: String)
 }
 
-extension CoreTaskRunnerError: LocalizedError {
+extension RemoteTaskRunnerError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .nullHandle:
@@ -329,18 +329,18 @@ extension CoreTaskRunnerError: LocalizedError {
     }
 }
 
-/// One streamed event from the core task runner.
-enum CoreTaskEvent: Equatable {
+/// One streamed event from `RemoteTaskRunner`.
+enum RemoteTaskEvent: Equatable {
     case output(stream: TaskOutputStream, data: String)
     case problem(TaskProblem)
     case nextStep(id: UInt64)
-    case finished(CoreRunSummary)
+    case finished(RemoteRunSummary)
 }
 
 /// Result of feeding one daemon frame: the effects outcome, the
 /// summary when the run finished, an optional next-step frame to
 /// send, and every event the feed queued.
-struct CoreTaskFeedResult {
+struct RemoteTaskFeedResult {
     enum Outcome: Equatable {
         case consumed
         case ignored
@@ -349,15 +349,14 @@ struct CoreTaskFeedResult {
     }
 
     var outcome: Outcome
-    var summary: CoreRunSummary?
+    var summary: RemoteRunSummary?
     var nextFrame: Data?
-    var events: [CoreTaskEvent]
+    var events: [RemoteTaskEvent]
 }
 
-/// A finished run's summary as reported by the core (mirrors
-/// `RunSummary` JSON: label, outcome, exit code, elapsed, line
-/// count, problems).
-struct CoreRunSummary: Equatable {
+/// A finished run's summary (mirrors `KestrelTasks.RunSummary` JSON:
+/// label, outcome, exit code, elapsed, line count, problems).
+struct RemoteRunSummary: Equatable {
     var label: String
     /// `exited(_)` here; failures map losslessly to
     /// `TaskRunOutcome.failed(code:message:)`.
@@ -386,7 +385,7 @@ struct CoreRunSummary: Equatable {
         self.problems = problems
     }
 
-    /// Parses the core summary JSON object. Returns `nil` for
+    /// Parses a run-summary JSON object. Returns `nil` for
     /// non-objects (JSON `null` included).
     init?(json: [String: Any]) {
         guard let label = json["label"] as? String else { return nil }
@@ -400,7 +399,7 @@ struct CoreRunSummary: Equatable {
                 message: outcomeJSON["message"] as? String ?? "")
         default:
             // "exited" (and any unknown future kind with a code).
-            outcome = .exited(Int32(CoreTaskRunner.int(outcomeJSON["code"])))
+            outcome = .exited(Int32(RemoteTaskRunner.int(outcomeJSON["code"])))
         }
         let exitValue = json["exit_code"]
         self.init(
@@ -408,17 +407,17 @@ struct CoreRunSummary: Equatable {
             outcome: outcome,
             exitCode: (exitValue is NSNull || exitValue == nil)
                 ? nil
-                : Int32(CoreTaskRunner.int(exitValue)),
+                : Int32(RemoteTaskRunner.int(exitValue)),
             succeeded: json["succeeded"] as? Bool ?? outcome.succeeded,
-            elapsedMs: CoreTaskRunner.uint64(json["elapsed_ms"]),
-            lineCount: CoreTaskRunner.int(json["line_count"]),
+            elapsedMs: RemoteTaskRunner.uint64(json["elapsed_ms"]),
+            lineCount: RemoteTaskRunner.int(json["line_count"]),
             problems: ((json["problems"] as? [Any]) ?? [])
                 .compactMap { ($0 as? [String: Any]).map(TaskProblem.coreJSON) })
     }
 }
 
-/// Runner status snapshot (mirrors `kestrel_task_runner_status`).
-struct CoreTaskRunnerStatus: Equatable {
+/// Runner status snapshot for `status()`.
+struct RemoteTaskRunnerStatus: Equatable {
     var running: Bool
     var activeID: UInt64?
     var hasLast: Bool
@@ -441,10 +440,10 @@ struct CoreTaskRunnerStatus: Equatable {
 }
 
 extension TaskProblem {
-    /// Maps one core problem JSON object (`severity`, `message`,
-    /// `file`, `line`, `col`, `code`, `kind`, `context`) onto the
-    /// panel model. Unknown severity/kind spellings from a newer
-    /// core degrade to the nearest panel kind instead of trapping.
+    /// Maps one problem JSON object (`severity`, `message`, `file`,
+    /// `line`, `col`, `code`, `kind`, `context`) onto the panel model.
+    /// Unknown severity/kind spellings from a newer producer degrade
+    /// to the nearest panel kind instead of trapping.
     static func coreJSON(_ json: [String: Any]) -> TaskProblem {
         let severity = ProblemSeverity(
             rawValue: json["severity"] as? String ?? "") ?? .error
@@ -452,16 +451,15 @@ extension TaskProblem {
             rawValue: json["kind"] as? String ?? "") ?? .clang
         func optionalInt(_ key: String) -> Int? {
             guard let value = json[key], !(value is NSNull) else { return nil }
-            return CoreTaskRunner.int(value)
+            return RemoteTaskRunner.int(value)
         }
         let context = (json["context"] as? [String]) ?? []
-        // Issue #47: lift any Java frame lines a future core
-        // exports via `context` into structured stack frames.
-        // At the pinned core the Java matcher anchors one frame
-        // and leaves `context` empty, so this is a no-op today;
-        // the runner view model grafts frames parsed from the
-        // raw output onto core problems instead (see
-        // `RunProblemDisplay.attachStackFrames`).
+        // Issue #47: lift any Java frame lines a producer exports
+        // via `context` into structured stack frames. Today the
+        // Java matcher anchors one frame and leaves `context`
+        // empty, so this is a no-op; the runner view model grafts
+        // frames parsed from the raw output onto problems instead
+        // (see `RunProblemDisplay.attachStackFrames`).
         let frames = context.compactMap {
             ProblemStackFrame.parseJavaFrameLine($0.trimmingCharacters(in: .whitespaces))
         }

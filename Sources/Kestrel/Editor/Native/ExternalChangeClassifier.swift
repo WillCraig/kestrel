@@ -8,9 +8,8 @@ import KestrelEditor
 /// asks the engine to compare saved/disk/buffer state. Production
 /// documents classify directly through
 /// `NativeEditorDocument.checkExternalChange(diskBytes:)`; this helper is
-/// retained as the parity oracle for tests and as a native Swift API
-/// independent of the C-ABI bridge.
-enum CoreExternalClassifier {
+/// retained as the parity oracle for tests and as a standalone Swift API.
+enum ExternalChangeClassifier {
     static func classify(
         savedText: String,
         bufferText: String,

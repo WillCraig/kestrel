@@ -1,8 +1,7 @@
 import Foundation
 import KestrelRemoteProto
 
-/// Native Swift remote-workspace frame state machine (migrated off the
-/// `kestrel_remote_workspace_*` C ABI).
+/// Remote-workspace frame state machine.
 ///
 /// The workspace is a pure frame state machine — it performs no I/O. The
 /// builders (`hello`, `fsRead`, `lspSpawn`, …) allocate a request id and hand
@@ -15,14 +14,14 @@ import KestrelRemoteProto
 ///
 /// Not thread-safe: drive one workspace from one thread/queue.
 /// `RemoteDaemonClient` serialises calls on its actor.
-final class CoreRemoteWorkspace {
+final class RemoteWorkspaceFrames {
     private enum PendingKind {
         case unary, watch, search, lsp
     }
 
     private var nextID: UInt64 = 1
     private var pending: [UInt64: PendingKind] = [:]
-    private var queuedEvents: [CoreRemoteEvent] = []
+    private var queuedEvents: [RemoteWorkspaceEvent] = []
     private var lastError = ""
 
     init() {}
@@ -31,14 +30,14 @@ final class CoreRemoteWorkspace {
 
     // MARK: - Status codes
 
-    /// `KestrelStatus::Ok` as a raw value.
+    /// Success status code.
     static let statusOk: UInt32 = 0
-    /// `KestrelStatus::NoEvent` as a raw value (poll queue drained).
+    /// No-event status code (poll queue drained).
     static let statusNoEvent: UInt32 = 7
 
     private static let maxPendingRequests = 1024
 
-    private func failure(_ message: String) -> CoreRemoteWorkspaceError {
+    private func failure(_ message: String) -> RemoteWorkspaceError {
         lastError = message
         return .core(statusRaw: 1, message: message)
     }
@@ -241,7 +240,7 @@ final class CoreRemoteWorkspace {
     /// Feeds exactly one daemon frame (prefix included) and drains
     /// the events it queued. Frames for unknown ids are ignored.
     /// Malformed input throws (the workspace is untouched).
-    func feed(frame: Data) throws -> [CoreRemoteEvent] {
+    func feed(frame: Data) throws -> [RemoteWorkspaceEvent] {
         guard !frame.isEmpty else {
             throw failure("frame bytes are empty")
         }
@@ -253,7 +252,7 @@ final class CoreRemoteWorkspace {
                 throw failure("incomplete frame")
             }
             response = decoded
-        } catch let error as CoreRemoteWorkspaceError {
+        } catch let error as RemoteWorkspaceError {
             throw error
         } catch {
             throw failure("\(error)")
@@ -273,7 +272,7 @@ final class CoreRemoteWorkspace {
             pending.removeValue(forKey: id)
         }
         lastError = ""
-        var events: [CoreRemoteEvent] = []
+        var events: [RemoteWorkspaceEvent] = []
         while let next = try nextEvent() {
             events.append(next)
         }
@@ -281,17 +280,17 @@ final class CoreRemoteWorkspace {
     }
 
     /// Pops the oldest queued event, or `nil` when drained.
-    func nextEvent() throws -> CoreRemoteEvent? {
+    func nextEvent() throws -> RemoteWorkspaceEvent? {
         guard !queuedEvents.isEmpty else { return nil }
         return queuedEvents.removeFirst()
     }
 
     /// Pending-request snapshot (counts and id lists by kind).
-    func status() throws -> CoreRemoteStatus {
+    func status() throws -> RemoteWorkspaceStatus {
         func ids(_ kind: PendingKind) -> [UInt64] {
             pending.filter { $0.value == kind }.map(\.key).sorted()
         }
-        return CoreRemoteStatus(
+        return RemoteWorkspaceStatus(
             pendingCount: pending.count,
             nextID: nextID,
             watchIDs: ids(.watch),
@@ -302,7 +301,7 @@ final class CoreRemoteWorkspace {
 
     // MARK: - Event mapping
 
-    private func map(_ response: Response) -> CoreRemoteEvent {
+    private func map(_ response: Response) -> RemoteWorkspaceEvent {
         switch response {
         case .pong(let id, let `protocol`, let version, let capabilities):
             return .pong(
@@ -365,15 +364,15 @@ final class CoreRemoteWorkspace {
     }
 }
 
-/// Failures from `CoreRemoteWorkspace` calls. `message` is the
-/// core's sticky `last_error` for the handle (for example
-/// "unknown lsp session id"), suitable for showing verbatim.
-enum CoreRemoteWorkspaceError: Error, Equatable {
+/// Failures from `RemoteWorkspaceFrames` calls. `message` is the
+/// workspace's sticky last error (for example "unknown lsp session id"),
+/// suitable for showing verbatim.
+enum RemoteWorkspaceError: Error, Equatable {
     case nullHandle
     case core(statusRaw: UInt32, message: String)
 }
 
-extension CoreRemoteWorkspaceError: LocalizedError {
+extension RemoteWorkspaceError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .nullHandle:
@@ -384,8 +383,8 @@ extension CoreRemoteWorkspaceError: LocalizedError {
     }
 }
 
-/// One typed event from the core remote workspace.
-enum CoreRemoteEvent: Equatable {
+/// One typed event from the remote workspace frame state machine.
+enum RemoteWorkspaceEvent: Equatable {
     case pong(id: UInt64, protocolVersion: UInt32, version: String, capabilities: RemoteCapabilities)
     case ack(id: UInt64)
     case fsRead(id: UInt64, path: String, data: String, eof: Bool)
@@ -415,7 +414,7 @@ enum CoreRemoteEvent: Equatable {
     }
 
     /// Whether this event ends its request id (mirrors the proto
-    /// `Response::is_terminal` routing in the core).
+    /// `Response::is_terminal` routing).
     var isTerminal: Bool {
         switch self {
         case .exit, .error, .pong, .ack, .fsRead, .fsList, .fsStat:
@@ -427,8 +426,8 @@ enum CoreRemoteEvent: Equatable {
     }
 }
 
-/// Pending-request snapshot (mirrors `kestrel_remote_status`).
-struct CoreRemoteStatus: Equatable {
+/// Pending-request snapshot for `status()`.
+struct RemoteWorkspaceStatus: Equatable {
     var pendingCount: Int
     var nextID: UInt64
     var watchIDs: [UInt64]

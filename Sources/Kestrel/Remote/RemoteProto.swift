@@ -6,7 +6,7 @@ import Foundation
 ///
 /// The wire protocol itself — framing, request encoding, response
 /// routing — lives in the core and crosses to Swift through the
-/// `kestrel_remote_workspace_*` C ABI (`CoreRemoteWorkspace`); this
+/// `kestrel_remote_workspace_*` C ABI (`RemoteWorkspaceFrames`); this
 /// file keeps only the typed payloads the workspace, search and
 /// LSP layers pass around, so those layers never change when the
 /// carrier underneath the core bridge does.
