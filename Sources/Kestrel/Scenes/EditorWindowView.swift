@@ -1702,31 +1702,34 @@ public struct EditorWindowView: View {
     }
 
     /// Read-only bounded preview for preview-only documents (issue
-    /// #13). Deliberately a plain `Text` in a scroll view, not a
-    /// `TextEditor`: no full-text layout or editing state is created
-    /// for a file whose text mostly stays on disk.
+    /// #13). Deliberately a non-editable TextKit view, not a
+    /// `TextEditor`: no editing state is created for a file whose text
+    /// mostly stays on disk, and the bounded string actually lays out
+    /// (SwiftUI `Text` drew blank for the 512 KB preview bound, #189).
     private func previewPane(document: EditorDocument) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(document.text)
-                    .font(editorSettings.fontFamily.swiftUIFont(
-                        explicitSize: editorSettings.fontSize.map { CGFloat($0) }))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Text("Preview only — showing the first "
-                    + "\(LargeFileAssessment.formattedBytes(UInt64(document.text.utf8.count))) "
-                    + "of \(LargeFileAssessment.formattedBytes(document.fileBytes)). "
-                    + "The rest of the file stays on disk.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding()
-            .frame(maxWidth: .infinity, alignment: .leading)
+        let previewFont = editorSettings.fontSize.map {
+            editorSettings.fontFamily.uiFont(size: CGFloat($0))
+        } ?? editorSettings.fontFamily.scaledUIFont()
+        return VStack(alignment: .leading, spacing: 0) {
+            LargeFilePreviewView(
+                text: document.text,
+                font: previewFont,
+                textColor: UIColor(editorForeground))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityLabel("\(document.displayName) preview, read-only. "
+                    + "Large files open as a bounded preview so they cannot run out of memory.")
+                .accessibilityIdentifier("largeFilePreview")
+            Divider()
+            Text("Preview only — showing the first "
+                + "\(LargeFileAssessment.formattedBytes(UInt64(document.text.utf8.count))) "
+                + "of \(LargeFileAssessment.formattedBytes(document.fileBytes)). "
+                + "The rest of the file stays on disk.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .foregroundStyle(editorForeground)
-        .accessibilityLabel("\(document.displayName) preview, read-only. "
-            + "Large files open as a bounded preview so they cannot run out of memory.")
-        .accessibilityIdentifier("largeFilePreview")
     }
 
     private func inspector(mode: AdaptiveLayoutMode) -> some View {

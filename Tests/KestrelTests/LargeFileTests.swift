@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 @testable import Kestrel
@@ -276,6 +277,25 @@ final class LargeFileTests: XCTestCase {
         XCTAssertTrue(preview.text.hasSuffix("\n"),
                       "preview ends at a line boundary, not mid-line")
         XCTAssertLessThanOrEqual(preview.text.utf8.count, 1024)
+    }
+
+    func testPreviewTextViewLaysOutBoundedPreview() throws {
+        // Issue #189: SwiftUI Text drew blank for the 512 KB preview
+        // bound; the TextKit preview view must lay the string out with
+        // real glyphs and scrollable content while staying read-only.
+        let url = try contentFile("big-preview.log", approxBytes: 600 * 1024)
+        let preview = try XCTUnwrap(LargeFileLoader.preview(at: url, maxBytes: 512 * 1024))
+        let font = UIFont.monospacedSystemFont(ofSize: 17, weight: .regular)
+        let view = LargeFilePreviewView.makeTextView(
+            text: preview.text, font: font, textColor: .white)
+        view.frame = CGRect(x: 0, y: 0, width: 500, height: 800)
+        view.layoutIfNeeded()
+
+        XCTAssertFalse(view.isEditable)
+        XCTAssertTrue(view.isSelectable)
+        XCTAssertEqual(view.text, preview.text)
+        XCTAssertGreaterThan(view.contentSize.height, 800)
+        XCTAssertGreaterThan(view.layoutManager.numberOfGlyphs, 0)
     }
 
     func testLoaderPreviewOfSmallFileIsWholeFile() throws {
