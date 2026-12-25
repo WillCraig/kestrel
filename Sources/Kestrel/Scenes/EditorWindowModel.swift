@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import KestrelBuffer
+import KestrelEditor
 import os
 
 /// Where a document's bytes live. Local documents are plain files on
@@ -202,6 +203,23 @@ public final class EditorWindowModel: ObservableObject {
     @Published public var cursorLine: Int = 1
     @Published public var cursorColumn: Int = 1
 
+    /// Persisted soft-wrap preference (issue #182). Normal editable
+    /// documents wrap by default; large-file/preview degradation keeps the
+    /// feature paused (`LargeFilePolicy`). Toggling updates every open
+    /// document's engine config so attached live views follow immediately.
+    public var softWrapEnabled: Bool = true {
+        didSet {
+            guard oldValue != softWrapEnabled else { return }
+            mutateNative {
+                for document in nativeDocuments {
+                    _ = document.setWrapEnabled(
+                        softWrapEnabled && document.degradation == .none)
+                }
+            }
+            refreshProjection()
+        }
+    }
+
     /// Memory watchdog feeding large-file assessments (issue #13).
     /// Shared by default; injectable so tests control available memory.
     public let memoryWatchdog: MemoryWatchdog
@@ -389,6 +407,7 @@ public final class EditorWindowModel: ObservableObject {
             path: document.path,
             text: document.text,
             baseline: policy,
+            config: makeEditorConfig(for: document.degradation),
             origin: document.origin,
             fileBytes: document.fileBytes,
             degradation: document.degradation,
@@ -396,6 +415,12 @@ public final class EditorWindowModel: ObservableObject {
             holdsFullText: document.holdsFullText,
             diskFingerprint: document.diskFingerprint,
             id: uniqueNativeID(forPath: document.path))
+    }
+
+    private func makeEditorConfig(for degradation: LargeFileDegradation) -> EditorConfig {
+        var config = EditorConfig.default
+        config.wrapEnabled = softWrapEnabled && degradation == .none
+        return config
     }
 
     private func registerNativeDocument(_ document: NativeEditorDocument) {
@@ -764,6 +789,7 @@ public final class EditorWindowModel: ObservableObject {
             path: path,
             text: text,
             baseline: .currentText,
+            config: makeEditorConfig(for: degradation),
             origin: .remote(hostID: hostID, hostName: hostName),
             fileBytes: fileBytes,
             degradation: degradation,
@@ -882,6 +908,10 @@ public final class EditorWindowModel: ObservableObject {
             }
             document.largeFileAssessment = assessment
             document.degradation = assessment.degradation
+            mutateNative {
+                _ = document.setWrapEnabled(
+                    softWrapEnabled && assessment.degradation == .none)
+            }
             guard assessment.degradation == .previewOnly,
                   document.holdsFullText,
                   !document.isDirty,
@@ -1368,6 +1398,7 @@ public final class EditorWindowModel: ObservableObject {
                 path: path,
                 text: text,
                 baseline: baseline,
+                config: makeEditorConfig(for: .none),
                 id: uniqueNativeID(forPath: path))
             registerNativeDocument(restored)
             refreshProjection(savedTextOverrides: diskText.map { [restored.id: $0] } ?? [:])

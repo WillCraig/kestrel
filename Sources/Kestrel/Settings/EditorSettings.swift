@@ -214,6 +214,10 @@ public struct EditorSettings: Codable, Equatable {
     /// instead of jumping instantly. Reduce Motion always wins in
     /// the view regardless of this setting.
     public var smoothScrollingEnabled: Bool = true
+    /// Soft-wrap long lines at the viewport width (issue #182).
+    /// Normal documents wrap by default; large-file degradation
+    /// keeps soft wrap paused regardless of this preference.
+    public var softWrapEnabled: Bool = true
 
     public static let defaultFontSize: Double = 17
     public static let minimumFontSize: Double = 11
@@ -224,13 +228,15 @@ public struct EditorSettings: Codable, Equatable {
         fontFamily: EditorFontFamily = .systemMono,
         theme: EditorThemeKind = .draculaColorful,
         vimEnabled: Bool = false,
-        smoothScrollingEnabled: Bool = true
+        smoothScrollingEnabled: Bool = true,
+        softWrapEnabled: Bool = true
     ) {
         self.fontSize = fontSize.map(Self.clampedFontSize)
         self.fontFamily = fontFamily
         self.theme = theme
         self.vimEnabled = vimEnabled
         self.smoothScrollingEnabled = smoothScrollingEnabled
+        self.softWrapEnabled = softWrapEnabled
     }
 
     /// Clamps a font size into the supported range; non-finite
@@ -247,7 +253,7 @@ public struct EditorSettings: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case fontSize, fontFamily, theme, vimEnabled, smoothScrollingEnabled
+        case fontSize, fontFamily, theme, vimEnabled, smoothScrollingEnabled, softWrapEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -264,6 +270,8 @@ public struct EditorSettings: Codable, Equatable {
         vimEnabled = try container.decodeIfPresent(Bool.self, forKey: .vimEnabled) ?? false
         smoothScrollingEnabled =
             try container.decodeIfPresent(Bool.self, forKey: .smoothScrollingEnabled) ?? true
+        softWrapEnabled =
+            try container.decodeIfPresent(Bool.self, forKey: .softWrapEnabled) ?? true
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -273,6 +281,7 @@ public struct EditorSettings: Codable, Equatable {
         try container.encode(theme, forKey: .theme)
         try container.encode(vimEnabled, forKey: .vimEnabled)
         try container.encode(smoothScrollingEnabled, forKey: .smoothScrollingEnabled)
+        try container.encode(softWrapEnabled, forKey: .softWrapEnabled)
     }
 }
 
@@ -306,6 +315,10 @@ public final class EditorSettingsStore: ObservableObject {
         didSet { persist() }
     }
 
+    @Published public var softWrapEnabled: Bool {
+        didSet { persist() }
+    }
+
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let loaded = Self.load(from: defaults)
@@ -314,6 +327,7 @@ public final class EditorSettingsStore: ObservableObject {
         theme = loaded.theme
         vimEnabled = loaded.vimEnabled
         smoothScrollingEnabled = loaded.smoothScrollingEnabled
+        softWrapEnabled = loaded.softWrapEnabled
     }
 
     /// The current settings as one value (for passing into views
@@ -324,7 +338,8 @@ public final class EditorSettingsStore: ObservableObject {
             fontFamily: fontFamily,
             theme: theme,
             vimEnabled: vimEnabled,
-            smoothScrollingEnabled: smoothScrollingEnabled)
+            smoothScrollingEnabled: smoothScrollingEnabled,
+            softWrapEnabled: softWrapEnabled)
     }
 
     /// Sets an explicit font size (clamped). Used by the stepper,

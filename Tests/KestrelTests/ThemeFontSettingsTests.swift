@@ -84,6 +84,24 @@ final class ThemeFontSettingsTests: XCTestCase {
         XCTAssertEqual(reloaded.settings, store.settings)
     }
 
+    func testSoftWrapSettingDefaultsOnPersistsAndDecodesLegacyBlobs() throws {
+        XCTAssertTrue(EditorSettings().softWrapEnabled,
+            "normal editor windows wrap long lines by default")
+        let store = EditorSettingsStore(defaults: defaults)
+        XCTAssertTrue(store.softWrapEnabled)
+        store.softWrapEnabled = false
+        let reloaded = EditorSettingsStore(defaults: defaults)
+        XCTAssertFalse(reloaded.softWrapEnabled)
+        XCTAssertFalse(reloaded.settings.softWrapEnabled)
+        // Older blobs without the key adopt the wrap-by-default behaviour.
+        let legacy = try JSONDecoder().decode(
+            EditorSettings.self, from: Data(#"{"theme":"light","fontSize":19}"#.utf8))
+        XCTAssertTrue(legacy.softWrapEnabled)
+        let encoded = try JSONEncoder().encode(EditorSettings(softWrapEnabled: false))
+        let decoded = try JSONDecoder().decode(EditorSettings.self, from: encoded)
+        XCTAssertFalse(decoded.softWrapEnabled)
+    }
+
     // MARK: - Theme resolution and palette coherence
 
     func testExplicitColorfulAndLightThemesIgnoreContrastTrait() {
