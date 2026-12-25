@@ -34,10 +34,13 @@ public enum Capability: String, CaseIterable, Hashable, Sendable {
     case search
     /// Protocol v2; additionally requires a negotiated major of at least 2.
     case fsMutate = "fs_mutate"
+    /// Debug Adapter Protocol session (#194): spawns a debug adapter
+    /// process and pipes its DAP stdio through the daemon.
+    case dap
 
     /// Every capability, in declaration order.
     public static let all: [Capability] = [
-        .exec, .pty, .lsp, .fsRead, .fsWrite, .fsWatch, .search, .fsMutate,
+        .exec, .pty, .lsp, .fsRead, .fsWrite, .fsWatch, .search, .fsMutate, .dap,
     ]
 
     /// Whether `caps` enables this capability.
@@ -51,6 +54,7 @@ public enum Capability: String, CaseIterable, Hashable, Sendable {
         case .fsWatch: return caps.fsWatch
         case .search: return caps.search
         case .fsMutate: return caps.fsMutate
+        case .dap: return caps.dap
         }
     }
 }
@@ -68,6 +72,9 @@ public struct Capabilities: Equatable, Hashable, Sendable, WireMessage {
     public var fsWatch: Bool
     public var search: Bool
     public var fsMutate: Bool
+    /// Debug Adapter Protocol sessions (issue #194). Missing decodes as
+    /// `false` (additive evolution for daemons predating the capability).
+    public var dap: Bool
 
     public init(
         exec: Bool = false,
@@ -77,7 +84,8 @@ public struct Capabilities: Equatable, Hashable, Sendable, WireMessage {
         fsWrite: Bool = false,
         fsWatch: Bool = false,
         search: Bool = false,
-        fsMutate: Bool = false
+        fsMutate: Bool = false,
+        dap: Bool = false
     ) {
         self.exec = exec
         self.pty = pty
@@ -87,13 +95,15 @@ public struct Capabilities: Equatable, Hashable, Sendable, WireMessage {
         self.fsWatch = fsWatch
         self.search = search
         self.fsMutate = fsMutate
+        self.dap = dap
     }
 
     /// Every capability enabled.
     public static func all() -> Capabilities {
         Capabilities(
             exec: true, pty: true, lsp: true, fsRead: true,
-            fsWrite: true, fsWatch: true, search: true, fsMutate: true
+            fsWrite: true, fsWatch: true, search: true, fsMutate: true,
+            dap: true
         )
     }
 
@@ -112,7 +122,8 @@ public struct Capabilities: Equatable, Hashable, Sendable, WireMessage {
             fsWrite: fsWrite && other.fsWrite,
             fsWatch: fsWatch && other.fsWatch,
             search: search && other.search,
-            fsMutate: fsMutate && other.fsMutate
+            fsMutate: fsMutate && other.fsMutate,
+            dap: dap && other.dap
         )
     }
 
@@ -126,6 +137,7 @@ public struct Capabilities: Equatable, Hashable, Sendable, WireMessage {
             JSONMember(key: "fs_watch", value: .bool(fsWatch)),
             JSONMember(key: "search", value: .bool(search)),
             JSONMember(key: "fs_mutate", value: .bool(fsMutate)),
+            JSONMember(key: "dap", value: .bool(dap)),
         ])
     }
 
@@ -139,7 +151,8 @@ public struct Capabilities: Equatable, Hashable, Sendable, WireMessage {
             fsWrite: try object.requiredBool("fs_write"),
             fsWatch: try object.requiredBool("fs_watch"),
             search: try object.requiredBool("search"),
-            fsMutate: try object.bool("fs_mutate", missing: false)
+            fsMutate: try object.bool("fs_mutate", missing: false),
+            dap: try object.bool("dap", missing: false)
         )
     }
 }

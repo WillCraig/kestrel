@@ -1,0 +1,8 @@
+{
+  "type": "dap_spawn",
+  "id": 51,
+  "program": "lldb-dap",
+  "args": [],
+  "cwd": "/work/app",
+  "env": []
+}

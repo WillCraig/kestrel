@@ -106,6 +106,62 @@ final class BehaviourTests: XCTestCase {
         XCTAssertEqual(back, v2)
     }
 
+    // Issue #194: the DAP capability is additive over older handshakes.
+    func testV1CapabilitiesJsonWithoutDapDecodesAsFalse() throws {
+        let legacy: Capabilities = try decodeJSON(
+            #"{"exec":true,"pty":false,"lsp":false,"fs_read":true,"fs_write":false,"fs_watch":false,"search":true,"fs_mutate":false}"#
+        )
+        XCTAssertFalse(legacy.dap)
+        XCTAssertFalse(Capability.dap.enabled(in: legacy))
+        XCTAssertTrue(Capability.all.contains(.dap))
+        let all = Capabilities.all()
+        XCTAssertTrue(Capability.dap.enabled(in: all))
+        XCTAssertTrue(encodeJSON(all).contains(#""dap":true"#))
+        let back: Capabilities = try decodeJSON(encodeJSON(all))
+        XCTAssertEqual(back, all)
+    }
+
+    // Issue #194: DAP requests carry their capability, ids and tags.
+    func testDapRequestsRoundTripAndGateOnCapability() throws {
+        let spawn = Request.dapSpawn(
+            id: 70, program: "lldb-dap", args: ["--stdio"], cwd: "/w/app",
+            env: [EnvEntry(key: "LLDB_LOG", value: "1")])
+        let data = Request.dapData(id: 70, data: "Content-Length: 2\r\n\r\n{}")
+        let close = Request.dapClose(id: 70)
+        for req in [spawn, data, close] {
+            XCTAssertEqual(req.requiredCapability, .dap)
+            XCTAssertEqual(req.minimumProtocol, 1)
+            guard case .object(let members) = req.toWireJSON(),
+                  let type = members.first, type.key == "type",
+                  case .string(let tag) = type.value else {
+                return XCTFail("missing type tag for \(req)")
+            }
+            switch req {
+            case .dapSpawn: XCTAssertEqual(tag, "dap_spawn")
+            case .dapData: XCTAssertEqual(tag, "dap_data")
+            case .dapClose: XCTAssertEqual(tag, "dap_close")
+            default: XCTFail("unexpected")
+            }
+            let frame = encode(req)
+            let decoded: (Request, Int)? = try decode(frame)
+            XCTAssertEqual(try XCTUnwrap(decoded).0, req)
+        }
+        let stream: [Response] = [
+            .dapSpawned(id: 70),
+            .dapData(id: 70, data: "chunk1"),
+            .dapData(id: 70, data: "chunk2"),
+            .exit(id: 70, code: 0),
+        ]
+        assertStreamTerminatesOnce(stream, id: 70)
+        for response in stream {
+            let frame = encode(response)
+            let decoded: (Response, Int)? = try decode(frame)
+            XCTAssertEqual(try XCTUnwrap(decoded).0, response)
+        }
+        XCTAssertEqual(Response.dapSpawned(id: 1).isTerminal, false)
+        XCTAssertEqual(Response.dapData(id: 1, data: "x").isTerminal, false)
+    }
+
     // Port of behaviour.rs::v2_fs_mutations_are_gated_by_protocol_and_capability
     func testV2FsMutationsAreGatedByProtocolAndCapability() throws {
         let v2Cases: [Request] = [

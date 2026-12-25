@@ -11,6 +11,7 @@
     "fs_write": true,
     "fs_watch": true,
     "search": true,
-    "fs_mutate": true
+    "fs_mutate": true,
+    "dap": true
   }
 }
