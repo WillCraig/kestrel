@@ -577,6 +577,43 @@ final class FrameOverlayTests: XCTestCase {
         XCTAssertEqual(fallbackTheme.resolvedFindCurrentHighlight, selection)
     }
 
+    // Issue #194: breakpoint dots paint in the fixed gutter strip on the
+    // same geometry as the problem gutter bars; duplicate/out-of-range
+    // lines are ignored.
+    func testBreakpointGutterDots() throws {
+        let text = "one\ntwo\nthree"
+        let editor = Editor.fromText(text)
+        let metrics = editor.shaper.fontMetrics(.monospace(), size: editor.fontSize)
+        let theme = EditorFrameTheme(
+            background: 0x000000FF, foreground: 0xFFFFFFFF,
+            caret: 0xFFFFFFFF, selection: 0x111111FF)
+        let overlay = EditorFrameOverlay(breakpointLines: [2, 0, 2, 99, -1])
+        let frame = editor.frame(
+            EditorFrameRequest(
+                viewport: Viewport(0, 3, 400), theme: theme, overlay: overlay,
+                options: EditorFrameOptions(
+                    showGutter: false, contentInsetTop: 10, contentInsetLeft: 14)))
+        let dots = rects(frame, rgba: 0xE74C3CFF)
+        XCTAssertEqual(dots.count, 2)
+        let dotSize = min(max(6, metrics.lineHeight - 8), 10)
+        for dot in dots {
+            XCTAssertEqual(dot.x, 3, accuracy: 1e-4)
+            XCTAssertEqual(dot.w, dotSize, accuracy: 1e-4)
+            XCTAssertEqual(dot.h, dotSize, accuracy: 1e-4)
+        }
+        let offset = max(0, (metrics.lineHeight - dotSize) / 2)
+        XCTAssertEqual(dots[0].y, 10 + offset, accuracy: 1e-3)
+        XCTAssertEqual(dots[1].y, 10 + metrics.lineHeight * 2 + offset, accuracy: 1e-3)
+        // No breakpoint lines: no red dot primitives.
+        let plain = editor.frame(
+            EditorFrameRequest(
+                viewport: Viewport(0, 3, 400), theme: theme,
+                overlay: EditorFrameOverlay(breakpointLines: []),
+                options: EditorFrameOptions(
+                    showGutter: false, contentInsetTop: 10, contentInsetLeft: 14)))
+        XCTAssertTrue(rects(plain, rgba: 0xE74C3CFF).isEmpty)
+    }
+
     // Shell issue #47: diagnostic gutter markers (worst severity per line)
     // and squiggles with severity colours.
     func testProblemUnderlinesAndGutterMarkers() throws {

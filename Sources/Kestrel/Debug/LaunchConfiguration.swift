@@ -212,15 +212,15 @@ struct LaunchConfiguration: Codable, Equatable, Sendable, Identifiable {
         let resolvedCwd = cwd.map(expand)
         let resolvedEnv = env.mapValues(expand)
         let adapterProgram: String
-        let adapterArgs: [String]
+        let resolvedAdapterArgs: [String]
         if let adapter, !adapter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             adapterProgram = expand(adapter)
-            adapterArgs = (adapterArgs ?? []).map(expand)
+            resolvedAdapterArgs = (adapterArgs ?? []).map(expand)
         } else {
             switch trimmedType.lowercased() {
             case "lldb", "swift", "cpp", "c", "objc", "objective-c":
                 adapterProgram = "xcrun"
-                adapterArgs = ["lldb-dap"]
+                resolvedAdapterArgs = ["lldb-dap"]
             case "fake":
                 return .failure(.missingAdapter(trimmedType))
             default:
@@ -243,7 +243,7 @@ struct LaunchConfiguration: Codable, Equatable, Sendable, Identifiable {
                 request: trimmedRequest,
                 adapterID: adapterID,
                 adapterProgram: adapterProgram,
-                adapterArgs: adapterArgs,
+                adapterArgs: resolvedAdapterArgs,
                 workspaceRoot: workspaceRoot,
                 program: resolvedProgram,
                 args: resolvedArgs,

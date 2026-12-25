@@ -211,7 +211,7 @@ final class DebugWorkspaceModel: ObservableObject {
         if session.isActive {
             Task { await session.stop() }
         }
-        session = nil
+        self.session = nil
         startError = nil
         launchConfigError = nil
     }
