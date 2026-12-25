@@ -146,6 +146,7 @@ final class FindReplaceTests: XCTestCase {
             "abc", query: "[", replacement: "x", options: AppFindOptions(useRegex: false)))
     }
 
+    @MainActor
     func testLinearDialectRejectsLookaroundAndBackreferencesInBothPaths() throws {
         // Issue #184: one regex engine — patterns the linear-time
         // dialect rejects are invalid in in-file find and project

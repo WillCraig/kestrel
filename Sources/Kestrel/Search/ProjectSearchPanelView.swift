@@ -71,6 +71,11 @@ struct ProjectSearchPanelView: View {
             onClose()
             return .handled
         }
+        // Issue #82/#184: contain so the panel identifier does not
+        // overwrite every control's identifier in the AX tree (query,
+        // glob, replacement, results, preview, footer all need to stay
+        // addressable).
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("Project search panel")
         .accessibilityIdentifier("projectSearchPanel")
     }

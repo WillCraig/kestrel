@@ -233,7 +233,7 @@ final class ProjectSearchTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tree) }
         let cases: [(pattern: String, expected: [String])] = [
             ("day-??.py", ["day-01.py", "sub/day-01.py"]),
-            ("src/**/*.py", ["src/a/b.py", "src/b.py"]),
+            ("src/**/*.py", ["src/a/b.py", "src/b.py", "src/x.py"]),
             ("sub/**", ["sub/day-01.py"]),
             ("a/*/c.txt", ["a/b/c.txt"]),
             ("/src/*.py", ["src/b.py", "src/x.py"]),
@@ -260,8 +260,9 @@ final class ProjectSearchTests: XCTestCase {
         }
     }
 
+    @MainActor
     func testInFileFindAndProjectSearchAgreeAcrossModes() throws {
-        let content = "Café cafe CAFE\nfoo_bar foo\nx=1 y=22\nide café\n"
+        let content = "Café cafe CAFE\nfoo_bar foo\nx=1 y=22\nabc12 def345\nide café\n"
         let tree = try makeTree([("parity.txt", content)])
         defer { try? FileManager.default.removeItem(at: tree) }
         let document = NativeEditorDocument(path: "parity.txt", text: content, baseline: .currentText)
@@ -287,9 +288,7 @@ final class ProjectSearchTests: XCTestCase {
                 XCTAssertEqual(hit.line, match.line + 1, "\(testCase)")
                 XCTAssertEqual(hit.column, match.column + 1, "\(testCase)")
                 let lineInfo = lines[match.line]
-                let localRange =
-                    (match.range.lowerBound - lineInfo.startCharIndex)
-                    ..<(match.range.upperBound - lineInfo.startCharIndex)
+                let localRange = (match.range.lowerBound - lineInfo.startCharIndex)..<(match.range.upperBound - lineInfo.startCharIndex)
                 XCTAssertEqual(hit.lineText, lineInfo.text, "\(testCase)")
                 XCTAssertEqual(hit.matchRangeInLine, localRange, "\(testCase)")
                 XCTAssertEqual(

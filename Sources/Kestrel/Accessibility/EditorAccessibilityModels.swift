@@ -322,8 +322,7 @@ public enum TextSymbolExtractor {
                 return EditorSymbol(
                     kind: pattern.kind(keyword, indented),
                     name: declaredName,
-                    charRange: (line.startCharIndex + localRange.lowerBound)
-                        ..<(line.startCharIndex + localRange.upperBound))
+                    charRange: (line.startCharIndex + localRange.lowerBound)..<(line.startCharIndex + localRange.upperBound))
             }
         }
         // Python module-level assignment (`answer = solve()`): a
@@ -345,8 +344,7 @@ public enum TextSymbolExtractor {
         return EditorSymbol(
             kind: .variable,
             name: capture.text,
-            charRange: (line.startCharIndex + localRange.lowerBound)
-                ..<(line.startCharIndex + localRange.upperBound))
+            charRange: (line.startCharIndex + localRange.lowerBound)..<(line.startCharIndex + localRange.upperBound))
     }
 
     /// Maps a scalar range in `text` to Character (grapheme) indices,
