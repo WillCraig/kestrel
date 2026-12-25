@@ -1,3 +1,6 @@
+import KestrelEditor
+import KestrelSyntax
+import KestrelVim
 import UIKit
 import os
 
@@ -47,6 +50,9 @@ extension MetalEditorView {
                     }
                     // Bounds/font may have changed while disabled.
                     syncVimViewportIfNeeded(force: true)
+                    if let document {
+                        controller.syncFoldStateIfNeeded(document.foldState)
+                    }
                 }
                 restoreVimPreservedSelection(preservedSelection)
             }
@@ -63,12 +69,16 @@ extension MetalEditorView {
     func installVimControllerIfNeeded() {
         guard vimController == nil else { return }
         guard !isMarkedTextComposing else { return }
-        let preservedSelection = document?.primarySelection
-        let controller = VimController(text: text, filename: vimFilename)
+        guard let document else { return }
+        // Issue #104: interior NULs stay on the plain Swift editing path
+        // rather than risking truncation in an engine seed/sync.
+        guard !text.contains("\0") else { return }
+        let preservedSelection = document.primarySelection
+        // One EditorVimSession bound to the document's single Editor
+        // authority (issue #183). No shell-side copy of the text.
+        let controller = VimController(editor: document.editor, filename: vimFilename)
         vimController = controller
         guard controller.isAlive, let snapshot = controller.lastSnapshot else {
-            // Core unavailable (older XCFramework): stay on the
-            // plain Swift path rather than dead-keying the editor.
             vimController = nil
             return
         }
@@ -80,16 +90,19 @@ extension MetalEditorView {
         let seeded = controller.refresh() ?? snapshot
         applyVimSnapshot(seeded)
         restoreVimPreservedSelection(preservedSelection)
-        // Issue #56: seed the workspace root for `gf`
-        // resolution (core #617); later changes arrive via the
-        // `vimWorkspaceRoot` didSet.
+        // Issue #56: seed the workspace root for `gf` resolution;
+        // later changes arrive via the `vimWorkspaceRoot` didSet.
         controller.syncWorkspaceRoot(vimWorkspaceRoot)
-        // Issue #41 viewport sync: page/wrap sizes from the
-        // current bounds (layout re-syncs once sized), the
-        // file's detected indent step for `>>`, and an explicit
-        // commentstring for `gcc`. All values survive bridge
-        // reseeds; a later vimrc load re-syncs shiftwidth from
-        // its own option (see `loadVimrc`).
+        // Language-aware Vim indent provider (issue #183) through
+        // KestrelSyntax.suggestIndent.
+        controller.setIndentProvider { [weak self] ctx in
+            self?.vimSuggestedIndent(for: ctx)
+        }
+        // Issue #41 viewport sync: page/wrap sizes from the current
+        // bounds (layout re-syncs once sized), the file's detected
+        // indent step for `>>`, and an explicit commentstring for
+        // `gcc`. A later vimrc load re-syncs shiftwidth from its own
+        // option (see `loadVimrc`).
         syncVimViewportIfNeeded(force: true)
         if let detected = VimIndentDetector.detectedShiftwidth(in: text) {
             controller.syncShiftwidth(detected)
@@ -98,6 +111,34 @@ extension MetalEditorView {
            let commentstring = VimCommentstring.forFilename(filename) {
             controller.syncCommentstring(commentstring)
         }
+        controller.syncFoldStateIfNeeded(document.foldState)
+    }
+
+    /// Language-aware indent provider for Vim's newline/`=` paths
+    /// (issue #183): maps the engine's scalar offset context into
+    /// `KestrelSyntax.suggestIndent` (newlines) or `lineIndent` (`=`).
+    private func vimSuggestedIndent(for ctx: VimIndentContext) -> String? {
+        let filename = highlightFilename ?? vimFilename
+        guard let language = SyntaxHighlighter.languageForDesignator(filename) else {
+            return nil
+        }
+        let options = IndentOptions.spaces(
+            ctx.shiftwidth > 0 ? ctx.shiftwidth : IndentOptions.forLanguage(language).unit.count)
+        var byteOffset = 0
+        var remaining = max(0, ctx.offset)
+        for scalar in ctx.text.unicodeScalars {
+            if remaining == 0 { break }
+            byteOffset += scalar.utf8.count
+            remaining -= 1
+        }
+        if ctx.isEqualReindent {
+            return lineIndent(
+                source: ctx.text, lineOffset: byteOffset,
+                language: language, options: options)
+        }
+        return suggestIndent(
+            source: ctx.text, byteOffset: byteOffset,
+            language: language, options: options)
     }
 
     /// Pushes the current viewport metrics (`page_lines` /
@@ -319,6 +360,14 @@ extension MetalEditorView {
 
     private func feedKeysToVim(_ keys: [VimKey]) {
         guard !isMarkedTextComposing, let controller = vimController else { return }
+        if let document {
+            controller.syncFoldStateIfNeeded(document.foldState)
+        }
+        // The session writes the document's Editor directly, so capture
+        // the pre-feed caret geometry before feeding for fold-aware
+        // vertical-step correction below.
+        let previousCaret = geometry.lineAndDisplayColumn(
+            forCharacterIndex: caretCharIndex)
         var effects: [VimEffect] = []
         var last: VimSnapshot?
         for key in keys {
@@ -338,7 +387,8 @@ extension MetalEditorView {
             last = snapshot
         }
         if let last {
-            applyVimSnapshot(last, accumulatedEffects: effects)
+            applyVimSnapshot(
+                last, accumulatedEffects: effects, previousCaret: previousCaret)
         }
     }
 
@@ -394,11 +444,16 @@ extension MetalEditorView {
 
     // MARK: - Snapshot application
 
-    /// Applies one engine snapshot: single-diff text edit (one
-    /// undo group), caret + visual/incsearch selections, cursor
-    /// shape, clipboard sync, poll-timer upkeep, and publishing to
+    /// Applies one engine snapshot: notifies the document of the
+    /// Editor-session's already-applied text edit, routes fold
+    /// effects, applies caret + visual/incsearch selections, cursor
+    /// shape, clipboard sync, poll-timer upkeep, and publishes to
     /// the SwiftUI chrome and effect handler.
-    func applyVimSnapshot(_ snapshot: VimSnapshot, accumulatedEffects: [VimEffect] = []) {
+    func applyVimSnapshot(
+        _ snapshot: VimSnapshot,
+        accumulatedEffects: [VimEffect] = [],
+        previousCaret: (line: Int, column: Int)? = nil
+    ) {
         // Never apply a Vim snapshot while IME marked text is active:
         // the mirror is deliberately stale during composition, and
         // both text replacement and selection sync would commit/overwrite
@@ -416,16 +471,21 @@ extension MetalEditorView {
         let revealLanding = revealNextLanding
         revealNextLanding = false
 
-        _ = syncFoldsForCurrentText()
-        let (oldLogicalLine, oldDisplayColumn) = geometry.lineAndDisplayColumn(
-            forCharacterIndex: caretCharIndex)
-
-        var appliedTextEdit = false
-        if snapshot.text != text,
-           let diff = VimTextDiff.edit(old: text, new: snapshot.text) {
-            performEdit(range: diff.range, insertion: diff.insertion)
-            appliedTextEdit = true
+        // The session already applied text changes directly to the
+        // document's Editor. Notify document observers here (fold sync,
+        // cache invalidation, delegate/host text-change callbacks) while
+        // the Vim sync hooks are suppressed.
+        let appliedTextEdit = vimController?.consumeEngineBufferChanged() ?? false
+        if appliedTextEdit, let document {
+            notifyTextInputDelegateTextWillChange()
+            document.notifyDirectEngineMutation()
         }
+
+        _ = syncFoldsForCurrentText()
+        let oldGeometry = previousCaret ?? geometry.lineAndDisplayColumn(
+            forCharacterIndex: caretCharIndex)
+        let oldLogicalLine = oldGeometry.line
+        let oldDisplayColumn = oldGeometry.column
 
         // Issue #741 shell slice S: route core Vim `fold` effects to the
         // editor-owned fold authority instead of dropping them. Use the
@@ -436,6 +496,10 @@ extension MetalEditorView {
         for effect in foldEffectSource {
             guard case .fold(let action, let line, let count) = effect else { continue }
             _ = applyFoldActionInView(action, line: line, count: count)
+        }
+        // Keep the session's fold view in lockstep after fold effects.
+        if let document {
+            vimController?.syncFoldStateIfNeeded(document.foldState)
         }
 
         var caret = VimOffsetConverter.characterOffset(
@@ -541,7 +605,8 @@ extension MetalEditorView {
 
         var published = snapshot
         if !accumulatedEffects.isEmpty || !snapshot.effects.isEmpty {
-            published.effects = accumulatedEffects + snapshot.effects
+            published.effects = accumulatedEffects.isEmpty
+                ? snapshot.effects : accumulatedEffects
         }
         // Issue #51: light any highlightedyank ranges (core #471
         // effect; absent on older cores) for the planner's
@@ -621,8 +686,13 @@ extension MetalEditorView {
         guard vimPollTimer == nil else { return }
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             guard let self, let controller = vimController else { return }
+            if let document {
+                controller.syncFoldStateIfNeeded(document.foldState)
+            }
+            let previousCaret = geometry.lineAndDisplayColumn(
+                forCharacterIndex: caretCharIndex)
             if let polled = controller.poll() {
-                applyVimSnapshot(polled)
+                applyVimSnapshot(polled, previousCaret: previousCaret)
             }
             if controller.hasPendingMapping == false {
                 stopVimPollTimer()
@@ -650,6 +720,13 @@ extension MetalEditorView {
         // syncs the committed buffer once.
         guard !isMarkedTextComposing else { return }
         guard controller.lastSnapshot?.text != text else { return }
+        if text.contains("\0") {
+            // Issue #104: interior NUL cannot be synced into an engine
+            // safely on this path; drop it and keep the full text on
+            // the plain Swift editing path.
+            fallBackToPlainSwiftEditing()
+            return
+        }
         if let snapshot = controller.syncExternalText(
             text, caretCharacterIndex: caretCharIndex) {
             // Core's replace_text/reseed path drops any pending mark
@@ -739,7 +816,14 @@ extension MetalEditorView {
             syncTextToVimIfNeeded()
             return
         }
-        controller.syncExternalCursor(caretCharIndex, in: text)
+        if text.contains("\0") {
+            fallBackToPlainSwiftEditing()
+            return
+        }
+        guard controller.syncExternalCursor(caretCharIndex, in: text) else {
+            fallBackToPlainSwiftEditing()
+            return
+        }
         if let snapshot = controller.refresh() {
             applyVimSnapshot(snapshot)
         }

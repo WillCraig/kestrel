@@ -1617,6 +1617,82 @@ final class VimUITests: XCTestCase {
                 currentFilePath: "/remote/ws/Day01.java"))
     }
 
+    // MARK: - Issue #183: EditorVimSession shell migration
+
+    func testViewLanguageIndentProviderUsesSyntaxSuggestIndent() throws {
+        let view = MetalEditorView(text: "class A {\n}")
+        view.highlightFilename = "/tmp/Day01.java"
+        view.vimFilename = "/tmp/Day01.java"
+        view.vimEnabled = true
+        XCTAssertNotNil(view.vimController)
+        // `o` below the opening-brace line: Java provider indents 4 spaces.
+        _ = view.feedVimKey(.char("o"))
+        XCTAssertEqual(view.text, "class A {\n    \n}")
+        _ = view.feedVimKey(.esc)
+
+        // `=` reindent goes through the same language provider.
+        let reindent = MetalEditorView(text: "class A {\nint x;\n}")
+        reindent.highlightFilename = "/tmp/Day01.java"
+        reindent.vimFilename = "/tmp/Day01.java"
+        reindent.vimEnabled = true
+        _ = reindent.feedVimKey(.char("j"))
+        _ = reindent.feedVimKey(.char("="))
+        _ = reindent.feedVimKey(.char("="))
+        XCTAssertEqual(reindent.text, "class A {\n    int x;\n}")
+    }
+
+    func testViewShippedResetLeavesTextUnchangedFromPendingStates() throws {
+        let source = "alpha\n{\nbeta gamma"
+
+        let countView = MetalEditorView(text: source)
+        countView.vimEnabled = true
+        _ = countView.feedVimKey(.char("2"))
+        _ = countView.loadVimrc(nil)
+        XCTAssertEqual(countView.text, source)
+        XCTAssertEqual(countView.vimController?.lastSnapshot?.typedCount, 2)
+
+        let operatorView = MetalEditorView(text: "hello world")
+        operatorView.vimEnabled = true
+        _ = operatorView.loadVimrc("set number\n")
+        _ = operatorView.feedVimKey(.char("d"))
+        _ = operatorView.loadVimrc(nil)
+        XCTAssertEqual(operatorView.text, "hello world")
+        XCTAssertEqual(operatorView.vimController?.lastSnapshot?.pendingOperator, "d")
+        _ = operatorView.feedVimKey(.char("w"))
+        XCTAssertEqual(operatorView.text, "world")
+
+        let markView = MetalEditorView(text: source)
+        markView.vimEnabled = true
+        _ = markView.feedVimKey(.char("'"))
+        _ = markView.loadVimrc(nil)
+        XCTAssertEqual(markView.text, source)
+        XCTAssertEqual(markView.vimController?.lastSnapshot?.pendingMark, "'")
+
+        let bracketView = MetalEditorView(text: source)
+        bracketView.vimEnabled = true
+        _ = bracketView.loadVimrc("set number\n")
+        _ = bracketView.feedVimKey(.char("]"))
+        _ = bracketView.loadVimrc(nil)
+        XCTAssertEqual(bracketView.text, source)
+        _ = bracketView.feedVimKey(.char("]"))
+        XCTAssertEqual(bracketView.text, source)
+        XCTAssertEqual(bracketView.vimController?.lastSnapshot?.cursor, 6)
+    }
+
+    func testViewYankFlashLightsAndClears() {
+        let view = MetalEditorView(text: "hello world")
+        view.vimEnabled = true
+        XCTAssertNotNil(view.vimController)
+        for key in ["y", "i", "w"] {
+            _ = view.feedVimKey(.char(Character(key)))
+        }
+        XCTAssertEqual(view.vimYankFlashRanges, [0..<5],
+                       "shipped highlightedyank lights the yanked range")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        XCTAssertNil(view.vimYankFlashRanges,
+                     "flash clears after its display duration")
+    }
+
     func testBufferClosePlannerResolution() {
         typealias Doc = VimBufferClosePlanner.Descriptor
         let docs = [

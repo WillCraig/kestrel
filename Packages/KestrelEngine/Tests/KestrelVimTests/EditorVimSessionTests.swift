@@ -266,6 +266,141 @@ final class EditorVimSessionTests: XCTestCase {
         _ = r1
     }
 
+    // MARK: - Issue #131/#183: Reset to Will's defaults never mutates text
+
+    func testShippedResetFromNormalLeavesBufferUnchanged() {
+        let editor = Editor.fromText("alpha beta\ngamma")
+        let session = EditorVimSession(editor: editor)
+        _ = session.loadShippedIdeavimrc()
+        _ = session.feed("l")
+        let before = editor.buffer.text
+        let cursorBefore = session.cursor
+        let diagnostics = session.loadShippedIdeavimrc()
+        XCTAssertTrue(diagnostics.isEmpty, "shipped defaults parse cleanly")
+        XCTAssertEqual(editor.buffer.text, before)
+        XCTAssertEqual(session.cursor, cursorBefore)
+        XCTAssertEqual(session.vimState.mode, .normal)
+        XCTAssertEqual(editor.undoTree.transactionCount, 0)
+        XCTAssertFalse(editor.isDirty)
+    }
+
+    func testShippedResetFromInsertLeavesBufferUnchanged() {
+        let editor = Editor.fromText("base")
+        let session = EditorVimSession(editor: editor)
+        _ = session.loadShippedIdeavimrc()
+        _ = session.feed("i")
+        _ = session.feed("ab")
+        let before = editor.buffer.text
+        XCTAssertEqual(before, "abbase")
+        let cursorBefore = session.cursor
+        let diagnostics = session.loadShippedIdeavimrc()
+        XCTAssertTrue(diagnostics.isEmpty)
+        XCTAssertEqual(editor.buffer.text, before, "reset while typing must not corrupt the buffer")
+        XCTAssertEqual(session.cursor, cursorBefore)
+        XCTAssertEqual(session.vimState.mode, .insert)
+        XCTAssertEqual(editor.undoTree.transactionCount, 0, "reset adds no undo step")
+        // The same Insert session continues and undoes as one step.
+        _ = session.feed("c<Esc>")
+        XCTAssertEqual(editor.buffer.text, "abcbase")
+        XCTAssertEqual(editor.undoTree.transactionCount, 1,
+                       "reset added no undo step: the session is still one undo entry")
+        _ = session.feed("u")
+        XCTAssertEqual(editor.buffer.text, "base")
+    }
+
+    func testShippedResetFromReplaceLeavesBufferUnchanged() {
+        let editor = Editor.fromText("abcdef")
+        let session = EditorVimSession(editor: editor)
+        _ = session.loadShippedIdeavimrc()
+        _ = session.feed("R")
+        _ = session.feed("X")
+        let before = editor.buffer.text
+        XCTAssertEqual(before, "Xbcdef")
+        let cursorBefore = session.cursor
+        let diagnostics = session.loadShippedIdeavimrc()
+        XCTAssertTrue(diagnostics.isEmpty)
+        XCTAssertEqual(editor.buffer.text, before)
+        XCTAssertEqual(session.cursor, cursorBefore)
+        XCTAssertEqual(session.vimState.mode, .replace)
+        XCTAssertEqual(editor.undoTree.transactionCount, 0, "reset adds no undo step")
+        _ = session.feed("Y<Esc>")
+        XCTAssertEqual(editor.buffer.text, "XYcdef")
+        XCTAssertEqual(editor.undoTree.transactionCount, 1)
+        _ = session.feed("u")
+        XCTAssertEqual(editor.buffer.text, "abcdef")
+    }
+
+    func testShippedResetWithPendingOperatorLeavesBufferUnchanged() {
+        let editor = Editor.fromText("hello world")
+        let session = EditorVimSession(editor: editor)
+        _ = session.loadIdeavimrc("set number\n")
+        _ = session.feed("d")
+        XCTAssertEqual(session.vimState.pendingOperatorValue()?.keys, "d")
+        let diagnostics = session.loadShippedIdeavimrc()
+        XCTAssertTrue(diagnostics.isEmpty)
+        XCTAssertEqual(editor.buffer.text, "hello world")
+        XCTAssertEqual(session.vimState.mode, .normal)
+        XCTAssertEqual(session.vimState.pendingOperatorValue()?.keys, "d")
+        XCTAssertEqual(editor.undoTree.transactionCount, 0)
+        _ = session.feed("w")
+        XCTAssertEqual(editor.buffer.text, "world", "pending delete operator still applies")
+        XCTAssertEqual(editor.undoTree.transactionCount, 1)
+    }
+
+    func testShippedResetWithPendingCountLeavesBufferUnchanged() {
+        let editor = Editor.fromText("one two three four")
+        let session = EditorVimSession(editor: editor)
+        _ = session.loadShippedIdeavimrc()
+        _ = session.feed("2")
+        XCTAssertEqual(session.vimState.typedCount(), 2)
+        let diagnostics = session.loadShippedIdeavimrc()
+        XCTAssertTrue(diagnostics.isEmpty)
+        XCTAssertEqual(editor.buffer.text, "one two three four")
+        XCTAssertEqual(session.vimState.mode, .normal)
+        XCTAssertEqual(session.vimState.typedCount(), 2)
+        XCTAssertEqual(editor.undoTree.transactionCount, 0)
+        _ = session.feed("w")
+        XCTAssertEqual(session.cursor, 8, "pending count 2 applies to the next motion")
+        XCTAssertEqual(editor.buffer.text, "one two three four")
+    }
+
+    func testShippedResetWithPendingMarkLeavesBufferUnchanged() {
+        let editor = Editor.fromText("alpha\nbeta\ngamma")
+        let session = EditorVimSession(editor: editor)
+        _ = session.loadShippedIdeavimrc()
+        _ = session.feed("jma")
+        _ = session.feed("gg")
+        _ = session.feed("'")
+        XCTAssertEqual(session.vimState.pendingMarkValue(), "'")
+        let diagnostics = session.loadShippedIdeavimrc()
+        XCTAssertTrue(diagnostics.isEmpty)
+        XCTAssertEqual(editor.buffer.text, "alpha\nbeta\ngamma")
+        XCTAssertEqual(session.vimState.mode, .normal)
+        XCTAssertEqual(session.vimState.pendingMarkValue(), "'")
+        XCTAssertEqual(editor.undoTree.transactionCount, 0)
+        _ = session.feed("a")
+        XCTAssertEqual(session.cursor, 6, "pending mark jump still lands on line 2")
+        XCTAssertEqual(editor.buffer.text, "alpha\nbeta\ngamma")
+    }
+
+    func testShippedResetWithPendingBracketLeavesBufferUnchanged() {
+        let editor = Editor.fromText("alpha\n{\nbeta")
+        let session = EditorVimSession(editor: editor)
+        // A user config without the shipped `]b`/`]d`/`]h` mapping prefixes
+        // lets `]` sit as a pending bracket motion; reset restores the
+        // shipped mappings but must preserve the pending motion.
+        _ = session.loadIdeavimrc("set number\n")
+        _ = session.feed("]")
+        let diagnostics = session.loadShippedIdeavimrc()
+        XCTAssertTrue(diagnostics.isEmpty)
+        XCTAssertEqual(editor.buffer.text, "alpha\n{\nbeta")
+        XCTAssertEqual(session.vimState.mode, .normal)
+        XCTAssertEqual(editor.undoTree.transactionCount, 0)
+        _ = session.feed("]")
+        XCTAssertEqual(session.cursor, 6, "pending bracket motion still completes")
+        XCTAssertEqual(editor.buffer.text, "alpha\n{\nbeta")
+    }
+
     func testMultiCursorExternalSelectionUsesPrimary() throws {
         let editor = Editor.fromText("abcdef")
         let session = EditorVimSession(editor: editor)
