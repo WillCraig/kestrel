@@ -22,14 +22,14 @@ import Metal
 ///   atlas so the direct frame path produces identical glyph geometry
 ///   and pixels during the migration (pinned by parity tests).
 ///
-/// Known production-cutover follow-ups (NOT solved in this slice):
+/// Known follow-ups (NOT solved yet):
 /// - The atlas is a `.shared` `MTLTexture` uploaded through
 ///   `Texture.replace` with no explicit cross-command-buffer GPU
 ///   synchronization or version fencing; the caller/frame cadence is
 ///   assumed serialized on the main thread.
 /// - It is a single page: when full, `reset()` zeroes the texture and
 ///   clears the cache wholesale. Quads already emitted earlier in the
-///   same frame can then sample reset/overwritten texels; cutover needs
+///   same frame can then sample reset/overwritten texels; a fix needs
 ///   multi-page/LRU eviction or reset invalidation + rebuild of the
 ///   current frame's glyphs.
 /// - Rasterization still goes through the path-based `GlyphRasterizer`

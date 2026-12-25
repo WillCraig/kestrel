@@ -1,5 +1,5 @@
 #!/bin/sh
-# Swift benchmark gate runner (architecture §8 / §12.4).
+# Swift benchmark gate runner.
 # Usage: scripts/swift-rewrite-bench-gate.sh [--filter NAME] [--baseline FILE]
 #
 # Runs KestrelEngineBench in release mode, writes a timestamped JSON report
@@ -32,7 +32,7 @@ python3 - "$OUT" "${BASELINE:-}" <<'PY'
 import json, sys
 out = json.load(open(sys.argv[1]))
 samples = {s['name']: s for s in out['samples']}
-# Absolute budgets (ms -> ns) from architecture §1 / core benches.
+# Absolute budgets (ms -> ns) for core engine benches.
 budgets_ms = {
     'frame_encode_60_rows': 0.5,
     'fuzzy_top_k_100k_paths': 16.0,
