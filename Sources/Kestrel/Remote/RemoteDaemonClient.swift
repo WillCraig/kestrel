@@ -53,6 +53,15 @@ enum RemoteLspEvent: Equatable {
     case exited(code: Int32)
 }
 
+/// Events from an interactive remote PTY session (issue #192). The
+/// session is opened by ``openPty`` (which awaits the daemon's
+/// `pty_opened` acknowledgement); the stream then yields output chunks
+/// until the terminal `exited` event.
+enum RemotePtyEvent: Equatable {
+    case output(String)
+    case exited(code: Int32)
+}
+
 /// One inbound event from a `RemoteFrameChannel`, queued in arrival
 /// order onto a single serial drain.
 enum RemoteChannelEvent: Sendable {
@@ -170,6 +179,9 @@ actor RemoteDaemonClient {
     private var waiters: [UInt64: CheckedContinuation<RemoteWorkspaceEvent, Error>] = [:]
     private var streams: [UInt64: AsyncStream<RemoteWorkspaceEvent>.Continuation] = [:]
     private var spawnWaiters: [UInt64: CheckedContinuation<Void, Error>] = [:]
+    /// Waiters for the non-terminal `pty_opened` acknowledgement (the
+    /// PTY stream itself keeps running after that).
+    private var ptyOpenWaiters: [UInt64: CheckedContinuation<Void, Error>] = [:]
     private var sessionClosed = true
     private var sessionCounter: UInt64 = 0
     private var activeSession: UInt64 = 0
@@ -421,6 +433,83 @@ actor RemoteDaemonClient {
         sendFrame(frame)
     }
 
+    // MARK: - Interactive PTY (issue #192)
+
+    /// Opens an interactive shell session on the host and returns its
+    /// session id plus the output/exit event stream. Awaiting this call
+    /// includes waiting for the daemon's `pty_opened` frame. A daemon
+    /// that did not negotiate the `pty` capability (an older
+    /// `kestrel-remote`) fails here with
+    /// ``RemoteClientError/capabilityNotNegotiated(_:)`` before any
+    /// request bytes are sent.
+    func openPty(
+        command: String? = nil,
+        args: [String] = [],
+        cwd: String? = nil,
+        env: [String: String]? = nil,
+        cols: UInt16,
+        rows: UInt16
+    ) async throws -> (id: UInt64, events: AsyncThrowingStream<RemotePtyEvent, Error>) {
+        try requireCapability(.pty)
+        let built = try build {
+            try requireWorkspace().ptyOpen(
+                command: command, args: args, cwd: cwd, env: env, cols: cols, rows: rows)
+        }
+        let raw = registerStream(id: built.id)
+        let events: AsyncThrowingStream<RemotePtyEvent, Error> = makeTypedStream(
+            id: built.id, raw: raw
+        ) { event, yield, finish in
+            switch event {
+            case .ptyOutput(_, let data):
+                yield(.output(data))
+            case .exit(_, let code):
+                yield(.exited(code: code))
+                finish(nil)
+            case .error(_, let code, let message):
+                if code == .cancelled { finish(nil) }
+                else { finish(RemoteClientError.daemon(code: code, message: message)) }
+            default:
+                break
+            }
+        }
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                ptyOpenWaiters[built.id] = continuation
+                sendFrame(built.frame)
+            }
+        } catch {
+            ptyOpenWaiters.removeValue(forKey: built.id)
+            if let continuation = streams.removeValue(forKey: built.id) { continuation.finish() }
+            throw error
+        }
+        return (built.id, events)
+    }
+
+    /// Writes input bytes (as text; control bytes are ordinary Unicode
+    /// scalars) to a PTY session's shell. Ordering is preserved by the
+    /// actor; no direct reply.
+    func sendPtyInput(id: UInt64, data: String) async throws {
+        try requireCapability(.pty)
+        let frame = try build { try requireWorkspace().ptyInput(sessionID: id, data: data) }
+        sendFrame(frame)
+    }
+
+    /// Propagates a terminal viewport size change to the host PTY
+    /// (daemon applies `TIOCSWINSZ`). No direct reply.
+    func resizePty(id: UInt64, cols: UInt16, rows: UInt16) async throws {
+        try requireCapability(.pty)
+        let frame = try build { try requireWorkspace().ptyResize(sessionID: id, cols: cols, rows: rows) }
+        sendFrame(frame)
+    }
+
+    /// Asks a PTY session to terminate; its stream ends with the
+    /// daemon's terminal `exited` (or error) event.
+    func closePty(id: UInt64) async throws {
+        try requireCapability(.pty)
+        let frame = try build { try requireWorkspace().ptyClose(sessionID: id) }
+        sendFrame(frame)
+    }
+
     // MARK: - Capability gating
 
     private func requireCapability(_ capability: RemoteCapability) throws {
@@ -591,6 +680,9 @@ actor RemoteDaemonClient {
         let pendingSpawns = spawnWaiters
         spawnWaiters.removeAll()
         for waiter in pendingSpawns.values { waiter.resume(throwing: error) }
+        let pendingPtyOpens = ptyOpenWaiters
+        ptyOpenWaiters.removeAll()
+        for waiter in pendingPtyOpens.values { waiter.resume(throwing: error) }
         let pendingStreams = streams
         streams.removeAll()
         for continuation in pendingStreams.values { continuation.finish() }
@@ -640,6 +732,9 @@ actor RemoteDaemonClient {
                     if case .lspSpawned = event {
                         await self?.resumeSpawnWaiter(id: id, success: true)
                     }
+                    if case .ptyOpened = event {
+                        await self?.resumePtyOpenWaiter(id: id, success: true)
+                    }
                     handle(event, { continuation.yield($0) }, { error in
                         if let error {
                             continuation.finish(throwing: error)
@@ -650,24 +745,28 @@ actor RemoteDaemonClient {
                     if event.isTerminal {
                         // Terminal errors/exits already finished the
                         // typed stream via `handle`; a spawn failure
-                        // before `spawned` must also unblock spawnLsp.
+                        // before `spawned`/`pty_opened` must also
+                        // unblock spawnLsp/openPty.
                         if case .error(_, let code, let message) = event {
-                            await self?.resumeSpawnWaiter(
-                                id: id, success: false,
-                                error: RemoteClientError.daemon(code: code, message: message))
+                            let error = RemoteClientError.daemon(code: code, message: message)
+                            await self?.resumeSpawnWaiter(id: id, success: false, error: error)
+                            await self?.resumePtyOpenWaiter(id: id, success: false, error: error)
                         } else if case .exit = event {
                             await self?.resumeSpawnWaiter(
                                 id: id, success: false,
                                 error: RemoteClientError.closed("language server exited during spawn"))
+                            await self?.resumePtyOpenWaiter(
+                                id: id, success: false,
+                                error: RemoteClientError.closed("terminal exited during open"))
                         }
                         break
                     }
                 }
                 if !sawTerminal {
-                    continuation.finish(throwing: RemoteClientError.closed(nil))
-                    await self?.resumeSpawnWaiter(
-                        id: id, success: false,
-                        error: RemoteClientError.closed(nil))
+                    let closed = RemoteClientError.closed(nil)
+                    continuation.finish(throwing: closed)
+                    await self?.resumeSpawnWaiter(id: id, success: false, error: closed)
+                    await self?.resumePtyOpenWaiter(id: id, success: false, error: closed)
                 }
             }
             continuation.onTermination = { _ in
@@ -679,6 +778,15 @@ actor RemoteDaemonClient {
 
     private func resumeSpawnWaiter(id: UInt64, success: Bool, error: Error? = nil) {
         guard let waiter = spawnWaiters.removeValue(forKey: id) else { return }
+        if success {
+            waiter.resume()
+        } else {
+            waiter.resume(throwing: error ?? RemoteClientError.closed(nil))
+        }
+    }
+
+    private func resumePtyOpenWaiter(id: UInt64, success: Bool, error: Error? = nil) {
+        guard let waiter = ptyOpenWaiters.removeValue(forKey: id) else { return }
         if success {
             waiter.resume()
         } else {

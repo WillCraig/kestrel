@@ -1195,6 +1195,75 @@
             server.shutdown()
         }
 
+        /// Issue #192: the interactive shell is code execution, so
+        /// pty_open goes through the same token + capability gates as
+        /// every other daemon op: refused before Hello or when the
+        /// client did not ask for `pty`, served after an authenticated
+        /// handshake that negotiated `pty`.
+        func testPtyRequiresNegotiatedCapabilityAndToken() throws {
+            let root = DaemonTempRoot(label: "pty-gates")
+            let buffer = FrameBuffer()
+            let server = try makeServer(
+                roots: [root.path], token: "0123456789abcdef", buffer: buffer)
+            // Unauthenticated handshake closes the session.
+            XCTAssertFalse(server.handle(hello(id: 1, token: nil)))
+            _ = buffer.collect(id: 1)
+            // Pre-Hello pty_open has no negotiated capabilities → Forbidden.
+            server.handle(.ptyOpen(
+                id: 2, command: "/bin/sh", args: ["-c", "echo sneaky"],
+                cwd: nil, env: [], cols: 80, rows: 24))
+            guard case .error(let id, let code, _) = buffer.collect(id: 2).last else {
+                return XCTFail("expected Forbidden for pre-Hello pty_open")
+            }
+            XCTAssertEqual(id, 2)
+            XCTAssertEqual(code, .forbidden)
+
+            // Authenticated handshake that withholds pty still refuses it.
+            let buffer2 = FrameBuffer()
+            let server2 = try makeServer(
+                roots: [root.path], token: "0123456789abcdef", buffer: buffer2)
+            let noPtyCaps = Capabilities(
+                exec: true, pty: false, lsp: false, fsRead: false,
+                fsWrite: false, fsWatch: false, search: false, fsMutate: false)
+            XCTAssertTrue(server2.handle(hello(
+                id: 1, caps: noPtyCaps, token: "0123456789abcdef")))
+            _ = buffer2.collect(id: 1)
+            server2.handle(.ptyOpen(
+                id: 2, command: "/bin/sh", args: [], cwd: nil, env: [], cols: 80, rows: 24))
+            guard case .error(let id2, let code2, let message2) = buffer2.collect(id: 2).last
+            else {
+                return XCTFail("expected Forbidden for unnegotiated pty_open")
+            }
+            XCTAssertEqual(id2, 2)
+            XCTAssertEqual(code2, .forbidden)
+            XCTAssertTrue(message2.contains("Pty capability was not negotiated"), message2)
+
+            // Token + negotiated pty opens a real shell and closes cleanly.
+            let buffer3 = FrameBuffer()
+            let server3 = try makeServer(
+                roots: [root.path], token: "0123456789abcdef", buffer: buffer3)
+            XCTAssertTrue(server3.handle(hello(id: 1, token: "0123456789abcdef")))
+            _ = buffer3.collect(id: 1)
+            server3.handle(.ptyOpen(
+                id: 2, command: "/bin/sh", args: [], cwd: nil, env: [],
+                cols: 80, rows: 24))
+            let opened = buffer3.waitFor(timeout: 2) { response in
+                if case .ptyOpened(let id) = response { return id == 2 }
+                return false
+            }
+            XCTAssertEqual(opened.count, 1)
+            server3.handle(.ptyClose(id: 2))
+            let closed = buffer3.collect(id: 2)
+            if case .exit(let id, _) = closed.last {
+                XCTAssertEqual(id, 2)
+            } else {
+                XCTFail("expected Exit, got \(closed)")
+            }
+            server3.shutdown()
+            server2.shutdown()
+            server.shutdown()
+        }
+
         func testStatelessFallbackCancelAndMalformedHello() throws {
             let root = DaemonTempRoot(label: "fallback")
             let buffer = FrameBuffer()

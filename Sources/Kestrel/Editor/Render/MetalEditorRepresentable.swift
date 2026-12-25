@@ -77,6 +77,8 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
     public var onFontKeyCommand: ((EditorKeyAction, CGFloat) -> Void)?
     /// Run-panel key command from the view (issue #85).
     public var onRunPanelKeyCommand: (() -> Void)?
+    /// Terminal-pane key command from the view (⌘`, issue #192).
+    public var onTerminalKeyCommand: (() -> Void)?
     /// Settings-resolved editor theme (issue #32). Applied through
     /// `applySettingsTheme` so `.automatic` keeps following the
     /// system contrast trait while explicit choices lock in.
@@ -106,6 +108,7 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         onPinchFontSize: ((Double) -> Void)? = nil,
         onFontKeyCommand: ((EditorKeyAction, CGFloat) -> Void)? = nil,
         onRunPanelKeyCommand: (() -> Void)? = nil,
+        onTerminalKeyCommand: (() -> Void)? = nil,
         theme: EditorFrameBuilder.Theme = .kestrelNight,
         themeIsExplicit: Bool = false,
         smoothScrollingEnabled: Bool = true
@@ -129,6 +132,7 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         self.onPinchFontSize = onPinchFontSize
         self.onFontKeyCommand = onFontKeyCommand
         self.onRunPanelKeyCommand = onRunPanelKeyCommand
+        self.onTerminalKeyCommand = onTerminalKeyCommand
         self.theme = theme
         self.themeIsExplicit = themeIsExplicit
         self.smoothScrollingEnabled = smoothScrollingEnabled
@@ -154,6 +158,9 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         }
         view.onRunPanelKeyCommand = {
             context.coordinator.parent?.onRunPanelKeyCommand?()
+        }
+        view.onTerminalKeyCommand = {
+            context.coordinator.parent?.onTerminalKeyCommand?()
         }
         wireVimCallbacks(to: view, context: context)
         context.coordinator.parent = self

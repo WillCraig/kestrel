@@ -59,7 +59,9 @@ final class RemoteWorkspaceTests: XCTestCase {
         // Nil capabilities advertises the workspace surface set.
         XCTAssertEqual((caps["fs_read"] as? NSNumber)?.boolValue, true)
         XCTAssertEqual((caps["lsp"] as? NSNumber)?.boolValue, true)
-        XCTAssertEqual((caps["pty"] as? NSNumber)?.boolValue, false)
+        // Issue #192: the workspace client now also asks for the
+        // interactive terminal capability.
+        XCTAssertEqual((caps["pty"] as? NSNumber)?.boolValue, true)
     }
 
     func testHelloWithAuthTokenSendsTokenAndOmitsWhenAbsent() throws {
@@ -192,6 +194,75 @@ final class RemoteWorkspaceTests: XCTestCase {
         XCTAssertEqual(events, [.error(id: built.id, code: .notFound, message: "no such path")])
         XCTAssertEqual(try workspace.status().pendingCount, 0)
     }
+
+    // MARK: - Interactive PTY frames (issue #192)
+
+    func testPtyOpenInputResizeCloseFrameShapes() throws {
+        let workspace = RemoteWorkspaceFrames()
+        let open = try workspace.ptyOpen(
+            command: "/bin/zsh", args: ["-l"], cwd: "/remote/ws",
+            env: ["FOO": "bar"], cols: 100, rows: 30)
+        let openJSON = try self.json(of: open.frame)
+        XCTAssertEqual(openJSON["type"] as? String, "pty_open")
+        XCTAssertEqual((openJSON["id"] as? NSNumber)?.uint64Value, open.id)
+        XCTAssertEqual(openJSON["command"] as? String, "/bin/zsh")
+        XCTAssertEqual(openJSON["args"] as? [String], ["-l"])
+        XCTAssertEqual(openJSON["cwd"] as? String, "/remote/ws")
+        XCTAssertEqual((openJSON["cols"] as? NSNumber)?.intValue, 100)
+        XCTAssertEqual((openJSON["rows"] as? NSNumber)?.intValue, 30)
+        let env = try XCTUnwrap(openJSON["env"] as? [[String: Any]])
+        XCTAssertEqual(env.first?["key"] as? String, "FOO")
+        XCTAssertEqual(env.first?["value"] as? String, "bar")
+        XCTAssertEqual(try workspace.status().ptyIDs, [open.id])
+
+        let inputFrame = try workspace.ptyInput(sessionID: open.id, data: "\u{03}")
+        let inputJSON = try self.json(of: inputFrame)
+        XCTAssertEqual(inputJSON["type"] as? String, "pty_input")
+        XCTAssertEqual((inputJSON["id"] as? NSNumber)?.uint64Value, open.id)
+        XCTAssertEqual(inputJSON["data"] as? String, "\u{03}")
+
+        let resizeFrame = try workspace.ptyResize(sessionID: open.id, cols: 120, rows: 40)
+        let resizeJSON = try self.json(of: resizeFrame)
+        XCTAssertEqual(resizeJSON["type"] as? String, "pty_resize")
+        XCTAssertEqual((resizeJSON["cols"] as? NSNumber)?.intValue, 120)
+        XCTAssertEqual((resizeJSON["rows"] as? NSNumber)?.intValue, 40)
+
+        let closeFrame = try workspace.ptyClose(sessionID: open.id)
+        let closeJSON = try self.json(of: closeFrame)
+        XCTAssertEqual(closeJSON["type"] as? String, "pty_close")
+        XCTAssertEqual((closeJSON["id"] as? NSNumber)?.uint64Value, open.id)
+
+        // Invalid sizes and unknown session ids are rejected locally.
+        XCTAssertThrowsError(try workspace.ptyOpen(
+            command: nil, args: [], cwd: nil, env: nil, cols: 0, rows: 24))
+        XCTAssertThrowsError(try workspace.ptyInput(sessionID: open.id + 99, data: "x"))
+        XCTAssertThrowsError(try workspace.ptyResize(sessionID: open.id + 99, cols: 80, rows: 24))
+        XCTAssertThrowsError(try workspace.ptyClose(sessionID: open.id + 99))
+    }
+
+    func testFeedPtyOpenedOutputAndTerminalExit() throws {
+        let workspace = RemoteWorkspaceFrames()
+        let open = try workspace.ptyOpen(
+            command: nil, args: [], cwd: nil, env: nil, cols: 80, rows: 24)
+        let opened = try workspace.feed(frame: RemoteProtoFrame.encode(json: [
+            "type": "pty_opened", "id": open.id,
+        ]))
+        XCTAssertEqual(opened, [.ptyOpened(id: open.id)])
+        let output = try workspace.feed(frame: RemoteProtoFrame.encode(json: [
+            "type": "pty_output", "id": open.id, "data": "hello\r\n",
+        ]))
+        XCTAssertEqual(output, [.ptyOutput(id: open.id, data: "hello\r\n")])
+        XCTAssertEqual(try workspace.status().ptyIDs, [open.id])
+        let exit = try workspace.feed(frame: RemoteProtoFrame.encode(json: [
+            "type": "exit", "id": open.id, "code": 7,
+        ]))
+        XCTAssertEqual(exit, [.exit(id: open.id, code: 7)])
+        XCTAssertEqual(try workspace.status().ptyIDs, [])
+        // Frames after the terminal exit are ignored (id no longer pending).
+        XCTAssertTrue(try workspace.feed(frame: RemoteProtoFrame.encode(json: [
+            "type": "pty_output", "id": open.id, "data": "late",
+        ])).isEmpty)
+    }
 }
 
 // MARK: - Small pure helpers
@@ -265,11 +336,20 @@ final class RemoteHelpersTests: XCTestCase {
 /// JSON and answered with genuine protocol v1 response frames, so
 /// the `RemoteWorkspaceFrames` state machine is exercised end to end.
 /// Lives only in tests; the app target contains no fake.
+struct RecordedPtyResize: Equatable {
+    var cols: Int
+    var rows: Int
+}
+
 final class ScriptedDaemonChannel: RemoteFrameChannel {
     var onData: ((Data) -> Void)?
     var onClose: ((String?) -> Void)?
 
     let root: String
+    /// Whether the fake daemon advertises/serves the `pty` capability.
+    /// Set false to stand in for an older `kestrel-remote` (issue #192
+    /// "host daemon too old" path).
+    let supportsPty: Bool
     private let queue = DispatchQueue(label: "com.willcraig.kestrel.fakeDaemonChannel")
     private var files: [String: String]
     private var dirs: Set<String>
@@ -280,12 +360,18 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
     private let lspCapabilities: [String: Any]
     private var recordedLspMethods: [String] = []
     private(set) var receivedCancels: [UInt64] = []
+    private var ptySessions: [UInt64: RecordedPtyResize] = [:]
+    private var ptyOpenSizes: [RecordedPtyResize] = []
+    private var ptyInputs: [String] = []
+    private var ptyResizes: [RecordedPtyResize] = []
+    private var ptyCloseCount = 0
 
     init(root: String, files: [String: String], dirs: Set<String>,
-         lspCapabilities: [String: Any]? = nil) {
+         lspCapabilities: [String: Any]? = nil, supportsPty: Bool = true) {
         self.root = root
         self.files = files
         self.dirs = dirs
+        self.supportsPty = supportsPty
         let defaultCapabilities: [String: Any] = [
             "textDocumentSync": 1,
             "completionProvider": [String: Any](),
@@ -332,6 +418,26 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
         queue.sync { recordedLspMethods }
     }
 
+    func ptyOpenSizesReceived() -> [RecordedPtyResize] {
+        queue.sync { ptyOpenSizes }
+    }
+
+    func ptyInputsReceived() -> [String] {
+        queue.sync { ptyInputs }
+    }
+
+    func ptyResizesReceived() -> [RecordedPtyResize] {
+        queue.sync { ptyResizes }
+    }
+
+    func ptyClosesReceived() -> Int {
+        queue.sync { ptyCloseCount }
+    }
+
+    func ptySessionSize(_ id: UInt64) -> RecordedPtyResize? {
+        queue.sync { ptySessions[id] }
+    }
+
     // MARK: Frame handling
 
     private func handle(_ json: [String: Any]) {
@@ -360,7 +466,8 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
             func asked(_ key: String) -> Bool { (caps[key] as? NSNumber)?.boolValue ?? false }
             send(["type": "pong", "id": id, "protocol": proto, "version": "0.9.9-fake",
                   "capabilities": [
-                    "exec": asked("exec"), "pty": asked("pty"), "lsp": asked("lsp"),
+                    "exec": asked("exec"), "pty": supportsPty && asked("pty"),
+                    "lsp": asked("lsp"),
                     "fs_read": asked("fs_read"), "fs_write": asked("fs_write"),
                     "fs_watch": asked("fs_watch"), "search": asked("search"),
                     "fs_mutate": asked("fs_mutate"),
@@ -373,10 +480,49 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
             let wasSearching = activeSearches.remove(target) != nil
             let wasLsp = lspBuffers[target] != nil
             lspBuffers.removeValue(forKey: target)
+            let wasPty = ptySessions.removeValue(forKey: target) != nil
+            if wasPty { ptyCloseCount += 1 }
             send(["type": "ack", "id": id])
-            if wasWatching || wasSearching || wasLsp {
+            if wasWatching || wasSearching || wasLsp || wasPty {
                 sendError(id: target, code: "cancelled", message: "cancelled by client")
             }
+        case "pty_open":
+            guard supportsPty else {
+                sendError(id: id, code: "not_implemented", message: "not implemented yet")
+                return
+            }
+            let cols = nonNegativeInt("cols") ?? 0
+            let rows = nonNegativeInt("rows") ?? 0
+            guard cols >= 1, rows >= 1 else {
+                sendError(id: id, code: "invalid_input", message: "invalid terminal size")
+                return
+            }
+            let size = RecordedPtyResize(cols: cols, rows: rows)
+            ptySessions[id] = size
+            ptyOpenSizes.append(size)
+            send(["type": "pty_opened", "id": id])
+        case "pty_input":
+            guard ptySessions[id] != nil else { return }
+            let data = string("data")
+            ptyInputs.append(data)
+            // Fake shell echo: every input chunk comes back as PTY output.
+            send(["type": "pty_output", "id": id, "data": data])
+        case "pty_resize":
+            guard var session = ptySessions[id] else { return }
+            let cols = nonNegativeInt("cols") ?? 0
+            let rows = nonNegativeInt("rows") ?? 0
+            guard cols >= 1, rows >= 1 else {
+                sendError(id: id, code: "invalid_input", message: "invalid terminal size")
+                return
+            }
+            session.cols = cols
+            session.rows = rows
+            ptySessions[id] = session
+            ptyResizes.append(session)
+        case "pty_close":
+            guard ptySessions.removeValue(forKey: id) != nil else { return }
+            ptyCloseCount += 1
+            send(["type": "exit", "id": id, "code": 0])
         case "fs_read":
             let path = string("path")
             guard isInside(path) else { return sendError(id: id, code: "forbidden", message: "outside root") }
@@ -979,9 +1125,10 @@ final class RemoteDaemonClientTests: XCTestCase {
         let daemonVersion = await client.daemonVersion
         let caps = await client.negotiatedCapabilities
         XCTAssertEqual(daemonVersion, "0.9.9-fake")
-        // Fake advertises exec/pty; the workspace client never asks.
+        // Fake advertises exec/pty; the workspace client asks for
+        // pty (issue #192) but still never asks for exec.
         XCTAssertEqual(caps?.exec, false)
-        XCTAssertEqual(caps?.pty, false)
+        XCTAssertEqual(caps?.pty, true)
         XCTAssertEqual(caps?.fsRead, true)
         XCTAssertEqual(caps?.lsp, true)
         // The workspace client requests protocol-v2 fs_mutate (#57);
@@ -1046,6 +1193,96 @@ final class RemoteDaemonClientTests: XCTestCase {
             XCTAssertEqual(error, .capabilityNotNegotiated(.search))
         }
         await client.disconnect()
+    }
+
+    /// Issue #192: open → echo → resize → close over the genuine
+    /// frame path against the fake daemon. Proves the app client
+    /// sends pty frames with the right ids and delivers output/exit.
+    func testPtyOpenEchoResizeCloseJourney() async throws {
+        let fake = ScriptedDaemonChannel(root: root, files: [:], dirs: [root])
+        let client = RemoteDaemonClient()
+        try await client.connect(channel: fake)
+        let opened = try await withTimeout(5) {
+            try await client.openPty(cwd: self.root, cols: 80, rows: 24)
+        }
+        XCTAssertEqual(
+            fake.ptySessionSize(opened.id), RecordedPtyResize(cols: 80, rows: 24))
+
+        let lock = NSLock()
+        var events: [RemotePtyEvent] = []
+        let finished = expectation(description: "pty stream finished")
+        let consumer = Task {
+            do {
+                for try await event in opened.events {
+                    lock.lock()
+                    events.append(event)
+                    lock.unlock()
+                }
+            } catch {
+                // Errors are asserted through collected events below.
+            }
+            finished.fulfill()
+        }
+
+        try await withTimeout(5) {
+            try await client.sendPtyInput(id: opened.id, data: "echo hi\r")
+        }
+        try await withTimeout(5) {
+            try await client.resizePty(id: opened.id, cols: 120, rows: 40)
+        }
+        let resized = await waitForCondition {
+            fake.ptyResizesReceived() == [RecordedPtyResize(cols: 120, rows: 40)]
+        }
+        XCTAssertTrue(resized, "daemon never received pty_resize 120x40")
+        try await withTimeout(5) {
+            try await client.closePty(id: opened.id)
+        }
+        await fulfillment(of: [finished], timeout: 5)
+        _ = await consumer.value
+
+        lock.lock()
+        let collected = events
+        lock.unlock()
+        XCTAssertEqual(collected, [
+            .output("echo hi\r"),
+            .exited(code: 0),
+        ])
+        XCTAssertEqual(fake.ptyInputsReceived(), ["echo hi\r"])
+        XCTAssertEqual(fake.ptyClosesReceived(), 1)
+        await client.disconnect()
+    }
+
+    /// An older daemon that does not advertise `pty`: the client
+    /// refuses locally with the capability error (the pane renders
+    /// the "host daemon too old" state) and sends no pty frames.
+    func testPtyCapabilityNotNegotiatedOnOldDaemon() async throws {
+        let fake = ScriptedDaemonChannel(
+            root: root, files: [:], dirs: [root], supportsPty: false)
+        let client = RemoteDaemonClient()
+        try await client.connect(channel: fake)
+        let caps = await client.negotiatedCapabilities
+        XCTAssertEqual(caps?.pty, false)
+        do {
+            _ = try await withTimeout(5) {
+                try await client.openPty(cwd: self.root, cols: 80, rows: 24)
+            }
+            XCTFail("expected capability error")
+        } catch let error as RemoteClientError {
+            XCTAssertEqual(error, .capabilityNotNegotiated(.pty))
+        }
+        XCTAssertTrue(fake.ptyInputsReceived().isEmpty)
+        await client.disconnect()
+    }
+
+    private func waitForCondition(
+        timeout: TimeInterval = 5, _ condition: @escaping @Sendable () -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return condition()
     }
 
     func testSearchStreamsHits() async throws {

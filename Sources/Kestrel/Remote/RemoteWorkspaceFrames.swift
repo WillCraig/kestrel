@@ -16,7 +16,7 @@ import KestrelRemoteProto
 /// `RemoteDaemonClient` serialises calls on its actor.
 final class RemoteWorkspaceFrames {
     private enum PendingKind {
-        case unary, watch, search, lsp
+        case unary, watch, search, lsp, pty
     }
 
     private var nextID: UInt64 = 1
@@ -115,7 +115,7 @@ final class RemoteWorkspaceFrames {
             caps = try parseCapabilities(capabilitiesJSON)
         } else {
             caps = Capabilities(
-                exec: true, pty: false, lsp: true, fsRead: true,
+                exec: true, pty: true, lsp: true, fsRead: true,
                 fsWrite: true, fsWatch: true, search: true, fsMutate: true)
         }
         let token = authToken.flatMap { $0.isEmpty ? nil : $0 }
@@ -235,6 +235,66 @@ final class RemoteWorkspaceFrames {
         return frame
     }
 
+    /// Builds a `PtyOpen` frame opening an interactive shell session on
+    /// the host (issue #192). The allocated id is also the session id
+    /// that `ptyInput`/`ptyResize`/`ptyClose` target, and its event
+    /// stream continues until the daemon's terminal `exit`/`error`.
+    func ptyOpen(
+        command: String?,
+        args: [String],
+        cwd: String?,
+        env: [String: String]?,
+        cols: UInt16,
+        rows: UInt16
+    ) throws -> (frame: Data, id: UInt64) {
+        guard cols > 0, rows > 0 else {
+            throw failure("terminal size must be at least 1x1")
+        }
+        let entries: [EnvEntry] = (env ?? [:]).keys.sorted().map { key in
+            EnvEntry(key: key, value: env?[key] ?? "")
+        }
+        let id = allocID()
+        return try build(
+            Request.ptyOpen(
+                id: id, command: command, args: args, cwd: cwd, env: entries,
+                cols: cols, rows: rows),
+            kind: .pty)
+    }
+
+    /// Builds a `PtyInput` frame writing `data` to the session's shell.
+    func ptyInput(sessionID: UInt64, data: String) throws -> Data {
+        guard pending[sessionID] == .pty else {
+            throw failure("no pending PTY session \(sessionID)")
+        }
+        let frame = try encode(Request.ptyInput(id: sessionID, data: data))
+        lastError = ""
+        return frame
+    }
+
+    /// Builds a `PtyResize` frame updating the host PTY window size.
+    func ptyResize(sessionID: UInt64, cols: UInt16, rows: UInt16) throws -> Data {
+        guard pending[sessionID] == .pty else {
+            throw failure("no pending PTY session \(sessionID)")
+        }
+        guard cols > 0, rows > 0 else {
+            throw failure("terminal size must be at least 1x1")
+        }
+        let frame = try encode(Request.ptyResize(id: sessionID, cols: cols, rows: rows))
+        lastError = ""
+        return frame
+    }
+
+    /// Builds a `PtyClose` frame asking the session to terminate; the
+    /// daemon answers with its terminal `exit`/`error` frame.
+    func ptyClose(sessionID: UInt64) throws -> Data {
+        guard pending[sessionID] == .pty else {
+            throw failure("no pending PTY session \(sessionID)")
+        }
+        let frame = try encode(Request.ptyClose(id: sessionID))
+        lastError = ""
+        return frame
+    }
+
     // MARK: - Feeding daemon frames
 
     /// Feeds exactly one daemon frame (prefix included) and drains
@@ -296,6 +356,7 @@ final class RemoteWorkspaceFrames {
             watchIDs: ids(.watch),
             searchIDs: ids(.search),
             lspIDs: ids(.lsp),
+            ptyIDs: ids(.pty),
             queuedEvents: queuedEvents.count)
     }
 
@@ -433,5 +494,6 @@ struct RemoteWorkspaceStatus: Equatable {
     var watchIDs: [UInt64]
     var searchIDs: [UInt64]
     var lspIDs: [UInt64]
+    var ptyIDs: [UInt64]
     var queuedEvents: Int
 }

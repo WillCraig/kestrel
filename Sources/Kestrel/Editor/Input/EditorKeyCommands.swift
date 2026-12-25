@@ -27,6 +27,12 @@ public enum EditorKeyAction: String, CaseIterable {
     /// fire while the Metal editor (custom first responder) owns
     /// the key chain, which is exactly where ⌘J gets pressed.
     case toggleRunPanel
+    /// Terminal pane toggle (issue #192): ⌘` matches the core
+    /// default keymap's `workbench.toggleTerminal` binding and lives
+    /// here for the same reason ⌘J does — the Metal editor owns the
+    /// key chain while editing (the terminal view has its own
+    /// responder, and the hidden SwiftUI shortcut covers it there).
+    case toggleTerminal
     /// Editor font size (issue #45): the view forwards these to
     /// its SwiftUI host (`onFontKeyCommand`), which owns the
     /// persisted settings. ⌘+/⌘− step by a point from the size on
@@ -229,6 +235,12 @@ public enum EditorKeyCommands {
         RawBinding(keystroke: "cmd-0", action: .resetFontSize, title: "Reset Font Size"),
         // Run panel (issue #85).
         RawBinding(keystroke: "cmd-j", action: .toggleRunPanel, title: "Toggle Run Panel"),
+        // Remote terminal pane (issue #192): matches default.json's
+        // `cmd-\`` → `workbench.toggleTerminal`, plus ⌘\ as a
+        // hardware-keyboard alias (some iPadOS keyboards/system
+        // shortcuts swallow ⌘` first; ⌘\ is otherwise unbound).
+        RawBinding(keystroke: "cmd-`", action: .toggleTerminal, title: "Toggle Terminal"),
+        RawBinding(keystroke: "cmd-\\", action: .toggleTerminal, title: "Toggle Terminal"),
     ]
 
     /// Every binding in the keymap, parsed from core grammar. A raw

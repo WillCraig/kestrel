@@ -163,6 +163,10 @@ public struct EditorWindowView: View {
     /// streaming, problems, rerun-last.
     @StateObject private var taskRunner = TaskRunViewModel()
     @State private var showRunPanel = false
+    /// Interactive remote terminal pane (issue #192): hosted by the
+    /// window, wired to the connected remote workspace's daemon client.
+    @StateObject private var terminalModel = RemoteTerminalModel()
+    @State private var showTerminalPane = false
     @State private var showTaskPicker = false
     @State private var showCommandPalette = false
     // Editor polish (issue #32): persisted settings (app-wide, so
@@ -338,6 +342,19 @@ public struct EditorWindowView: View {
                     )
                     .frame(height: 280)
                 }
+                if showTerminalPane {
+                    Divider()
+                    TerminalPaneView(
+                        model: terminalModel,
+                        theme: resolvedEditorTheme,
+                        isLight: isLightEditorTheme,
+                        fontFamily: editorSettings.fontFamily,
+                        fontSize: editorSettings.fontSize,
+                        onRestart: { restartTerminal() },
+                        onClose: { showTerminalPane = false }
+                    )
+                    .frame(height: 300)
+                }
                 if showProjectSearch {
                     Divider()
                     ProjectSearchPanelView(
@@ -446,6 +463,9 @@ public struct EditorWindowView: View {
                         if toolbarOverflowActions.contains(.runMenu) {
                             runMenuToolbarButton
                         }
+                        if toolbarOverflowActions.contains(.terminal) {
+                            terminalToolbarButton
+                        }
                         if toolbarOverflowActions.contains(.findMenu) {
                             findMenuToolbarButton
                         }
@@ -549,6 +569,12 @@ public struct EditorWindowView: View {
             .onChange(of: model.documents) { _, _ in
                 persist()
                 scheduleRemoteLspSync()
+            }
+            .onChange(of: showTerminalPane) { _, visible in
+                if visible { syncTerminal() }
+            }
+            .onChange(of: remoteSession.connectionState) { _, _ in
+                syncTerminal()
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background || phase == .inactive {
@@ -1110,6 +1136,22 @@ public struct EditorWindowView: View {
             .hidden()
             .accessibilityHidden(true)
             Button {
+                showTerminalPane.toggle()
+            } label: {
+                Label("Toggle Terminal", systemImage: "apple.terminal")
+            }
+            .keyboardShortcut("`", modifiers: .command)
+            .hidden()
+            .accessibilityHidden(true)
+            Button {
+                showTerminalPane.toggle()
+            } label: {
+                Label("Toggle Terminal", systemImage: "apple.terminal")
+            }
+            .keyboardShortcut("\\", modifiers: .command)
+            .hidden()
+            .accessibilityHidden(true)
+            Button {
                 requestHover()
             } label: {
                 Label("Show Hover", systemImage: "text.bubble")
@@ -1277,6 +1319,20 @@ public struct EditorWindowView: View {
         }
         .accessibilityLabel("Run, build, or test a task")
         .accessibilityIdentifier("toolbar.runMenu")
+    }
+
+    // Interactive remote terminal (issue #192): overflow toolbar
+    // item (More menu) plus the scene-wide ⌘` shortcut button and
+    // editor keymap binding; all three toggle the same pane.
+    private var terminalToolbarButton: some View {
+        Button {
+            showTerminalPane.toggle()
+        } label: {
+            Label(showTerminalPane ? "Hide Terminal" : "Show Terminal",
+                  systemImage: "terminal")
+        }
+        .accessibilityLabel(showTerminalPane ? "Hide terminal" : "Show terminal")
+        .accessibilityIdentifier("toolbar.terminal")
     }
 
     // Find / project search (issue #37). The menu shortcuts
@@ -1799,6 +1855,7 @@ public struct EditorWindowView: View {
                         handleFontSizeKeyCommand(action, currentSize: currentSize)
                     },
                     onRunPanelKeyCommand: { showRunPanel.toggle() },
+                    onTerminalKeyCommand: { showTerminalPane.toggle() },
                     theme: resolvedEditorTheme,
                     themeIsExplicit: editorSettings.theme.isExplicit,
                     smoothScrollingEnabled: editorSettings.smoothScrollingEnabled
@@ -2537,6 +2594,14 @@ public struct EditorWindowView: View {
             shortcutDisplay: "⌘,",
             category: "Editor",
             action: { showSettings = true }))
+        registry.register(EditorCommand(
+            id: "toggle-terminal",
+            title: showTerminalPane ? "Hide Terminal" : "Show Terminal",
+            subtitle: "Interactive shell on the connected remote host",
+            systemImage: "terminal",
+            shortcutDisplay: "⌘` / ⌘\\",
+            category: "Terminal",
+            action: { showTerminalPane.toggle() }))
         registry.register(EditorCommand(
             id: "font-increase",
             title: "Increase Font Size",
@@ -3999,6 +4064,50 @@ public struct EditorWindowView: View {
                       let text = try? await session.readText(at: path) else { return }
                 _ = windowModel.reloadRemoteText(text, forPath: path)
             }
+        }
+    }
+
+    // MARK: - Remote terminal (issue #192)
+
+    /// Keeps the terminal pane's session in step with the remote
+    /// workspace connection. Called when the pane becomes visible or
+    /// the connection state changes: connected → open a shell on the
+    /// host (cwd = the open remote folder when there is one, else the
+    /// daemon's first root); disconnected → return to the idle state.
+    private func syncTerminal() {
+        guard showTerminalPane else { return }
+        guard remoteSession.isConnected, let client = remoteSession.client else {
+            terminalModel.connectionLost()
+            return
+        }
+        let hostName: String
+        if case .connected(let name) = remoteSession.connectionState {
+            hostName = name
+        } else {
+            hostName = "remote host"
+        }
+        let cwd = remoteSession.openWorkspace?.rootPath
+        Task {
+            await terminalModel.openIfNeeded(client: client, hostName: hostName, cwd: cwd)
+        }
+    }
+
+    /// Restarts the shell (fresh PTY session) on the connected host, or
+    /// reports the disconnected state when there is no host.
+    private func restartTerminal() {
+        guard remoteSession.isConnected, let client = remoteSession.client else {
+            terminalModel.connectionLost()
+            return
+        }
+        let hostName: String
+        if case .connected(let name) = remoteSession.connectionState {
+            hostName = name
+        } else {
+            hostName = "remote host"
+        }
+        let cwd = remoteSession.openWorkspace?.rootPath
+        Task {
+            await terminalModel.open(client: client, hostName: hostName, cwd: cwd)
         }
     }
 

@@ -336,6 +336,25 @@ SSH above. **Remote Hosts → Test** runs a real handshake over the host's
 transport and reports the negotiated capabilities, with authentication
 failures called out distinctly.
 
+## Interactive terminal on the remote host
+
+**Command-Backtick** (`` ⌘` ``) or **⌘\\** (or the toolbar More menu's **Show Terminal** / command palette
+"Show Terminal") opens the bottom terminal pane (`Terminal/`). With a
+remote host connected, the pane asks the daemon for an interactive PTY
+session in the open remote folder (or the daemon's first root) and renders
+its output with `KestrelTerminal`'s VT parser, styled grid, scrollback and
+reflow; the pane uses the editor's theme and font settings. Hardware
+keyboard input includes Ctrl combos, arrows, Home/End, PageUp/PageDown,
+Delete, Esc, Tab and paste (⌘V); resizing the pane/window sends
+`pty_resize` so `stty size` on the host matches the pane. Drag or
+Shift-PageUp/PageDown scrolls scrollback; a long-press drag selects text
+for ⌘C copy (⌘A selects all retained rows). The `pty` capability is
+negotiated in the handshake and gated exactly like `exec`/LSP/FS — token
+auth, roots checks for the session cwd, and `--require-token` all apply.
+A daemon that predates the capability gets an honest "Host daemon too old"
+state with Update/Retry guidance instead of a crash. Tasks keep their
+separate `exec` connection.
+
 ## Run, build and test on a remote host
 
 `Tasks/` wires the `KestrelTasks` engine into the window. The toolbar
@@ -467,8 +486,15 @@ banner says which features are paused. See `LargeFileTests` for the table.
   showing a wrong number.
 - **Vim marks/jumps** print to the panel, but there is no tracked jumplist
   state in the shell yet.
-- **Interactive terminal is not wired.** `KestrelTerminal` exists in the
-  engine package with tests, but no app view imports it yet (#192).
+- **Interactive terminal is remote-only and single-session (#192).** The
+  bottom terminal pane (`` ⌘` `` / `` ⌘\ `` / More menu → Show Terminal) opens one shell
+  on the connected remote host over the daemon's PTY (`pty_open` /
+  `pty_input` / `pty_resize` / `pty_close`); the iPad sandbox cannot spawn
+  a local PTY. An older `kestrel-remote` without the negotiated `pty`
+  capability shows an explicit "Host daemon too old" state. Selection is
+  long-press-drag (⌘A selects all retained rows, ⌘C copies the selection);
+  scrollback scrolls by drag or Shift-PageUp/PageDown. The Run panel's
+  task execution stays on its own `exec` connection.
 - **Plaintext TCP is not encrypted.** File contents, output and the daemon
   token cross the wire readable/replayable by anyone on the path. Prefer
   SSH; see Remote workspaces above.

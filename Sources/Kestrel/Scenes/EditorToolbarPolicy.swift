@@ -10,6 +10,7 @@ public enum EditorToolbarAction: String, CaseIterable, Equatable {
     case newWindow
     case openInNewWindow
     case runMenu
+    case terminal
     case findMenu
     case commandPalette
     case goToFile
