@@ -1,5 +1,5 @@
 import CoreText
-// Ported from docs/swift-rewrite-architecture.md §4.4
+// Ported from docs/archive/swift-rewrite-slow-plan/swift-rewrite-architecture.md §4.4
 // Concrete CoreText-backed monospace shaper. Speaks bytes/scalar offsets, never String per glyph
 // on the ASCII fast path; non-ASCII clusters use CoreText fallback shaping.
 import Foundation

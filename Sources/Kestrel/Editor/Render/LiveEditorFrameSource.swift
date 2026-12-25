@@ -43,13 +43,13 @@ struct LiveEditorFrameResult {
 ///   request's synchronized CoreText layout context; `EditorFrameBuilder`
 ///   remains only for the legacy KDL1 fallback/parity path and tests.
 ///
-/// Wrap gap: live direct frames render engine wrap rows correctly, but
-/// the attached view's unwrapped fold display map and interaction
-/// geometry still assume one display row per visible logical line.
-/// `MetalEditorView`/`EditorGeometryAdapter` defensively disable
-/// `EditorConfig.wrapEnabled` on attach; wrap rendering is exercised only
-/// through `LiveEditorFrameSource` tests until the view fold/wrap map is
-/// migrated.
+/// Wrap: attached live views keep `EditorConfig.wrapEnabled` on, and
+/// `MetalEditorView`/`EditorGeometryAdapter` resolve folds and wraps
+/// through the engine layout facade (fold+wrap display rows), sharing the
+/// same row model as the direct frames rendered here (pinned by
+/// `EditorWrapGeometryTests`). The legacy `EditorFrameBuilder`/KDL1
+/// fallback path remains fold-only and assumes one display row per
+/// visible logical line.
 ///
 /// Scalar snapping: view public indices stay Character-based for shell
 /// compatibility, converting at the boundary through `EditorGraphemeMap`
