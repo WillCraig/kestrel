@@ -596,6 +596,13 @@ public struct EditorWindowView: View {
                 hostStore: remoteStore
             ) {
                 showRemotePicker = false
+                if let workspace = remoteSession.openWorkspace {
+                    // Keep the run panel's host/folder in step with the
+                    // workspace that just opened (remote random tasks).
+                    selectedHostIDString = workspace.host.id.uuidString
+                    remoteFolder = workspace.rootPath
+                }
+                refreshAvailableTasks()
             }
         }
         .sheet(isPresented: $showRemoteSearch) {
@@ -1758,7 +1765,8 @@ public struct EditorWindowView: View {
                 RemoteDiagnosticsSection(
                     lsp: lsp,
                     documentPath: document.path,
-                    onRequestCompletions: requestCompletions)
+                    onRequestCompletions: requestCompletions,
+                    onSelectDiagnostic: jumpToRemoteDiagnostic)
             }
             Divider()
             // Vim settings (issue #16): the toggle persists through
@@ -1892,17 +1900,29 @@ public struct EditorWindowView: View {
     }
 
     private var selectedHost: RemoteHost? {
-        let wanted = UUID(uuidString: selectedHostIDString)
-        return remoteStore.hosts.first { $0.id == wanted } ?? remoteStore.hosts.first
+        if let wanted = UUID(uuidString: selectedHostIDString),
+           let host = remoteStore.hosts.first(where: { $0.id == wanted }) {
+            return host
+        }
+        // No stored selection yet: prefer the host of the open
+        // remote workspace over whichever host happens to be first.
+        if let workspace = remoteSession.openWorkspace {
+            return workspace.host
+        }
+        return remoteStore.hosts.first
     }
 
     /// The remote folder tasks run in: the panel's folder field
-    /// when set, else the selected host's first workspace root,
-    /// else `~`. This is `$ROOT` for variable expansion and the
-    /// cwd tasks resolve against.
+    /// when set, else the open remote workspace root, else the
+    /// selected host's first workspace root, else `~`. This is
+    /// `$ROOT` for variable expansion and the cwd tasks resolve
+    /// against.
     private func resolvedRemoteRoot() -> String {
         let typed = remoteFolder.trimmingCharacters(in: .whitespacesAndNewlines)
         if !typed.isEmpty { return typed }
+        if let workspace = remoteSession.openWorkspace {
+            return workspace.rootPath
+        }
         return selectedHost?.roots.first ?? "~"
     }
 
@@ -1915,6 +1935,20 @@ public struct EditorWindowView: View {
     /// Gradle defaults take over automatically once a real Gradle
     /// workspace folder is opened.
     private func refreshAvailableTasks() {
+        if let workspace = remoteSession.openWorkspace {
+            let root = workspace.rootPath
+            Task { @MainActor in
+                let discovered = await remoteSession.discoverTasks()
+                guard remoteSession.openWorkspace?.rootPath == root else { return }
+                availableTasksError = discovered.error
+                availableTasks = discovered.tasks
+                if availableTasks.isEmpty, availableTasksError == nil,
+                   model.documents.contains(where: { $0.path.hasSuffix(".py") }) {
+                    availableTasks = defaultTasks(for: .python)
+                }
+            }
+            return
+        }
         if let url = workspaceSession.openWorkspace?.url {
             let discovered = discoveredTasks(in: url)
             availableTasksError = discovered.error
@@ -1936,8 +1970,9 @@ public struct EditorWindowView: View {
     private func makeTaskContext() -> TaskContext {
         var file: String?
         if let path = model.selectedDocument?.path {
-            if let root = workspaceSession.openWorkspace?.url.path,
-               path.hasPrefix(root + "/") {
+            let workspaceRoot = remoteSession.openWorkspace?.rootPath
+                ?? workspaceSession.openWorkspace?.url.path
+            if let root = workspaceRoot, path.hasPrefix(root + "/") {
                 file = String(path.dropFirst(root.count + 1))
             } else {
                 file = path
@@ -1970,6 +2005,11 @@ public struct EditorWindowView: View {
     /// no root, so only single-file plans with bare paths result.
     private func currentRunPlan() -> (plan: RunPlanConfig, root: String, file: String)? {
         guard let selected = model.selectedDocument else { return nil }
+        if remoteSession.openWorkspace != nil {
+            // Palette preview only; the actual run probes the host
+            // asynchronously via `currentRunPlanAsync()`.
+            return currentRemoteRunPlanPreview(for: selected)
+        }
         let root: String
         if let workspaceRoot = workspaceSession.openWorkspace?.url.path {
             root = workspaceRoot
@@ -1987,10 +2027,64 @@ public struct EditorWindowView: View {
         return (plan, root, selected.path)
     }
 
+    /// ⌘R plan resolution for the selected document, probing the
+    /// host's markers and puzzle inputs when a remote workspace is
+    /// open (instead of the iPad's local filesystem).
+    private func currentRunPlanAsync() async -> (plan: RunPlanConfig, root: String, file: String)? {
+        guard let selected = model.selectedDocument else { return nil }
+        if remoteSession.openWorkspace != nil {
+            return await remoteSession.resolveRunPlan(
+                forFile: selected.path, line: model.cursorLine)
+        }
+        return currentRunPlan()
+    }
+
+    /// Synchronous palette preview of the remote run plan: only
+    /// already-cached directory listings are consulted, so Gradle /
+    /// Cargo / SwiftPM markers at the host root show the right
+    /// command immediately. The actual run resolves existence
+    /// through the daemon.
+    private func currentRemoteRunPlanPreview(
+        for selected: EditorDocument
+    ) -> (plan: RunPlanConfig, root: String, file: String)? {
+        guard let workspace = remoteSession.openWorkspace else { return nil }
+        let root = workspace.rootPath
+        let rootEntries = remoteSession.entries(for: root)
+        let rootNames = Set(rootEntries.map(\.name))
+        var existing = Set<String>()
+        func join(_ relative: String) -> String {
+            root.hasSuffix("/") ? root + relative : root + "/" + relative
+        }
+        for marker in ["gradlew", "build.gradle.kts", "build.gradle",
+                       "Cargo.toml", "Package.swift"]
+        where rootNames.contains(marker) {
+            existing.insert(join(marker))
+        }
+        for path in inputCandidates(root: root, file: selected.path) {
+            let parent = (path as NSString).deletingLastPathComponent
+            let name = (path as NSString).lastPathComponent
+            if remoteSession.entries(for: parent).contains(where: { $0.name == name }) {
+                existing.insert(path)
+            }
+        }
+        let context = DayRunContext(
+            root: root, file: selected.path, line: model.cursorLine)
+        guard let plan = runPlan(context: context, exists: { existing.contains($0) })
+        else { return nil }
+        return (plan, root, selected.path)
+    }
+
     /// Runs a run plan (compile → run) over the selected remote
     /// host, converting local paths to the remote workspace root
-    /// and inlining the puzzle input from the local folder.
+    /// and inlining the puzzle input from the local folder. Remote
+    /// workspaces read the input and probe the plan on the host.
     private func executePlan(_ planned: (plan: RunPlanConfig, root: String, file: String)) {
+        if remoteSession.openWorkspace != nil {
+            Task { @MainActor in
+                await executeRemotePlan(planned)
+            }
+            return
+        }
         showRunPanel = true
         guard let host = selectedHost else {
             taskRunner.failToStart(
@@ -2019,6 +2113,43 @@ public struct EditorWindowView: View {
             transport: makeExecTransport(host: host))
     }
 
+    /// Remote-workspace run plan: re-resolves the plan with host
+    /// probes, reads any puzzle input from the host, expands paths
+    /// relative to the remote root and starts the live transport.
+    private func executeRemotePlan(
+        _ planned: (plan: RunPlanConfig, root: String, file: String)
+    ) async {
+        showRunPanel = true
+        guard let host = selectedHost else {
+            taskRunner.failToStart(
+                message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
+            return
+        }
+        let resolved: (plan: RunPlanConfig, root: String, file: String)
+        if let fresh = await remoteSession.resolveRunPlan(
+            forFile: planned.file, line: model.cursorLine) {
+            resolved = fresh
+        } else {
+            resolved = planned
+        }
+        var stdinText: String?
+        if let stdinFile = resolved.plan.run.stdinFile {
+            stdinText = await remoteSession.readTextForRunPlan(stdinFile)
+        }
+        let steps = expandedTasks(
+            for: resolved.plan,
+            root: resolved.root,
+            file: resolved.file,
+            readStdinFile: { path in
+                path == resolved.plan.run.stdinFile ? stdinText : nil
+            })
+        let context = makeTaskContext()
+        taskRunner.run(
+            steps: steps, root: resolved.root,
+            file: context.file, line: context.line,
+            transport: makeExecTransport(host: host))
+    }
+
     /// Runs the first available task in `group` (menu order); with
     /// none available, opens the picker so the empty state explains
     /// why. ⌘R is plan-first (issue #31): "run what I'm looking
@@ -2026,11 +2157,39 @@ public struct EditorWindowView: View {
     /// only falls back to the first `.run` group task when no plan
     /// applies to the selected document.
     private func runDefaultTask(group: TaskGroup) {
+        if remoteSession.openWorkspace != nil {
+            Task { @MainActor in
+                await runDefaultRemoteTask(group: group)
+            }
+            return
+        }
         if group == .run, let planned = currentRunPlan() {
             executePlan(planned)
             return
         }
         refreshAvailableTasks()
+        if let task = availableTasks.first(where: { $0.group == group }) {
+            runTask(task)
+        } else {
+            showRunPanel = true
+            showTaskPicker = true
+        }
+    }
+
+    /// Remote-workspace ⌘R / ⌘B / ⌘U: plan-first for run (probed
+    /// on the host), else the first discovered host task in `group`.
+    private func runDefaultRemoteTask(group: TaskGroup) async {
+        if group == .run, let planned = await currentRunPlanAsync() {
+            await executeRemotePlan(planned)
+            return
+        }
+        let discovered = await remoteSession.discoverTasks()
+        availableTasksError = discovered.error
+        availableTasks = discovered.tasks
+        if availableTasks.isEmpty, availableTasksError == nil,
+           model.documents.contains(where: { $0.path.hasSuffix(".py") }) {
+            availableTasks = defaultTasks(for: .python)
+        }
         if let task = availableTasks.first(where: { $0.group == group }) {
             runTask(task)
         } else {
@@ -2097,20 +2256,46 @@ public struct EditorWindowView: View {
     /// workspace folder — the same root tasks ran in; bare Java
     /// stack-frame files (`Day01.java`) additionally resolve by
     /// basename search under the root (issue #31,
-    /// `resolveProblemFile`).
+    /// `resolveProblemFile`). In a remote workspace resolution and
+    /// opens go through the host session, never local disk.
     private func jumpToProblem(_ problem: TaskProblem) {
         guard let file = problem.file, let line = problem.line else { return }
+        let column = problem.column ?? 1
         // An already-open document wins even before resolution —
         // its path is definitionally the file the user is editing.
         let isBareFileName = !file.contains("/")
-        let url: URL
         if let open = model.documents.first(where: { document in
             document.path == file
                 || document.path.hasSuffix("/" + file)
                 || (isBareFileName && document.displayName == file)
         }) {
-            url = URL(fileURLWithPath: open.path)
-        } else if let resolved = resolveProblemFile(
+            model.select(path: open.path)
+            model.cursorLine = line
+            model.cursorColumn = column
+            revealRequest = EditorRevealRequest(line: line, column: column)
+            return
+        }
+        if remoteSession.openWorkspace != nil {
+            Task { @MainActor in
+                guard let resolved = await remoteSession.resolveProblemPath(file) else {
+                    workspaceSession.errorMessage =
+                        "Can't open “\(file)” from the problem location. It may be outside the open workspace folder."
+                    return
+                }
+                guard await openRemoteDocument(resolved) else {
+                    workspaceSession.errorMessage =
+                        "Can't open “\(file)” from the problem location. It may be outside the open workspace folder."
+                    return
+                }
+                model.select(path: resolved)
+                model.cursorLine = line
+                model.cursorColumn = column
+                revealRequest = EditorRevealRequest(line: line, column: column)
+            }
+            return
+        }
+        let url: URL
+        if let resolved = resolveProblemFile(
             file, workspaceRoot: workspaceSession.openWorkspace?.url) {
             url = resolved
         } else {
@@ -2125,10 +2310,32 @@ public struct EditorWindowView: View {
                 "Can't open “\(file)” from the problem location. It may be outside the open workspace folder."
             return
         }
-        let column = problem.column ?? 1
         model.cursorLine = line
         model.cursorColumn = column
         revealRequest = EditorRevealRequest(line: line, column: column)
+    }
+
+    /// Opens a host path in the remote workspace (if not already
+    /// open) and reports whether it now has a document. Used by
+    /// problem and diagnostic jumps.
+    private func openRemoteDocument(_ path: String) async -> Bool {
+        if model.document(forPath: path) != nil { return true }
+        await openRemoteFileAsync(path)
+        return model.document(forPath: path) != nil
+    }
+
+    /// Jumps to a remote LSP diagnostic: opens/focuses the host file
+    /// and reveals its 1-based line/column.
+    private func jumpToRemoteDiagnostic(_ diagnostic: RemoteDiagnostic) {
+        let path = diagnostic.path
+        Task { @MainActor in
+            guard await openRemoteDocument(path) else { return }
+            model.select(path: path)
+            model.cursorLine = diagnostic.line
+            model.cursorColumn = diagnostic.column
+            revealRequest = EditorRevealRequest(
+                line: diagnostic.line, column: diagnostic.column)
+        }
     }
 
     /// Builds the ⌘⇧P palette from the window's `CommandRegistry`
@@ -2150,7 +2357,13 @@ public struct EditorWindowView: View {
                 systemImage: "play.fill",
                 shortcutDisplay: "⌘R",
                 category: "Tasks",
-                action: { executePlan(planned) }))
+                action: {
+                    if remoteSession.openWorkspace != nil {
+                        runDefaultTask(group: .run)
+                    } else {
+                        executePlan(planned)
+                    }
+                }))
         }
         for task in availableTasks {
             registry.register(EditorCommand(

@@ -106,6 +106,9 @@ struct RemoteDiagnosticsSection: View {
     @ObservedObject var lsp: RemoteLspSession
     var documentPath: String
     var onRequestCompletions: () -> Void
+    /// Tapping a diagnostic opens/focuses its file and jumps to the
+    /// reported line/column when provided.
+    var onSelectDiagnostic: ((RemoteDiagnostic) -> Void)? = nil
 
     private var diagnostics: [RemoteDiagnostic] {
         lsp.diagnostics(forPath: documentPath)
@@ -130,7 +133,7 @@ struct RemoteDiagnosticsSection: View {
                     .font(.subheadline)
             } else {
                 ForEach(diagnostics) { diagnostic in
-                    HStack(alignment: .top, spacing: 8) {
+                    let row = HStack(alignment: .top, spacing: 8) {
                         Image(systemName: diagnostic.symbolName)
                             .foregroundStyle(color(for: diagnostic.severity))
                             .accessibilityHidden(true)
@@ -146,6 +149,17 @@ struct RemoteDiagnosticsSection: View {
                     }
                     .accessibilityElement(children: .combine)
                     .accessibilityLabel("\(diagnostic.severityName) at line \(diagnostic.line), column \(diagnostic.column): \(diagnostic.message)")
+                    if let onSelectDiagnostic {
+                        Button {
+                            onSelectDiagnostic(diagnostic)
+                        } label: {
+                            row
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("remote.diagnostic")
+                    } else {
+                        row
+                    }
                 }
             }
             Button(action: onRequestCompletions) {
