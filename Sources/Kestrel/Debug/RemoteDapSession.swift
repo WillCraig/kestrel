@@ -366,32 +366,42 @@ final class RemoteDapSession: ObservableObject {
             failureMessage = "No debuggee thread is available yet."
             return
         }
+        let generationBefore = refreshGeneration
         do {
             _ = try await perform(
                 command: command,
                 arguments: .object(["threadId": .int(threadID)]))
             failureMessage = nil
-            if clearsStopData {
-                refreshGeneration &+= 1
-                selectionToken &+= 1
-                stackFrames = []
-                scopes = []
-                variablesByReference = [:]
-                selectedFrameID = nil
-                exceptionInfo = nil
-                for index in watches.indices {
-                    watches[index].result = nil
-                    watches[index].type = nil
-                    watches[index].error = nil
-                    watches[index].isLoading = false
-                }
-                state = .running
+            // Adapters often emit the next stopped/continued/exited event
+            // immediately after the response (sometimes in the same chunk).
+            // If an event already advanced the generation while awaiting
+            // the response, don't clobber that new state with .running.
+            if clearsStopData, generationBefore == refreshGeneration {
+                clearStopDataForRunning()
             }
         } catch {
             if case .terminated = state { return }
             if case .failed = state { return }
             failureMessage = "\(command) failed: \(error.localizedDescription)"
         }
+    }
+
+    /// Clears per-stop inspection state and marks the session running.
+    private func clearStopDataForRunning() {
+        refreshGeneration &+= 1
+        selectionToken &+= 1
+        stackFrames = []
+        scopes = []
+        variablesByReference = [:]
+        selectedFrameID = nil
+        exceptionInfo = nil
+        for index in watches.indices {
+            watches[index].result = nil
+            watches[index].type = nil
+            watches[index].error = nil
+            watches[index].isLoading = false
+        }
+        state = .running
     }
 
     /// Lazily loads child variables for an expandable `variablesReference`
@@ -777,7 +787,7 @@ final class RemoteDapSession: ObservableObject {
         case "continued":
             if case .terminated = state { return }
             if case .failed = state { return }
-            state = .running
+            clearStopDataForRunning()
         case "terminated":
             handleTerminated()
         case "exited":
