@@ -64,6 +64,55 @@ final class RemoteWorkspaceTests: XCTestCase {
         XCTAssertEqual((caps["pty"] as? NSNumber)?.boolValue, true)
     }
 
+    // Issue #194: DAP frame builders + workspace capability + event routing.
+    func testDapFramesCapabilityAndPendingRouting() throws {
+        XCTAssertTrue(RemoteCapabilities.workspace.dap)
+        XCTAssertTrue(RemoteCapabilities.workspace.isEnabled(.dap))
+        let workspace = RemoteWorkspaceFrames()
+        let hello = try workspace.hello(version: "0.1.0", capabilitiesJSON: nil)
+        let helloJSON = try self.json(of: hello.frame)
+        let caps = try XCTUnwrap(helloJSON["capabilities"] as? [String: Any])
+        XCTAssertEqual((caps["dap"] as? NSNumber)?.boolValue, true)
+
+        let spawn = try workspace.dapSpawn(
+            program: "lldb-dap", args: ["--stdio"], cwd: "/remote/ws",
+            env: ["LLDB_LOG": "1"])
+        let spawnJSON = try self.json(of: spawn.frame)
+        XCTAssertEqual(spawnJSON["type"] as? String, "dap_spawn")
+        XCTAssertEqual(spawnJSON["program"] as? String, "lldb-dap")
+        XCTAssertEqual(spawnJSON["args"] as? [String], ["--stdio"])
+        XCTAssertEqual(spawnJSON["cwd"] as? String, "/remote/ws")
+        let env = try XCTUnwrap(spawnJSON["env"] as? [[String: Any]])
+        XCTAssertEqual(env.first?["key"] as? String, "LLDB_LOG")
+        XCTAssertEqual(env.first?["value"] as? String, "1")
+
+        let data = try workspace.dapData(sessionID: spawn.id, data: "dap-bytes")
+        let dataJSON = try self.json(of: data)
+        XCTAssertEqual(dataJSON["type"] as? String, "dap_data")
+        XCTAssertEqual((dataJSON["id"] as? NSNumber)?.uint64Value, spawn.id)
+        XCTAssertEqual(dataJSON["data"] as? String, "dap-bytes")
+        let close = try workspace.dapClose(sessionID: spawn.id)
+        XCTAssertEqual(try self.json(of: close)["type"] as? String, "dap_close")
+        XCTAssertThrowsError(try workspace.dapData(sessionID: 987_654, data: "x"))
+
+        // Feed daemon frames: spawned + chunks queue typed events while the
+        // session stays pending until its terminal exit.
+        let spawnedFrame = RemoteProtoFrame.encode(json: ["type": "dap_spawned", "id": spawn.id])
+        XCTAssertEqual(try workspace.feed(frame: spawnedFrame), [.dapSpawned(id: spawn.id)])
+        XCTAssertEqual(try workspace.status().dapIDs, [spawn.id])
+        let chunkFrame = RemoteProtoFrame.encode(json: [
+            "type": "dap_data", "id": spawn.id, "data": "chunk",
+        ])
+        XCTAssertEqual(
+            try workspace.feed(frame: chunkFrame), [.dapData(id: spawn.id, data: "chunk")])
+        let exitFrame = RemoteProtoFrame.encode(json: [
+            "type": "exit", "id": spawn.id, "code": 0,
+        ])
+        XCTAssertEqual(try workspace.feed(frame: exitFrame), [.exit(id: spawn.id, code: 0)])
+        XCTAssertTrue(try workspace.status().dapIDs.isEmpty)
+        XCTAssertThrowsError(try workspace.dapClose(sessionID: spawn.id))
+    }
+
     func testHelloWithAuthTokenSendsTokenAndOmitsWhenAbsent() throws {
         let workspace = RemoteWorkspaceFrames()
         // No token: field absent (byte-identical to the plain hello).

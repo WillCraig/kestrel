@@ -109,6 +109,15 @@ final class DebugWorkspaceModel: ObservableObject {
         return nowSet
     }
 
+    /// Re-sends `path`'s tracked breakpoints to the live adapter (file
+    /// open/save/edit resync). No-op when no session is active.
+    func resendBreakpoints(forPath path: String) {
+        guard let session, session.isActive else { return }
+        Task { [weak session] in
+            await session?.resendBreakpoints(path: path)
+        }
+    }
+
     // MARK: - Launch
 
     /// Refreshes launch configurations from the open remote workspace

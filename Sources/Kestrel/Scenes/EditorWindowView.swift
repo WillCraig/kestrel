@@ -167,6 +167,7 @@ public struct EditorWindowView: View {
     /// session, launch configurations from the remote workspace.
     @StateObject private var debug = DebugWorkspaceModel()
     @State private var showDebugConfigPicker = false
+    @State private var debugBreakpointSyncTask: Task<Void, Never>?
     /// Interactive remote terminal pane (issue #192): hosted by the
     /// window, wired to the connected remote workspace's daemon client.
     @StateObject private var terminalModel = RemoteTerminalModel()
@@ -564,6 +565,9 @@ public struct EditorWindowView: View {
                 caretCharIndex = 0
                 findReplaceRequest = nil
                 if showFindBar { bindFindModelToSelectedDocument() }
+                if let path = model.selectedDocument?.path {
+                    debug.resendBreakpoints(forPath: path)
+                }
             }
             .onChange(of: model.selectedDocument?.text) { _, _ in
                 // Attached document observers refresh matches and
@@ -571,6 +575,7 @@ public struct EditorWindowView: View {
                 // (issue #182); only the snapshot fallback needs the
                 // debounced path.
                 if showFindBar, !findModel.isAttached { scheduleFindModelRefresh() }
+                scheduleDebugBreakpointResync()
             }
             .onChange(of: model.documents) { _, _ in
                 persist()
@@ -2637,6 +2642,19 @@ public struct EditorWindowView: View {
         }
     }
 
+    /// Debounced breakpoint resync after edits (issue #194): line moves
+    /// from edits are not anchored yet (phase 2), but the adapter gets the
+    /// file's current breakpoint lines on the same file once edits settle.
+    private func scheduleDebugBreakpointResync() {
+        guard debug.isActive, let path = model.selectedDocument?.path else { return }
+        debugBreakpointSyncTask?.cancel()
+        debugBreakpointSyncTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            debug.resendBreakpoints(forPath: path)
+        }
+    }
+
     /// Reveals a stopped/stack location: opens the host file through the
     /// remote workspace session (never local disk) and moves the caret so
     /// the current-line highlight lands on the stopped line.
@@ -4209,6 +4227,8 @@ public struct EditorWindowView: View {
             // VoiceOver users get the same confirmation.
             EditorAccessibilityAnnouncer.announce("Saved \(selected.displayName).")
             refreshSourceControlIfReady()
+            debugBreakpointSyncTask?.cancel()
+            debug.resendBreakpoints(forPath: selected.path)
             return true
         }
         // Issue #73: a refused save over an unresolved iCloud
@@ -4237,6 +4257,8 @@ public struct EditorWindowView: View {
         if await model.saveDocumentAsync(forPath: selected.path) {
             EditorAccessibilityAnnouncer.announce("Saved \(selected.displayName).")
             if !selected.isRemote { refreshSourceControlIfReady() }
+            debugBreakpointSyncTask?.cancel()
+            debug.resendBreakpoints(forPath: selected.path)
             if selected.isRemote, let lsp = remoteSession.lspSession, lsp.isReady,
                let freshText = model.document(forPath: selected.path)?.text {
                 try? await lsp.didChange(path: selected.path, text: freshText)

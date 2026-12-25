@@ -250,6 +250,21 @@ final class RemoteDapSession: ObservableObject {
         }
     }
 
+    /// Re-sends the tracked breakpoints for `path` to the adapter even
+    /// when the line set is unchanged (on file open/save/edit resync).
+    /// No-op before the session is live or when the file has none.
+    func resendBreakpoints(path: String) async {
+        guard canSendBreakpoints else { return }
+        let lines = breakpointLinesByPath[path] ?? []
+        guard !lines.isEmpty else { return }
+        do {
+            try await applyBreakpoints(path: path, lines: lines)
+            failureMessage = nil
+        } catch {
+            failureMessage = "Couldn't set breakpoints: \(error.localizedDescription)"
+        }
+    }
+
     private func applyBreakpoints(path: String, lines: Set<Int>) async throws {
         let sorted = lines.filter { $0 > 0 }.sorted()
         let arguments: DAPValue = .object([

@@ -329,6 +329,16 @@ final class RemoteDapSessionTests: XCTestCase {
         }
         XCTAssertTrue(resent, "live breakpoint toggle was not resent")
 
+        // Open/save/edit resync resends the same tracked lines.
+        let setRequestsBefore = fake.dapCommandsReceived().filter { $0 == "setBreakpoints" }.count
+        model.resendBreakpoints(forPath: sourcePath)
+        let resentAfterResync = await waitUntil {
+            fake.dapCommandsReceived().filter { $0 == "setBreakpoints" }.count
+                == setRequestsBefore + 1
+        }
+        XCTAssertTrue(resentAfterResync, "resendBreakpoints did not resend")
+        XCTAssertEqual(fake.dapBreakpointsReceived()[sourcePath], [4, 7])
+
         await model.stopDebugging()
         if case .terminated = model.state {} else {
             XCTFail("expected terminated after stopDebugging, got \(model.state)")
