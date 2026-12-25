@@ -447,6 +447,19 @@ final class SourceControlTests: XCTestCase {
     // MARK: - Model (async, MainActor)
 
     @MainActor
+    func testModelLoadPopulatesSidebarBadgeCountWithoutPanelRefresh() async throws {
+        // Regression (#189): the sidebar badge reads `changeCount`;
+        // opening a workspace must load status immediately rather than
+        // showing 0 until the Source Control panel is visited.
+        let root = try copyFixture("LooseRepo")
+        let model = SourceControlModel()
+        XCTAssertEqual(model.changeCount, 0)
+        await model.load(root: root)
+        XCTAssertEqual(model.loadState, .ready)
+        XCTAssertEqual(model.changeCount, 4)
+    }
+
+    @MainActor
     func testModelLoadsFixtureAndCommits() async throws {
         let root = try copyFixture("LooseRepo")
         let model = SourceControlModel()

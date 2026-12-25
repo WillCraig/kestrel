@@ -540,6 +540,7 @@ struct CommandPaletteView: View {
     var onDismiss: () -> Void
 
     @State private var query = ""
+    @FocusState private var searchFocused: Bool
 
     init(commands: [PaletteCommand], onDismiss: @escaping () -> Void) {
         self.commands = commands
@@ -562,6 +563,8 @@ struct CommandPaletteView: View {
                     .textFieldStyle(.roundedBorder)
                     .padding()
                     .autocorrectionDisabled()
+                    .focused($searchFocused)
+                    .onSubmit { runFirstMatch() }
                     .accessibilityLabel("Command search")
                     .accessibilityIdentifier("commandPalette.search")
                 if filtered.isEmpty {
@@ -603,5 +606,14 @@ struct CommandPaletteView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("commandPalette")
+        // Match Quick Open: the sheet opens ready for typing, so the
+        // first keystrokes land in search instead of being dropped.
+        .onAppear { searchFocused = true }
+    }
+
+    private func runFirstMatch() {
+        guard let first = filtered.first else { return }
+        first.action()
+        onDismiss()
     }
 }

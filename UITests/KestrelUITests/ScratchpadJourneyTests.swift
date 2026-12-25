@@ -115,7 +115,9 @@ final class ScratchpadJourneyTests: XCTestCase {
         let paletteSearch = app.descendants(matching: .any)
             .matching(identifier: "commandPalette.search").firstMatch
         XCTAssertTrue(wait(paletteSearch, timeout: 5), "palette should have a search field")
-        paletteSearch.tap()
+        // Issue #189: the search field must be focused as soon as the
+        // palette opens (no `paletteSearch.tap()` first) — typing straight
+        // away is what a hardware-keyboard user does after ⌘⇧P.
         paletteSearch.typeText("Find in File")
         let findCommand = app.descendants(matching: .any)
             .matching(NSPredicate(format: "label == %@", "Find in File…")).firstMatch

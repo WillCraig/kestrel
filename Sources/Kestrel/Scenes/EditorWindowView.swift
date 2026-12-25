@@ -940,6 +940,12 @@ public struct EditorWindowView: View {
             // pure-Swift git transport.
             attachSourceControlRemote()
         }
+        // Load the repository status as soon as a workspace opens so
+        // the sidebar's Source Control badge is truthful before the
+        // panel is ever visited (it used to read 0 until refreshed).
+        .task(id: workspaceSession.openWorkspace?.url) {
+            await sourceControl.load(root: workspaceSession.openWorkspace?.url)
+        }
         .onReceive(NotificationCenter.default.publisher(for: .gitCredentialsChanged)) { _ in
             attachSourceControlRemote()
         }
@@ -1330,7 +1336,8 @@ public struct EditorWindowView: View {
             Section {
                 SidebarSectionHeaderRow(title: "Open Documents")
                 ForEach(model.documents) { document in
-                    Label(document.displayName, systemImage: document.reference.symbolName)
+                    let title = model.tabDisplayName(forPath: document.path)
+                    Label(title, systemImage: document.reference.symbolName)
                         .font(.body)
                         .tag(document.id)
                         .draggable(document.reference)
@@ -1352,8 +1359,8 @@ public struct EditorWindowView: View {
                         // file-tree rows do.
                         .accessibilityLabel(
                             document.isDirty
-                                ? "Open file \(document.displayName), unsaved changes"
-                                : "Open file \(document.displayName)")
+                                ? "Open file \(title), unsaved changes"
+                                : "Open file \(title)")
                 }
             }
             Section {
@@ -1464,61 +1471,88 @@ public struct EditorWindowView: View {
     }
 
     private var tabBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(model.documents) { document in
-                    let isSelected = document.id == model.selectedFileID
-                    Button {
-                        model.select(path: document.path)
-                    } label: {
-                        HStack(spacing: 6) {
-                            // Unsaved-changes dot (issue #50): the
-                            // tab-level dirty indicator, driven by
-                            // the saved-baseline comparison.
-                            if document.isDirty {
-                                Circle()
-                                    .fill(Color.orange)
-                                    .frame(width: 8, height: 8)
-                                    .accessibilityHidden(true)
-                            }
-                            Label(document.displayName, systemImage: document.reference.symbolName)
-                                .labelStyle(.titleAndIcon)
-                        }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            // 44pt hit target (issue #5): the capsule
-                            // was text-height (~27pt), under the HIG
-                            // minimum the accessibility audit flags.
-                            .frame(minHeight: 44)
-                            .background(isSelected ? Color.white.opacity(0.18) : Color.white.opacity(0.06), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.primary)
-                    .draggable(document.reference)
-                    .contextMenu {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(model.documents) { document in
+                        let isSelected = document.id == model.selectedFileID
+                        let title = model.tabDisplayName(forPath: document.path)
                         Button {
-                            openFileInNewWindow(document.reference)
+                            model.select(path: document.path)
                         } label: {
-                            Label("Open in New Window", systemImage: "macwindow.badge.plus")
+                            HStack(spacing: 6) {
+                                // Unsaved-changes dot (issue #50): the
+                                // tab-level dirty indicator, driven by
+                                // the saved-baseline comparison.
+                                if document.isDirty {
+                                    Circle()
+                                        .fill(Color.orange)
+                                        .frame(width: 8, height: 8)
+                                        .accessibilityHidden(true)
+                                }
+                                Label(title, systemImage: document.reference.symbolName)
+                                    .labelStyle(.titleAndIcon)
+                            }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                // 44pt hit target (issue #5): the capsule
+                                // was text-height (~27pt), under the HIG
+                                // minimum the accessibility audit flags.
+                                .frame(minHeight: 44)
+                                .background(isSelected ? Color.white.opacity(0.18) : Color.white.opacity(0.06), in: Capsule())
                         }
-                        Button(role: .destructive) {
-                            requestCloseTab(path: document.path)
-                        } label: {
-                            Label("Close Tab", systemImage: "xmark")
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.primary)
+                        .draggable(document.reference)
+                        .id(document.id)
+                        .contextMenu {
+                            Button {
+                                openFileInNewWindow(document.reference)
+                            } label: {
+                                Label("Open in New Window", systemImage: "macwindow.badge.plus")
+                            }
+                            Button(role: .destructive) {
+                                requestCloseTab(path: document.path)
+                            } label: {
+                                Label("Close Tab", systemImage: "xmark")
+                            }
                         }
+                        .accessibilityLabel(
+                            document.isDirty
+                                ? "\(title) tab, unsaved changes"
+                                : "\(title) tab")
+                        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
                     }
-                    .accessibilityLabel(
-                        document.isDirty
-                            ? "\(document.displayName) tab, unsaved changes"
-                            : "\(document.displayName) tab")
-                    .accessibilityAddTraits(isSelected ? [.isSelected] : [])
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .onDrop(of: [.data, .plainText], delegate: TabBarDropDelegate(model: model))
+            .onAppear { scrollTabIntoView(proxy, animated: false) }
+            .onChange(of: model.selectedFileID) { _, _ in
+                scrollTabIntoView(proxy, animated: true)
+            }
+            .onChange(of: model.documents.map(\.id)) { _, _ in
+                scrollTabIntoView(proxy, animated: true)
+            }
         }
-        .onDrop(of: [.data, .plainText], delegate: TabBarDropDelegate(model: model))
         .accessibilityLabel("Open files. Drag a tab out of the bar to open it in a new window.")
+    }
+
+    /// Keeps the selected tab fully visible: with many files open the
+    /// horizontal bar used to leave the newly selected/rightmost tab
+    /// clipped off-screen.
+    private func scrollTabIntoView(
+        _ proxy: ScrollViewProxy, animated: Bool
+    ) {
+        guard let id = model.selectedFileID ?? model.documents.last?.id else { return }
+        if animated {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                proxy.scrollTo(id, anchor: .center)
+            }
+        } else {
+            proxy.scrollTo(id, anchor: .center)
+        }
     }
 
     @ViewBuilder
@@ -1668,31 +1702,34 @@ public struct EditorWindowView: View {
     }
 
     /// Read-only bounded preview for preview-only documents (issue
-    /// #13). Deliberately a plain `Text` in a scroll view, not a
-    /// `TextEditor`: no full-text layout or editing state is created
-    /// for a file whose text mostly stays on disk.
+    /// #13). Deliberately a non-editable TextKit view, not a
+    /// `TextEditor`: no editing state is created for a file whose text
+    /// mostly stays on disk, and the bounded string actually lays out
+    /// (SwiftUI `Text` drew blank for the 512 KB preview bound, #189).
     private func previewPane(document: EditorDocument) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(document.text)
-                    .font(editorSettings.fontFamily.swiftUIFont(
-                        explicitSize: editorSettings.fontSize.map { CGFloat($0) }))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Text("Preview only — showing the first "
-                    + "\(LargeFileAssessment.formattedBytes(UInt64(document.text.utf8.count))) "
-                    + "of \(LargeFileAssessment.formattedBytes(document.fileBytes)). "
-                    + "The rest of the file stays on disk.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            .padding()
-            .frame(maxWidth: .infinity, alignment: .leading)
+        let previewFont = editorSettings.fontSize.map {
+            editorSettings.fontFamily.uiFont(size: CGFloat($0))
+        } ?? editorSettings.fontFamily.scaledUIFont()
+        return VStack(alignment: .leading, spacing: 0) {
+            LargeFilePreviewView(
+                text: document.text,
+                font: previewFont,
+                textColor: UIColor(editorForeground))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityLabel("\(document.displayName) preview, read-only. "
+                    + "Large files open as a bounded preview so they cannot run out of memory.")
+                .accessibilityIdentifier("largeFilePreview")
+            Divider()
+            Text("Preview only — showing the first "
+                + "\(LargeFileAssessment.formattedBytes(UInt64(document.text.utf8.count))) "
+                + "of \(LargeFileAssessment.formattedBytes(document.fileBytes)). "
+                + "The rest of the file stays on disk.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .foregroundStyle(editorForeground)
-        .accessibilityLabel("\(document.displayName) preview, read-only. "
-            + "Large files open as a bounded preview so they cannot run out of memory.")
-        .accessibilityIdentifier("largeFilePreview")
     }
 
     private func inspector(mode: AdaptiveLayoutMode) -> some View {
@@ -2406,8 +2443,20 @@ public struct EditorWindowView: View {
             // disk prompts reload / keep mine / view diff instead
             // of waiting silently for the next save attempt.
             presentExternalConflictsIfNeeded()
+            refreshSourceControlIfReady()
         }
         updateDirectoryWatch()
+    }
+
+    /// Re-scans git status after a file-system mutation so the
+    /// sidebar badge keeps up with saves and external changes. Only
+    /// refreshes an already-loaded repository; the workspace-change
+    /// `.task(id:)` owns the initial load.
+    private func refreshSourceControlIfReady() {
+        guard sourceControl.loadState == .ready, !sourceControl.isWorking else { return }
+        Task { @MainActor in
+            await sourceControl.refresh()
+        }
     }
 
     /// Creates the named file/folder, refreshes the parent listing,
@@ -2422,6 +2471,7 @@ public struct EditorWindowView: View {
             treeStore.expand(directory)
             treeStore.reload(directory)
             refreshWorkspaceFileCache()
+            refreshSourceControlIfReady()
             if isFolder {
                 EditorAccessibilityAnnouncer.announce("Created folder \(url.lastPathComponent).")
             } else {
@@ -2459,6 +2509,7 @@ public struct EditorWindowView: View {
             }
             treeStore.reload(url.deletingLastPathComponent())
             refreshWorkspaceFileCache()
+            refreshSourceControlIfReady()
             EditorAccessibilityAnnouncer.announce("Renamed to \(newURL.lastPathComponent).")
         } catch {
             workspaceSession.errorMessage = error.localizedDescription
@@ -2500,6 +2551,7 @@ public struct EditorWindowView: View {
             treeStore.removeState(under: url)
             treeStore.reload(url.deletingLastPathComponent())
             refreshWorkspaceFileCache()
+            refreshSourceControlIfReady()
             EditorAccessibilityAnnouncer.announce("Deleted \(url.lastPathComponent).")
         } catch {
             workspaceSession.errorMessage = error.localizedDescription
@@ -2917,6 +2969,7 @@ public struct EditorWindowView: View {
                 allSaved = false
             }
         }
+        if allSaved { refreshSourceControlIfReady() }
         return allSaved
     }
 
@@ -3498,6 +3551,7 @@ public struct EditorWindowView: View {
             // beyond the dirty marker clearing — announce it so
             // VoiceOver users get the same confirmation.
             EditorAccessibilityAnnouncer.announce("Saved \(selected.displayName).")
+            refreshSourceControlIfReady()
             return true
         }
         // Issue #73: a refused save over an unresolved iCloud
@@ -3525,6 +3579,7 @@ public struct EditorWindowView: View {
         guard let selected = model.selectedDocument else { return }
         if await model.saveDocumentAsync(forPath: selected.path) {
             EditorAccessibilityAnnouncer.announce("Saved \(selected.displayName).")
+            if !selected.isRemote { refreshSourceControlIfReady() }
             if selected.isRemote, let lsp = remoteSession.lspSession, lsp.isReady,
                let freshText = model.document(forPath: selected.path)?.text {
                 try? await lsp.didChange(path: selected.path, text: freshText)

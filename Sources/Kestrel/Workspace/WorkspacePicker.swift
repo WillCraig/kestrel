@@ -50,11 +50,39 @@ struct WorkspaceFolderPicker: UIViewControllerRepresentable {
                 onCancel()
                 return
             }
-            onPick(url)
+            onPick(WorkspacePickerRedirect.resolvedFolder(for: url))
         }
 
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
             onCancel()
         }
+    }
+}
+
+/// The folder picker exposes `On My iPad › Kestrel` through the system
+/// LocalStorage file provider. On iOS 27 (reproduced on the iPad Air
+/// simulator) choosing that app folder hands the app the provider's
+/// empty shared `File Provider Storage` directory instead of the
+/// app's visible Documents folder (Scratchpad, projects). Redirect
+/// that exact empty provider root to Documents; any real picked folder
+/// or non-empty provider directory passes through untouched.
+enum WorkspacePickerRedirect {
+    static let fileProviderStorageName = "File Provider Storage"
+
+    static func resolvedFolder(
+        for url: URL,
+        documentsDirectory: URL? = FileManager.default.urls(
+            for: .documentDirectory, in: .userDomainMask).first,
+        fileManager: FileManager = .default
+    ) -> URL {
+        let standardized = url.standardizedFileURL
+        guard standardized.lastPathComponent == fileProviderStorageName,
+              standardized.path.contains("/Containers/Shared/AppGroup/"),
+              let documentsDirectory,
+              standardized != documentsDirectory.standardizedFileURL,
+              let children = try? fileManager.contentsOfDirectory(atPath: standardized.path),
+              children.allSatisfy({ $0 == ".DS_Store" })
+        else { return url }
+        return documentsDirectory
     }
 }

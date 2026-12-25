@@ -568,6 +568,36 @@ public final class EditorWindowModel: ObservableObject {
         documents.first { $0.path == path }
     }
 
+    /// Label for a tab (and the Open Documents sidebar row): the file
+    /// name normally, qualified with the shortest distinguishing
+    /// directory suffix when another open document has the same file
+    /// name — e.g. the starter sample `solution.py` and a workspace
+    /// `solution.py` must not look like duplicate tabs.
+    public func tabDisplayName(forPath path: String) -> String {
+        let base = FileReference(path: path).displayName
+        let sameName = nativeDocuments
+            .map(\.path)
+            .filter { FileReference(path: $0).displayName == base }
+        guard sameName.count > 1 else { return base }
+        let components = path
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map(String.init)
+        guard components.count > 1 else { return path }
+        for depth in 2...components.count {
+            let suffix = Array(components.suffix(depth))
+            let matching = sameName.filter { candidate in
+                let candidateComponents = candidate
+                    .split(separator: "/", omittingEmptySubsequences: true)
+                    .map(String.init)
+                return Array(candidateComponents.suffix(depth)) == suffix
+            }
+            if matching.count == 1 {
+                return suffix.joined(separator: "/")
+            }
+        }
+        return path
+    }
+
     /// Opens (or focuses) a file in this window and selects it. When
     /// `reference.path` is a readable file on disk (e.g. a file handed
     /// to a new window scene), its contents load through the same

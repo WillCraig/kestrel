@@ -239,6 +239,59 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(entries.prefix(2).map(\.isDirectory), [true, true])
     }
 
+    func testContentsHidesGitMetadataButKeepsDotfiles() throws {
+        try FileManager.default.createDirectory(at: folder(".git"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: folder(".github"), withIntermediateDirectories: true)
+        try "x".write(to: folder(".gitignore"), atomically: true, encoding: .utf8)
+        try "x".write(to: folder(".env"), atomically: true, encoding: .utf8)
+
+        let names = FileBrowserLoader.contents(of: tempRoot).map(\.name)
+        XCTAssertEqual(names, [".github", ".env", ".gitignore"])
+        XCTAssertFalse(names.contains(".git"), "repository metadata must not appear as a project folder")
+    }
+
+    func testWorkspacePickerRedirectMapsEmptyLocalStorageRootToDocuments() throws {
+        let providerRoot = tempRoot
+            .appendingPathComponent("Containers/Shared/AppGroup/ABC/File Provider Storage", isDirectory: true)
+        try FileManager.default.createDirectory(at: providerRoot, withIntermediateDirectories: true)
+        let documents = folder("Documents")
+        try FileManager.default.createDirectory(
+            at: documents.appendingPathComponent("Scratchpad"), withIntermediateDirectories: true)
+
+        XCTAssertEqual(
+            WorkspacePickerRedirect.resolvedFolder(
+                for: providerRoot, documentsDirectory: documents).standardizedFileURL,
+            documents.standardizedFileURL)
+
+        // A non-empty provider folder is real user data and is kept.
+        try "keep".write(
+            to: providerRoot.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(
+            WorkspacePickerRedirect.resolvedFolder(
+                for: providerRoot, documentsDirectory: documents).standardizedFileURL,
+            providerRoot.standardizedFileURL)
+    }
+
+    func testWorkspacePickerRedirectLeavesNormalFoldersAlone() throws {
+        let documents = folder("Documents")
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+        let project = folder("Project")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        XCTAssertEqual(
+            WorkspacePickerRedirect.resolvedFolder(
+                for: project, documentsDirectory: documents).standardizedFileURL,
+            project.standardizedFileURL)
+
+        // A real folder merely named "File Provider Storage" outside the
+        // provider container is not the LocalStorage root.
+        let decoy = folder("File Provider Storage")
+        try FileManager.default.createDirectory(at: decoy, withIntermediateDirectories: true)
+        XCTAssertEqual(
+            WorkspacePickerRedirect.resolvedFolder(
+                for: decoy, documentsDirectory: documents).standardizedFileURL,
+            decoy.standardizedFileURL)
+    }
+
     func testContentsOfMissingDirectoryIsEmpty() {
         XCTAssertTrue(FileBrowserLoader.contents(of: folder("NoSuchFolder")).isEmpty)
     }
