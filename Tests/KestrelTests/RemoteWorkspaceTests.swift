@@ -1754,11 +1754,12 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
         }
         XCTAssertEqual(prepared?.placeholder, "Util")
 
-        let edit = try XCTUnwrap(try await withTimeout {
+        let maybeEdit = try await withTimeout {
             try await session.renameSymbol(
                 atPath: "/remote/ws/lib/Day01.java", line: 2, column: 3,
                 newName: "Helper")
-        })
+        }
+        let edit = try XCTUnwrap(maybeEdit)
         XCTAssertEqual(edit.fileCount, 2)
         XCTAssertEqual(edit.editCount, 3)
 
