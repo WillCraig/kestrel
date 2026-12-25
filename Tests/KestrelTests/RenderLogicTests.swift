@@ -263,6 +263,96 @@ final class RenderLogicTests: XCTestCase {
         XCTAssertNil(GlyphRasterizer.rasterize(glyph: space, font: font, scale: 2))
     }
 
+    // Old path-based rasterizer used as the parity reference while the
+    // production rasterizer moves to reusable CTFontDrawGlyphs contexts.
+    private func legacyPathRasterize(
+        glyph: CGGlyph, font: CTFont, scale: CGFloat
+    ) -> (width: Int, height: Int, alpha: [UInt8])? {
+        guard let path = CTFontCreatePathForGlyph(font, glyph, nil) else { return nil }
+        let bounds = path.boundingBox
+        guard !bounds.isEmpty, bounds.width > 0, bounds.height > 0 else { return nil }
+        let width = max(1, Int(ceil(bounds.width * max(1, scale))))
+        let height = max(1, Int(ceil(bounds.height * max(1, scale))))
+        var alpha = [UInt8](repeating: 0, count: width * height)
+        let created = alpha.withUnsafeMutableBufferPointer { buffer -> Bool in
+            guard let base = buffer.baseAddress,
+                let context = CGContext(
+                    data: base, width: width, height: height, bitsPerComponent: 8,
+                    bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                    bitmapInfo: CGImageAlphaInfo.none.rawValue)
+            else { return false }
+            context.setFillColor(gray: 1, alpha: 1)
+            context.translateBy(x: 0, y: CGFloat(height))
+            context.scaleBy(x: 1, y: -1)
+            context.translateBy(x: -bounds.minX * scale, y: -bounds.minY * scale)
+            context.scaleBy(x: scale, y: scale)
+            context.addPath(path)
+            context.drawPath(using: .fill)
+            return true
+        }
+        guard created else { return nil }
+        var topFirst = [UInt8](repeating: 0, count: width * height)
+        for row in 0..<height {
+            let source = (height - 1 - row) * width
+            for column in 0..<width {
+                topFirst[row * width + column] = alpha[source + column]
+            }
+        }
+        return (width, height, topFirst)
+    }
+
+    func testRasterizerMatchesLegacyPathForASCIICJKAndCombining() throws {
+        let menlo = font
+        let pingFang = CTFontCreateWithName(
+            "PingFangSC-Regular" as CFString, 17, nil)
+        guard (CTFontCopyPostScriptName(pingFang) as String) == "PingFangSC-Regular"
+        else {
+            throw XCTSkip("PingFangSC-Regular not installed")
+        }
+        let samples: [(name: String, text: String, font: CTFont)] = [
+            ("ASCII", "L", menlo),
+            ("CJK", "中", pingFang),
+            ("combining", "\u{0301}", menlo),
+        ]
+        let scale: CGFloat = 2
+        let rasterizer = GlyphRasterizer()
+        for sample in samples {
+            let glyph = glyphID(sample.text, font: sample.font)
+            let raster = try XCTUnwrap(
+                rasterizer.rasterizeAlpha(
+                    glyph: glyph, font: sample.font, scale: scale),
+                "\(sample.name) raster must exist")
+            let legacy = try XCTUnwrap(
+                legacyPathRasterize(glyph: glyph, font: sample.font, scale: scale),
+                "\(sample.name) legacy path raster must exist")
+            XCTAssertEqual(raster.width, legacy.width, "\(sample.name) width")
+            XCTAssertEqual(raster.height, legacy.height, "\(sample.name) height")
+            XCTAssertEqual(raster.alpha.count, legacy.alpha.count)
+            var maxDifference = 0
+            var differingPixels = 0
+            var newInk = 0
+            var oldInk = 0
+            for index in raster.alpha.indices {
+                let newValue = Int(raster.alpha[index])
+                let oldValue = Int(legacy.alpha[index])
+                let difference = abs(newValue - oldValue)
+                maxDifference = max(maxDifference, difference)
+                if difference > 0 { differingPixels += 1 }
+                newInk += newValue
+                oldInk += oldValue
+            }
+            XCTAssertGreaterThan(newInk, 0, "\(sample.name) must have ink")
+            XCTAssertLessThanOrEqual(
+                maxDifference, 8,
+                "\(sample.name) coverage differs too far from path rasterizer "
+                    + "(differing=\(differingPixels))")
+            let inkDelta = abs(newInk - oldInk)
+            XCTAssertLessThanOrEqual(
+                inkDelta, max(1, oldInk / 50),
+                "\(sample.name) total ink must stay within 2% of the path rasterizer")
+        }
+    }
+
     func testAtlasCachesEntriesAndHandlesSpace() {
         let atlas = GlyphAtlas(device: nil)
         let glyph = glyphID("A", font: font)

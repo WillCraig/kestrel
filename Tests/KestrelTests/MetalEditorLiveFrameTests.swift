@@ -172,6 +172,79 @@ final class MetalEditorLiveFrameTests: XCTestCase {
         XCTAssertTrue(direct.unsupportedFallbackSpans.isEmpty)
     }
 
+    // Live system-mono primary font resolves CoreText's hidden UI fallback
+    // faces (.PingFangUITextSC-Regular / .AppleColorEmojiUI), so CJK glyphs
+    // keep alpha ink and emoji render as colored RGBA through the direct
+    // renderer end to end.
+    func testLiveFrameSystemMonoRendersCJKFallbackAndColorEmoji() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal device unavailable")
+        }
+        let font = MetalEditorView.ctFont(from: MetalEditorView.makeEditorFont())
+        let text = "中😀汉字日本語\nlet x = \"😀中\"\n"
+        let document = NativeEditorDocument(
+            path: "", text: text, baseline: .currentText)
+        let result = LiveEditorFrameSource.makeFrame(
+            request(
+                document: document, font: font,
+                viewportSize: CGSize(width: 400, height: 300)))
+        let glyphs = glyphRecords(result.frame).flatMap(\.glyphs)
+        XCTAssertTrue(glyphs.contains {
+            $0.faceIdentity?.postScriptName.contains("Emoji") == true
+        })
+        XCTAssertTrue(glyphs.contains {
+            $0.faceIdentity?.postScriptName.contains("PingFang") == true
+        })
+
+        let renderer = try XCTUnwrap(MetalEditorRenderer(device: device))
+        let scale: CGFloat = 2
+        let width = 800
+        let height = 600
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height,
+            mipmapped: false)
+        descriptor.usage = [.renderTarget, .shaderRead]
+        descriptor.storageMode = .shared
+        let target = try XCTUnwrap(device.makeTexture(descriptor: descriptor))
+        let commandBuffer = try XCTUnwrap(
+            renderer.commandQueue.makeCommandBuffer())
+        let done = expectation(description: "live frame renders")
+        commandBuffer.addCompletedHandler { _ in done.fulfill() }
+        XCTAssertTrue(
+            renderer.encode(
+                frame: result.frame, into: target, on: commandBuffer,
+                font: font, scale: scale,
+                clearColor: MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)))
+        commandBuffer.commit()
+        XCTAssertEqual(XCTWaiter.wait(for: [done], timeout: 20), .completed)
+
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        bytes.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            target.getBytes(
+                base, bytesPerRow: width * 4,
+                from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        }
+        var brightPixels = 0
+        var coloredPixels = 0
+        for index in stride(from: 0, to: bytes.count, by: 4) {
+            let blue = Int(bytes[index])
+            let green = Int(bytes[index + 1])
+            let red = Int(bytes[index + 2])
+            let maxChannel = max(red, green, blue)
+            if maxChannel > 180 { brightPixels += 1 }
+            if maxChannel > 100, maxChannel - min(red, green, blue) > 30 {
+                coloredPixels += 1
+            }
+        }
+        XCTAssertGreaterThan(brightPixels, 1000, "CJK/ASCII ink must render")
+        XCTAssertGreaterThan(
+            coloredPixels, 200,
+            "emoji fallback must render colored RGBA ink")
+        XCTAssertGreaterThanOrEqual(renderer.atlas.coveragePageCount, 1)
+        XCTAssertGreaterThanOrEqual(renderer.atlas.colorPageCount, 1)
+    }
+
     // MARK: - View direct pipeline / legacy fallback
 
     func testViewDirectPathSkipsLegacyEncoderAndFallbackIsHonest() throws {

@@ -7,8 +7,9 @@ import os
 
 /// One direct-frame vertex: position in *pixels* (top-left origin, y
 /// down, already multiplied by the display scale on the CPU), linear
-/// RGBA colour, atlas UV, and `textured` (1 = sample glyph coverage,
-/// 0 = solid colour).
+/// RGBA colour, atlas UV, `textured` mode (0 = solid colour, 1 = sample
+/// alpha coverage and tint with the foreground, 2 = sample RGBA color
+/// glyph as-is), and `layer` (atlas array page index).
 struct MetalEditorRendererVertex {
     var x: Float
     var y: Float
@@ -19,6 +20,7 @@ struct MetalEditorRendererVertex {
     var u: Float
     var v: Float
     var textured: Float
+    var layer: Float = 0
 }
 
 /// Uniforms for the direct-frame editor pipeline: the render target
@@ -89,16 +91,21 @@ struct MetalEditorVertexEncoder {
         let atlasSize = Float(atlas.textureSize)
         let inv255: Float = 1.0 / 255.0
 
+        // Frame boundary: pending page evictions recycle here, before
+        // any vertices of this frame reference a page.
+        atlas.beginFrame()
+        defer { atlas.endFrame() }
+
         @inline(__always)
         func writeVertex(
             _ px: Float, _ py: Float,
             _ r: Float, _ g: Float, _ b: Float, _ a: Float,
-            _ u: Float, _ v: Float, _ textured: Float
+            _ u: Float, _ v: Float, _ textured: Float, _ layer: Float
         ) {
             buffer[count] = MetalEditorRendererVertex(
                 x: px, y: py,
                 r: r, g: g, b: b, a: a,
-                u: u, v: v, textured: textured)
+                u: u, v: v, textured: textured, layer: layer)
             count += 1
         }
 
@@ -107,7 +114,7 @@ struct MetalEditorVertexEncoder {
             x0: Float, y0: Float, x1: Float, y1: Float,
             r: Float, g: Float, b: Float, a: Float,
             u0: Float, v0: Float, u1: Float, v1: Float,
-            textured: Float
+            textured: Float, layer: Float = 0
         ) {
             guard count + 6 <= capacity else { return }
             let px0 = x0 * pixelScale
@@ -116,12 +123,12 @@ struct MetalEditorVertexEncoder {
             let py1 = y1 * pixelScale
             // Same six-vertex order as the legacy renderer:
             // (x0,y0) (x1,y0) (x0,y1) (x1,y0) (x1,y1) (x0,y1).
-            writeVertex(px0, py0, r, g, b, a, u0, v0, textured)
-            writeVertex(px1, py0, r, g, b, a, u1, v0, textured)
-            writeVertex(px0, py1, r, g, b, a, u0, v1, textured)
-            writeVertex(px1, py0, r, g, b, a, u1, v0, textured)
-            writeVertex(px1, py1, r, g, b, a, u1, v1, textured)
-            writeVertex(px0, py1, r, g, b, a, u0, v1, textured)
+            writeVertex(px0, py0, r, g, b, a, u0, v0, textured, layer)
+            writeVertex(px1, py0, r, g, b, a, u1, v0, textured, layer)
+            writeVertex(px0, py1, r, g, b, a, u0, v1, textured, layer)
+            writeVertex(px1, py0, r, g, b, a, u1, v0, textured, layer)
+            writeVertex(px1, py1, r, g, b, a, u1, v1, textured, layer)
+            writeVertex(px0, py1, r, g, b, a, u0, v1, textured, layer)
         }
 
         for primitive in frame.primitives {
@@ -184,7 +191,9 @@ struct MetalEditorVertexEncoder {
                     appendQuad(
                         x0: destX, y0: destTop, x1: destX1, y1: destY1,
                         r: r, g: g, b: b, a: a,
-                        u0: u0, v0: v0, u1: u1, v1: v1, textured: 1)
+                        u0: u0, v0: v0, u1: u1, v1: v1,
+                        textured: entry.isColor ? 2 : 1,
+                        layer: Float(entry.pageIndex))
                 }
             }
         }
@@ -202,13 +211,21 @@ struct MetalEditorVertexEncoder {
 ///   per-slot semaphore; acquisition is nonblocking so a busy ring drops
 ///   the frame instead of stalling the main thread. `waitUntilCompleted`
 ///   is never called on the frame path.
-/// - One pipeline draws solid rects/carets and atlas-textured glyph
-///   quads with alpha blending in frame paint order. Per-glyph fallback
-///   faces carried by `EncodedGlyph.faceIdentity` resolve/cache their own
-///   `CTFont` handle by full `GlyphFaceIdentity` + scale in the atlas
-///   (primary frames with nil identity keep using the primary `CTFont`
-///   handle unchanged); unresolvable faces are skipped instead of being
-///   drawn through the primary font.
+/// - One pipeline draws solid rects/carets, alpha-coverage glyph quads
+///   (tinted with the foreground color) and RGBA color/emoji glyph quads
+///   (drawn as-is) with alpha blending in frame paint order. Glyph quads
+///   index the atlas's coverage/color `MTLTexture` arrays by page layer.
+///   Per-glyph fallback faces carried by `EncodedGlyph.faceIdentity`
+///   resolve/cache their own `CTFont` handle by full `GlyphFaceIdentity`
+///   + scale in the atlas (primary frames with nil identity keep using
+///   the primary `CTFont` handle unchanged); unresolvable faces are
+///   skipped instead of being drawn through the primary font.
+/// - Glyphs are rasterized with CoreText's `CTFontDrawGlyphs` into a
+///   reusable bitmap context in `GlyphRasterizer`.
+/// - Multi-page atlas eviction happens only at frame boundaries: the
+///   vertex encoder calls `atlas.beginFrame()`/`endFrame()` around each
+///   encoded frame, so a page referenced by any vertex emitted in the
+///   current frame is never zeroed, repacked or recycled mid-frame.
 /// - Frames with empty damage are full redraws (clear + unclipped);
 ///   frames with damage load the retained target and replay vertices
 ///   under a scissor rect per damage region. The retained backing
@@ -216,18 +233,16 @@ struct MetalEditorVertexEncoder {
 ///   and any failed render (including a missing blit encoder) re-arms
 ///   that full-redraw flag without presenting the failed drawable.
 ///
-/// Known production-cutover follow-ups (NOT solved in this slice):
+/// Known follow-ups (NOT solved in this slice):
 /// - Per-frame `MTLCommandBuffer`, render encoder, blit encoder and
 ///   slot completion-handler closure are still allocated each frame;
 ///   only the `MTLRenderPassDescriptor` is reused here. Broader
 ///   encoder/closure allocation work belongs to the view cutover.
-/// - `MetalEditorGlyphAtlas` uploads coverage synchronously to a
-///   `.shared` texture without explicit cross-command-buffer GPU
-///   synchronization/version fencing, and a single-page reset can
-///   invalidate quads already emitted in the current frame.
-/// - Glyph rasterization still uses the legacy path-based
-///   `GlyphRasterizer` (CGPath + per-miss bitmap allocations) instead
-///   of a reusable `CTFontDrawGlyphs` coverage context.
+/// - `MetalEditorGlyphAtlas` uploads coverage/color synchronously to
+///   `.shared` texture arrays without explicit cross-command-buffer GPU
+///   synchronization/version fencing (frame-boundary eviction keeps the
+///   current frame's vertices valid; prior in-flight command buffers
+///   share the documented serialized-cadence assumption).
 /// - Engine `MonospaceShaper` vs CoreText font/shaper alignment (U0) is
 ///   not wired; engine-frame readback here checks geometry/colors, not
 ///   meaningful text shaping unless a caller supplies a CoreText frame.
@@ -301,12 +316,19 @@ final class MetalEditorRenderer {
     /// pipeline creation is unavailable (the shell then falls back to
     /// UIKit text). The default path uses the app's build-time
     /// `default.metallib`; an explicit `library` is only for test
-    /// harnesses/tools.
-    init?(device: MTLDevice, library: MTLLibrary? = nil) {
+    /// harnesses/tools. Atlas geometry knobs are injectable so tests can
+    /// force multi-page overflow with small bounded pages.
+    init?(
+        device: MTLDevice, library: MTLLibrary? = nil,
+        atlasTextureSize: Int = 2048, atlasMaxPages: Int = 4,
+        atlasMaxColorPages: Int = 2
+    ) {
         self.device = device
         guard let queue = device.makeCommandQueue() else { return nil }
         self.commandQueue = queue
-        self.atlas = MetalEditorGlyphAtlas(device: device)
+        self.atlas = MetalEditorGlyphAtlas(
+            device: device, textureSize: atlasTextureSize,
+            maxPages: atlasMaxPages, maxColorPages: atlasMaxColorPages)
 
         let resolvedLibrary: MTLLibrary
         if let library {
@@ -343,6 +365,7 @@ final class MetalEditorRenderer {
         attribute(1, offset: 8, format: .float4)
         attribute(2, offset: 24, format: .float2)
         attribute(3, offset: 32, format: .float)
+        attribute(4, offset: 36, format: .float)
         vertexDescriptor.layouts[0].stride = stride
         vertexDescriptor.layouts[0].stepRate = 1
         vertexDescriptor.layouts[0].stepFunction = .perVertex
@@ -498,8 +521,14 @@ final class MetalEditorRenderer {
         encoder.setRenderPipelineState(pipelineState)
         encoder.setVertexBuffer(slots[slotIndex].vertexBuffer, offset: 0, index: 0)
         encoder.setVertexBuffer(slots[slotIndex].uniformBuffer, offset: 0, index: 1)
-        if let atlasTexture = atlas.texture {
-            encoder.setFragmentTexture(atlasTexture, index: 0)
+        if let coverageTexture = atlas.coverageTexture {
+            encoder.setFragmentTexture(coverageTexture, index: 0)
+        }
+        // Bind the lazily-created RGBA array when present; otherwise bind
+        // the coverage array as a placeholder (no vertex uses color mode
+        // until a color glyph exists, so it is never sampled).
+        if let colorTexture = atlas.colorTexture ?? atlas.coverageTexture {
+            encoder.setFragmentTexture(colorTexture, index: 1)
         }
         encoder.setFragmentSamplerState(samplerState, index: 0)
 

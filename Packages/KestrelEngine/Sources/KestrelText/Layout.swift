@@ -186,6 +186,33 @@ public enum GlyphFace: Equatable, Sendable {
 /// captured, and `resolvedFont()` validation compares only the captured
 /// identity fields; callers that rely on such attributes must track them
 /// separately.
+/// Hidden system UI faces (PostScript names beginning with `.`, for
+/// example `.PingFangUITextSC-Regular`, `.AppleColorEmojiUI`,
+/// `.AppleSDGothicNeoI-Regular`, `.SFDevanagari-Regular`) cannot be
+/// recreated with `CTFontCreateWithName` — CoreText substitutes a
+/// fallback face — but can be recreated from the original descriptor.
+/// `GlyphFaceIdentity` keeps a small process-wide cache of the exact
+/// hidden `CTFont` instances it captures so `resolvedFont()` can return
+/// a validated copy instead of dropping CJK/emoji fallback glyphs.
+private final class HiddenFontIdentityCache: @unchecked Sendable {
+    static let shared = HiddenFontIdentityCache()
+    private let lock = NSLock()
+    private var fonts: [GlyphFaceIdentity: CTFont] = [:]
+
+    func store(_ identity: GlyphFaceIdentity, font: CTFont) {
+        lock.lock()
+        defer { lock.unlock() }
+        if fonts.count > 512 { fonts.removeAll(keepingCapacity: true) }
+        fonts[identity] = font
+    }
+
+    func font(for identity: GlyphFaceIdentity) -> CTFont? {
+        lock.lock()
+        defer { lock.unlock() }
+        return fonts[identity]
+    }
+}
+
 public struct GlyphFaceIdentity: Equatable, Hashable, Sendable {
     /// 2D affine font matrix components (`a b c d tx ty`). Fields are
     /// immutable and normalized in `init` so equality/hashing invariants
@@ -346,6 +373,12 @@ public struct GlyphFaceIdentity: Equatable, Hashable, Sendable {
             symbolicTraits: traits,
             matrix: matrix,
             variations: variations)
+        if name.hasPrefix(".") {
+            // Hidden system UI faces carry descriptor state that is not
+            // representable by PostScript name alone; retain the exact
+            // captured font so `resolvedFont()` can hand it back.
+            HiddenFontIdentityCache.shared.store(self, font: font)
+        }
     }
 
     /// Recreates a font validated against the captured identity fields
@@ -360,6 +393,12 @@ public struct GlyphFaceIdentity: Equatable, Hashable, Sendable {
     /// Helvetica for an unresolvable custom PS name) or a wrong variation
     /// instance; attributes outside those captured fields are not checked.
     public func resolvedFont() -> CTFont? {
+        if postScriptName.hasPrefix("."),
+            let cached = HiddenFontIdentityCache.shared.font(for: self),
+            GlyphFaceIdentity(font: cached) == self
+        {
+            return cached
+        }
         let size = CGFloat(pointSize)
         var matrix = CGAffineTransform(
             a: CGFloat(self.matrix.a), b: CGFloat(self.matrix.b),
