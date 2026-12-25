@@ -15,7 +15,7 @@ import os
 /// Each task runs inside its own signpost (category `Launch`,
 /// name `DeferredTask`) so Instruments shows what the deferral
 /// bought. Not thread-safe: register/run from the main thread,
-/// matching `MemoryWatchdog` and `KestrelCore`.
+/// matching `MemoryWatchdog` and `EngineBuffer`.
 public final class DeferredStartupTasks {
     /// Process-wide scheduler used by the app launch path.
     public static let shared = DeferredStartupTasks()

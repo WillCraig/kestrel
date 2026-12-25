@@ -183,7 +183,7 @@ final class EditorLiveSyntaxFindTests: XCTestCase {
             path: "", text: text, baseline: .currentText)
         let options = AppFindOptions(caseSensitive: true)
         let docMatches = try document.findMatches(query: "a", options: options)
-        let coreMatches = try CoreFindEngine.findAll(
+        let coreMatches = try EditorFindEngine.findAll(
             query: "a", options: options, in: text)
         let mirrorMatches = try FindReplaceEngine.findAll(
             query: "a", options: options, in: text)
@@ -196,7 +196,7 @@ final class EditorLiveSyntaxFindTests: XCTestCase {
         let regexOptions = AppFindOptions(caseSensitive: false, wholeWord: true, useRegex: true)
         for query in ["a+", "\\p{L}", "a"] {
             let doc = try document.findMatches(query: query, options: regexOptions)
-            let core = try CoreFindEngine.findAll(
+            let core = try EditorFindEngine.findAll(
                 query: query, options: regexOptions, in: text)
             XCTAssertEqual(doc.map(\.range), core.map(\.range), query)
         }

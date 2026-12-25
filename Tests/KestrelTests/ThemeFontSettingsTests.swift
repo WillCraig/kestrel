@@ -251,12 +251,12 @@ final class ThemeFontSettingsTests: XCTestCase {
         // produces no span (builder fallback paints Day fg), even
         // though its unmapped colour is near-white.
         XCTAssertEqual(
-            CoreHighlightExtractor.spans(
+            HighlightSpanExtractor.spans(
                 frameBytes: bytes, text: "abc", firstLine: 0, theme: .kestrelDay),
             [SyntaxHighlightSpan(range: 0..<2, rgba: 0xC2185BFF)])
         // Colorful: identity.
         XCTAssertEqual(
-            CoreHighlightExtractor.spans(
+            HighlightSpanExtractor.spans(
                 frameBytes: bytes, text: "abc", firstLine: 0, theme: .draculaColorful),
             [SyntaxHighlightSpan(range: 0..<2, rgba: DraculaPalette.pink)])
     }

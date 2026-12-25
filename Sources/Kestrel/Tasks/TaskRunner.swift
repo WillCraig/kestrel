@@ -4,8 +4,8 @@ import Foundation
 /// panel, collects problems, and supports cancel + rerun-last
 /// (issues #25, #30).
 ///
-/// Live execution goes through the linked core: `CapiExecTransport`
-/// drives `CoreTaskRunner` (the `kestrel_task_runner_*` C ABI,
+/// Live execution goes through the linked core: `RemoteExecTransportBridge`
+/// drives `RemoteTaskRunner` (the `kestrel_task_runner_*` C ABI,
 /// kestrel-core PR #235 + #237), which turns the task into a daemon
 /// `Exec` frame, streams output back, matches problems in the
 /// core, and finishes with a run summary. Frames travel over a
@@ -150,7 +150,7 @@ public struct NullTaskCancellable: TaskCancellable {
 }
 
 /// The seam between the runner and the remote host. The live
-/// implementation (`CapiExecTransport`) hands the expanded task to
+/// implementation (`RemoteExecTransportBridge`) hands the expanded task to
 /// the core task runner, sends the resulting daemon `Exec` frame
 /// over the framed channel, and forwards streamed output to
 /// `onOutput`, core-matched problems to `onProblem`, and the
@@ -591,7 +591,7 @@ public final class TaskRunViewModel: ObservableObject {
         } else if !parser.problems.isEmpty {
             base = parser.problems
         } else if !stepOutputText.isEmpty,
-                  let coreProblems = try? CoreTaskProblems.parseProblems(stepOutputText),
+                  let coreProblems = try? TaskProblemsParser.parseProblems(stepOutputText),
                   !coreProblems.isEmpty {
             base = coreProblems
         } else {

@@ -10,7 +10,7 @@ import KestrelEditor
 /// from the results.
 ///
 /// Matching runs on the core find C ABI (core #530) through
-/// `CoreFindEngine` (issue #54), falling back to the Swift
+/// `EditorFindEngine` (issue #54), falling back to the Swift
 /// `FindReplaceEngine` mirror only when core cannot run; the
 /// navigation/wrap/status rules stay here and are unit-tested
 /// without views.
@@ -231,11 +231,11 @@ public final class FindReplaceViewModel: ObservableObject {
             return
         }
         do {
-            matches = try CoreFindEngine.findAll(query: query, options: options, in: text)
+            matches = try EditorFindEngine.findAll(query: query, options: options, in: text)
             errorMessage = nil
             currentIndex = FindReplaceEngine.indexOfMatch(
                 containingOrAfter: caretCharIndex, in: matches)
-        } catch CoreFindError.invalidPattern {
+        } catch EditorFindError.invalidPattern {
             matches = []
             currentIndex = nil
             errorMessage = "Invalid regular expression"
@@ -290,12 +290,12 @@ public final class FindReplaceViewModel: ObservableObject {
         // Core first (#530): it expands captures itself and the
         // read-back diff yields the one-edit range/insertion.
         do {
-            if let edit = try CoreFindEngine.replacementEdit(
+            if let edit = try EditorFindEngine.replacementEdit(
                 for: match, in: text, query: query,
                 replacement: replacement, options: options) {
                 return edit
             }
-        } catch CoreFindError.invalidPattern {
+        } catch EditorFindError.invalidPattern {
             // Fall through: the mirror expands (or falls back to
             // the matched text) exactly as before.
         } catch {
@@ -356,11 +356,11 @@ public final class FindReplaceViewModel: ObservableObject {
     public func replaceAllResult(in text: String) -> (text: String, count: Int)? {
         guard !query.isEmpty else { return nil }
         do {
-            let result = try CoreFindEngine.replaceAll(
+            let result = try EditorFindEngine.replaceAll(
                 in: text, query: query, replacement: replacement, options: options)
             errorMessage = nil
             return result
-        } catch CoreFindError.invalidPattern {
+        } catch EditorFindError.invalidPattern {
             errorMessage = "Invalid regular expression"
             return nil
         } catch {

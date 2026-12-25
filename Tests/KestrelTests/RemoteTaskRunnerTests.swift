@@ -1,16 +1,16 @@
 import XCTest
 @testable import Kestrel
 
-/// Issue #30: live remote task execution through kestrel-capi.
+/// Issue #30: live remote task execution.
 ///
-/// `CoreTaskRunner` talks to the pure-Swift task runner in the
+/// `RemoteTaskRunner` talks to the pure-Swift task runner in the
 /// engine, so start/feed/cancel/problems are exercised
 /// against the genuine task-runner state machine and
-/// genuine `kestrel-remote-proto` frames. The transport tests drive
-/// that machine through `CapiExecTransport` + `TaskRunViewModel`
+/// genuine `KestrelRemoteProto` frames. The transport tests drive
+/// that machine through `RemoteExecTransportBridge` + `TaskRunViewModel`
 /// with `FakeDaemonChannel` — a scripted daemon speaking the real
 /// wire format (the fake transport the issue calls for).
-final class CoreTaskRunnerTests: XCTestCase {
+final class RemoteTaskRunnerTests: XCTestCase {
 
     // MARK: - Helpers
 
@@ -44,17 +44,17 @@ final class CoreTaskRunnerTests: XCTestCase {
         ])
     }
 
-    // MARK: - CoreTaskRunner: start
+    // MARK: - RemoteTaskRunner: start
 
     func testStartBuildsGradleExecFrame() throws {
-        let runner = CoreTaskRunner()
+        let runner = RemoteTaskRunner()
         XCTAssertTrue(runner.isValid)
         let started = try runner.start(
             specJSON: gradleSpecJSON("test"), root: "~/aoc", file: nil, line: -1)
         XCTAssertGreaterThan(started.id, 0)
         let json = frameJSON(started.frame)
         XCTAssertEqual(json["type"] as? String, "exec")
-        XCTAssertEqual(CoreTaskRunner.uint64(json["id"]), started.id)
+        XCTAssertEqual(RemoteTaskRunner.uint64(json["id"]), started.id)
         XCTAssertEqual(json["program"] as? String, "./gradlew")
         XCTAssertEqual(json["args"] as? [String], ["test"])
         // No cwd in the spec: the daemon runs in its workspace root.
@@ -63,7 +63,7 @@ final class CoreTaskRunnerTests: XCTestCase {
     }
 
     func testStartExpandsFileLineCwdAndEnv() throws {
-        let runner = CoreTaskRunner()
+        let runner = RemoteTaskRunner()
         let spec = """
         {"label":"Python: Run","command":"python3","args":["$FILE","--line","$LINE"],\
         "cwd":"sub","env":{"PYTHONUNBUFFERED":"1"},"group":"run"}
@@ -80,13 +80,13 @@ final class CoreTaskRunnerTests: XCTestCase {
     }
 
     func testStartRejectsEmptyCommandAndBadJSON() {
-        let runner = CoreTaskRunner()
+        let runner = RemoteTaskRunner()
         XCTAssertThrowsError(
             try runner.start(
                 specJSON: #"{"label":"Empty","command":""}"#,
                 root: "/w", file: nil, line: -1)
         ) { error in
-            guard case CoreTaskRunnerError.core(_, let message) = error else {
+            guard case RemoteTaskRunnerError.core(_, let message) = error else {
                 return XCTFail("expected core error, got \(error)")
             }
             XCTAssertTrue(
@@ -103,11 +103,9 @@ final class CoreTaskRunnerTests: XCTestCase {
     }
 
     func testLastErrorMessageReportsCoreFailureAndIsRepeatable() {
-        // Wave-2C S5: `lastErrorMessage` frees its out-string on
-        // every path (the non-Ok leak is not directly observable,
-        // so this pins the behaviour around it): empty before any
-        // failure, the core's message after, stable across repeats.
-        let runner = CoreTaskRunner()
+        // Wave-2C S5: empty before any failure, the runner's message
+        // after, stable across repeats.
+        let runner = RemoteTaskRunner()
         XCTAssertEqual(runner.lastErrorMessage(), "")
         XCTAssertThrowsError(
             try runner.start(
@@ -121,17 +119,17 @@ final class CoreTaskRunnerTests: XCTestCase {
     }
 
     func testStartWhileRunningIsRejected() throws {
-        let runner = CoreTaskRunner()
+        let runner = RemoteTaskRunner()
         _ = try runner.start(
             specJSON: gradleSpecJSON("test"), root: "/w", file: nil, line: -1)
         XCTAssertThrowsError(
             try runner.start(specJSON: gradleSpecJSON("run"), root: "/w", file: nil, line: -1))
     }
 
-    // MARK: - CoreTaskRunner: start_plan (stdin + timeout)
+    // MARK: - RemoteTaskRunner: start_plan (stdin + timeout)
 
     func testStartPlanCarriesStdinAndTimeout() throws {
-        let runner = CoreTaskRunner()
+        let runner = RemoteTaskRunner()
         let plan = """
         {"compile":null,"run":{"label":"Python: Run day01.py",\
         "program":"python3","args":["-u","day01.py"],"cwd":"/work/app",\
@@ -143,17 +141,17 @@ final class CoreTaskRunnerTests: XCTestCase {
         XCTAssertEqual(json["type"] as? String, "exec")
         XCTAssertEqual(json["program"] as? String, "python3")
         XCTAssertEqual(json["stdin"] as? String, "7\n8\n")
-        XCTAssertEqual(CoreTaskRunner.uint64(json["timeout_ms"]), 120_000)
+        XCTAssertEqual(RemoteTaskRunner.uint64(json["timeout_ms"]), 120_000)
     }
 
     func testStartPlanRejectsNamedStdinFileWithoutContents() throws {
-        let runner = CoreTaskRunner()
+        let runner = RemoteTaskRunner()
         let plan = """
         {"compile":null,"run":{"label":"Python: Run","program":"python3",\
         "args":["-u","day01.py"],"stdin_file":"/w/inputs/day01.txt"}}
         """
         XCTAssertThrowsError(try runner.startPlan(planJSON: plan, stdin: nil)) { error in
-            guard case CoreTaskRunnerError.core(_, let message) = error else {
+            guard case RemoteTaskRunnerError.core(_, let message) = error else {
                 return XCTFail("expected core error, got \(error)")
             }
             XCTAssertTrue(
@@ -171,10 +169,10 @@ final class CoreTaskRunnerTests: XCTestCase {
         XCTAssertNil(json["stdin"] as? String)
     }
 
-    // MARK: - CoreTaskRunner: feed / problems / summary
+    // MARK: - RemoteTaskRunner: feed / problems / summary
 
     func testFeedOutputProblemsAndExit() throws {
-        let runner = CoreTaskRunner()
+        let runner = RemoteTaskRunner()
         let started = try runner.start(
             specJSON: #"{"label":"Rust: Build","command":"cargo","args":["build"]}"#,
             root: "/work/app", file: nil, line: -1)
@@ -235,7 +233,7 @@ final class CoreTaskRunnerTests: XCTestCase {
     }
 
     func testFeedForeignFramesAreIgnored() throws {
-        let runner = CoreTaskRunner()
+        let runner = RemoteTaskRunner()
         let started = try runner.start(
             specJSON: gradleSpecJSON("test"), root: "/w", file: nil, line: -1)
 
@@ -252,7 +250,7 @@ final class CoreTaskRunnerTests: XCTestCase {
     }
 
     func testFeedMalformedFrameThrowsAndRunnerSurvives() throws {
-        let runner = CoreTaskRunner()
+        let runner = RemoteTaskRunner()
         _ = try runner.start(
             specJSON: gradleSpecJSON("test"), root: "/w", file: nil, line: -1)
         XCTAssertThrowsError(try runner.feed(frame: Data()))
@@ -261,10 +259,10 @@ final class CoreTaskRunnerTests: XCTestCase {
         XCTAssertTrue(try runner.status().running)
     }
 
-    // MARK: - CoreTaskRunner: cancel / rerun
+    // MARK: - RemoteTaskRunner: cancel / rerun
 
     func testCancelFrameThenCancelledFinish() throws {
-        let runner = CoreTaskRunner()
+        let runner = RemoteTaskRunner()
         let started = try runner.start(
             specJSON: gradleSpecJSON("run"), root: "/w", file: nil, line: -1)
 
@@ -272,7 +270,7 @@ final class CoreTaskRunnerTests: XCTestCase {
         XCTAssertNotNil(cancel)
         let json = frameJSON(cancel!.frame)
         XCTAssertEqual(json["type"] as? String, "cancel")
-        XCTAssertEqual(CoreTaskRunner.uint64(json["target"]), started.id)
+        XCTAssertEqual(RemoteTaskRunner.uint64(json["target"]), started.id)
 
         let finished = try runner.feed(
             frame: errorFrame(id: started.id, code: "cancelled", message: "cancelled by client"))
@@ -285,13 +283,13 @@ final class CoreTaskRunnerTests: XCTestCase {
     }
 
     func testCancelAndRerunWhenIdleAreNil() throws {
-        let runner = CoreTaskRunner()
+        let runner = RemoteTaskRunner()
         XCTAssertNil(try runner.cancel())
         XCTAssertNil(try runner.rerunLast())
     }
 
     func testRerunLastReissuesSameTaskWithFreshID() throws {
-        let runner = CoreTaskRunner()
+        let runner = RemoteTaskRunner()
         let first = try runner.start(
             specJSON: gradleSpecJSON("test"), root: "/w", file: nil, line: -1)
         _ = try runner.feed(frame: exitFrame(id: first.id, code: 0))
@@ -334,9 +332,9 @@ final class CoreTaskRunnerTests: XCTestCase {
     func testHelloFrameAdvertisesExecWithReservedID() throws {
         let json = frameJSON(RemoteHelloFrame.make())
         XCTAssertEqual(json["type"] as? String, "hello")
-        XCTAssertEqual(CoreTaskRunner.uint64(json["id"]), 0)
+        XCTAssertEqual(RemoteTaskRunner.uint64(json["id"]), 0)
         // Task hello mirrors RemoteProto.protocolVersion (v2, #57).
-        XCTAssertEqual(CoreTaskRunner.int(json["protocol"]), 2)
+        XCTAssertEqual(RemoteTaskRunner.int(json["protocol"]), 2)
         let capabilities = json["capabilities"] as? [String: Any]
         XCTAssertEqual(capabilities?["exec"] as? Bool, true)
         // No token configured: the additive field stays off the wire.
@@ -346,7 +344,7 @@ final class CoreTaskRunnerTests: XCTestCase {
     func testHelloFrameWithAuthTokenAddsFieldOnlyWhenPresent() throws {
         let withToken = frameJSON(RemoteHelloFrame.make(authToken: "test-token-0123456789"))
         XCTAssertEqual(withToken["auth_token"] as? String, "test-token-0123456789")
-        XCTAssertEqual(CoreTaskRunner.uint64(withToken["id"]), 0)
+        XCTAssertEqual(RemoteTaskRunner.uint64(withToken["id"]), 0)
         // An empty token is "no token", never an empty bearer string.
         let empty = frameJSON(RemoteHelloFrame.make(authToken: ""))
         XCTAssertNil(empty["auth_token"] as? String)
@@ -393,7 +391,7 @@ final class CoreTaskRunnerTests: XCTestCase {
             .output(stream: .stdout, data: "BUILD FAILED\n"),
             .exit(code: 1),
         ]
-        let transport = CapiExecTransport(host: makeHost()) { _ in fake }
+        let transport = RemoteExecTransportBridge(host: makeHost()) { _ in fake }
         let viewModel = TaskRunViewModel()
         viewModel.run(
             spec: TaskSpec(label: "Java: Test (Gradle)", command: "./gradlew", args: ["test"], group: .test),
@@ -431,7 +429,7 @@ final class CoreTaskRunnerTests: XCTestCase {
         // empty stdin.
         let fake = FakeDaemonChannel()
         fake.execSteps = [.exit(code: 0)]
-        let transport = CapiExecTransport(host: makeHost()) { _ in fake }
+        let transport = RemoteExecTransportBridge(host: makeHost()) { _ in fake }
         let viewModel = TaskRunViewModel()
         viewModel.run(
             expanded: ExpandedTask(
@@ -450,9 +448,8 @@ final class CoreTaskRunnerTests: XCTestCase {
         XCTAssertNotNil(exec)
         XCTAssertEqual(exec?["program"] as? String, "python3")
         XCTAssertEqual(exec?["stdin"] as? String, "7\n8\n")
-        XCTAssertEqual(CoreTaskRunner.uint64(exec?["timeout_ms"]), 120_000)
-        // Relative cwd resolves against the run root, as the old
-        // spec start did in the core.
+        XCTAssertEqual(RemoteTaskRunner.uint64(exec?["timeout_ms"]), 120_000)
+        // Relative cwd resolves against the run root.
         XCTAssertEqual(exec?["cwd"] as? String, "/work/app/sub")
         XCTAssertEqual(viewModel.outcome, .exited(0))
     }
@@ -467,7 +464,7 @@ final class CoreTaskRunnerTests: XCTestCase {
             .output(stream: .stderr, data: "src/Main.java:14: error: ';' expected\n"),
             .exit(code: 1),
         ]
-        let transport = CapiExecTransport(host: makeHost()) { _ in fake }
+        let transport = RemoteExecTransportBridge(host: makeHost()) { _ in fake }
         let viewModel = TaskRunViewModel()
         viewModel.run(
             expanded: ExpandedTask(label: "Java: Build (Gradle)", command: "./gradlew", args: ["build"]),
@@ -483,7 +480,7 @@ final class CoreTaskRunnerTests: XCTestCase {
         let fake = FakeDaemonChannel()
         fake.autoDeliverSteps = false // withhold the exit until cancelled
         fake.execSteps = [.exit(code: 0)]
-        let transport = CapiExecTransport(host: makeHost()) { _ in fake }
+        let transport = RemoteExecTransportBridge(host: makeHost()) { _ in fake }
         let viewModel = TaskRunViewModel()
         viewModel.run(
             expanded: ExpandedTask(label: "Java: Run (Gradle)", command: "./gradlew", args: ["run"]),
@@ -499,8 +496,8 @@ final class CoreTaskRunnerTests: XCTestCase {
         XCTAssertNotNil(cancel)
         let exec = fake.sentJSON.first { $0["type"] as? String == "exec" }
         XCTAssertEqual(
-            CoreTaskRunner.uint64(cancel?["target"]),
-            CoreTaskRunner.uint64(exec?["id"]))
+            RemoteTaskRunner.uint64(cancel?["target"]),
+            RemoteTaskRunner.uint64(exec?["id"]))
         guard case .failed(let code, _) = viewModel.outcome else {
             return XCTFail("expected failed(cancelled), got \(String(describing: viewModel.outcome))")
         }
@@ -512,7 +509,7 @@ final class CoreTaskRunnerTests: XCTestCase {
     func testLiveRunHelloRefusedSendsNoExec() async {
         let fake = FakeDaemonChannel()
         fake.helloReply = .error(code: "unsupported_protocol", message: "protocol 2 required")
-        let transport = CapiExecTransport(host: makeHost()) { _ in fake }
+        let transport = RemoteExecTransportBridge(host: makeHost()) { _ in fake }
         let viewModel = TaskRunViewModel()
         viewModel.run(
             expanded: ExpandedTask(label: "Java: Test (Gradle)", command: "./gradlew", args: ["test"]),
@@ -530,7 +527,7 @@ final class CoreTaskRunnerTests: XCTestCase {
     func testLiveRunSendsDaemonTokenInTaskHello() async {
         let fake = FakeDaemonChannel()
         fake.execSteps = [.exit(code: 0)]
-        let transport = CapiExecTransport(
+        let transport = RemoteExecTransportBridge(
             host: makeHost(),
             authTokenProvider: { _ in "test-token-0123456789" },
             channelProvider: { _ in fake })
@@ -550,7 +547,7 @@ final class CoreTaskRunnerTests: XCTestCase {
         fake.helloReply = .error(
             code: "forbidden",
             message: "authentication required: missing or incorrect daemon token")
-        let transport = CapiExecTransport(
+        let transport = RemoteExecTransportBridge(
             host: makeHost(),
             authTokenProvider: { _ in "wrong-token-0123456789" },
             channelProvider: { _ in fake })
@@ -576,7 +573,7 @@ final class CoreTaskRunnerTests: XCTestCase {
     func testLiveRunChannelCloseFailsRun() async {
         let fake = FakeDaemonChannel()
         fake.autoDeliverSteps = false
-        let transport = CapiExecTransport(host: makeHost()) { _ in fake }
+        let transport = RemoteExecTransportBridge(host: makeHost()) { _ in fake }
         let viewModel = TaskRunViewModel()
         viewModel.run(
             expanded: ExpandedTask(label: "Java: Test (Gradle)", command: "./gradlew", args: ["test"]),
@@ -596,7 +593,7 @@ final class CoreTaskRunnerTests: XCTestCase {
     @MainActor
     func testLiveRunEmptyCommandFailsBeforeHello() async {
         let fake = FakeDaemonChannel()
-        let transport = CapiExecTransport(host: makeHost()) { _ in fake }
+        let transport = RemoteExecTransportBridge(host: makeHost()) { _ in fake }
         let viewModel = TaskRunViewModel()
         viewModel.run(
             expanded: ExpandedTask(label: "Broken", command: ""),

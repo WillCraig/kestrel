@@ -1,29 +1,27 @@
 import Foundation
 
-/// Live remote task execution through kestrel-capi (issue #30).
+/// Live remote task execution (issue #30).
 ///
-/// Drives the core `KestrelTaskRunner` state machine
-/// (`CoreTaskRunner`): the expanded task becomes a one-step run
-/// plan started through `start_plan`, so the step's stdin
-/// (puzzle input) and deadline reach the daemon `Exec` frame —
-/// the spec start (`start_task`) has neither field. Daemon
-/// response frames are fed back as they stream in, output
-/// chunks and core-matched problems flow to the run panel as
-/// events, and cancel sends the core's `Cancel` frame. The actual
-/// bytes travel over a `RemoteFrameChannel` to the
-/// `kestrel-remote` daemon on the configured host; the channel is
-/// obtained per run from `channelProvider`.
+/// Drives the `RemoteTaskRunner` state machine: the expanded task
+/// becomes a one-step run plan started through `startPlan`, so the
+/// step's stdin (puzzle input) and deadline reach the daemon `Exec`
+/// frame — the spec `start` has neither field. Daemon response
+/// frames are fed back as they stream in, output chunks and matched
+/// problems flow to the run panel as events, and cancel sends the
+/// runner's `Cancel` frame. The actual bytes travel over a
+/// `RemoteFrameChannel` to the `kestrel-remote` daemon on the
+/// configured host; the channel is obtained per run from
+/// `channelProvider`.
 ///
 /// The provider vends the TCP daemon channel (issue #24); a host
 /// with no reachable endpoint finishes runs with an honest
 /// `unavailable` failure naming the exact command that would run.
-/// The whole core-driven path is tested against
-/// `FakeDaemonChannel`.
+/// The whole live path is tested against `FakeDaemonChannel`.
 ///
 /// Threading: one session per run, serialised on its own queue
-/// (core handles are not thread-safe). Callbacks may fire on that
-/// queue; `TaskRunViewModel` already hops to the main actor.
-final class CapiExecTransport: RemoteExecTransport {
+/// (runner instances are not thread-safe). Callbacks may fire on
+/// that queue; `TaskRunViewModel` already hops to the main actor.
+final class RemoteExecTransportBridge: RemoteExecTransport {
     private let host: RemoteHost
     private let channelProvider: (RemoteHost) -> RemoteFrameChannel?
     private let authTokenProvider: (RemoteHost) -> String?
@@ -65,16 +63,16 @@ final class CapiExecTransport: RemoteExecTransport {
                 message: "Remote connection unavailable (see output)."))
             return NullTaskCancellable()
         }
-        let session = CapiExecSession(
+        let session = RemoteExecSession(
             channel: channel,
             hostDisplayName: host.displayName,
             authToken: authTokenProvider(host),
             onOutput: onOutput,
             onProblem: onProblem,
             onCompletion: onCompletion)
-        // Note: `file`/`line` are not forwarded to the core. The
+        // Note: `file`/`line` are not forwarded to the runner. The
         // task arrives already expanded by `TaskRunViewModel`
-        // against the same context, so the core start is called
+        // against the same context, so the runner start is called
         // with no `$FILE`/`$LINE` substitution of its own — the
         // pre-expanded values are final.
         session.start(task: task, root: root)
@@ -82,12 +80,12 @@ final class CapiExecTransport: RemoteExecTransport {
     }
 }
 
-/// One live run: owns the per-run `CoreTaskRunner`, the frame
+/// One live run: owns the per-run `RemoteTaskRunner`, the frame
 /// channel, the hello handshake and re-framing state.
-private final class CapiExecSession: TaskCancellable {
-    private let queue = DispatchQueue(label: "kestrel.capi-exec-session")
+private final class RemoteExecSession: TaskCancellable {
+    private let queue = DispatchQueue(label: "kestrel.remote-exec-session")
     private let channel: RemoteFrameChannel
-    private let runner = CoreTaskRunner()
+    private let runner = RemoteTaskRunner()
     private let hostDisplayName: String
     private let authToken: String?
     private let onOutput: (TaskOutputStream, String) -> Void
@@ -131,7 +129,7 @@ private final class CapiExecSession: TaskCancellable {
                     planJSON: Self.planJSON(task: task, root: root),
                     stdin: task.stdin)
                 self.pendingExecFrame = started.frame
-            } catch let error as CoreTaskRunnerError {
+            } catch let error as RemoteTaskRunnerError {
                 let code: String
                 switch error {
                 case .nullHandle: code = "internal"
@@ -153,7 +151,7 @@ private final class CapiExecSession: TaskCancellable {
         }
     }
 
-    /// Asks the core for the `Cancel` frame and sends it. The run
+    /// Asks the runner for the `Cancel` frame and sends it. The run
     /// finishes when the daemon's terminal `cancelled` frame is
     /// fed back (the fake and real daemons both answer cancel that
     /// way); a channel that closes first finishes it from
@@ -227,11 +225,11 @@ private final class CapiExecSession: TaskCancellable {
                 return
             }
             // Any other frame before the pong (an ack, a stray
-            // response) falls through: the core runner ignores
-            // foreign ids, so feeding it is harmless.
+            // response) falls through: the runner ignores foreign
+            // ids, so feeding it is harmless.
         }
 
-        let result: CoreTaskFeedResult
+        let result: RemoteTaskFeedResult
         do {
             result = try runner.feed(frame: frame)
         } catch {
@@ -295,12 +293,12 @@ private final class CapiExecSession: TaskCancellable {
     // MARK: - Run plan JSON
 
     /// Encodes one (pre-expanded) task as the one-step run-plan
-    /// JSON the core `start_plan` export consumes
+    /// JSON `RemoteTaskRunner.startPlan` consumes
     /// (`{"compile":null,"run":{…}}`, steps in `RunConfig` shape).
     ///
     /// The plan step carries the task's stdin contents'
     /// declaring file (`stdin_file`) exactly when contents are
-    /// present: the core accepts the `start_plan` stdin argument
+    /// present: the runner accepts the `startPlan` stdin argument
     /// only when the step names a `stdin_file`, and refuses a
     /// named file with no contents. Contents were already read
     /// by the shell (see `expandedTasks(for:…)`), so the path is
@@ -310,7 +308,7 @@ private final class CapiExecSession: TaskCancellable {
     /// whose input file was unreadable has contents `nil` and
     /// runs bare, as before. `cwd` is resolved against `root`
     /// here because plan steps carry a final working directory
-    /// (the spec start resolved relative `cwd` in the core).
+    /// (the spec start resolves relative `cwd`).
     private static func planJSON(task: ExpandedTask, root: String) -> String {
         let stdinFile: String?
         if task.stdin != nil {
@@ -336,10 +334,9 @@ private final class CapiExecSession: TaskCancellable {
     }
 }
 
-/// One `RunConfig` step as the core `start_plan` export consumes
-/// it. `label`/`program`/`args` are always present; the optional
-/// fields encode only when set (empty `env` omitted, mirroring
-/// the core's serde `skip_serializing_if`).
+/// One `RunConfig` step as `RemoteTaskRunner.startPlan` consumes it.
+/// `label`/`program`/`args` are always present; the optional fields
+/// encode only when set (empty `env` omitted).
 private struct RunPlanStepJSON: Encodable {
     var label: String
     var program: String

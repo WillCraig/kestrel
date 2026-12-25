@@ -1,17 +1,16 @@
 import Foundation
 import KestrelBuffer
 
-/// Native Swift engine buffer for the editor shell (migrated off the
-/// `kestrel_buffer_*` / `kestrel_version` C ABI).
+/// Engine buffer for the editor shell.
 ///
 /// The shell still owns the displayed string; this type owns the
 /// `KestrelBuffer.Buffer` lifetime and reports its length. The buffer is created
-/// lazily on first use (issue #9): constructing `KestrelCore` — which every
+/// lazily on first use (issue #9): constructing `EngineBuffer` — which every
 /// editor window does for the inspector's version label — must not pay buffer
 /// allocation before the first frame. Creation is signposted as `.coreInit`.
 ///
 /// Not thread-safe: use from a single thread (the main thread).
-final class KestrelCore {
+final class EngineBuffer {
     private var bufferStorage: KestrelBuffer.Buffer?
 
     private var buffer: KestrelBuffer.Buffer {

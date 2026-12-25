@@ -5,7 +5,7 @@ import KestrelTasks
 /// KestrelTasks matcher). Live runs stream problems through the task
 /// runner events; this complete-text counterpart lets the run view
 /// model or a saved/pasted log use the same linear-time matchers.
-enum CoreTaskProblems {
+enum TaskProblemsParser {
 
     /// Parses complete output `text` with the KestrelTasks matchers.
     static func parseProblems(_ text: String) throws -> [TaskProblem] {

@@ -775,7 +775,7 @@ public final class NativeEditorDocument {
     }
 
     /// Classifies the document's backing bytes against its saved baseline
-    /// and live buffer (replacing the shell `CoreExternalClassifier`/
+    /// and live buffer (replacing the shell `ExternalChangeClassifier`/
     /// `ExternalChangePlanner` split for U1b).
     ///
     /// Parity decision: the shell's no-baseline full-text path decodes disk
@@ -783,7 +783,7 @@ public final class NativeEditorDocument {
     /// (`EditorWindowModel.externalChangeVerdict`), whereas the engine's
     /// `Editor.checkExternalChange` decodes with BOM-aware, lossy
     /// `Buffer.load`. With a saved baseline this facade delegates to the
-    /// engine exactly as `CoreExternalClassifier` does (identical truth
+    /// engine exactly as `ExternalChangeClassifier` does (identical truth
     /// table, including BOM/encoding sniffing). With no baseline it mirrors
     /// the shell strict UTF-8 truth table: disk missing -> `.deleted`,
     /// strict decode failure -> `.conflict`, decoded text equal to live ->
@@ -1173,7 +1173,7 @@ public final class NativeEditorDocument {
     /// All non-overlapping matches of `query` found directly on this
     /// document's live engine buffer (no full-text copy, no stale snapshot).
     /// Ranges are shell `Character` indices (matched text/line/column match
-    /// `FindReplaceEngine` and `CoreFindEngine`), capped at `limit`
+    /// `FindReplaceEngine` and `EditorFindEngine`), capped at `limit`
     /// (default `FindReplaceEngine.maxMatches`). Throws
     /// `KestrelEditor.FindError` for an invalid regex.
     public func findMatches(
@@ -1211,7 +1211,7 @@ public final class NativeEditorDocument {
 
     /// Single-match replacement edit against the live buffer, expanded by
     /// the engine's regex capture rules and diffed to one `Character` range
-    /// edit (same contract as `CoreFindEngine.replacementEdit`). Returns nil
+    /// edit (same contract as `EditorFindEngine.replacementEdit`). Returns nil
     /// for a stale match (offset past the buffer or no longer resolving).
     public func findReplacementEdit(
         for match: FindMatch,
@@ -1244,7 +1244,7 @@ public final class NativeEditorDocument {
         guard let outcome, outcome.replacements > 0 else { return nil }
         let oldText = oldBuffer.slice(0..<oldBuffer.lenChars)
         let newText = buffer.slice(0..<buffer.lenChars)
-        guard let edit = CoreFindEngine.textEdit(from: oldText, to: newText) else {
+        guard let edit = EditorFindEngine.textEdit(from: oldText, to: newText) else {
             return nil
         }
         return edit

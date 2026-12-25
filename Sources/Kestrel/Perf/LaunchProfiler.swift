@@ -11,7 +11,7 @@ public enum LaunchInterval: String, CaseIterable {
     /// startup budget gates (cold < 400 ms, warm < 150 ms).
     case launch = "Launch"
     /// Creation of the kestrel-core buffer (`kestrel_buffer_new`),
-    /// measured inside `KestrelCore` on first use — not at launch.
+    /// measured inside `EngineBuffer` on first use — not at launch.
     case coreInit = "CoreInit"
     /// Window creation → first Metal frame actually rendered.
     case firstFrame = "FirstFrame"

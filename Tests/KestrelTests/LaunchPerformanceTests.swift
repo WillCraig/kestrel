@@ -240,8 +240,8 @@ final class LaunchPerformanceTests: XCTestCase {
 
     // MARK: - Lazy init
 
-    func testKestrelCoreBufferIsCreatedOnFirstUseNotAtInit() {
-        let core = KestrelCore()
+    func testEngineBufferIsCreatedOnFirstUseNotAtInit() {
+        let core = EngineBuffer()
         XCTAssertFalse(core.hasCreatedBuffer, "init must not pay kestrel_buffer_new")
         _ = core.version
         XCTAssertFalse(core.hasCreatedBuffer, "version needs no buffer")

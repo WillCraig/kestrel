@@ -147,7 +147,7 @@ final class RemoteChannelEventPump: @unchecked Sendable {
 /// Client for one `kestrel-remote` daemon session.
 ///
 /// The wire protocol itself lives in kestrel-core: this actor
-/// drives the core remote workspace (`CoreRemoteWorkspace`, the
+/// drives the core remote workspace (`RemoteWorkspaceFrames`, the
 /// `kestrel_remote_workspace_*` C ABI) — the core builds every
 /// request frame, routes daemon responses by id, and streams
 /// typed events back — while this type owns the session around it:
@@ -165,10 +165,10 @@ actor RemoteDaemonClient {
     static let defaultPort = 7899
 
     private var channel: RemoteFrameChannel?
-    private var workspace: CoreRemoteWorkspace?
+    private var workspace: RemoteWorkspaceFrames?
     private var splitter = FrameSplitter()
-    private var waiters: [UInt64: CheckedContinuation<CoreRemoteEvent, Error>] = [:]
-    private var streams: [UInt64: AsyncStream<CoreRemoteEvent>.Continuation] = [:]
+    private var waiters: [UInt64: CheckedContinuation<RemoteWorkspaceEvent, Error>] = [:]
+    private var streams: [UInt64: AsyncStream<RemoteWorkspaceEvent>.Continuation] = [:]
     private var spawnWaiters: [UInt64: CheckedContinuation<Void, Error>] = [:]
     private var sessionClosed = true
     private var sessionCounter: UInt64 = 0
@@ -205,7 +205,7 @@ actor RemoteDaemonClient {
                  capabilities: RemoteCapabilities = .workspace,
                  authToken: String? = nil) async throws {
         guard !isConnected else { throw RemoteClientError.alreadyConnected }
-        let workspace = CoreRemoteWorkspace()
+        let workspace = RemoteWorkspaceFrames()
         guard workspace.isValid else {
             throw RemoteClientError.transport("The core remote workspace could not be created.")
         }
@@ -430,7 +430,7 @@ actor RemoteDaemonClient {
         }
     }
 
-    private func requireWorkspace() throws -> CoreRemoteWorkspace {
+    private func requireWorkspace() throws -> RemoteWorkspaceFrames {
         guard isConnected, let workspace else { throw RemoteClientError.notConnected }
         return workspace
     }
@@ -442,7 +442,7 @@ actor RemoteDaemonClient {
     private func build<T>(_ make: () throws -> T) throws -> T {
         do {
             return try make()
-        } catch let error as CoreRemoteWorkspaceError {
+        } catch let error as RemoteWorkspaceError {
             throw Self.clientError(from: error)
         } catch {
             throw RemoteClientError.transport(error.localizedDescription)
@@ -462,7 +462,7 @@ actor RemoteDaemonClient {
         return RemoteClientError.authenticationFailed(message)
     }
 
-    private static func clientError(from error: CoreRemoteWorkspaceError) -> RemoteClientError {
+    private static func clientError(from error: RemoteWorkspaceError) -> RemoteClientError {
         switch error {
         case .nullHandle:
             return .transport("The core remote workspace could not be created.")
@@ -479,15 +479,15 @@ actor RemoteDaemonClient {
     /// awaits the terminal event. Registration precedes the send,
     /// and both happen before the first suspension point, so a
     /// fast reply can never race the waiter.
-    private func callUnary(id: UInt64, send: @escaping () -> Void) async throws -> CoreRemoteEvent {
+    private func callUnary(id: UInt64, send: @escaping () -> Void) async throws -> RemoteWorkspaceEvent {
         guard isConnected else { throw RemoteClientError.notConnected }
-        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CoreRemoteEvent, Error>) in
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<RemoteWorkspaceEvent, Error>) in
             waiters[id] = continuation
             send()
         }
     }
 
-    private func sendAndWait(_ built: (frame: Data, id: UInt64)) async throws -> CoreRemoteEvent {
+    private func sendAndWait(_ built: (frame: Data, id: UInt64)) async throws -> RemoteWorkspaceEvent {
         let channel = self.channel
         return try await callUnary(id: built.id) { [channel] in
             channel?.sendFrame(built.frame)
@@ -526,10 +526,10 @@ actor RemoteDaemonClient {
             return
         }
         for frame in frames {
-            let events: [CoreRemoteEvent]
+            let events: [RemoteWorkspaceEvent]
             do {
                 events = try workspace.feed(frame: frame)
-            } catch let error as CoreRemoteWorkspaceError {
+            } catch let error as RemoteWorkspaceError {
                 failSession(with: Self.clientError(from: error))
                 return
             } catch {
@@ -542,7 +542,7 @@ actor RemoteDaemonClient {
         }
     }
 
-    private func route(_ event: CoreRemoteEvent) {
+    private func route(_ event: RemoteWorkspaceEvent) {
         let id = event.id
         if event.isTerminal, let waiter = waiters.removeValue(forKey: id) {
             switch event {
@@ -598,10 +598,10 @@ actor RemoteDaemonClient {
 
     // MARK: - Stream registration and typed forwarding
 
-    private func registerStream(id: UInt64) -> AsyncStream<CoreRemoteEvent> {
-        final class Box { var continuation: AsyncStream<CoreRemoteEvent>.Continuation? }
+    private func registerStream(id: UInt64) -> AsyncStream<RemoteWorkspaceEvent> {
+        final class Box { var continuation: AsyncStream<RemoteWorkspaceEvent>.Continuation? }
         let box = Box()
-        let raw = AsyncStream<CoreRemoteEvent> { continuation in
+        let raw = AsyncStream<RemoteWorkspaceEvent> { continuation in
             box.continuation = continuation
         }
         if let continuation = box.continuation {
@@ -627,8 +627,8 @@ actor RemoteDaemonClient {
     /// never looks like a clean end.
     private func makeTypedStream<Output>(
         id: UInt64,
-        raw: AsyncStream<CoreRemoteEvent>,
-        handle: @escaping (CoreRemoteEvent,
+        raw: AsyncStream<RemoteWorkspaceEvent>,
+        handle: @escaping (RemoteWorkspaceEvent,
                            (Output) -> Void,
                            (Error?) -> Void) -> Void
     ) -> AsyncThrowingStream<Output, Error> {
