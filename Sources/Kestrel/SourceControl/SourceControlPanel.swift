@@ -9,8 +9,11 @@ struct SourceControlPanel: View {
     @ObservedObject var model: SourceControlModel
     var workspaceRoot: URL?
     var onOpenFolder: () -> Void
+    var onClone: () -> Void = {}
+    var onShowCredentials: () -> Void = {}
 
     @State private var showBranchPicker = false
+    @State private var showRemoteEditor = false
 
     var body: some View {
         List {
@@ -72,6 +75,14 @@ struct SourceControlPanel: View {
         .sheet(isPresented: $showBranchPicker) {
             BranchPickerView(model: model)
         }
+        .sheet(isPresented: $showRemoteEditor) {
+            RemoteURLView(model: model)
+        }
+        .sheet(isPresented: $model.identityPrompt, onDismiss: {
+            if !model.isWorking { model.cancelIdentityPrompt() }
+        }) {
+            GitIdentityPromptView(model: model)
+        }
     }
 
     @ViewBuilder
@@ -82,21 +93,32 @@ struct SourceControlPanel: View {
                 ContentUnavailableView {
                     Label("No Folder Open", systemImage: "folder.badge.plus")
                 } description: {
-                    Text("Open a folder to see its Git status, diffs, and branches.")
+                    Text("Open a folder or clone a repository to see Git status, diffs, and branches.")
                 } actions: {
                     Button("Open Folder…") { onOpenFolder() }
                         .buttonStyle(.borderedProminent)
                         .accessibilityLabel("Open folder")
+                        .accessibilityIdentifier("sourceControl.openFolder.empty")
+                    Button("Clone Repository…") { onClone() }
+                        .accessibilityLabel("Clone repository")
+                        .accessibilityIdentifier("sourceControl.cloneRepository.empty")
                 }
                 .accessibilityIdentifier("sourceControl.noWorkspace")
             }
         case .notARepository(let name):
             Section {
-                ContentUnavailableView(
-                    "Not a Git Repository",
-                    systemImage: "exclamationmark.triangle",
-                    description: Text("“\(name)” is not inside a Git repository. Open a cloned folder (one containing .git) to use source control.")
-                )
+                ContentUnavailableView {
+                    Label("Not a Git Repository", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text("“\(name)” is not inside a Git repository. Open a folder containing .git, or clone a repository.")
+                } actions: {
+                    Button("Clone Repository…") { onClone() }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityLabel("Clone repository")
+                        .accessibilityIdentifier("sourceControl.cloneRepository.notRepo")
+                    Button("Open Folder…") { onOpenFolder() }
+                        .accessibilityLabel("Open folder")
+                }
                 .accessibilityIdentifier("sourceControl.notARepository")
             }
         case .failed(let message):
@@ -116,6 +138,7 @@ struct SourceControlPanel: View {
     private var readyContent: some View {
         branchSection
         remoteSection
+        repositoryActionsSection
         commitSection
         if model.hasConflicts {
             Section {
@@ -208,6 +231,37 @@ struct SourceControlPanel: View {
 
     private var remoteSection: some View {
         Section {
+            if let url = model.remoteURL {
+                HStack(alignment: .top, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.remoteName ?? "origin")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(url)
+                            .font(.system(.subheadline, design: .monospaced))
+                            .textSelection(.enabled)
+                            .lineLimit(3)
+                            .accessibilityLabel("Remote URL \(url)")
+                            .accessibilityIdentifier("sourceControl.remoteURL")
+                    }
+                    Spacer()
+                    Button("Edit…") { showRemoteEditor = true }
+                        .disabled(model.isWorking || model.isSyncing)
+                        .accessibilityLabel("Edit remote URL")
+                        .accessibilityIdentifier("sourceControl.editRemoteURL")
+                }
+            } else {
+                HStack {
+                    Text("No remote configured")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Add Remote…") { showRemoteEditor = true }
+                        .disabled(model.isWorking || model.isSyncing)
+                        .accessibilityLabel("Add remote URL")
+                        .accessibilityIdentifier("sourceControl.addRemoteURL")
+                }
+            }
             HStack(spacing: 12) {
                 Button {
                     Task { await model.pull() }
@@ -246,6 +300,29 @@ struct SourceControlPanel: View {
             }
         } header: {
             Text("Remote")
+        }
+    }
+
+    private var repositoryActionsSection: some View {
+        Section {
+            Button {
+                onClone()
+            } label: {
+                Label("Clone Repository…", systemImage: "square.and.arrow.down.on.square")
+            }
+            .accessibilityLabel("Clone repository")
+            .accessibilityIdentifier("sourceControl.cloneRepository")
+            Button {
+                onShowCredentials()
+            } label: {
+                Label("Credentials & SSH Keys…", systemImage: "key")
+            }
+            .accessibilityLabel("Credentials and SSH keys")
+            .accessibilityIdentifier("sourceControl.credentials")
+        } header: {
+            Text("Repository")
+        } footer: {
+            Text("Clone another repository or manage HTTPS tokens and the SSH key used for git.")
         }
     }
 

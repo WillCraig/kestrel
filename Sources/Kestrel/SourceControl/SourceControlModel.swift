@@ -30,6 +30,7 @@ final class SourceControlModel: ObservableObject {
     @Published private(set) var currentBranch: BranchInfo?
     @Published private(set) var worktreeRoot: URL?
     @Published private(set) var remoteName: String?
+    /// Redacted URL for display/editing; never shows a password.
     @Published private(set) var remoteURL: String?
     @Published private(set) var isSyncing = false
     @Published var isWorking = false
@@ -37,15 +38,20 @@ final class SourceControlModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var commitMessage = ""
     @Published var amend = false
+    /// Presented when commit/amend needs user.name/user.email.
+    @Published var identityPrompt = false
+    @Published var identityError: String?
 
     let remoteTransport: GitRemoteTransport
 
     private let remoteEnvironment: SourceControlRemoteEnvironment
     private var repository: Repository?
     private var loadedRoot: URL?
+    private var rawRemoteURL: String?
     private var unsupportedRemoteReason: String?
     private var activeCancelToken: CancelToken?
     private var activeRemoteTask: Task<RemoteResult?, Never>?
+    private var pendingCommitAfterIdentity = false
 
     private enum RemoteResult {
         case fetch(FetchOutcome)
@@ -65,10 +71,14 @@ final class SourceControlModel: ObservableObject {
     /// the host-key trust prompt) into the SSH auth provider.
     func attach(
         remoteStore: RemoteHostStore,
-        promptCoordinator: RemoteHostKeyPromptCoordinator
+        promptCoordinator: RemoteHostKeyPromptCoordinator,
+        preferredKeyID: UUID? = nil
     ) {
         (remoteEnvironment.ssh as? SourceControlSSHAuthProvider)?
-            .attach(remoteStore: remoteStore, promptCoordinator: promptCoordinator)
+            .attach(
+                remoteStore: remoteStore,
+                promptCoordinator: promptCoordinator,
+                preferredKeyID: preferredKeyID)
     }
 
     var repositoryForTesting: Repository? { repository }
@@ -124,6 +134,7 @@ final class SourceControlModel: ObservableObject {
             currentBranch = nil
             remoteName = nil
             remoteURL = nil
+            rawRemoteURL = nil
             unsupportedRemoteReason = nil
             loadState = .noWorkspace
             return
@@ -143,6 +154,7 @@ final class SourceControlModel: ObservableObject {
                 report = nil
                 remoteName = nil
                 remoteURL = nil
+                rawRemoteURL = nil
                 unsupportedRemoteReason = nil
                 loadState = .notARepository(path: root.lastPathComponent)
             default:
@@ -200,10 +212,12 @@ final class SourceControlModel: ObservableObject {
         guard let preferred, let rawURL = config["remote.\(preferred).url"], !rawURL.isEmpty else {
             remoteName = nil
             remoteURL = nil
+            rawRemoteURL = nil
             unsupportedRemoteReason = nil
             return
         }
         remoteName = preferred
+        rawRemoteURL = rawURL
         remoteURL = Self.redactedURLString(rawURL)
         unsupportedRemoteReason = Self.unsupportedRemoteReason(for: rawURL)
     }
@@ -261,6 +275,18 @@ final class SourceControlModel: ObservableObject {
     // MARK: - Commit
 
     func commit() async {
+        guard let repository else { return }
+        // Ask for git identity once when user.name/user.email are missing,
+        // instead of failing the commit with an engine error.
+        let hasIdentity = await Task.detached(priority: .userInitiated) {
+            repository.identity() != nil
+        }.value
+        if !hasIdentity {
+            pendingCommitAfterIdentity = true
+            identityError = nil
+            identityPrompt = true
+            return
+        }
         let message = commitMessage
         let shouldAmend = amend
         await perform(shouldAmend ? "Amending commit…" : "Committing…") { repository in
@@ -280,6 +306,78 @@ final class SourceControlModel: ObservableObject {
         if errorMessage == nil {
             commitMessage = ""
             amend = false
+        }
+    }
+
+    /// Saves the git identity to the repository config, then completes the
+    /// pending commit if the prompt was opened by Commit/Amend.
+    @discardableResult
+    func submitIdentity(name: String, email: String) async -> Bool {
+        guard let repository else { return false }
+        identityError = nil
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try repository.setIdentity(name: name, email: email)
+            }.value
+        } catch {
+            let message = Self.message(for: error)
+            identityError = message
+            errorMessage = message
+            return false
+        }
+        identityPrompt = false
+        if pendingCommitAfterIdentity {
+            pendingCommitAfterIdentity = false
+            await commit()
+            return errorMessage == nil
+        }
+        return true
+    }
+
+    func cancelIdentityPrompt() {
+        pendingCommitAfterIdentity = false
+        identityPrompt = false
+        identityError = nil
+    }
+
+    // MARK: - Remote URL editor
+
+    /// Validates and saves a new remote URL to `.git/config`. Uses the
+    /// current remote name, or adds `origin` when none is configured.
+    @discardableResult
+    func updateRemoteURL(_ newURL: String) async -> Bool {
+        guard let repository else { return false }
+        guard loadState == .ready else { return false }
+        if let raw = rawRemoteURL, newURL == Self.redactedURLString(raw) {
+            // The editor was showing the redacted form of a URL that already
+            // contains a password; saving it unchanged is a no-op.
+            errorMessage = nil
+            return true
+        }
+        let candidate = newURL
+        if let validationError = remoteURLValidationError(candidate) {
+            errorMessage = validationError
+            return false
+        }
+        let target = remoteName ?? "origin"
+        let addingOrigin = remoteName == nil
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try repository.setRemoteURL(target, url: candidate)
+                if addingOrigin, repository.configValues()["remote.\(target).fetch"] == nil {
+                    try repository.setConfigValue(
+                        section: "remote",
+                        subsection: target,
+                        key: "fetch",
+                        value: "+refs/heads/*:refs/remotes/\(target)/*")
+                }
+            }.value
+            errorMessage = nil
+            await reload(repository: repository)
+            return true
+        } catch {
+            errorMessage = Self.message(for: error)
+            return false
         }
     }
 

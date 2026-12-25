@@ -137,7 +137,10 @@ public struct EditorWindowView: View {
     // Additive change for issue #12: the source-control model lives
     // with the window so the sidebar badge and panel share state.
     @StateObject private var sourceControl = SourceControlModel()
+    @StateObject private var cloneModel = RepositoryCloneModel()
     @StateObject private var remoteSession = RemoteWorkspaceSession()
+    @State private var showCloneRepository = false
+    @State private var showGitCredentials = false
     /// First-use SSH host-key trust prompts for task runs started
     /// from this window (workspace connects present from the picker,
     /// which owns its own coordinator).
@@ -566,6 +569,25 @@ public struct EditorWindowView: View {
                 onCancel: { showFolderPicker = false }
             )
         }
+        .sheet(isPresented: $showCloneRepository) {
+            CloneRepositoryView(model: cloneModel) { destination in
+                requestOpenFolder(destination)
+            }
+        }
+        .sheet(isPresented: $showGitCredentials, onDismiss: {
+            attachSourceControlRemote()
+        }) {
+            NavigationStack {
+                GitCredentialsView()
+                    .environmentObject(remoteStore)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Done") { showGitCredentials = false }
+                                .accessibilityIdentifier("gitCredentials.done")
+                        }
+                    }
+            }
+        }
         .sheet(isPresented: $showRemotePicker) {
             RemoteWorkspacePickerView(
                 session: remoteSession,
@@ -914,8 +936,10 @@ public struct EditorWindowView: View {
             // S9 source-control cutover: wire the app's Keychain SSH
             // identities, known-hosts pins and host-key prompt into the
             // pure-Swift git transport.
-            sourceControl.attach(
-                remoteStore: remoteStore, promptCoordinator: hostKeyPrompts)
+            attachSourceControlRemote()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .gitCredentialsChanged)) { _ in
+            attachSourceControlRemote()
         }
         .onChange(of: workspaceSession.openWorkspace?.url) { _, newURL in
             refreshAvailableTasks()
@@ -1288,9 +1312,11 @@ public struct EditorWindowView: View {
                     onOpenAsWorkspace: { url in requestOpenFolder(url) }
                 )
             } else {
-                WorkspaceEmptySection(session: workspaceSession) {
-                    showFolderPicker = true
-                }
+                WorkspaceEmptySection(
+                    session: workspaceSession,
+                    onOpenFolder: { showFolderPicker = true },
+                    onClone: { showCloneRepository = true }
+                )
                 RecentWorkspacesSection(session: workspaceSession, onOpenRecent: requestOpenRecent)
             }
             // Every open document, starter samples included —
@@ -1336,10 +1362,11 @@ public struct EditorWindowView: View {
                 NavigationLink {
                     SourceControlPanel(
                         model: sourceControl,
-                        workspaceRoot: workspaceSession.openWorkspace?.url
-                    ) {
-                        showFolderPicker = true
-                    }
+                        workspaceRoot: workspaceSession.openWorkspace?.url,
+                        onOpenFolder: { showFolderPicker = true },
+                        onClone: { showCloneRepository = true },
+                        onShowCredentials: { showGitCredentials = true }
+                    )
                 } label: {
                     // Issue #98: a `Label` inside a sidebar List
                     // NavigationLink left the StaticText partially
@@ -1361,6 +1388,20 @@ public struct EditorWindowView: View {
                 .badge(sourceControl.changeCount)
                 .accessibilityIdentifier("sidebar.sourceControl")
                 .accessibilityLabel("Source Control, \(sourceControl.changeCount) changes")
+                Button {
+                    showGitCredentials = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "key")
+                            .font(.body)
+                            .accessibilityHidden(true)
+                        Text("Credentials & SSH Keys")
+                            .font(.body)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityLabel("Credentials and SSH keys")
+                    }
+                }
+                .accessibilityIdentifier("sidebar.gitCredentials")
             }
             // Issue #84: Remote Hosts gets its own section — as the
             // second NavigationLink in one section its text stayed
@@ -2784,6 +2825,23 @@ public struct EditorWindowView: View {
             revealRequest = EditorRevealRequest(
                 line: model.cursorLine, column: model.cursorColumn)
         }
+    }
+
+    /// Wires the window's remote/Keychain stores into source control and the
+    /// clone model, honoring the user's chosen SSH key for git (if any).
+    private func attachSourceControlRemote() {
+        remoteStore.ensureLoaded()
+        let preferred = UserDefaults.standard
+            .string(forKey: SourceControlSSHAuthProvider.gitSSHKeyDefaultsKey)
+            .flatMap { $0.isEmpty ? nil : UUID(uuidString: $0) }
+        sourceControl.attach(
+            remoteStore: remoteStore,
+            promptCoordinator: hostKeyPrompts,
+            preferredKeyID: preferred)
+        cloneModel.attach(
+            remoteStore: remoteStore,
+            promptCoordinator: hostKeyPrompts,
+            preferredKeyID: preferred)
     }
 
     /// Opens a picked folder, prompting first when the current

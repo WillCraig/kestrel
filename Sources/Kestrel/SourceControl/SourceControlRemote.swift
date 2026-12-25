@@ -22,11 +22,49 @@ struct SourceControlRemoteEnvironment {
 
 // MARK: - Keychain HTTPS credentials
 
+/// Non-secret summary of one saved HTTPS credential: only the origin key and
+/// username are exposed to the UI. The token/password is never returned here.
+struct GitCredentialSummary: Equatable, Identifiable, Sendable {
+    var account: String
+    var username: String
+    var id: String { account }
+}
+
+enum GitCredentialStoreError: Error, LocalizedError, Equatable {
+    case invalidURL
+    case emptyUsername
+    case emptyToken
+    case keychain(OSStatus)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL:
+            return "Enter an http:// or https:// remote URL (for example https://github.com/owner/repo.git)."
+        case .emptyUsername:
+            return "Enter a username (for GitHub/GitLab tokens this is often your username or \"x-access-token\")."
+        case .emptyToken:
+            return "Enter a token or password."
+        case .keychain(let status):
+            if status == -34018 {
+                return "Keychain error (-34018): this unsigned build cannot access the Keychain. Credentials were not saved."
+            }
+            return "Keychain error (\(status)). Credentials were not saved."
+        }
+    }
+}
+
+/// Injectable credential store used by the Credentials screen and its tests.
+protocol GitCredentialStoring {
+    func storeCredential(url: String, username: String, password: String) throws
+    func removeCredential(account: String) throws
+    func credentialSummaries() throws -> [GitCredentialSummary]
+}
+
 /// Generic-password Keychain store for Git HTTPS Basic credentials,
 /// keyed by URL origin (`scheme://host:port`). Items are device-only and
 /// non-synchronizable, mirroring `KeychainSSHKeyStore`. Never logs or
 /// persists credentials in UserDefaults.
-final class KeychainGitCredentialProvider: CredentialProvider, @unchecked Sendable {
+final class KeychainGitCredentialProvider: CredentialProvider, GitCredentialStoring, @unchecked Sendable {
     struct StoredCredential: Codable {
         var username: String
         var password: String
@@ -75,11 +113,19 @@ final class KeychainGitCredentialProvider: CredentialProvider, @unchecked Sendab
         return Credential(username: stored.username, password: stored.password)
     }
 
-    func storeCredentials(_ url: String, _ credential: Credential) {
+    /// Writes one credential to the Keychain, throwing a status-bearing error
+    /// on failure (notably OSStatus -34018 in unsigned simulator builds).
+    func storeCredential(url: String, username: String, password: String) throws {
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedUser.isEmpty else { throw GitCredentialStoreError.emptyUsername }
+        guard !password.isEmpty else { throw GitCredentialStoreError.emptyToken }
         guard let account = Self.originKey(for: url),
-              let data = try? JSONEncoder().encode(
-                StoredCredential(username: credential.username, password: credential.password))
-        else { return }
+              let scheme = URLComponents(string: url)?.scheme?.lowercased(),
+              scheme == "http" || scheme == "https"
+        else { throw GitCredentialStoreError.invalidURL }
+        guard let data = try? JSONEncoder().encode(
+            StoredCredential(username: trimmedUser, password: password))
+        else { throw GitCredentialStoreError.keychain(errSecInternalError) }
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -87,14 +133,77 @@ final class KeychainGitCredentialProvider: CredentialProvider, @unchecked Sendab
         ]
         let attributes: [String: Any] = [
             kSecValueData as String: data,
-            kSecAttrLabel as String: credential.username,
+            kSecAttrLabel as String: trimmedUser,
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
         ]
         let addStatus = SecItemAdd(
             baseQuery.merging(attributes) { _, new in new } as CFDictionary, nil)
         if addStatus == errSecDuplicateItem {
-            _ = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
+            let updateStatus = SecItemUpdate(
+                baseQuery as CFDictionary, attributes as CFDictionary)
+            guard updateStatus == errSecSuccess else {
+                throw GitCredentialStoreError.keychain(updateStatus)
+            }
+        } else if addStatus != errSecSuccess {
+            throw GitCredentialStoreError.keychain(addStatus)
         }
+    }
+
+    func storeCredentials(_ url: String, _ credential: Credential) {
+        // Protocol path used by the HTTP transport when a server accepts
+        // credentials; failures stay best-effort there.
+        try? storeCredential(
+            url: url, username: credential.username, password: credential.password)
+    }
+
+    func removeCredential(account: String) throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw GitCredentialStoreError.keychain(status)
+        }
+    }
+
+    func removeCredentials(url: String) throws {
+        guard let account = Self.originKey(for: url) else {
+            throw GitCredentialStoreError.invalidURL
+        }
+        try removeCredential(account: account)
+    }
+
+    /// Lists saved origins/usernames without reading the secret value.
+    func credentialSummaries() throws -> [GitCredentialSummary] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess else {
+            throw GitCredentialStoreError.keychain(status)
+        }
+        let items: [[String: Any]]
+        if let array = result as? [[String: Any]] {
+            items = array
+        } else if let dict = result as? [String: Any] {
+            items = [dict]
+        } else {
+            items = []
+        }
+        var out: [GitCredentialSummary] = []
+        for item in items {
+            guard let account = item[kSecAttrAccount as String] as? String else { continue }
+            let username = (item[kSecAttrLabel as String] as? String) ?? ""
+            out.append(GitCredentialSummary(account: account, username: username))
+        }
+        return out.sorted { $0.account < $1.account }
     }
 }
 
@@ -121,6 +230,10 @@ final class SourceControlSSHAuthProvider: SshAuthProvider, @unchecked Sendable {
     ) async -> Bool
     typealias PromptCanceller = @Sendable (_ channelID: UUID) -> Void
 
+    /// UserDefaults key holding the SSH key the user picked for git (empty =
+    /// automatic: match the remote host's configured key, else the first key).
+    static let gitSSHKeyDefaultsKey = "kestrel.git.sshKeyID"
+
     private let lock = NSLock()
     private var knownHosts: RemoteKnownHostsStore
     private var pemProvider: PEMProvider?
@@ -145,17 +258,30 @@ final class SourceControlSSHAuthProvider: SshAuthProvider, @unchecked Sendable {
     @MainActor
     func attach(
         remoteStore: RemoteHostStore,
-        promptCoordinator: RemoteHostKeyPromptCoordinator
+        promptCoordinator: RemoteHostKeyPromptCoordinator,
+        preferredKeyID: UUID? = nil,
+        defaults: UserDefaults = .standard
     ) {
+        remoteStore.ensureLoaded()
         let hosts = remoteStore.hosts
+        let storedKeyID =
+            preferredKeyID
+            ?? defaults.string(forKey: Self.gitSSHKeyDefaultsKey)
+                .flatMap { $0.isEmpty ? nil : UUID(uuidString: $0) }
+        let preferredPEM: String? = storedKeyID.flatMap { id in
+            (try? remoteStore.loadPrivateKeyPEM(id: id)) ?? nil
+        }
         lock.lock()
         knownHosts = remoteStore.knownHostsStore
         pemProvider = { _, host in
+            if let preferredPEM { return preferredPEM }
             let trimmedHost = host.lowercased()
-            let match = hosts.first {
-                $0.keyID != nil
-                    && $0.host.lowercased() == trimmedHost
-            } ?? hosts.first { $0.keyID != nil }
+            let match =
+                hosts.first {
+                    $0.keyID != nil
+                        && $0.host.lowercased() == trimmedHost
+                }
+                ?? hosts.first { $0.keyID != nil }
             guard let match else { return nil }
             return remoteStore.sshPrivateKeyPEM(for: match)
         }
