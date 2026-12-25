@@ -235,6 +235,10 @@ public enum VimKeyPlanner {
             // ⌘J (issue #85) is Cmd-modified too — same reasoning
             // as find above: the host owns the run panel.
             return .fallThrough
+        case .toggleTerminal:
+            // ⌘` (issue #192) is Cmd-modified too: the host owns
+            // the terminal pane toggle.
+            return .fallThrough
         }
     }
 

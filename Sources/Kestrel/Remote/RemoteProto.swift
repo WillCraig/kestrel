@@ -44,8 +44,13 @@ struct RemoteCapabilities: Codable, Equatable {
     }
 
     /// Every capability this client knows how to use.
+    ///
+    /// `pty` (issue #192): the interactive remote terminal. Old daemons
+    /// without the capability negotiate it to false, and the terminal
+    /// pane shows the "host daemon too old" state instead of opening.
+    /// Tasks keep their own `exec`-only connection.
     static var workspace: RemoteCapabilities {
-        RemoteCapabilities(exec: false, pty: false, lsp: true,
+        RemoteCapabilities(exec: false, pty: true, lsp: true,
                            fsRead: true, fsWrite: true, fsWatch: true, search: true,
                            fsMutate: true)
     }

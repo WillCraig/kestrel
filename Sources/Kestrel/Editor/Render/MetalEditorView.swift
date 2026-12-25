@@ -449,6 +449,11 @@ public final class MetalEditorView: UIView {
     /// `MetalEditorRepresentable`.
     public var onRunPanelKeyCommand: (() -> Void)?
 
+    /// Terminal-pane key command (⌘`, issue #192) forwarded to the
+    /// SwiftUI host, which owns the pane. Set by
+    /// `MetalEditorRepresentable`.
+    public var onTerminalKeyCommand: (() -> Void)?
+
     /// Whether reveal/page scrolls animate (issue #32). The
     /// planner still forces instant jumps under Reduce Motion.
     public var smoothScrollingEnabled: Bool = true

@@ -56,6 +56,8 @@ extension MetalEditorView {
             onFindKeyCommand?(binding.action)
         case .toggleRunPanel:
             onRunPanelKeyCommand?()
+        case .toggleTerminal:
+            onTerminalKeyCommand?()
         case .increaseFontSize, .decreaseFontSize, .resetFontSize:
             // Font size lives in the persisted settings (issue
             // #45); the view forwards the action with the size on

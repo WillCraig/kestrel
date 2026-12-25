@@ -98,6 +98,10 @@ targets:
         product: KestrelRemote
       - package: KestrelEngine
         product: KestrelSSH
+      # Interactive remote terminal (issue #192): KestrelTerminal VT
+      # parser + styled grid/scrollback, rendered by the terminal pane.
+      - package: KestrelEngine
+        product: KestrelTerminal
       # Pure-Swift git engine (S9 source-control cutover, D5): status,
       # index, diff, commit and fetch/pull/push transports with no
       # process spawning or libgit2.
@@ -130,6 +134,8 @@ targets:
       - target: Kestrel
       - package: KestrelEngine
         product: KestrelGit
+      - package: KestrelEngine
+        product: KestrelTerminal
     # Real-git fixture repositories (issue #12 source-control tests);
     # `.git` dirs are stored as `dotgit` so the outer repo tracks
     # them. Copied as a tree (XcodeGen resources flatten same-named
