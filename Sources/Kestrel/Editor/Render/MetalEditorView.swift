@@ -242,9 +242,7 @@ public final class MetalEditorView: UIView {
                 if syncFoldsForCurrentText() {
                     refreshAfterSilentFoldSync()
                 }
-                if let controller = vimController {
-                    _ = controller.bridge.setFilename(vimFilename ?? "")
-                }
+                vimController?.setFilename(vimFilename)
             }
         }
     }

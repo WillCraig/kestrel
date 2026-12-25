@@ -666,7 +666,7 @@ public final class SyntaxHighlighter {
         self.highlighter = highlighter
     }
 
-    private static func languageForDesignator(_ filename: String?) -> Language? {
+    static func languageForDesignator(_ filename: String?) -> Language? {
         guard let raw = filename, !raw.isEmpty else { return nil }
         if let language = Language.fromPath(raw) { return language }
         let ext = (raw as NSString).pathExtension

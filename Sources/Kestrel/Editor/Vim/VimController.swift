@@ -1,15 +1,19 @@
 import Foundation
+import KestrelEditor
+import KestrelVim
 import UIKit
 
-/// Owns the core Vim engine for one editor view (issue #16):
-/// feeds keys through `VimBridge`, caches the last snapshot, and
-/// mirrors cmdline submissions for the `:history` listing (the
-/// engine owns recall since core #665). The view applies
-/// snapshots to itself
-/// (`MetalEditorView+Vim`); this type holds no UIKit state so the
-/// routing/history logic stays unit-testable.
+/// Owns the Vim session for one editor view (issue #16, migrated onto
+/// `EditorVimSession` in issue #183): feeds keys through the
+/// `EditorVimSession` bound to the document's single `Editor`
+/// authority, caches the last shell snapshot, and mirrors cmdline
+/// submissions for the `:history` listing (the engine owns recall).
+/// The view applies snapshots to itself (`MetalEditorView+Vim`); this
+/// type holds no UIKit state so the routing/history logic stays
+/// unit-testable. There is no shell-side copy of the document text.
 public final class VimController {
-    public let bridge: VimBridge
+    /// The Editor-backed single-authority Vim session.
+    public let session: EditorVimSession
     public private(set) var lastSnapshot: VimSnapshot?
     public private(set) var exHistory = CmdlineHistoryNavigator()
     public private(set) var searchHistory = CmdlineHistoryNavigator()
@@ -19,20 +23,42 @@ public final class VimController {
     /// land here and the shell mirrors them to `UIPasteboard`).
     public private(set) var lastUnnamedRegisterText: String?
 
-    public init(text: String, filename: String? = nil) {
-        bridge = VimBridge(text: text, filename: filename)
+    /// Effects produced by the last feed/poll, drained by the next
+    /// snapshot build.
+    private var pendingEffects: [VimEffect] = []
+    /// True when a session feed/poll changed the Editor buffer since
+    /// the view last applied a snapshot (the view must notify the
+    /// document observers because `EditorVimSession` writes the
+    /// `Editor` directly).
+    private var engineBufferChanged = false
+    private var lastSyncedFoldVersion: UInt64?
+
+    public init(editor: Editor, filename: String? = nil) {
+        let session = EditorVimSession(editor: editor, filename: filename)
+        self.session = session
+        // The engine is created with Will's shipped ideavimrc by default
+        // (the shipped config enables highlightedyank and the easymotion
+        // overlay).
+        _ = session.loadShippedIdeavimrc()
+        session.setEasymotionOverlay(true)
         // Clipboard bridge (issue #41): with
-        // `clipboard=unnamedplus` (Will's shipped config) the
-        // engine reads/writes UIPasteboard directly, so puts see
-        // text copied anywhere on the iPad. Dormant otherwise.
-        bridge.installClipboard(
+        // `clipboard=unnamedplus` (Will's shipped config) the engine
+        // reads/writes UIPasteboard directly, so puts see text copied
+        // anywhere on the iPad. Dormant otherwise.
+        VimSessionSupport.installClipboard(
+            session: session,
             get: { UIPasteboard.general.string },
             set: { UIPasteboard.general.string = $0.isEmpty ? nil : $0 })
-        lastSnapshot = bridge.snapshot()
+        lastSnapshot = VimSessionSupport.snapshot(session: session)
         lastUnnamedRegisterText = unnamedRegisterText(in: lastSnapshot)
     }
 
-    public var isAlive: Bool { bridge.isAlive }
+    public var isAlive: Bool { true }
+
+    /// Monotonic millisecond clock for the engine's fake clock.
+    public static func nowMilliseconds() -> UInt64 {
+        VimSessionSupport.nowMilliseconds()
+    }
 
     /// Whether a mapping prefix is buffered (the view polls the
     /// engine clock while true so timeouts fire: Insert `jj`, lone
@@ -41,15 +67,34 @@ public final class VimController {
         !(lastSnapshot?.pendingKeys.isEmpty ?? true)
     }
 
+    /// Whether the session changed the Editor buffer since the last
+    /// call. The view uses this to notify `NativeEditorDocument`
+    /// observers after direct Editor-session mutations.
+    public func consumeEngineBufferChanged() -> Bool {
+        let changed = engineBufferChanged
+        engineBufferChanged = false
+        return changed
+    }
+
     /// Feeds one key and returns the new snapshot (also cached).
     /// Submitting a cmdline with Enter records it in history.
     @discardableResult
     public func feed(_ key: VimKey) -> VimSnapshot? {
         let cmdlineBefore = lastSnapshot?.cmdline
         let bufferBefore = cmdlineBefore?.buffer ?? ""
-        guard let snapshot = bridge.feedAndSnapshot(
-            key, atMilliseconds: VimBridge.nowMilliseconds())
-        else { return nil }
+        let atMs = VimSessionSupport.nowMilliseconds()
+        let engineKeys = VimSessionSupport.engineKeys(for: key)
+        guard !engineKeys.isEmpty else { return refresh() }
+        var effects: [VimEffect] = []
+        var changed = false
+        for engineKey in engineKeys {
+            let result = session.feedAt(engineKey, atMs)
+            effects.append(contentsOf: VimSessionSupport.mapEffects(result.effects))
+            changed = changed || result.bufferChanged
+        }
+        if changed { engineBufferChanged = true }
+        pendingEffects.append(contentsOf: effects)
+        let snapshot = snapshotDrainingEffects()
         if key == .enter, let cmdlineBefore, snapshot.cmdline == nil {
             switch cmdlineBefore {
             case .ex: exHistory.push(bufferBefore)
@@ -80,9 +125,10 @@ public final class VimController {
     @discardableResult
     public func poll() -> VimSnapshot? {
         let before = lastSnapshot
-        guard bridge.poll(atMilliseconds: VimBridge.nowMilliseconds()),
-              let snapshot = bridge.snapshot()
-        else { return nil }
+        let result = session.poll(atMs: VimSessionSupport.nowMilliseconds())
+        if result.bufferChanged { engineBufferChanged = true }
+        pendingEffects.append(contentsOf: VimSessionSupport.mapEffects(result.effects))
+        let snapshot = snapshotDrainingEffects()
         if !Self.hasObservableChange(from: before, to: snapshot) {
             return nil
         }
@@ -90,30 +136,37 @@ public final class VimController {
     }
 
     /// Re-fetches the snapshot without feeding (after a vimrc load
-    /// changed options/mappings).
+    /// changed options/mappings). Never mutates the Editor buffer or
+    /// selection, so a preserved selection survives config reloads.
     @discardableResult
     public func refresh() -> VimSnapshot? {
-        guard let snapshot = bridge.snapshot() else { return nil }
+        let snapshot = snapshotDrainingEffects()
         return publish(snapshot)
     }
 
     /// Pushes a shell-side text edit into the engine (touch, undo,
-    /// paste) and returns the refreshed snapshot.
+    /// paste) and returns the refreshed snapshot. Nil when the text
+    /// contains an interior NUL (issue #104: refuse rather than risk
+    /// truncation; the view falls back to plain Swift editing).
     @discardableResult
-    public func syncExternalText(_ text: String, caretCharacterIndex: Int) -> VimSnapshot? {
-        let scalarCursor = VimOffsetConverter.scalarOffset(
-            forCharacterOffset: caretCharacterIndex, in: text)
-        guard bridge.setText(text, cursorScalarOffset: scalarCursor) else { return nil }
-        return refresh()
+    public func syncExternalText(
+        _ text: String, caretCharacterIndex: Int
+    ) -> VimSnapshot? {
+        guard !text.contains("\0") else { return nil }
+        _ = session.syncFromEditor()
+        let snapshot = snapshotDrainingEffects()
+        return publish(snapshot)
     }
 
     /// Pushes a shell-side caret move into the engine (taps,
     /// Insert-mode keys routed Swift-side).
     @discardableResult
     public func syncExternalCursor(_ caretCharacterIndex: Int, in text: String) -> Bool {
+        guard !text.contains("\0") else { return false }
         let scalarCursor = VimOffsetConverter.scalarOffset(
             forCharacterOffset: caretCharacterIndex, in: text)
-        return bridge.setCursor(scalarOffset: scalarCursor)
+        _ = session.setCursor(scalarCursor)
+        return true
     }
 
     /// Pushes shell viewport metrics into the engine
@@ -122,8 +175,8 @@ public final class VimController {
     /// view de-duplicates unchanged values.
     @discardableResult
     public func syncViewport(_ metrics: VimViewportMetrics) -> Bool {
-        let paged = bridge.setPageLines(metrics.pageLines)
-        let wrapped = bridge.setWrapWidthColumns(metrics.wrapWidthColumns)
+        let paged = session.setPageLines(metrics.pageLines)
+        let wrapped = session.setWrapWidthColumns(metrics.wrapWidthColumns)
         return paged && wrapped
     }
 
@@ -131,71 +184,102 @@ public final class VimController {
     /// from settings, issue #41).
     @discardableResult
     public func syncShiftwidth(_ columns: Int) -> Bool {
-        bridge.setShiftwidth(columns)
+        session.setShiftwidth(columns)
+        return true
+    }
+
+    /// Pushes the document filename (`%`, `:e %`, `gf` resolution and
+    /// filename-derived shiftwidth).
+    public func setFilename(_ name: String?) {
+        session.setFilename(name ?? "")
+    }
+
+    /// Installs the language-aware indent provider (issue #183).
+    public func setIndentProvider(_ provider: VimIndentProvider?) {
+        session.setIndentProvider(provider)
+    }
+
+    /// Pushes the document's Editor-owned fold state into the engine
+    /// (when its version changed) so motions/operators see hidden
+    /// lines through the single authority.
+    public func syncFoldStateIfNeeded(_ state: FoldState) {
+        guard lastSyncedFoldVersion != state.version else { return }
+        lastSyncedFoldVersion = state.version
+        session.setFoldState(state)
     }
 
     /// Begins an easymotion label session for `target` ahead of
-    /// the cursor (core #550, issue #54) and returns the refreshed
-    /// snapshot (pending labels ride `easymotionLabels`; a
-    /// single-match jump has already landed in it). Nil when the
-    /// engine refused (wrong-length target, dead handle).
+    /// the cursor (issue #54) and returns the refreshed snapshot
+    /// (pending labels ride `easymotionLabels`; a single-match jump
+    /// has already landed in it). Nil when the engine refused
+    /// (wrong-length target, dead handle).
     @discardableResult
     public func beginEasymotion(
         kind: VimEasymotionKind, target: String
     ) -> VimSnapshot? {
-        guard bridge.beginEasymotion(kind: kind, target: target) != nil else {
-            return nil
-        }
+        let easymotionKind: EasymotionKind = kind == .twoChar ? .twoChar : .oneChar
+        guard easymotionValidTarget(easymotionKind, target) else { return nil }
+        _ = session.vimState.beginEasymotion(easymotionKind, target)
         return refresh()
     }
 
-    /// Pushes the workspace root for `gf` resolution (core
-    /// #617, issue #56): when a folder opens (or the workspace
-    /// changes), relative file names under the cursor resolve
-    /// against it. Nil clears the root.
+    /// Pushes the workspace root for `gf` resolution (issue #56).
     @discardableResult
     public func syncWorkspaceRoot(_ root: String?) -> Bool {
-        bridge.setWorkspaceRoot(root)
+        session.setWorkspaceRoot(root)
+        return true
     }
 
     /// Pushes an explicit commentary `commentstring` (issue #41).
     @discardableResult
     public func syncCommentstring(_ value: String) -> Bool {
-        bridge.setCommentstring(value)
+        session.setCommentstring(value)
+        return true
     }
 
     /// Loads a user ideavimrc; returns parse diagnostics. The next
     /// `refresh()` snapshot reflects the new config.
     public func loadIdeavimrc(_ text: String) -> [VimDiagnostic] {
-        bridge.loadIdeavimrc(text)
+        let diagnostics = session.loadIdeavimrc(text).map {
+            VimDiagnostic(line: $0.line, message: $0.message)
+        }
+        // The easymotion overlay opt-in is shell state, not a vimrc
+        // option; re-assert it in case the config load reset engine state.
+        session.setEasymotionOverlay(true)
+        return diagnostics
     }
 
     /// Reloads Will's shipped ideavimrc ("Reset to Will's defaults").
     public func loadShippedIdeavimrc() -> [VimDiagnostic] {
-        bridge.loadShippedIdeavimrc()
+        let diagnostics = session.loadShippedIdeavimrc().map {
+            VimDiagnostic(line: $0.line, message: $0.message)
+        }
+        session.setEasymotionOverlay(true)
+        return diagnostics
     }
 
-    /// All non-empty registers (for `:registers`), fetched one by
-    /// one via `kestrel_vim_register`.
+    /// All non-empty registers (for `:registers`).
     public func registersListing() -> [VimRegisterInfo] {
         let names = "abcdefghijklmnopqrstuvwxyz"
             .map { String($0) }
             + "ABCDEFGHIJKLMNOPQRSTUVWXYZ".map { String($0) }
             + "0123456789".map { String($0) }
             + ["-", "_", "+", "*", "\"", "%", "/"]
-        return names.compactMap { bridge.register(named: $0) }
+        return names.compactMap {
+            VimSessionSupport.registerInfo(session: session, named: $0)
+        }
     }
 
     /// Marks the buffer saved after the shell wrote it (`:w`).
     public func markSaved() {
-        bridge.markSaved()
+        session.markSaved()
         _ = refresh()
     }
 
     /// Marks the buffer modified again after a failed write
     /// (the engine cleared the flag when the `:w` effect fired).
     public func markModified() {
-        bridge.markModified()
+        session.markModified()
         _ = refresh()
     }
 
@@ -226,6 +310,12 @@ public final class VimController {
 
     // MARK: - Internals
 
+    private func snapshotDrainingEffects() -> VimSnapshot {
+        let effects = pendingEffects
+        pendingEffects = []
+        return VimSessionSupport.snapshot(session: session, effects: effects)
+    }
+
     private func publish(_ snapshot: VimSnapshot) -> VimSnapshot {
         lastSnapshot = snapshot
         lastUnnamedRegisterText = unnamedRegisterText(in: snapshot)
@@ -239,7 +329,9 @@ public final class VimController {
     /// Whether two snapshots differ in anything the view renders
     /// (text, cursor, mode, pendings, cmdline, effects). Register
     /// churn alone does not repaint.
-    static func hasObservableChange(from before: VimSnapshot?, to after: VimSnapshot) -> Bool {
+    static func hasObservableChange(
+        from before: VimSnapshot?, to after: VimSnapshot
+    ) -> Bool {
         guard let before else { return true }
         return before.text != after.text
             || before.cursor != after.cursor

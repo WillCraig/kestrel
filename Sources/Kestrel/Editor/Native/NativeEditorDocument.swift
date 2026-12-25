@@ -427,6 +427,15 @@ public final class NativeEditorDocument {
         return (lineIndex + 1, column + 1)
     }
 
+    /// Notifies observers after a bridge (`EditorVimSession`) mutates
+    /// the exposed `Editor` directly instead of going through a document
+    /// wrapper method. The Editor remains the single text/selection/undo
+    /// authority; this only runs fold sync, cache invalidation and the
+    /// coalesced `Change` projection.
+    func notifyDirectEngineMutation() {
+        notifyChange()
+    }
+
     private func notifyChange() {
         if isNotifyingChange {
             pendingChangeNotification = true
