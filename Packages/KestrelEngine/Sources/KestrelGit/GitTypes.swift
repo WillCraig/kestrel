@@ -35,6 +35,7 @@ public enum GitError: Error, Equatable, LocalizedError, CustomStringConvertible,
     case branchNotFound(String)
     case checkoutConflict([String])
     case refEdit(String)
+    case clone(String)
 
     public var description: String {
         switch self {
@@ -69,6 +70,7 @@ public enum GitError: Error, Equatable, LocalizedError, CustomStringConvertible,
         case .checkoutConflict(let paths):
             return "checkout would overwrite uncommitted changes in \(paths.count) path(s)"
         case .refEdit(let m): return "reference update failed: \(m)"
+        case .clone(let m): return "clone failed: \(m)"
         }
     }
 

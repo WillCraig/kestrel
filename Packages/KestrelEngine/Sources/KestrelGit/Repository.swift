@@ -292,8 +292,8 @@ public final class Repository: @unchecked Sendable {
             if ch == "\"" {
                 if !out.isEmpty || inQuotes {
                     out += pendingSpace
-                    pendingSpace = ""
                 }
+                pendingSpace = ""
                 inQuotes.toggle()
                 index = raw.index(after: index)
                 continue
