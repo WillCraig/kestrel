@@ -516,7 +516,7 @@ final class TaskRunnerTests: XCTestCase {
     }
 
     @MainActor
-    func testCapiTransportWithoutChannelIsHonest() async {
+    func testRemoteExecTransportWithoutChannelIsHonest() async {
         // No frame channel vended: the live transport must say so
         // plainly, name the command, and finish `unavailable` —
         // never fake a run.
