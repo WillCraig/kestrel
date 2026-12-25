@@ -45,13 +45,20 @@ public struct SearchOptions: Equatable, Sendable {
     public var searchHidden: Bool
     public var respectIgnore: Bool
     public var threads: Int
+    /// Directory names skipped at every depth (on top of the project
+    /// scanner's own ignore rules), e.g. editor-generated build folders.
+    public var ignoredDirectoryNames: [String]
+    /// Files larger than this byte count are skipped without being
+    /// read or counted as searched. Nil means no limit.
+    public var maxFileBytes: Int?
 
     public init(pattern: String) { self = .literal(pattern) }
     public static func literal(_ pattern: String) -> SearchOptions {
         SearchOptions(
             pattern: pattern, kind: .literal, caseSensitivity: .smart, wholeWord: false,
             includeGlobs: [], excludeGlobs: [], maxResults: nil, followLinks: false,
-            searchHidden: false, respectIgnore: true, threads: 0)
+            searchHidden: false, respectIgnore: true, threads: 0,
+            ignoredDirectoryNames: [], maxFileBytes: nil)
     }
     public static func regex(_ pattern: String) -> SearchOptions {
         var o = SearchOptions.literal(pattern)
@@ -61,7 +68,8 @@ public struct SearchOptions: Equatable, Sendable {
     private init(
         pattern: String, kind: PatternKind, caseSensitivity: CaseSensitivity, wholeWord: Bool,
         includeGlobs: [String], excludeGlobs: [String], maxResults: Int?, followLinks: Bool,
-        searchHidden: Bool, respectIgnore: Bool, threads: Int
+        searchHidden: Bool, respectIgnore: Bool, threads: Int,
+        ignoredDirectoryNames: [String], maxFileBytes: Int?
     ) {
         self.pattern = pattern
         self.kind = kind
@@ -74,6 +82,8 @@ public struct SearchOptions: Equatable, Sendable {
         self.searchHidden = searchHidden
         self.respectIgnore = respectIgnore
         self.threads = threads
+        self.ignoredDirectoryNames = ignoredDirectoryNames
+        self.maxFileBytes = maxFileBytes
     }
     public func withCase(_ c: CaseSensitivity) -> SearchOptions {
         var o = self
@@ -103,6 +113,16 @@ public struct SearchOptions: Equatable, Sendable {
     public func withThreads(_ v: Int) -> SearchOptions {
         var o = self
         o.threads = v
+        return o
+    }
+    public func withIgnoredDirectories(_ names: [String]) -> SearchOptions {
+        var o = self
+        o.ignoredDirectoryNames = names
+        return o
+    }
+    public func withMaxFileBytes(_ bytes: Int?) -> SearchOptions {
+        var o = self
+        o.maxFileBytes = bytes
         return o
     }
 }
@@ -379,26 +399,15 @@ private func matchLine(_ line: String, matcher: Matcher, wholeWord: Bool) -> [Ma
             }
         }
     case .regex(let regex, _):
-        var at = 0
-        var prevNonemptyEnd: Int? = nil
-        while at <= scalars.count {
-            let sub = String(String.UnicodeScalarView(scalars[at..<scalars.count]))
-            guard let m = regex.find(in: sub) else { break }
-            let startRel = at + m.start
-            let endRel = at + m.end
-            let empty = startRel == endRel
-            let atEnd = endRel >= scalars.count
-            if empty && prevNonemptyEnd == startRel {
-                if atEnd { break }
-                at = endRel + 1
-                continue
+        // Use the engine's find_iter semantics directly over the whole
+        // line so line anchors see their real context (slicing off a
+        // prefix would turn every suffix start into a false `^`).
+        for m in regex.findIter(in: line) {
+            if wordOK(m.start, m.end) {
+                let start = min(max(m.start, 0), scalars.count)
+                let end = min(max(m.end, start), scalars.count)
+                ranges.append(MatchRange(start: utf8Offsets[start], end: utf8Offsets[end]))
             }
-            if wordOK(startRel, endRel) {
-                ranges.append(MatchRange(start: utf8Offsets[startRel], end: utf8Offsets[endRel]))
-                prevNonemptyEnd = empty ? nil : endRel
-            }
-            if atEnd { break }
-            at = empty ? endRel + 1 : endRel
         }
     }
     return ranges
@@ -493,6 +502,7 @@ private func collectSearchFiles(
     scanOpts.respectGitExclude = options.respectIgnore
     scanOpts.respectParentIgnores = options.respectIgnore
     scanOpts.useDefaultIgnores = false
+    scanOpts.ignoredDirNames = options.ignoredDirectoryNames
     var files: [String] = []
     var skipped: UInt64 = 0
     if let tree = try? FileTree.scan(root: prepared.root, options: scanOpts) {
@@ -526,11 +536,20 @@ private func collectSearchFiles(
 
 private func searchFile(
     _ path: String, prepared: PreparedSearch, options: SearchOptions, emit: (SearchMatch) -> Bool
-) -> (matches: Int, bytes: UInt64) {
-    guard let data = FileManager.default.contents(atPath: path) else { return (0, 0) }
+) -> (matches: Int, bytes: UInt64, searched: Bool) {
+    if let maxBytes = options.maxFileBytes {
+        let size =
+            (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?
+            .intValue ?? Int.max
+        if size > maxBytes { return (0, 0, false) }
+    }
+    guard let data = FileManager.default.contents(atPath: path) else { return (0, 0, false) }
     var bytes = Array(data)
+    if let maxBytes = options.maxFileBytes, bytes.count > maxBytes {
+        return (0, UInt64(bytes.count), false)
+    }
     // Binary skip (NUL byte anywhere).
-    if bytes.contains(0) { return (0, UInt64(bytes.count)) }
+    if bytes.contains(0) { return (0, UInt64(bytes.count), false) }
     // Strip a leading UTF-8 BOM so line 1 coordinates begin after it.
     if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
         bytes.removeFirst(3)
@@ -544,7 +563,7 @@ private func searchFile(
         let match = SearchMatch(path: path, lineNumber: UInt64(idx + 1), line: line, ranges: ranges)
         if !emit(match) { break }
     }
-    return (lines.count, UInt64(bytes.count))
+    return (lines.count, UInt64(bytes.count), true)
 }
 
 private final class SearchShared {
@@ -602,11 +621,11 @@ private func runSearch(
     }
     for path in files {
         if shared.stopped() { break }
-        shared.stats.filesSearched += 1
         var first = true
-        _ = searchFile(path, prepared: prepared, options: options) { match in
+        let outcome = searchFile(path, prepared: prepared, options: options) { match in
             shared.emit(match, firstInFile: &first)
         }
+        if outcome.searched { shared.stats.filesSearched += 1 }
         let size =
             (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?
             .uint64Value ?? 0
@@ -868,4 +887,42 @@ public func previewReplaceWithOptions(
 ) throws -> ReplacePreview {
     _ = try Matcher.compile(options)
     return buildPreview(matches, options: options, replacement: replacement)
+}
+
+// MARK: - Single-line matching and replacement
+
+/// Validates a search pattern/globs without touching the filesystem.
+/// Used by transports that hand the walk to a remote host but still
+/// want to reject unsupported pattern constructs up front with the
+/// same linear-time dialect as local search.
+public func validateSearchOptions(_ options: SearchOptions) throws {
+    _ = try Matcher.compile(options)
+    _ = try compileGlobs(options.includeGlobs)
+    _ = try compileGlobs(options.excludeGlobs)
+}
+
+/// All non-overlapping matches of `options` in one line (no line
+/// terminator), as UTF-8 byte ranges into `line` — the same matcher
+/// and ranges file search emits. Throws `SearchError` for an empty
+/// pattern or an invalid regex.
+public func lineMatchRanges(_ line: String, options: SearchOptions) throws -> [MatchRange] {
+    let matcher = try Matcher.compile(options)
+    return matchLine(line, matcher: matcher, wholeWord: options.wholeWord)
+}
+
+/// Replaces every match in one line using the same matcher and capture
+/// template expansion as `previewReplaceWithOptions`; returns the new
+/// line and replacement count. Preview and apply share this function
+/// so a previewed line is exactly what a replace writes.
+public func replaceLine(
+    _ line: String, options: SearchOptions, replacement: String
+) throws -> (line: String, count: Int) {
+    let ranges = try lineMatchRanges(line, options: options)
+    guard !ranges.isEmpty else { return (line, 0) }
+    let match = SearchMatch(
+        path: "", lineNumber: 1, line: line, ranges: ranges)
+    let preview = try previewReplaceWithOptions(
+        [match], options: options, replacement: replacement)
+    guard let first = preview.files.first?.lines.first else { return (line, 0) }
+    return (first.replaced, preview.totalMatches)
 }

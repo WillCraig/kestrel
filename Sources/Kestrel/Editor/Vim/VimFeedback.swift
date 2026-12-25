@@ -1,4 +1,5 @@
 import Foundation
+import KestrelRegex
 
 /// Vim feedback polish (issue #51): the shell-side planners that
 /// turn pinned core exports into the status-bar search count and
@@ -35,7 +36,7 @@ public struct VimSearchMatchCount: Equatable {
 /// counting is shell-side (issue #100): *plain* patterns (no Vim
 /// regex metacharacters or escapes) use a literal scan; regex
 /// patterns go through `translatedRegexPattern`, a conservative
-/// Vim-magic → ICU translation mirroring the pinned engine's
+/// Vim-magic → KestrelRegex translation mirroring the pinned engine's
 /// `translate_vim_regex` (`crates/vim/src/search.rs`).
 /// Constructs the subset cannot spell exactly — mode switches
 /// (`\v`/`\V`/`\m`/`\M`), `\@` atoms, backreferences, malformed
@@ -132,12 +133,11 @@ public enum VimSearchCountPlanner {
         return VimSearchMatchCount(current: currentIndex + 1, total: matches.count)
     }
 
-    /// Regex count (issue #100): translate the Vim-magic pattern
-    /// to ICU, then stream matches over the text without
-    /// materializing every range. The current match is the first
-    /// computed match equal to the incsearch preview (or, after
-    /// submit, starting at the caret); no such match hides the
-    /// count, exactly like the plain path.
+    /// Regex count (issue #100): translate the Vim-magic pattern to
+    /// the linear-time KestrelRegex dialect, then stream matches over
+    /// the text. The current match is the first computed match equal to
+    /// the incsearch preview (or, after submit, starting at the caret);
+    /// no such match hides the count, exactly like the plain path.
     private static func regexMatchCount(
         pattern: String,
         text: String,
@@ -146,8 +146,7 @@ public enum VimSearchCountPlanner {
     ) -> VimSearchMatchCount? {
         guard !text.isEmpty,
               let translated = translatedRegexPattern(pattern),
-              let regex = try? NSRegularExpression(
-                  pattern: translated.pattern, options: [.anchorsMatchLines])
+              let regex = try? KestrelRegex.Regex(translated.pattern, options: [.multiLine])
         else { return nil }
         let preview = incsearchRange.map {
             VimOffsetConverter.characterRange(forScalarRange: $0, in: text)
@@ -156,24 +155,19 @@ public enum VimSearchCountPlanner {
             ? VimOffsetConverter.characterOffset(
                 forScalarOffset: cursorScalarOffset, in: text)
             : nil
-        let map = UTF16OffsetMap(text)
         var total = 0
         var currentIndex: Int?
-        regex.enumerateMatches(
-            in: text, options: [],
-            range: NSRange(location: 0, length: (text as NSString).length)
-        ) { result, _, _ in
-            guard let result else { return }
-            var utf16Range = result.range(at: 0)
-            if translated.hasTrimGroup {
+        for match in regex.findIter(in: text) {
+            var scalarRange = match.start..<match.end
+            if translated.hasTrimGroup, match.captures.count > 1,
+               let group = match.captures[1] {
                 // `\zs` opens the only capturing group (user
                 // groups translate to `(?:`), so group 1 is the
                 // trimmed match range when it participated.
-                let group = result.range(at: 1)
-                if group.location != NSNotFound { utf16Range = group }
+                scalarRange = group.start..<group.end
             }
-            let charRange = map.charRange(
-                forUTF16Range: utf16Range.lowerBound..<utf16Range.upperBound)
+            let charRange = VimOffsetConverter.characterRange(
+                forScalarRange: scalarRange, in: text)
             if currentIndex == nil {
                 if let preview, charRange == preview {
                     currentIndex = total
@@ -187,7 +181,7 @@ public enum VimSearchCountPlanner {
         return VimSearchMatchCount(current: currentIndex + 1, total: total)
     }
 
-    /// Translates a Vim *magic* regex to an ICU pattern sound
+    /// Translates a Vim *magic* regex to a KestrelRegex pattern sound
     /// enough to count with, or nil when the pattern uses a
     /// construct outside the supported subset (the caller then
     /// hides the count). Mirrors the pinned engine's
@@ -196,11 +190,10 @@ public enum VimSearchCountPlanner {
     /// mode switches (`\v`/`\V`/`\m`/`\M`) return nil instead of
     /// switching dialects; user groups `\(...\)` become
     /// non-capturing so group 1 is always the `\zs` trim group
-    /// (`hasTrimGroup`); `\<`/`\>` become lookarounds (ICU has
-    /// no `\b{start}`/`\b{end}`); `\{,m}` normalizes to `{0,m}`
-    /// (ICU rejects the bare form — probed). `hasTrimGroup` is
-    /// true when a `\zs` was seen: callers then read group 1's
-    /// range as the match range, like the engine's
+    /// (`hasTrimGroup`); `\<`/`\>` become the linear word anchors
+    /// `\b{start}`/`\b{end}`; `\{,m}` normalizes to `{0,m}`.
+    /// `hasTrimGroup` is true when a `\zs` was seen: callers then
+    /// read group 1's range as the match range, like the engine's
     /// `match_range`. Internal for unit tests.
     static func translatedRegexPattern(
         _ pattern: String
@@ -234,9 +227,9 @@ public enum VimSearchCountPlanner {
                 case "d", "D", "s", "S", "w", "W":
                     out.append("\\"); out.append(escaped); atStart = false
                 case "<":
-                    out += "(?<!\\w)(?=\\w)"; atStart = false
+                    out += "\\b{start}"; atStart = false
                 case ">":
-                    out += "(?<=\\w)(?!\\w)"; atStart = false
+                    out += "\\b{end}"; atStart = false
                 case "n":
                     out.append("\n"); atStart = false
                 case "t":

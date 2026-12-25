@@ -83,6 +83,8 @@ targets:
       - package: KestrelEngine
         product: KestrelEditor
       - package: KestrelEngine
+        product: KestrelSearch
+      - package: KestrelEngine
         product: KestrelSyntax
       - package: KestrelEngine
         product: KestrelTheme

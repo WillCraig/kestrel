@@ -213,11 +213,8 @@ final class EditorLiveSyntaxFindTests: XCTestCase {
         let docMatches = try document.findMatches(query: "a", options: options)
         let coreMatches = try EditorFindEngine.findAll(
             query: "a", options: options, in: text)
-        let mirrorMatches = try FindReplaceEngine.findAll(
-            query: "a", options: options, in: text)
         XCTAssertEqual(docMatches.count, 4)
         XCTAssertEqual(docMatches, coreMatches)
-        XCTAssertEqual(docMatches, mirrorMatches)
         XCTAssertEqual(docMatches.map(\.range), [1..<2, 3..<4, 6..<7, 9..<10])
 
         // Regex + case-insensitive + whole-word parity.
@@ -332,7 +329,7 @@ final class EditorLiveSyntaxFindTests: XCTestCase {
         model.query = "a"
         model.options = AppFindOptions(caseSensitive: true)
         model.refresh(document: document, caretCharIndex: 0)
-        XCTAssertEqual(model.matches.count, FindReplaceEngine.maxMatches)
+        XCTAssertEqual(model.matches.count, FindLimits.maxMatches)
         XCTAssertEqual(model.highlightRanges.count, FindReplaceViewModel.maxHighlightRanges)
         XCTAssertNil(model.errorMessage)
 

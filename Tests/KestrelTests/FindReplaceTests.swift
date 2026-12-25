@@ -21,7 +21,7 @@ final class FindReplaceTests: XCTestCase {
     // MARK: - Literal finding
 
     func testLiteralFindsAllWithExactRanges() throws {
-        let matches = try FindReplaceEngine.findAll(
+        let matches = try EditorFindEngine.findAll(
             query: "foo", options: AppFindOptions(), in: "foo bar foo")
         XCTAssertEqual(matches.map(\.range), [0..<3, 8..<11])
         XCTAssertEqual(matches.map(\.matchedText), ["foo", "foo"])
@@ -32,17 +32,17 @@ final class FindReplaceTests: XCTestCase {
 
     func testCaseSensitivityToggle() throws {
         let text = "Foo FOO foo"
-        let sensitive = try FindReplaceEngine.findAll(
+        let sensitive = try EditorFindEngine.findAll(
             query: "foo", options: AppFindOptions(caseSensitive: true), in: text)
         XCTAssertEqual(sensitive.count, 1)
-        let insensitive = try FindReplaceEngine.findAll(
+        let insensitive = try EditorFindEngine.findAll(
             query: "foo", options: AppFindOptions(caseSensitive: false), in: text)
         XCTAssertEqual(insensitive.count, 3)
         XCTAssertEqual(insensitive.map(\.matchedText), ["Foo", "FOO", "foo"])
     }
 
     func testCaseInsensitiveUnicode() throws {
-        let matches = try FindReplaceEngine.findAll(
+        let matches = try EditorFindEngine.findAll(
             query: "éclair", options: AppFindOptions(caseSensitive: false),
             in: "Éclair éclair")
         XCTAssertEqual(matches.count, 2)
@@ -50,16 +50,16 @@ final class FindReplaceTests: XCTestCase {
 
     func testWholeWordBoundaries() throws {
         let text = "cat scatter cat _cat cat_"
-        let whole = try FindReplaceEngine.findAll(
+        let whole = try EditorFindEngine.findAll(
             query: "cat", options: AppFindOptions(caseSensitive: true, wholeWord: true), in: text)
         XCTAssertEqual(whole.map(\.range), [0..<3, 12..<15])
-        let partial = try FindReplaceEngine.findAll(
+        let partial = try EditorFindEngine.findAll(
             query: "cat", options: AppFindOptions(caseSensitive: true), in: text)
         XCTAssertEqual(partial.count, 5)
     }
 
     func testMultilineLiteralNeedleAndLineColumn() throws {
-        let matches = try FindReplaceEngine.findAll(
+        let matches = try EditorFindEngine.findAll(
             query: "b\nc", options: AppFindOptions(caseSensitive: true), in: "ab\ncd\nb\nc")
         XCTAssertEqual(matches.count, 2)
         XCTAssertEqual(matches[0].range, 1..<4)
@@ -71,9 +71,9 @@ final class FindReplaceTests: XCTestCase {
     }
 
     func testEmptyQueryMatchesNothing() throws {
-        XCTAssertTrue(try FindReplaceEngine.findAll(
+        XCTAssertTrue(try EditorFindEngine.findAll(
             query: "", options: AppFindOptions(), in: "abc").isEmpty)
-        let replaced = try FindReplaceEngine.replaceAll(
+        let replaced = try EditorFindEngine.replaceAll(
             in: "abc", query: "", replacement: "x", options: AppFindOptions())
         XCTAssertEqual(replaced.text, "abc")
         XCTAssertEqual(replaced.count, 0)
@@ -82,7 +82,7 @@ final class FindReplaceTests: XCTestCase {
     func testNoOverlapLeftmost() throws {
         // "aa" in "aaaaa": three non-overlapping from the left,
         // one trailing "a" left over — never the overlapping ones.
-        let matches = try FindReplaceEngine.findAll(
+        let matches = try EditorFindEngine.findAll(
             query: "aa", options: AppFindOptions(caseSensitive: true), in: "aaaaa")
         XCTAssertEqual(matches.map(\.range), [0..<2, 2..<4])
     }
@@ -90,11 +90,11 @@ final class FindReplaceTests: XCTestCase {
     // MARK: - Regex finding
 
     func testRegexBasicsAndAnchors() throws {
-        let digits = try FindReplaceEngine.findAll(
+        let digits = try EditorFindEngine.findAll(
             query: "\\d+", options: AppFindOptions(useRegex: true), in: "a12 b3")
         XCTAssertEqual(digits.map(\.matchedText), ["12", "3"])
 
-        let anchored = try FindReplaceEngine.findAll(
+        let anchored = try EditorFindEngine.findAll(
             query: "^b", options: AppFindOptions(useRegex: true), in: "a\nb\nb")
         XCTAssertEqual(anchored.count, 2)
         XCTAssertEqual(anchored.map(\.line), [1, 2])
@@ -102,16 +102,16 @@ final class FindReplaceTests: XCTestCase {
 
     func testRegexCaseAndWholeWordFilters() throws {
         let text = "Solve solve solved"
-        let insensitive = try FindReplaceEngine.findAll(
+        let insensitive = try EditorFindEngine.findAll(
             query: "solve", options: AppFindOptions(caseSensitive: false, useRegex: true), in: text)
         XCTAssertEqual(insensitive.count, 3)
-        let whole = try FindReplaceEngine.findAll(
+        let whole = try EditorFindEngine.findAll(
             query: "solve", options: AppFindOptions(caseSensitive: false, wholeWord: true, useRegex: true), in: text)
         XCTAssertEqual(whole.count, 2)
     }
 
     func testZeroLengthRegexMatchesTerminateAndCover() throws {
-        let matches = try FindReplaceEngine.findAll(
+        let matches = try EditorFindEngine.findAll(
             query: "x*", options: AppFindOptions(useRegex: true), in: "abx")
         XCTAssertTrue(matches.contains { $0.matchedText == "x" && $0.range == 2..<3 })
         // Ranges ascend and stay in bounds (the engine must never
@@ -121,53 +121,89 @@ final class FindReplaceTests: XCTestCase {
         for match in matches {
             XCTAssertTrue(match.range.lowerBound >= 0 && match.range.upperBound <= 3)
         }
-        let replaced = try FindReplaceEngine.replaceAll(
+        let replaced = try EditorFindEngine.replaceAll(
             in: "abx", query: "x*", replacement: "-", options: AppFindOptions(useRegex: true))
         XCTAssertEqual(replaced.count, matches.count)
         XCTAssertFalse(replaced.text.contains("x"), "the x match is replaced like any other")
     }
 
     func testInvalidRegexThrows() {
-        XCTAssertThrowsError(try FindReplaceEngine.findAll(
+        XCTAssertThrowsError(try EditorFindEngine.findAll(
             query: "[", options: AppFindOptions(useRegex: true), in: "abc")) { error in
+            XCTAssertEqual(error as? EditorFindError, .invalidPattern)
+        }
+        XCTAssertThrowsError(try EditorFindEngine.replaceAll(
+            in: "abc", query: "(", replacement: "x", options: AppFindOptions(useRegex: true)))
+        XCTAssertThrowsError(try ProjectSearchReplacer.replacedLine(
+            "abc", query: "[", replacement: "x", options: AppFindOptions(useRegex: true))) {
+            error in
             guard case AppFindError.invalidRegex = error else {
                 return XCTFail("expected invalidRegex, got \(error)")
             }
         }
-        XCTAssertThrowsError(try FindReplaceEngine.replaceAll(
-            in: "abc", query: "(", replacement: "x", options: AppFindOptions(useRegex: true)))
-        XCTAssertThrowsError(try FindReplaceEngine.validate(
-            query: "[", options: AppFindOptions(useRegex: true)))
         // The same text is a perfectly good literal.
-        XCTAssertNoThrow(try FindReplaceEngine.validate(
-            query: "[", options: AppFindOptions(useRegex: false)))
+        XCTAssertNoThrow(try ProjectSearchReplacer.replacedLine(
+            "abc", query: "[", replacement: "x", options: AppFindOptions(useRegex: false)))
+    }
+
+    @MainActor
+    func testLinearDialectRejectsLookaroundAndBackreferencesInBothPaths() throws {
+        // Issue #184: one regex engine — patterns the linear-time
+        // dialect rejects are invalid in in-file find and project
+        // search/replace alike, never silently answered by ICU.
+        let invalid = ["(?=a)", "(?<=a)b", "(?!a)", "(a)\\1"]
+        let options = AppFindOptions(useRegex: true)
+        for query in invalid {
+            XCTAssertThrowsError(try EditorFindEngine.findAll(
+                query: query, options: options, in: "ab")) { error in
+                XCTAssertEqual(error as? EditorFindError, .invalidPattern, query)
+            }
+            XCTAssertThrowsError(try ProjectSearchReplacer.replacedLine(
+                "ab", query: query, replacement: "x", options: options), query) { error in
+                guard case AppFindError.invalidRegex = error else {
+                    return XCTFail("expected invalidRegex for \(query), got \(error)")
+                }
+            }
+        }
+        // The find bar surfaces the invalid-pattern state for both the
+        // text path and the live-document path.
+        let model = FindReplaceViewModel()
+        model.options = options
+        model.query = "(?=a)"
+        model.refresh(text: "ab", caretCharIndex: 0)
+        XCTAssertEqual(model.statusText, "Invalid regular expression")
+        XCTAssertTrue(model.matches.isEmpty)
+        let document = NativeEditorDocument(path: "", text: "ab", baseline: .currentText)
+        model.refresh(document: document, caretCharIndex: 0)
+        XCTAssertEqual(model.statusText, "Invalid regular expression")
+        XCTAssertTrue(model.matches.isEmpty)
     }
 
     // MARK: - Replacing
 
     func testReplaceAllLiteralVerbatim() throws {
-        let result = try FindReplaceEngine.replaceAll(
+        let result = try EditorFindEngine.replaceAll(
             in: "foo foo", query: "foo", replacement: "bar $1 $$", options: AppFindOptions())
         XCTAssertEqual(result.text, "bar $1 $$ bar $1 $$")
         XCTAssertEqual(result.count, 2)
     }
 
     func testReplaceAllRegexCaptures() throws {
-        let swapped = try FindReplaceEngine.replaceAll(
+        let swapped = try EditorFindEngine.replaceAll(
             in: "a@b c@d", query: "(\\w+)@(\\w+)", replacement: "$2@$1",
             options: AppFindOptions(useRegex: true))
         XCTAssertEqual(swapped.text, "b@a d@c")
         XCTAssertEqual(swapped.count, 2)
 
-        let whole = try FindReplaceEngine.replaceAll(
+        let whole = try EditorFindEngine.replaceAll(
             in: "x1y", query: "\\d", replacement: "<$0>", options: AppFindOptions(useRegex: true))
         XCTAssertEqual(whole.text, "x<1>y")
 
-        let escapedDollar = try FindReplaceEngine.replaceAll(
+        let escapedDollar = try EditorFindEngine.replaceAll(
             in: "a1b2", query: "\\d", replacement: "$$", options: AppFindOptions(useRegex: true))
         XCTAssertEqual(escapedDollar.text, "a$b$")
 
-        let named = try FindReplaceEngine.replaceAll(
+        let named = try EditorFindEngine.replaceAll(
             in: "key=value", query: "(?<k>\\w+)=(?<v>\\w+)", replacement: "${v}=${k}",
             options: AppFindOptions(useRegex: true))
         XCTAssertEqual(named.text, "value=key")
@@ -175,50 +211,52 @@ final class FindReplaceTests: XCTestCase {
 
     func testExpandedReplacementForSingleMatch() throws {
         let text = "abc@def"
-        let matches = try FindReplaceEngine.findAll(
+        let matches = try EditorFindEngine.findAll(
             query: "(\\w+)@(\\w+)", options: AppFindOptions(useRegex: true), in: text)
-        let expanded = try FindReplaceEngine.expandedReplacement(
+        let expanded = try EditorFindEngine.replacementEdit(
             for: matches[0], in: text, query: "(\\w+)@(\\w+)",
             replacement: "$2/$1", options: AppFindOptions(useRegex: true))
-        XCTAssertEqual(expanded, "def/abc")
+        XCTAssertEqual(expanded?.range, 0..<7)
+        XCTAssertEqual(expanded?.insertion, "def/abc")
 
         let literalMatch = AppFindMatch(range: 0..<3, matchedText: "abc", line: 0, column: 0)
-        let verbatim = try FindReplaceEngine.expandedReplacement(
+        let verbatim = try EditorFindEngine.replacementEdit(
             for: literalMatch, in: text, query: "abc", replacement: "$1",
             options: AppFindOptions())
-        XCTAssertEqual(verbatim, "$1", "literal mode inserts the replacement verbatim")
+        XCTAssertEqual(verbatim?.range, 0..<3)
+        XCTAssertEqual(verbatim?.insertion, "$1", "literal mode inserts the replacement verbatim")
     }
 
     // MARK: - Navigation indices
 
     private func threeMatches() throws -> [AppFindMatch] {
-        try FindReplaceEngine.findAll(
+        try EditorFindEngine.findAll(
             query: "a", options: AppFindOptions(caseSensitive: true), in: "a a a")
     }
 
     func testContainingOrAfter() throws {
         let matches = try threeMatches()
-        XCTAssertEqual(FindReplaceEngine.indexOfMatch(containingOrAfter: 0, in: matches), 0)
-        XCTAssertEqual(FindReplaceEngine.indexOfMatch(containingOrAfter: 1, in: matches), 0,
+        XCTAssertEqual(FindNavigation.indexOfMatch(containingOrAfter: 0, in: matches), 0)
+        XCTAssertEqual(FindNavigation.indexOfMatch(containingOrAfter: 1, in: matches), 0,
                        "caret at a match's end still belongs to it (the just-revealed state)")
-        XCTAssertEqual(FindReplaceEngine.indexOfMatch(containingOrAfter: 2, in: matches), 1)
-        XCTAssertEqual(FindReplaceEngine.indexOfMatch(containingOrAfter: 3, in: matches), 1)
-        XCTAssertEqual(FindReplaceEngine.indexOfMatch(containingOrAfter: 4, in: matches), 2)
-        XCTAssertEqual(FindReplaceEngine.indexOfMatch(containingOrAfter: 99, in: matches), 0,
+        XCTAssertEqual(FindNavigation.indexOfMatch(containingOrAfter: 2, in: matches), 1)
+        XCTAssertEqual(FindNavigation.indexOfMatch(containingOrAfter: 3, in: matches), 1)
+        XCTAssertEqual(FindNavigation.indexOfMatch(containingOrAfter: 4, in: matches), 2)
+        XCTAssertEqual(FindNavigation.indexOfMatch(containingOrAfter: 99, in: matches), 0,
                        "past the end wraps to the first match")
-        XCTAssertNil(FindReplaceEngine.indexOfMatch(containingOrAfter: 0, in: []))
+        XCTAssertNil(FindNavigation.indexOfMatch(containingOrAfter: 0, in: []))
     }
 
     func testAfterBeforeWrap() throws {
         let matches = try threeMatches()
-        XCTAssertEqual(FindReplaceEngine.indexOfMatch(after: nil, in: matches), 0)
-        XCTAssertEqual(FindReplaceEngine.indexOfMatch(after: 0, in: matches), 1)
-        XCTAssertEqual(FindReplaceEngine.indexOfMatch(after: 2, in: matches), 0)
-        XCTAssertEqual(FindReplaceEngine.indexOfMatch(before: nil, in: matches), 2)
-        XCTAssertEqual(FindReplaceEngine.indexOfMatch(before: 2, in: matches), 1)
-        XCTAssertEqual(FindReplaceEngine.indexOfMatch(before: 0, in: matches), 2)
-        XCTAssertNil(FindReplaceEngine.indexOfMatch(after: 0, in: []))
-        XCTAssertNil(FindReplaceEngine.indexOfMatch(before: 0, in: []))
+        XCTAssertEqual(FindNavigation.indexOfMatch(after: nil, in: matches), 0)
+        XCTAssertEqual(FindNavigation.indexOfMatch(after: 0, in: matches), 1)
+        XCTAssertEqual(FindNavigation.indexOfMatch(after: 2, in: matches), 0)
+        XCTAssertEqual(FindNavigation.indexOfMatch(before: nil, in: matches), 2)
+        XCTAssertEqual(FindNavigation.indexOfMatch(before: 2, in: matches), 1)
+        XCTAssertEqual(FindNavigation.indexOfMatch(before: 0, in: matches), 2)
+        XCTAssertNil(FindNavigation.indexOfMatch(after: 0, in: []))
+        XCTAssertNil(FindNavigation.indexOfMatch(before: 0, in: []))
     }
 
     // MARK: - View model
@@ -399,19 +437,21 @@ final class FindReplaceTests: XCTestCase {
         XCTAssertEqual(regex.map(\.range), [0..<2, 6..<8, 9..<11])
     }
 
-    func testCoreFindAllReusedHandleAcrossEditsMatchesMirror() throws {
-        // Wave-2C S3: `findAll` reuses/incrementally syncs its
-        // cached shadow editor across calls; results must match
-        // the Swift mirror on every text version, including after
-        // insertions and deletions synced by diff.
+    @MainActor
+    func testCoreFindAllMatchesDocumentAcrossEdits() throws {
+        // The text-snapshot path (`EditorFindEngine`) and the live
+        // document path (`NativeEditorDocument.findMatches`) use the
+        // same KestrelEditor engine and must agree on every text.
         let options = AppFindOptions(caseSensitive: true)
         for text in ["foo foo", "xfoo foo", "foo", "foo bar foo foo", ""] {
             let core = try EditorFindEngine.findAll(query: "foo", options: options, in: text)
-            let mirror = try FindReplaceEngine.findAll(query: "foo", options: options, in: text)
-            XCTAssertEqual(core.map(\.range), mirror.map(\.range), "text: \(text)")
-            XCTAssertEqual(core.map(\.matchedText), mirror.map(\.matchedText), "text: \(text)")
+            let document = NativeEditorDocument(
+                path: "", text: text, baseline: .currentText)
+            let doc = try document.findMatches(query: "foo", options: options)
+            XCTAssertEqual(core.map(\.range), doc.map(\.range), "text: \(text)")
+            XCTAssertEqual(core.map(\.matchedText), doc.map(\.matchedText), "text: \(text)")
         }
-        // Repeat the first text: cache hit across the sequence.
+        // Repeat the first text: independent snapshots agree again.
         let again = try EditorFindEngine.findAll(query: "foo", options: options, in: "foo foo")
         XCTAssertEqual(again.map(\.range), [0..<3, 4..<7])
     }

@@ -1,4 +1,5 @@
 import Foundation
+import KestrelSearch
 
 /// Project-wide search (issue #37): one hit per match, grouped by
 /// file for the panel, with a replace planner that previews and
@@ -129,59 +130,6 @@ public protocol ProjectSearchTransport {
     ) -> ProjectSearchCancellable
 }
 
-// MARK: - Glob matching
-
-/// Matches an include glob against a workspace-relative path.
-/// Simplified VS Code-style semantics, pinned by tests: `*` any
-/// run except `/`, `**` any run including `/` (`**/` may also
-/// match zero directories), `?` one non-`/` character. A pattern
-/// with no `/` matches the file name only; a leading `/` is
-/// stripped. Malformed patterns are treated literally (the `*`
-/// tokens simply never special-case beyond the rules above).
-public func globMatches(pattern: String, path: String) -> Bool {
-    var pat = pattern
-    if pat.hasPrefix("/") { pat.removeFirst() }
-    let target = pat.contains("/")
-        ? path
-        : (path as NSString).lastPathComponent
-    return globMatch(pattern: Array(pat), text: Array(target))
-}
-
-private func globMatch(pattern: [Character], text: [Character]) -> Bool {
-    var memo: [Int: Bool] = [:]
-    func match(_ p: Int, _ t: Int) -> Bool {
-        let key = p * (text.count + 1) + t
-        if let cached = memo[key] { return cached }
-        let result = matchUncached(p, t)
-        memo[key] = result
-        return result
-    }
-    func matchUncached(_ p: Int, _ t: Int) -> Bool {
-        if p >= pattern.count { return t >= text.count }
-        if pattern[p] == "*" {
-            let isDouble = p + 1 < pattern.count && pattern[p + 1] == "*"
-            let next = p + (isDouble ? 2 : 1)
-            // `**/` may match zero directories.
-            if isDouble, next < pattern.count, pattern[next] == "/", match(next + 1, t) {
-                return true
-            }
-            var k = t
-            while true {
-                if match(next, k) { return true }
-                if k >= text.count { break }
-                if !isDouble, text[k] == "/" { break }
-                k += 1
-            }
-            return false
-        }
-        if pattern[p] == "?" {
-            return t < text.count && text[t] != "/" && match(p + 1, t + 1)
-        }
-        return t < text.count && pattern[p] == text[t] && match(p + 1, t + 1)
-    }
-    return match(0, 0)
-}
-
 // MARK: - Replace planning
 
 /// One line of a replacement preview: the line number and its
@@ -232,9 +180,21 @@ public enum ProjectSearchReplacer {
     public static func replacedLine(
         _ line: String, query: String, replacement: String, options: FindOptions
     ) throws -> (line: String, count: Int) {
-        let result = try FindReplaceEngine.replaceAll(
-            in: line, query: query, replacement: replacement, options: options)
-        return (result.text, result.count)
+        guard !query.isEmpty else { return (line, 0) }
+        do {
+            let result = try KestrelSearch.replaceLine(
+                line,
+                options: ProjectSearchMatcher.searchOptions(query: query, options: options),
+                replacement: replacement)
+            return (result.line, result.count)
+        } catch let error as SearchError {
+            switch error {
+            case .invalidRegex(let message):
+                throw FindError.invalidRegex(message)
+            default:
+                throw FindError.invalidRegex(error.description)
+            }
+        }
     }
 
     /// Applies replacements to the hit lines of `original` (which
@@ -319,6 +279,7 @@ public func writeProjectFileText(_ text: String, toPath path: String) -> Bool {
 private final class LocalSearchHandle: ProjectSearchCancellable {
     private let lock = NSLock()
     private var cancelled = false
+    private var token: CancellationToken?
 
     var isCancelled: Bool {
         lock.lock()
@@ -326,19 +287,30 @@ private final class LocalSearchHandle: ProjectSearchCancellable {
         return cancelled
     }
 
+    func attach(token: CancellationToken) {
+        lock.lock()
+        self.token = token
+        let wasCancelled = cancelled
+        lock.unlock()
+        if wasCancelled { token.cancel() }
+    }
+
     func cancel() {
         lock.lock()
         cancelled = true
+        let token = self.token
         lock.unlock()
+        token?.cancel()
     }
 }
 
-/// Real project search over a local folder: walks the workspace
-/// tree (hidden files/dirs skipped, plus the usual generated-dir
-/// names), reads each candidate file whole when it is small,
-/// UTF-8 and NUL-free, and streams one hit per line match.
-/// Runs on a background queue; cancellation is checked between
-/// files and lines and ends the walk with `.cancelled`.
+/// Real project search over a local folder, backed by `KestrelSearch`:
+/// the package walks the workspace tree (hidden files/dirs skipped, plus
+/// generated-dir names), applies include globs, skips binary/oversized
+/// files, and matches lines with the linear-time `KestrelRegex` engine.
+/// The stream's UTF-8 ranges are mapped onto editor Character ranges as
+/// each hit is delivered. Runs on a background queue; cancellation ends
+/// the walk with `.cancelled`.
 public final class LocalProjectSearchTransport: ProjectSearchTransport {
     /// Files larger than this are skipped (searching a 200 MB log
     /// whole-file would jetsam the app; the editor's own
@@ -349,7 +321,7 @@ public final class LocalProjectSearchTransport: ProjectSearchTransport {
         self.maxFileBytes = maxFileBytes
     }
 
-    private static let skippedDirectoryNames: Set<String> = [
+    private static let skippedDirectoryNames: [String] = [
         "node_modules", ".build", "DerivedData", ".venv", "__pypackages__",
     ]
 
@@ -359,16 +331,6 @@ public final class LocalProjectSearchTransport: ProjectSearchTransport {
         onCompletion: @escaping (ProjectSearchCompletion) -> Void
     ) -> ProjectSearchCancellable {
         let handle = LocalSearchHandle()
-        // Fail fast on an invalid regex instead of after a walk.
-        do {
-            try FindReplaceEngine.validate(query: request.query, options: request.options)
-        } catch FindError.invalidRegex(let message) {
-            onCompletion(.failed("Invalid regular expression: \(message)"))
-            return handle
-        } catch {
-            onCompletion(.failed("Invalid search pattern"))
-            return handle
-        }
         guard !request.query.isEmpty else {
             onCompletion(.finished(ProjectSearchOutcome(
                 groups: [], totalMatches: 0, truncated: false, filesSearched: 0)))
@@ -381,90 +343,103 @@ public final class LocalProjectSearchTransport: ProjectSearchTransport {
                 groups: [], totalMatches: 0, truncated: false, filesSearched: 0)))
             return handle
         }
-        let maxFileBytes = self.maxFileBytes
+        var options = ProjectSearchMatcher.searchOptions(
+            query: request.query, options: request.options)
+        options.searchHidden = false
+        options.respectIgnore = false
+        options.ignoredDirectoryNames = Self.skippedDirectoryNames
+        options.maxFileBytes = maxFileBytes
+        if let glob = request.glob, !glob.isEmpty {
+            var normalized = glob
+            if normalized.hasPrefix("/") { normalized.removeFirst() }
+            options = options.withIncludeGlob(normalized)
+        }
+        let token = CancellationToken()
+        let stream: SearchStream
+        do {
+            // `searchStreaming` validates the pattern/globs and the root
+            // synchronously, before any walk starts.
+            stream = try searchStreaming(
+                root: request.root, options: options, token: token)
+        } catch let error as SearchError {
+            switch error {
+            case .invalidRegex(let message):
+                onCompletion(.failed("Invalid regular expression: \(message)"))
+            case .emptyPattern:
+                onCompletion(.finished(ProjectSearchOutcome(
+                    groups: [], totalMatches: 0, truncated: false, filesSearched: 0)))
+            case .invalidGlob(_, let message):
+                onCompletion(.failed("Invalid include pattern: \(message)"))
+            default:
+                onCompletion(.failed("Search failed: \(error.description)"))
+            }
+            return handle
+        } catch {
+            onCompletion(.failed("Invalid search pattern"))
+            return handle
+        }
+        handle.attach(token: token)
+        let maxResults = request.maxResults
         DispatchQueue.global(qos: .userInitiated).async { [handle] in
-            let outcome = Self.walk(
-                request: request, maxFileBytes: maxFileBytes, handle: handle, onHit: onHit)
-            if handle.isCancelled {
-                onCompletion(.cancelled)
-            } else if let outcome {
-                onCompletion(.finished(outcome))
-            } else {
-                onCompletion(.cancelled)
+            if maxResults <= 0 {
+                token.cancel()
+                _ = stream.join()
+                onCompletion(.finished(ProjectSearchOutcome(
+                    groups: [], totalMatches: 0, truncated: true, filesSearched: 0)))
+                return
             }
-        }
-        return handle
-    }
-
-    /// The walk itself; returns nil when cancelled (the caller
-    /// maps that to `.cancelled` — a partial outcome is never
-    /// reported as finished).
-    private static func walk(
-        request: ProjectSearchRequest, maxFileBytes: Int,
-        handle: LocalSearchHandle, onHit: (ProjectSearchHit) -> Void
-    ) -> ProjectSearchOutcome? {
-        let rootURL = URL(fileURLWithPath: request.root)
-        guard let enumerator = FileManager.default.enumerator(
-            at: rootURL,
-            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-            options: [.skipsHiddenFiles])
-        else {
-            return ProjectSearchOutcome(groups: [], totalMatches: 0, truncated: false, filesSearched: 0)
-        }
-        let builder = EditorFrameBuilder()
-        var hitsByPath: [String: (relative: String, hits: [ProjectSearchHit])] = [:]
-        var total = 0
-        var truncated = false
-        var filesSearched = 0
-
-        walkLoop: while let anyURL = enumerator.nextObject() as? URL {
-            if handle.isCancelled { return nil }
-            if anyURL.hasDirectoryPath {
-                if skippedDirectoryNames.contains(anyURL.lastPathComponent) {
-                    enumerator.skipDescendants()
+            var hitsByPath: [String: (relative: String, hits: [ProjectSearchHit])] = [:]
+            var total = 0
+            var truncated = false
+            var cancelled = false
+            walkLoop: while let lineMatch = stream.next() {
+                if handle.isCancelled {
+                    cancelled = true
+                    break
                 }
-                continue
-            }
-            let relative = relativePath(of: anyURL.path, root: request.root)
-            if let glob = request.glob, !glob.isEmpty,
-               !globMatches(pattern: glob, path: relative) {
-                continue
-            }
-            guard let values = try? anyURL.resourceValues(forKeys: [.fileSizeKey]),
-                  let size = values.fileSize, size <= maxFileBytes,
-                  let data = try? Data(contentsOf: anyURL),
-                  !data.contains(0),
-                  let text = String(data: data, encoding: .utf8)
-            else { continue }
-            filesSearched += 1
-            let lines = builder.splitLines(text)
-            for (index, line) in lines.enumerated() {
-                if handle.isCancelled { return nil }
-                guard let matches = try? FindReplaceEngine.findAll(
-                    query: request.query, options: request.options, in: line.text)
-                else { continue }
-                for match in matches {
+                let relative = Self.relativePath(of: lineMatch.path, root: request.root)
+                let lineMap = ProjectLineMap(lineMatch.line)
+                for range in lineMatch.ranges {
+                    let charRange = lineMap.characterRange(for: range)
                     let hit = ProjectSearchHit(
-                        filePath: anyURL.path, relativePath: relative,
-                        line: index + 1, column: match.column + 1,
-                        lineText: line.text, matchRangeInLine: match.range)
+                        filePath: lineMatch.path, relativePath: relative,
+                        line: Int(lineMatch.lineNumber),
+                        column: charRange.lowerBound + 1,
+                        lineText: lineMatch.line, matchRangeInLine: charRange)
                     onHit(hit)
-                    hitsByPath[anyURL.path, default: (relative, [])].hits.append(hit)
+                    hitsByPath[lineMatch.path, default: (relative, [])].hits.append(hit)
                     total += 1
-                    if total >= request.maxResults {
+                    if total >= maxResults {
                         truncated = true
+                        token.cancel()
                         break walkLoop
                     }
                 }
             }
+            let statsResult = stream.join()
+            if cancelled || handle.isCancelled {
+                onCompletion(.cancelled)
+                return
+            }
+            var filesSearched = 0
+            switch statsResult {
+            case .success(let stats):
+                filesSearched = Int(stats.filesSearched)
+            case .failure(let error):
+                if !truncated {
+                    onCompletion(.failed("Search failed: \(error.description)"))
+                    return
+                }
+            }
+            let groups = hitsByPath
+                .sorted { $0.value.relative < $1.value.relative }
+                .map { ProjectSearchFileGroup(
+                    filePath: $0.key, relativePath: $0.value.relative, hits: $0.value.hits) }
+            onCompletion(.finished(ProjectSearchOutcome(
+                groups: groups, totalMatches: total,
+                truncated: truncated, filesSearched: filesSearched)))
         }
-        if handle.isCancelled { return nil }
-        let groups = hitsByPath
-            .sorted { $0.value.relative < $1.value.relative }
-            .map { ProjectSearchFileGroup(filePath: $0.key, relativePath: $0.value.relative, hits: $0.value.hits) }
-        return ProjectSearchOutcome(
-            groups: groups, totalMatches: total,
-            truncated: truncated, filesSearched: filesSearched)
+        return handle
     }
 
     private static func relativePath(of path: String, root: String) -> String {
@@ -537,20 +512,22 @@ public final class RemoteWorkspaceSearchTransport: ProjectSearchTransport {
         onCompletion: @escaping (ProjectSearchCompletion) -> Void
     ) -> ProjectSearchCancellable {
         let handle = RemoteSearchHandle()
-        // Fail fast on an invalid regex instead of after a
-        // round trip (mirrors the local transport).
+        guard !request.query.isEmpty else {
+            onCompletion(.finished(ProjectSearchOutcome(
+                groups: [], totalMatches: 0, truncated: false, filesSearched: 0)))
+            return handle
+        }
+        // Fail fast on an invalid pattern/glob instead of after a
+        // round trip (mirrors the local transport's linear dialect).
         do {
-            try FindReplaceEngine.validate(query: request.query, options: request.options)
-        } catch FindError.invalidRegex(let message) {
+            try KestrelSearch.validateSearchOptions(
+                ProjectSearchMatcher.searchOptions(
+                    query: request.query, options: request.options))
+        } catch SearchError.invalidRegex(let message) {
             onCompletion(.failed("Invalid regular expression: \(message)"))
             return handle
         } catch {
             onCompletion(.failed("Invalid search pattern"))
-            return handle
-        }
-        guard !request.query.isEmpty else {
-            onCompletion(.finished(ProjectSearchOutcome(
-                groups: [], totalMatches: 0, truncated: false, filesSearched: 0)))
             return handle
         }
         let hostDisplayName = self.hostDisplayName
@@ -624,16 +601,22 @@ public final class RemoteWorkspaceSearchTransport: ProjectSearchTransport {
         while lineText.hasSuffix("\n") || lineText.hasSuffix("\r") {
             lineText.removeLast()
         }
-        let matches = (try? FindReplaceEngine.findAll(
-            query: query, options: options, in: lineText)) ?? []
+        let lineMap = ProjectLineMap(lineText)
+        let matchRanges = (try? KestrelSearch.lineMatchRanges(
+            lineText,
+            options: ProjectSearchMatcher.searchOptions(query: query, options: options))) ?? []
+        let matches: [(column: Int, range: Range<Int>)] = matchRanges.map { matchRange in
+            let charRange = lineMap.characterRange(for: matchRange)
+            return (charRange.lowerBound + 1, charRange)
+        }
         let column: Int
         let range: Range<Int>
         if let hitColumn = hit.column, hitColumn >= 1,
-           let match = matches.first(where: { $0.column + 1 == Int(hitColumn) }) {
+           let match = matches.first(where: { $0.column == Int(hitColumn) }) {
             column = Int(hitColumn)
             range = match.range
         } else if let match = matches.first {
-            column = match.column + 1
+            column = match.column
             range = match.range
         } else if let hitColumn = hit.column, hitColumn >= 1 {
             column = Int(hitColumn)
