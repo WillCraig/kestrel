@@ -859,6 +859,29 @@ public final class EditorWindowModel: ObservableObject {
         return true
     }
 
+    /// Replaces an open full-text remote document with host truth after
+    /// a host-side edit (rename workspace edit) and re-baselines it as
+    /// clean. Local, preview-only, or unopened paths are untouched.
+    @discardableResult
+    public func applyRemoteHostText(_ text: String, forPath path: String) -> Bool {
+        guard let document = nativeDocument(forPath: path),
+              document.isRemote,
+              !document.isPreviewOnly,
+              document.holdsFullText else {
+            return false
+        }
+        if document.text != text {
+            do {
+                try mutateNative { _ = try document.setText(text) }
+            } catch {
+                return false
+            }
+        }
+        mutateNative { document.markSaved() }
+        refreshProjection()
+        return true
+    }
+
     /// Loads a file through the large-file assessment (issue #13): the
     /// size is stat'ed first, then the file is read fully only when
     /// the assessment allows it, else a bounded preview is read.

@@ -93,6 +93,8 @@ targets:
       - package: KestrelEngine
         product: KestrelRemoteProto
       - package: KestrelEngine
+        product: KestrelLsp
+      - package: KestrelEngine
         product: KestrelRemote
       - package: KestrelEngine
         product: KestrelSSH
