@@ -3,23 +3,24 @@ import Foundation
 import KestrelTheme
 
 final class BuiltinsTests: XCTestCase {
-    private func repoRoot() -> URL {
+    private func themeResourcesDir() -> URL {
         var url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         for _ in 0..<10 {
-            if FileManager.default.fileExists(atPath: url.appendingPathComponent("core/assets/themes").path) {
-                return url
+            let candidate = url
+                .appendingPathComponent("Sources")
+                .appendingPathComponent("KestrelTheme")
+                .appendingPathComponent("Resources")
+            if FileManager.default.fileExists(atPath: candidate.appendingPathComponent("kestrel-night.json").path) {
+                return candidate
             }
             url = url.deletingLastPathComponent()
         }
-        XCTFail("could not locate repository root from \(#filePath)")
+        XCTFail("could not locate KestrelTheme Resources from \(#filePath)")
         return url
     }
 
     private func asset(_ name: String) throws -> String {
-        let url = repoRoot()
-            .appendingPathComponent("core")
-            .appendingPathComponent("assets")
-            .appendingPathComponent("themes")
+        let url = themeResourcesDir()
             .appendingPathComponent(name)
         let data = try Data(contentsOf: url)
         return String(decoding: data, as: UTF8.self)

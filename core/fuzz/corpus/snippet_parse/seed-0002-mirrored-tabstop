@@ -1,3 +1,0 @@
-for ${1:i} in ${2:items} {
-	println!("{}", $1);
-}

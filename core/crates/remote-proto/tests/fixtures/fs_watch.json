@@ -1,6 +1,0 @@
-{
-  "type": "fs_watch",
-  "id": 35,
-  "path": "/work/app/src",
-  "recursive": true
-}
