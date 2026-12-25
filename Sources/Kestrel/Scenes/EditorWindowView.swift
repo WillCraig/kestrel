@@ -483,7 +483,8 @@ public struct EditorWindowView: View {
                         pending.action, createdFileURL: pending.createdFileURL)
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: .kestrelScratchpadQuickAction)) { note in                guard ScratchpadQuickActionCenter.action(from: note) != nil else { return }
+            .onReceive(NotificationCenter.default.publisher(for: .kestrelScratchpadQuickAction)) { note in
+                guard ScratchpadQuickActionCenter.action(from: note) != nil else { return }
                 // Claim the pending action so it is consumed exactly
                 // once: when several windows receive this broadcast,
                 // only the first one jumps. A cold launch misses the
