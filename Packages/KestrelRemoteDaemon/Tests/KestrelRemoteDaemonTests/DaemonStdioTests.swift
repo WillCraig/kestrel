@@ -1091,6 +1091,15 @@ final class DaemonStdioDapTests: XCTestCase {
             return false
         }
         XCTAssertNotNil(spawned, "expected dap_spawned for id 50")
+        // Adapter stderr is forwarded as dap_stderr frames instead of being
+        // drained and discarded.
+        let stderrFrame = daemon.frames.waitFor(timeout: 5) { response in
+            if case .dapStderr(let id, let data) = response {
+                return id == 50 && data.contains("fake-dap: adapter started")
+            }
+            return false
+        }
+        XCTAssertNotNil(stderrFrame, "expected adapter stderr as dap_stderr frame")
 
         let reader = DapFrameReader()
         var nextSeq = 1
@@ -1230,6 +1239,239 @@ final class DaemonStdioDapTests: XCTestCase {
         } else {
             XCTFail("expected Io for missing adapter binary")
         }
+        daemon.closeInput()
+        XCTAssertEqual(daemon.waitForExit(timeout: 5), 0)
+    }
+    // MARK: - Real lldb-dap end to end (issue #194 phase 2)
+
+    private func lldbDapExecutable() -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        process.arguments = ["--find", "lldb-dap"]
+        let out = Pipe()
+        process.standardOutput = out
+        process.standardError = Pipe()
+        do { try process.run() } catch { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { return nil }
+        let path = String(decoding: data, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return FileManager.default.isExecutableFile(atPath: path) ? path : nil
+    }
+
+    /// Compiles a tiny C program with debug info, spawns the real
+    /// `xcrun lldb-dap` through the daemon's dap_* frames, and drives the
+    /// full DAP journey: initialize -> launch -> setBreakpoints ->
+    /// configurationDone -> stopped(breakpoint) -> threads/stackTrace/
+    /// scopes/variables (real values) -> evaluate -> continue ->
+    /// exited/terminated -> disconnect. Skips cleanly on hosts without
+    /// Xcode's lldb-dap or a C compiler.
+    func testDapRealLldbAdapterMatchesBreakpointAndReadsVariables() throws {
+        guard FileManager.default.isExecutableFile(atPath: "/usr/bin/cc") else {
+            throw XCTSkip("cc is not installed; skipping real lldb-dap E2E")
+        }
+        guard lldbDapExecutable() != nil else {
+            throw XCTSkip("xcrun lldb-dap is not available (no Xcode); skipping real lldb-dap E2E")
+        }
+        let root = TempDir(label: "dap-reallldb")
+        let source = root.write("main.c", """
+            #include <stdio.h>
+            int add(int a, int b) {
+                int sum = a + b;
+                return sum;
+            }
+            int main(void) {
+                int result = add(40, 2);
+                printf("result=%d\\n", result);
+                return 0;
+            }
+
+            """)
+        let binary = root.full("main")
+        let compile = Process()
+        compile.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
+        compile.arguments = ["-g", "-O0", "-o", binary, source]
+        let compileErr = Pipe()
+        compile.standardError = compileErr
+        compile.standardOutput = Pipe()
+        try compile.run()
+        let compileErrData = compileErr.fileHandleForReading.readDataToEndOfFile()
+        compile.waitUntilExit()
+        guard compile.terminationStatus == 0 else {
+            return XCTFail(
+                "cc failed to build lldb fixture: "
+                + String(decoding: compileErrData, as: UTF8.self))
+        }
+
+        let daemon = try DaemonHarness(args: ["--stdio", "--root", root.path])
+        defer { daemon.forceStop() }
+        try daemon.send(hello(id: 1, caps: .all()))
+        let pong = daemon.frames.collect(id: 1, timeout: 5)
+        guard case .pong(_, _, _, let negotiated) = pong.first else {
+            return XCTFail("expected Pong, got \(pong)")
+        }
+        XCTAssertTrue(negotiated.dap)
+
+        let sessionID: UInt64 = 70
+        // Same adapter command the app's built-in launch config uses.
+        try daemon.send(
+            .dapSpawn(id: sessionID, program: "xcrun", args: ["lldb-dap"], cwd: root.path, env: []))
+        let spawned = daemon.frames.waitFor(timeout: 10) { response in
+            if case .dapSpawned(let id) = response { return id == sessionID }
+            return false
+        }
+        XCTAssertNotNil(spawned, "expected dap_spawned for real lldb-dap")
+
+        let reader = DapFrameReader()
+        var nextSeq = 1
+        func sendRequest(_ command: String, _ arguments: [String: Any]? = nil) throws -> Int {
+            let seq = nextSeq
+            nextSeq += 1
+            var message: [String: Any] = [
+                "seq": seq, "type": "request", "command": command,
+            ]
+            if let arguments { message["arguments"] = arguments }
+            try daemon.send(.dapData(id: sessionID, data: dapFrame(message)))
+            return seq
+        }
+        func response(_ seq: Int, timeout: TimeInterval = 15) -> [String: Any] {
+            guard let message = reader.waitResponse(
+                requestSeq: seq, frames: daemon.frames, sessionID: sessionID,
+                timeout: timeout)
+            else {
+                XCTFail("no DAP response for sequence \(seq)")
+                return [:]
+            }
+            return message
+        }
+
+        // initialize -> response.
+        let initSeq = try sendRequest("initialize", [
+            "clientID": "daemon-test", "clientName": "Kestrel", "adapterID": "lldb",
+            "pathFormat": "path", "linesStartAt1": true, "columnsStartAt1": true,
+            "supportsConfigurationDoneRequest": true, "supportsRunInTerminalRequest": false,
+        ])
+        let initResponse = response(initSeq)
+        XCTAssertEqual(initResponse["success"] as? Bool, true)
+        XCTAssertEqual(initResponse["command"] as? String, "initialize")
+
+        // launch -> response, then the adapter emits initialized.
+        let launchSeq = try sendRequest("launch", [
+            "program": binary, "args": [], "cwd": root.path,
+        ])
+        XCTAssertEqual(response(launchSeq)["success"] as? Bool, true)
+        XCTAssertNotNil(
+            reader.waitEvent(
+                name: "initialized", frames: daemon.frames, sessionID: sessionID,
+                timeout: 15),
+            "lldb-dap never emitted initialized")
+
+        // setBreakpoints on `int sum = a + b;` (line 3) -> verified.
+        let bpSeq = try sendRequest("setBreakpoints", [
+            "source": ["name": "main.c", "path": source],
+            "breakpoints": [["line": 3]],
+        ])
+        let bpResponse = response(bpSeq)
+        XCTAssertEqual(bpResponse["success"] as? Bool, true)
+        let bpBody = bpResponse["body"] as? [String: Any]
+        let breakpoints = bpBody?["breakpoints"] as? [[String: Any]]
+        XCTAssertEqual(breakpoints?.first?["verified"] as? Bool, true)
+        XCTAssertEqual(breakpoints?.first?["line"] as? Int, 3)
+
+        // configurationDone -> stopped at the breakpoint.
+        let doneSeq = try sendRequest("configurationDone")
+        XCTAssertEqual(response(doneSeq)["success"] as? Bool, true)
+        guard let stopped = reader.waitEvent(
+            name: "stopped", frames: daemon.frames, sessionID: sessionID, timeout: 20),
+            let stoppedBody = stopped["body"] as? [String: Any],
+            let threadID = (stoppedBody["threadId"] as? NSNumber)?.intValue
+        else {
+            return XCTFail("lldb-dap never hit the breakpoint")
+        }
+        XCTAssertEqual(stoppedBody["reason"] as? String, "breakpoint")
+
+        // threads -> stackTrace -> scopes -> variables on the hit thread.
+        let threadsSeq = try sendRequest("threads")
+        let threadsResponse = response(threadsSeq)
+        let threads = (threadsResponse["body"] as? [String: Any])?["threads"] as? [[String: Any]]
+        XCTAssertTrue(
+            threads?.contains { ($0["id"] as? NSNumber)?.intValue == threadID } == true,
+            "stopped thread \(threadID) missing from threads \(String(describing: threads))")
+
+        let stackSeq = try sendRequest("stackTrace", [
+            "threadId": threadID, "startFrame": 0, "levels": 20,
+        ])
+        let stackResponse = response(stackSeq)
+        let frames = (stackResponse["body"] as? [String: Any])?["stackFrames"] as? [[String: Any]]
+        guard let frame = frames?.first,
+              let frameID = (frame["id"] as? NSNumber)?.intValue
+        else {
+            return XCTFail("stackTrace returned no frames")
+        }
+        XCTAssertEqual(frame["name"] as? String, "add")
+        XCTAssertEqual((frame["line"] as? NSNumber)?.intValue, 3)
+        let frameSource = frame["source"] as? [String: Any]
+        XCTAssertEqual(frameSource?["path"] as? String, source)
+
+        let scopesSeq = try sendRequest("scopes", ["frameId": frameID])
+        let scopesResponse = response(scopesSeq)
+        let scopes = (scopesResponse["body"] as? [String: Any])?["scopes"] as? [[String: Any]]
+        guard let locals = scopes?.first(where: { ($0["name"] as? String) == "Locals" }),
+              let localsReference = (locals["variablesReference"] as? NSNumber)?.intValue,
+              localsReference > 0
+        else {
+            return XCTFail("scopes returned no Locals reference")
+        }
+
+        let varsSeq = try sendRequest("variables", ["variablesReference": localsReference])
+        let varsResponse = response(varsSeq)
+        let variables = (varsResponse["body"] as? [String: Any])?["variables"] as? [[String: Any]]
+        let byName = Dictionary(
+            uniqueKeysWithValues: (variables ?? []).compactMap { variable -> (String, String)? in
+                guard let name = variable["name"] as? String,
+                      let value = variable["value"] as? String else { return nil }
+                return (name, value)
+            })
+        XCTAssertEqual(byName["a"], "40", "locals were \(byName)")
+        XCTAssertEqual(byName["b"], "2", "locals were \(byName)")
+
+        // evaluate in repl context against the stopped frame.
+        let evalSeq = try sendRequest("evaluate", [
+            "expression": "a + b", "frameId": frameID, "context": "repl",
+        ])
+        let evalResponse = response(evalSeq)
+        XCTAssertEqual(evalResponse["success"] as? Bool, true)
+        let evalResult = (evalResponse["body"] as? [String: Any])?["result"] as? String
+        XCTAssertTrue(evalResult?.contains("42") == true, "eval result: \(evalResult ?? "nil")")
+
+        // continue -> program prints result=42 and exits 0.
+        let continueSeq = try sendRequest("continue", ["threadId": threadID])
+        XCTAssertEqual(response(continueSeq)["success"] as? Bool, true)
+        let exited = reader.waitEvent(
+            name: "exited", frames: daemon.frames, sessionID: sessionID, timeout: 20)
+        XCTAssertEqual(
+            (exited?["body"] as? [String: Any])?["exitCode"] as? Int, 0,
+            "expected exit code 0, got \(String(describing: exited))")
+        XCTAssertNotNil(
+            reader.waitEvent(
+                name: "terminated", frames: daemon.frames, sessionID: sessionID, timeout: 10))
+
+        // disconnect -> response and the daemon's terminal Exit frame.
+        let disconnectSeq = try sendRequest("disconnect")
+        _ = reader.waitResponse(
+            requestSeq: disconnectSeq, frames: daemon.frames, sessionID: sessionID,
+            timeout: 5)
+        let terminal = daemon.frames.waitFor(timeout: 10) { response in
+            if case .exit(let id, _) = response { return id == sessionID }
+            return false
+        }
+        guard case .exit(let exitID, let code)? = terminal else {
+            return XCTFail("expected adapter Exit for id \(sessionID)")
+        }
+        XCTAssertEqual(exitID, sessionID)
+        XCTAssertEqual(code, 0)
+
         daemon.closeInput()
         XCTAssertEqual(daemon.waitForExit(timeout: 5), 0)
     }

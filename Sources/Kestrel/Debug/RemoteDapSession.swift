@@ -150,6 +150,8 @@ final class RemoteDapSession: ObservableObject {
                             break
                         case .data(let chunk):
                             self.handleIncoming(chunk)
+                        case .stderr(let text):
+                            self.appendConsole(text, stream: .stderr)
                         case .exited(let code):
                             self.adapterExitCode = code
                         }

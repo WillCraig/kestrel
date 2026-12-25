@@ -435,6 +435,8 @@ final class RemoteWorkspaceFrames {
             return .dapSpawned(id: id)
         case .dapData(let id, let data):
             return .dapData(id: id, data: data)
+        case .dapStderr(let id, let data):
+            return .dapStderr(id: id, data: data)
         case .fsReadResult(let id, let path, let data, let eof):
             return .fsRead(id: id, path: path, data: data, eof: eof)
         case .fsListResult(let id, let path, let entries):
@@ -502,6 +504,7 @@ enum RemoteWorkspaceEvent: Equatable {
     case lspData(id: UInt64, data: String)
     case dapSpawned(id: UInt64)
     case dapData(id: UInt64, data: String)
+    case dapStderr(id: UInt64, data: String)
     case exit(id: UInt64, code: Int32)
     case error(id: UInt64, code: RemoteErrorCode, message: String)
     /// Pass-throughs for ids another surface tracks (exec/pty on a
@@ -515,7 +518,7 @@ enum RemoteWorkspaceEvent: Equatable {
         case .pong(let id, _, _, _), .ack(let id), .fsRead(let id, _, _, _),
              .fsList(let id, _, _), .fsStat(let id, _), .fsWatch(let id, _),
              .searchHit(let id, _), .lspSpawned(let id), .lspData(let id, _),
-             .dapSpawned(let id), .dapData(let id, _),
+             .dapSpawned(let id), .dapData(let id, _), .dapStderr(let id, _),
              .exit(let id, _), .error(let id, _, _), .output(let id, _, _),
              .ptyOpened(let id), .ptyOutput(let id, _):
             return id
@@ -528,7 +531,7 @@ enum RemoteWorkspaceEvent: Equatable {
         switch self {
         case .exit, .error, .pong, .ack, .fsRead, .fsList, .fsStat:
             return true
-        case .lspSpawned, .lspData, .dapSpawned, .dapData, .fsWatch, .searchHit,
+        case .lspSpawned, .lspData, .dapSpawned, .dapData, .dapStderr, .fsWatch, .searchHit,
              .output, .ptyOpened, .ptyOutput:
             return false
         }

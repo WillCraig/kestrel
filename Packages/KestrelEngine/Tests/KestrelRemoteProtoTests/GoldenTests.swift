@@ -139,6 +139,7 @@ final class GoldenTests: XCTestCase {
             ("lsp_data_resp", .lspData(id: 21, data: "Content-Length: 2\r\n\r\n{}")),
             ("dap_spawned", .dapSpawned(id: 51)),
             ("dap_data_resp", .dapData(id: 51, data: "Content-Length: 2\r\n\r\n{}")),
+            ("dap_stderr_resp", .dapStderr(id: 51, data: "warning: adapter log\n")),
             (
                 "fs_read_result",
                 .fsReadResult(

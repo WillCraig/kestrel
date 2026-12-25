@@ -300,6 +300,8 @@ final class PropertyRoundtripTests: XCTestCase {
             return .dapSpawned(id: rng.next())
         case 15:
             return .dapData(id: rng.next(), data: genText(&rng))
+        case 16:
+            return .dapStderr(id: rng.next(), data: genText(&rng))
         default:
             return .searchResult(id: rng.next(), hit: genSearchHit(&rng))
         }
