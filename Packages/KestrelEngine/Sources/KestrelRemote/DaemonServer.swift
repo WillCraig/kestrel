@@ -14,6 +14,7 @@ public final class DaemonServer: @unchecked Sendable {
     public let exec: ExecManager
     public let pty: PtyManager
     public let lsp: LspManager
+    public let dap: DapManager
     private let sink: ResponseSink
     private let requiredToken: String?
     private let stateLock = NSLock()
@@ -24,7 +25,8 @@ public final class DaemonServer: @unchecked Sendable {
     /// process cwds with Fs/Search confined to the working directory.
     public init(
         roots: [String]?, requiredToken: String? = nil, sink: ResponseSink,
-        ptyConfig: PtyConfig = .default, lspConfig: LspConfig = .default
+        ptyConfig: PtyConfig = .default, lspConfig: LspConfig = .default,
+        dapConfig: DapConfig = .default
     ) throws {
         ignoreSIGPIPE()
         let rootSet: RootSet?
@@ -41,6 +43,7 @@ public final class DaemonServer: @unchecked Sendable {
         self.exec = ExecManager(sink: sink, roots: rootSet)
         self.pty = PtyManager(sink: sink, config: ptyConfig, roots: rootSet)
         self.lsp = LspManager(sink: sink, config: lspConfig, roots: rootSet)
+        self.dap = DapManager(sink: sink, config: dapConfig, roots: rootSet)
     }
 
     /// Handles one decoded request. Returns `false` when the session must
@@ -106,11 +109,13 @@ public final class DaemonServer: @unchecked Sendable {
             _ = pty.cancel(target)
             _ = exec.kill(target)
             _ = lsp.cancel(target)
+            _ = dap.cancel(target)
         }
 
         if pty.handle(req) { return true }
         if exec.handle(req) { return true }
         if lsp.handle(req) { return true }
+        if dap.handle(req) { return true }
         if fs.handle(req, sink: sink) { return true }
 
         let replies = handleWithRoots(req, roots: rootSet)
@@ -133,9 +138,12 @@ public final class DaemonServer: @unchecked Sendable {
         pty.shutdown()
         exec.shutdown()
         lsp.shutdown()
+        dap.shutdown()
         let deadline = Date(timeIntervalSinceNow: 5.0)
         while Date() < deadline {
-            if pty.runningCount == 0 && exec.runningCount == 0 && lsp.runningCount == 0 {
+            if pty.runningCount == 0 && exec.runningCount == 0 && lsp.runningCount == 0
+                && dap.runningCount == 0
+            {
                 break
             }
             Thread.sleep(forTimeInterval: 0.01)
@@ -150,6 +158,7 @@ private func capabilityDebugName(_ capability: Capability) -> String {
     case .exec: return "Exec"
     case .pty: return "Pty"
     case .lsp: return "Lsp"
+    case .dap: return "Dap"
     case .fsRead: return "FsRead"
     case .fsWrite: return "FsWrite"
     case .fsWatch: return "FsWatch"

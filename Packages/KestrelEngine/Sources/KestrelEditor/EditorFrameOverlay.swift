@@ -425,6 +425,10 @@ public struct EditorFrameOverlay: Equatable, Sendable {
     public var highlightSpans: [HighlightSpan]
     public var findHighlights: [EditorFrameFindHighlight]
     public var problemUnderlines: [EditorFrameProblemUnderline]
+    /// 0-based logical lines with a breakpoint marker (issue #194): a
+    /// red gutter dot painted with the same gutter geometry as the
+    /// problem gutter bars.
+    public var breakpointLines: [Int]
     public var easymotionLabels: [EditorFrameEasymotionLabel]
     public var caretShape: EditorFrameCaretShape
     /// Explicit caret colour override; takes precedence over `vimMode`
@@ -439,6 +443,7 @@ public struct EditorFrameOverlay: Equatable, Sendable {
         highlightSpans: [HighlightSpan] = [],
         findHighlights: [EditorFrameFindHighlight] = [],
         problemUnderlines: [EditorFrameProblemUnderline] = [],
+        breakpointLines: [Int] = [],
         easymotionLabels: [EditorFrameEasymotionLabel] = [],
         caretShape: EditorFrameCaretShape = .bar,
         caretColor: UInt32? = nil,
@@ -448,6 +453,7 @@ public struct EditorFrameOverlay: Equatable, Sendable {
         self.highlightSpans = highlightSpans
         self.findHighlights = findHighlights
         self.problemUnderlines = problemUnderlines
+        self.breakpointLines = breakpointLines
         self.easymotionLabels = easymotionLabels
         self.caretShape = caretShape
         self.caretColor = caretColor
@@ -1155,6 +1161,24 @@ extension Editor {
                             x: x, y: y, w: advance + 0.5, h: 1.6,
                             rgba: rgba))
                 }
+            }
+        }
+
+        // MARK: Breakpoint gutter dots (issue #194)
+        if !overlay.breakpointLines.isEmpty {
+            func visibleSlot(forLine line: Int) -> Int? {
+                rows.firstIndex { $0.logicalLine == line }
+            }
+            let dotSize: Float = min(max(6, lineHeight - 8), 10)
+            for line in Set(overlay.breakpointLines).sorted() {
+                guard line >= 0, line < buffer.lineCount,
+                      let slot = visibleSlot(forLine: line) else { continue }
+                let top = insetTop + Float(slot) * lineHeight
+                primitives.append(
+                    .rect(
+                        x: 3, y: top + max(0, (lineHeight - dotSize) / 2),
+                        w: dotSize, h: dotSize,
+                        rgba: 0xE74C3CFF))
             }
         }
 

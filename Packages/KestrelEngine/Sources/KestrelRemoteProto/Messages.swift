@@ -106,6 +106,19 @@ public enum Request: Equatable, Sendable, WireMessage {
     case lspData(id: UInt64, data: String)
     /// Asks a language server session to terminate.
     case lspClose(id: UInt64)
+    /// Spawns a debug adapter and pipes its DAP stdio through the session
+    /// (issue #194).
+    case dapSpawn(
+        id: UInt64,
+        program: String,
+        args: [String],
+        cwd: String?,
+        env: [EnvEntry]
+    )
+    /// Writes bytes to a debug adapter's stdin.
+    case dapData(id: UInt64, data: String)
+    /// Asks a debug adapter session to terminate.
+    case dapClose(id: UInt64)
     /// Reads a remote text file, optionally from an offset.
     case fsRead(id: UInt64, path: String, offset: UInt64?, maxBytes: UInt64?)
     /// Writes a remote text file, creating or truncating it.
@@ -149,6 +162,9 @@ public enum Request: Equatable, Sendable, WireMessage {
             .lspSpawn(let id, _, _, _, _),
             .lspData(let id, _),
             .lspClose(let id),
+            .dapSpawn(let id, _, _, _, _),
+            .dapData(let id, _),
+            .dapClose(let id),
             .fsRead(let id, _, _, _),
             .fsWrite(let id, _, _, _),
             .fsList(let id, _, _),
@@ -186,6 +202,8 @@ public enum Request: Equatable, Sendable, WireMessage {
             return .pty
         case .lspSpawn, .lspData, .lspClose:
             return .lsp
+        case .dapSpawn, .dapData, .dapClose:
+            return .dap
         case .fsRead, .fsList, .fsStat:
             return .fsRead
         case .fsWrite:
@@ -274,6 +292,21 @@ public enum Request: Equatable, Sendable, WireMessage {
             ])
         case .lspClose(let id):
             return tagged("lsp_close", [JSONMember(key: "id", value: .uint(id))])
+        case .dapSpawn(let id, let program, let args, let cwd, let env):
+            return tagged("dap_spawn", [
+                JSONMember(key: "id", value: .uint(id)),
+                JSONMember(key: "program", value: .string(program)),
+                JSONMember(key: "args", value: .array(args.map { .string($0) })),
+                JSONMember(key: "cwd", value: optionalString(cwd)),
+                JSONMember(key: "env", value: .array(env.map { $0.toWireJSON() })),
+            ])
+        case .dapData(let id, let data):
+            return tagged("dap_data", [
+                JSONMember(key: "id", value: .uint(id)),
+                JSONMember(key: "data", value: .string(data)),
+            ])
+        case .dapClose(let id):
+            return tagged("dap_close", [JSONMember(key: "id", value: .uint(id))])
         case .fsRead(let id, let path, let offset, let maxBytes):
             return tagged("fs_read", [
                 JSONMember(key: "id", value: .uint(id)),
@@ -412,6 +445,21 @@ public enum Request: Equatable, Sendable, WireMessage {
             )
         case "lsp_close":
             return .lspClose(id: try object.requiredUInt64("id"))
+        case "dap_spawn":
+            return .dapSpawn(
+                id: try object.requiredUInt64("id"),
+                program: try object.requiredString("program"),
+                args: try object.requiredArray("args", { try WireDecode.string($0, "DapSpawn.args") }),
+                cwd: try object.optionalString("cwd"),
+                env: try object.array("env", missing: []) { try EnvEntry.fromWireJSON($0) }
+            )
+        case "dap_data":
+            return .dapData(
+                id: try object.requiredUInt64("id"),
+                data: try object.requiredString("data")
+            )
+        case "dap_close":
+            return .dapClose(id: try object.requiredUInt64("id"))
         case "fs_read":
             return .fsRead(
                 id: try object.requiredUInt64("id"),
@@ -509,6 +557,10 @@ public enum Response: Equatable, Sendable, WireMessage {
     case lspSpawned(id: UInt64)
     /// Bytes from a language server's stdout.
     case lspData(id: UInt64, data: String)
+    /// A debug adapter process has started.
+    case dapSpawned(id: UInt64)
+    /// Bytes from a debug adapter's stdout.
+    case dapData(id: UInt64, data: String)
     /// Terminal answer to `fsRead`.
     case fsReadResult(id: UInt64, path: String, data: String, eof: Bool)
     /// Terminal answer to `fsList`.
@@ -532,6 +584,8 @@ public enum Response: Equatable, Sendable, WireMessage {
             .ptyOutput(let id, _),
             .lspSpawned(let id),
             .lspData(let id, _),
+            .dapSpawned(let id),
+            .dapData(let id, _),
             .fsReadResult(let id, _, _, _),
             .fsListResult(let id, _, _),
             .fsStatResult(let id, _),
@@ -546,8 +600,8 @@ public enum Response: Equatable, Sendable, WireMessage {
         switch self {
         case .exit, .error, .pong, .ack, .fsReadResult, .fsListResult, .fsStatResult:
             return true
-        case .output, .ptyOpened, .ptyOutput, .lspSpawned, .lspData, .fsWatchEvent,
-            .searchResult:
+        case .output, .ptyOpened, .ptyOutput, .lspSpawned, .lspData,
+            .dapSpawned, .dapData, .fsWatchEvent, .searchResult:
             return false
         }
     }
@@ -591,6 +645,13 @@ public enum Response: Equatable, Sendable, WireMessage {
             return tagged("lsp_spawned", [JSONMember(key: "id", value: .uint(id))])
         case .lspData(let id, let data):
             return tagged("lsp_data", [
+                JSONMember(key: "id", value: .uint(id)),
+                JSONMember(key: "data", value: .string(data)),
+            ])
+        case .dapSpawned(let id):
+            return tagged("dap_spawned", [JSONMember(key: "id", value: .uint(id))])
+        case .dapData(let id, let data):
+            return tagged("dap_data", [
                 JSONMember(key: "id", value: .uint(id)),
                 JSONMember(key: "data", value: .string(data)),
             ])
@@ -674,6 +735,13 @@ public enum Response: Equatable, Sendable, WireMessage {
             return .lspSpawned(id: try object.requiredUInt64("id"))
         case "lsp_data":
             return .lspData(
+                id: try object.requiredUInt64("id"),
+                data: try object.requiredString("data")
+            )
+        case "dap_spawned":
+            return .dapSpawned(id: try object.requiredUInt64("id"))
+        case "dap_data":
+            return .dapData(
                 id: try object.requiredUInt64("id"),
                 data: try object.requiredString("data")
             )

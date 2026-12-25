@@ -95,6 +95,8 @@ struct LiveEditorFrameRequest {
     /// highlighter shapes only the rows about to be painted.
     var syntaxSpansProvider: ((Range<Int>) -> [SyntaxHighlightSpan])?
     var problemUnderlines: [RunProblemUnderline] = []
+    /// 0-based logical lines carrying breakpoint dots (issue #194).
+    var breakpointLines: [Int] = []
     var easymotionLabels: [EasymotionLabelOverlay] = []
     var caretShape: VimCaretShape = .bar
     var caretColor: UInt32?
@@ -235,6 +237,7 @@ enum LiveEditorFrameSource {
             highlightSpans: overlaySpans,
             findHighlights: [],
             problemUnderlines: overlayProblems,
+            breakpointLines: request.breakpointLines,
             easymotionLabels: overlayEasymotion,
             caretShape: frameCaretShape(request.caretShape),
             caretColor: request.caretColor,

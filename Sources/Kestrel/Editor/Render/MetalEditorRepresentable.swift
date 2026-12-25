@@ -57,6 +57,11 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
     /// flight so announcements fire once, at finish.
     public var problemUnderlines: [RunProblemUnderline] = []
     public var problemDiagnostics: [EditorDiagnostic] = []
+    /// 0-based logical lines carrying breakpoint gutter dots (issue #194).
+    public var breakpointLines: [Int] = []
+    /// Gutter tap callback (issue #194): toggles a breakpoint at the
+    /// tapped 0-based logical line.
+    public var onGutterTap: ((Int) -> Void)?
     /// Find/replace edit request (issue #37): when its token
     /// changes, applied as one undoable edit.
     public var pendingFindReplace: EditorFindReplaceRequest?
@@ -101,6 +106,8 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         findHighlights: [Range<Int>] = [],
         problemUnderlines: [RunProblemUnderline] = [],
         problemDiagnostics: [EditorDiagnostic] = [],
+        breakpointLines: [Int] = [],
+        onGutterTap: ((Int) -> Void)? = nil,
         pendingFindReplace: EditorFindReplaceRequest? = nil,
         onFindKeyCommand: ((EditorKeyAction) -> Void)? = nil,
         fontSize: CGFloat? = nil,
@@ -125,6 +132,8 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         self.findHighlights = findHighlights
         self.problemUnderlines = problemUnderlines
         self.problemDiagnostics = problemDiagnostics
+        self.breakpointLines = breakpointLines
+        self.onGutterTap = onGutterTap
         self.pendingFindReplace = pendingFindReplace
         self.onFindKeyCommand = onFindKeyCommand
         self.fontSize = fontSize
@@ -162,6 +171,9 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         view.onTerminalKeyCommand = {
             context.coordinator.parent?.onTerminalKeyCommand?()
         }
+        view.onGutterTap = { line in
+            context.coordinator.parent?.onGutterTap?(line)
+        }
         wireVimCallbacks(to: view, context: context)
         context.coordinator.parent = self
         view.vimFilename = vimFilename
@@ -179,6 +191,7 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
         view.smoothScrollingEnabled = smoothScrollingEnabled
         view.problemUnderlines = problemUnderlines
         view.diagnostics = problemDiagnostics
+        view.breakpointLines = breakpointLines
         view.syncFoldsForCurrentText()
         return view
     }
@@ -235,6 +248,12 @@ public struct MetalEditorRepresentable: UIViewRepresentable {
             }
             if uiView.diagnostics != problemDiagnostics {
                 uiView.diagnostics = problemDiagnostics
+            }
+            if uiView.breakpointLines != breakpointLines {
+                uiView.breakpointLines = breakpointLines
+            }
+            uiView.onGutterTap = { line in
+                context.coordinator.parent?.onGutterTap?(line)
             }
             if uiView.preferredPointSize != fontSize {
                 uiView.preferredPointSize = fontSize

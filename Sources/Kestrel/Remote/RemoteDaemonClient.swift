@@ -53,6 +53,13 @@ enum RemoteLspEvent: Equatable {
     case exited(code: Int32)
 }
 
+/// Events from a spawned remote debug adapter session (issue #194).
+enum RemoteDapEvent: Equatable {
+    case spawned
+    case data(String)
+    case exited(code: Int32)
+}
+
 /// Events from an interactive remote PTY session (issue #192). The
 /// session is opened by ``openPty`` (which awaits the daemon's
 /// `pty_opened` acknowledgement); the stream then yields output chunks
@@ -179,6 +186,8 @@ actor RemoteDaemonClient {
     private var waiters: [UInt64: CheckedContinuation<RemoteWorkspaceEvent, Error>] = [:]
     private var streams: [UInt64: AsyncStream<RemoteWorkspaceEvent>.Continuation] = [:]
     private var spawnWaiters: [UInt64: CheckedContinuation<Void, Error>] = [:]
+    /// Waiters for the non-terminal `dap_spawned` acknowledgement.
+    private var dapSpawnWaiters: [UInt64: CheckedContinuation<Void, Error>] = [:]
     /// Waiters for the non-terminal `pty_opened` acknowledgement (the
     /// PTY stream itself keeps running after that).
     private var ptyOpenWaiters: [UInt64: CheckedContinuation<Void, Error>] = [:]
@@ -433,6 +442,67 @@ actor RemoteDaemonClient {
         sendFrame(frame)
     }
 
+    // MARK: - Debug Adapter Protocol (issue #194)
+
+    /// Spawns a debug adapter on the host and returns its session id plus
+    /// the typed event stream (`spawned`, then `data` chunks). Awaiting
+    /// this call includes waiting for `dap_spawned`. A daemon without the
+    /// negotiated `dap` capability fails with
+    /// ``RemoteClientError/capabilityNotNegotiated(_:)``.
+    func spawnDap(program: String, args: [String], cwd: String?, env: [String: String]? = nil)
+        async throws -> (id: UInt64, events: AsyncThrowingStream<RemoteDapEvent, Error>) {
+        try requireCapability(.dap)
+        let built = try build {
+            try requireWorkspace().dapSpawn(program: program, args: args, cwd: cwd, env: env)
+        }
+        let raw = registerStream(id: built.id)
+        let events: AsyncThrowingStream<RemoteDapEvent, Error> = makeTypedStream(
+            id: built.id, raw: raw
+        ) { event, yield, finish in
+            switch event {
+            case .dapSpawned:
+                yield(.spawned)
+            case .dapData(_, let data):
+                yield(.data(data))
+            case .exit(_, let code):
+                yield(.exited(code: code))
+                finish(nil)
+            case .error(_, let code, let message):
+                if code == .cancelled { finish(nil) }
+                else { finish(RemoteClientError.daemon(code: code, message: message)) }
+            default:
+                break
+            }
+        }
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                dapSpawnWaiters[built.id] = continuation
+                sendFrame(built.frame)
+            }
+        } catch {
+            dapSpawnWaiters.removeValue(forKey: built.id)
+            if let continuation = streams.removeValue(forKey: built.id) { continuation.finish() }
+            throw error
+        }
+        return (built.id, events)
+    }
+
+    /// Writes raw DAP bytes to a spawned adapter's stdin. Ordering is
+    /// preserved by the actor; no direct reply.
+    func sendDapData(id: UInt64, data: String) async throws {
+        guard isConnected else { throw RemoteClientError.notConnected }
+        let frame = try build { try requireWorkspace().dapData(sessionID: id, data: data) }
+        sendFrame(frame)
+    }
+
+    /// Asks a debug adapter session to terminate; its event stream ends
+    /// with `exited` (or an error) from the daemon.
+    func closeDap(id: UInt64) async throws {
+        guard isConnected else { throw RemoteClientError.notConnected }
+        let frame = try build { try requireWorkspace().dapClose(sessionID: id) }
+        sendFrame(frame)
+    }
+
     // MARK: - Interactive PTY (issue #192)
 
     /// Opens an interactive shell session on the host and returns its
@@ -683,6 +753,9 @@ actor RemoteDaemonClient {
         let pendingPtyOpens = ptyOpenWaiters
         ptyOpenWaiters.removeAll()
         for waiter in pendingPtyOpens.values { waiter.resume(throwing: error) }
+        let pendingDapSpawns = dapSpawnWaiters
+        dapSpawnWaiters.removeAll()
+        for waiter in pendingDapSpawns.values { waiter.resume(throwing: error) }
         let pendingStreams = streams
         streams.removeAll()
         for continuation in pendingStreams.values { continuation.finish() }
@@ -735,6 +808,9 @@ actor RemoteDaemonClient {
                     if case .ptyOpened = event {
                         await self?.resumePtyOpenWaiter(id: id, success: true)
                     }
+                    if case .dapSpawned = event {
+                        await self?.resumeDapSpawnWaiter(id: id, success: true)
+                    }
                     handle(event, { continuation.yield($0) }, { error in
                         if let error {
                             continuation.finish(throwing: error)
@@ -751,6 +827,7 @@ actor RemoteDaemonClient {
                             let error = RemoteClientError.daemon(code: code, message: message)
                             await self?.resumeSpawnWaiter(id: id, success: false, error: error)
                             await self?.resumePtyOpenWaiter(id: id, success: false, error: error)
+                            await self?.resumeDapSpawnWaiter(id: id, success: false, error: error)
                         } else if case .exit = event {
                             await self?.resumeSpawnWaiter(
                                 id: id, success: false,
@@ -758,6 +835,9 @@ actor RemoteDaemonClient {
                             await self?.resumePtyOpenWaiter(
                                 id: id, success: false,
                                 error: RemoteClientError.closed("terminal exited during open"))
+                            await self?.resumeDapSpawnWaiter(
+                                id: id, success: false,
+                                error: RemoteClientError.closed("debug adapter exited during spawn"))
                         }
                         break
                     }
@@ -767,6 +847,7 @@ actor RemoteDaemonClient {
                     continuation.finish(throwing: closed)
                     await self?.resumeSpawnWaiter(id: id, success: false, error: closed)
                     await self?.resumePtyOpenWaiter(id: id, success: false, error: closed)
+                    await self?.resumeDapSpawnWaiter(id: id, success: false, error: closed)
                 }
             }
             continuation.onTermination = { _ in
@@ -778,6 +859,15 @@ actor RemoteDaemonClient {
 
     private func resumeSpawnWaiter(id: UInt64, success: Bool, error: Error? = nil) {
         guard let waiter = spawnWaiters.removeValue(forKey: id) else { return }
+        if success {
+            waiter.resume()
+        } else {
+            waiter.resume(throwing: error ?? RemoteClientError.closed(nil))
+        }
+    }
+
+    private func resumeDapSpawnWaiter(id: UInt64, success: Bool, error: Error? = nil) {
+        guard let waiter = dapSpawnWaiters.removeValue(forKey: id) else { return }
         if success {
             waiter.resume()
         } else {
