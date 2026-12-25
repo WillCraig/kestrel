@@ -3338,6 +3338,11 @@ public struct EditorWindowView: View {
 
     """
 
+    /// Deterministic four-line fixture for the `:marks` / `:jumps`
+    /// panel UI tests (issue #187): short, distinct line text so
+    /// 1-based line/column assertions and excerpts are unambiguous.
+    static let marksUITestFixture = "alpha\nbeta\ngamma\ndelta"
+
     /// Issue #2 UI-test seam: with `--kestrel-uitest-workspace`,
     /// create (once) Documents/UITestWorkspace/hello.txt in the app
     /// container, open it as the workspace, and open the file — the
@@ -3370,6 +3375,11 @@ public struct EditorWindowView: View {
             let folds = workspace.appendingPathComponent("folds.java")
             try Self.foldsUITestFixture.write(
                 to: folds, atomically: true, encoding: .utf8)
+            // Issue #187 UI-test fixture: deterministic four-line
+            // `marks.txt` for the `:marks` / `:jumps` panel tests.
+            let marks = workspace.appendingPathComponent("marks.txt")
+            try Self.marksUITestFixture.write(
+                to: marks, atomically: true, encoding: .utf8)
         } catch {
             session.errorMessage = "Couldn't seed the UI test workspace. \(error.localizedDescription)"
             return
