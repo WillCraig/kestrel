@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 @testable import Kestrel
@@ -586,6 +587,135 @@ final class VimUITests: XCTestCase {
         let lines = VimListingLines.markLines(
             marks: [VimMarkInfo(name: "a", line: 0, col: 0)], in: long)
         XCTAssertEqual(lines, ["a  1  1  " + String(repeating: "x", count: 60) + "…"])
+    }
+
+    func testBridgeExCommandsEmitMarksAndJumpsListingEffects() throws {
+        let bridge = VimBridge(text: "alpha\nbeta\ngamma\ndelta")
+        _ = try XCTUnwrap(feedChars(bridge, ":marks"))
+        let marks = try XCTUnwrap(bridge.feedAndSnapshot(
+            .enter, atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertEqual(marks.effects, [.command("vim.showMarks")],
+                       ":marks asks the shell to show the Marks panel")
+
+        _ = try XCTUnwrap(feedChars(bridge, ":jumps"))
+        let jumps = try XCTUnwrap(bridge.feedAndSnapshot(
+            .enter, atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertEqual(jumps.effects, [.command("vim.showJumps")],
+                       ":jumps asks the shell to show the Jumps panel")
+    }
+
+    func testBridgeMarksPanelTracksSetJumpAndEdits() throws {
+        let bridge = VimBridge(text: "alpha\nbeta\ngamma\ndelta")
+        _ = feedChars(bridge, "jma")
+        let set = try XCTUnwrap(bridge.snapshot())
+        XCTAssertEqual(
+            VimListingLines.markLines(
+                marks: try XCTUnwrap(set.marks), in: set.text),
+            ["a  2  1  beta"],
+            ":marks panel lists the live mark 1-based")
+
+        // Inserting a line above moves the mark and its panel row;
+        // deleting that line moves both back.
+        _ = feedChars(bridge, "ggOinserted<Esc>")
+        let inserted = try XCTUnwrap(bridge.snapshot())
+        XCTAssertEqual(inserted.text, "inserted\nalpha\nbeta\ngamma\ndelta")
+        XCTAssertEqual(
+            VimListingLines.markLines(
+                marks: try XCTUnwrap(inserted.marks), in: inserted.text),
+            ["a  3  1  beta"],
+            "the mark follows its line when a line is inserted above")
+        _ = feedChars(bridge, "ggdd")
+        let deleted = try XCTUnwrap(bridge.snapshot())
+        XCTAssertEqual(deleted.text, "alpha\nbeta\ngamma\ndelta")
+        XCTAssertEqual(
+            VimListingLines.markLines(
+                marks: try XCTUnwrap(deleted.marks), in: deleted.text),
+            ["a  2  1  beta"],
+            "the mark follows its line back when the line above is deleted")
+
+        // Deleting a line above two marks moves both and keeps the
+        // excerpts accurate (b is set on delta, line 4).
+        _ = feedChars(bridge, "Gmb")
+        _ = feedChars(bridge, "ggdd")
+        let trimmed = try XCTUnwrap(bridge.snapshot())
+        XCTAssertEqual(trimmed.text, "beta\ngamma\ndelta")
+        XCTAssertEqual(
+            VimListingLines.markLines(
+                marks: try XCTUnwrap(trimmed.marks), in: trimmed.text),
+            ["a  1  1  beta", "b  3  1  delta"],
+            "marks and excerpts stay accurate after deleting a line")
+    }
+
+    func testBridgeMarkJumpLinewiseVsExactColumn() throws {
+        let bridge = VimBridge(text: "alpha\n  beta\ngamma")
+        // `jma` sets `a` on line 2 column 1 (the leading blanks).
+        _ = feedChars(bridge, "jma")
+        _ = feedChars(bridge, "gg")
+        let linewise = try XCTUnwrap(feedChars(bridge, "'a"))
+        XCTAssertEqual(linewise.cursor, 8, "'a lands on beta's first non-blank")
+        _ = feedChars(bridge, "gg")
+        let exact = try XCTUnwrap(feedChars(bridge, "`a"))
+        XCTAssertEqual(exact.cursor, 6, "`a lands on the exact marked column")
+        XCTAssertEqual(
+            VimListingLines.markLines(
+                marks: try XCTUnwrap(exact.marks), in: exact.text),
+            ["a  2  1    beta"],
+            ":marks panel lists the live mark 1-based with its line text")
+    }
+
+    func testBridgeJumpListPanelTracksCtrlOAndCtrlI() throws {
+        let bridge = VimBridge(text: "alpha\nbeta\ngamma\ndelta")
+        _ = feedChars(bridge, "/delta")
+        let landed = try XCTUnwrap(bridge.feedAndSnapshot(
+            .enter, atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertEqual(landed.cursor, 17)
+        XCTAssertEqual(landed.jumps, [0])
+        XCTAssertNil(landed.jumpIndex)
+        XCTAssertEqual(
+            VimListingLines.jumpLines(
+                offsets: landed.jumps, jumpIndex: landed.jumpIndex,
+                in: landed.text),
+            ["  1  1  1  alpha"])
+
+        let back = try XCTUnwrap(bridge.feedAndSnapshot(
+            .ctrl("o"), atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertEqual(back.cursor, 0)
+        XCTAssertEqual(back.jumps, [0, 17])
+        XCTAssertEqual(back.jumpIndex, 0)
+        XCTAssertEqual(
+            VimListingLines.jumpLines(
+                offsets: back.jumps, jumpIndex: back.jumpIndex, in: back.text),
+            ["> 1  1  1  alpha", "  2  4  1  delta"])
+
+        let forth = try XCTUnwrap(bridge.feedAndSnapshot(
+            .ctrl("i"), atMilliseconds: VimBridge.nowMilliseconds()))
+        XCTAssertEqual(forth.cursor, 17)
+        XCTAssertEqual(forth.jumps, [0, 17])
+        XCTAssertEqual(forth.jumpIndex, 1)
+        XCTAssertEqual(
+            VimListingLines.jumpLines(
+                offsets: forth.jumps, jumpIndex: forth.jumpIndex, in: forth.text),
+            ["  1  1  1  alpha", "> 2  4  1  delta"],
+            "Ctrl-I steps forward and moves the `>` current marker")
+    }
+
+    func testVimLetterKeyCommandsTakePriorityOverSystemBehavior() {
+        let commands = VimLetterKeyCommands.makeUIKeyCommands(
+            actionSelector: Selector(("kestrelTestVimKeyCommand:")))
+        XCTAssertEqual(commands.count, 26 * 2 + 1,
+                       "Ctrl and Option A–Z plus Ctrl-[")
+        XCTAssertTrue(commands.allSatisfy(\.wantsPriorityOverSystemBehavior),
+                      "Ctrl-O/Ctrl-I (jump list) must outrank UIKit editing")
+        let ctrlO = commands.first {
+            $0.input == "o" && $0.modifierFlags == .control
+        }
+        let ctrlI = commands.first {
+            $0.input == "i" && $0.modifierFlags == .control
+        }
+        XCTAssertNotNil(ctrlO)
+        XCTAssertNotNil(ctrlI)
+        XCTAssertTrue(ctrlO?.wantsPriorityOverSystemBehavior == true)
+        XCTAssertTrue(ctrlI?.wantsPriorityOverSystemBehavior == true)
     }
 
     func testBridgeWriteEffectAndModifiedFlag() throws {

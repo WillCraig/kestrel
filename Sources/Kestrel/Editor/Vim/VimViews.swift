@@ -149,22 +149,25 @@ public struct VimOutputPanelView: View {
                 Text(title)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("vimOutputPanel.title")
                 Spacer()
                 Button(role: .cancel, action: onDismiss) {
                     Image(systemName: "xmark")
                 }
                 .frame(minWidth: 44, minHeight: 44)
                 .accessibilityLabel("Dismiss \(title) output")
+                .accessibilityIdentifier("vimOutputPanel.close")
             }
             .padding(.leading, 12)
             .padding(.trailing, 4)
             ScrollView {
                 VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                    ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
                         Text(line.isEmpty ? " " : line)
                             .font(.system(.caption, design: .monospaced))
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
+                            .accessibilityIdentifier("vimOutputPanel.line.\(index)")
                     }
                 }
                 .padding(.horizontal, 12)
@@ -173,7 +176,13 @@ public struct VimOutputPanelView: View {
             .frame(maxHeight: 180)
         }
         .background(backgroundColor)
+        // Keep the panel label from shadowing its children's
+        // identities (issue #82) so the title, rows and dismiss
+        // button stay individually addressable for assistive tech
+        // and UI tests.
+        .accessibilityElement(children: .contain)
         .accessibilityLabel("\(title): \(lines.joined(separator: ", "))")
+        .accessibilityIdentifier("vimOutputPanel")
     }
 }
 
