@@ -148,6 +148,15 @@ extension MetalEditorView {
             _ = toggleFoldAtTap(headerLine: header)
             return
         }
+        // Issue #194: a tap on the gutter strip (breakpoint dots live
+        // there) toggles the breakpoint for that line instead of moving
+        // the caret. Fold indicator taps above still win.
+        if let line = gutterLine(forPoint: point) {
+            touchPressState.cancel()
+            onGutterTap?(line)
+            refreshTouchOverlays()
+            return
+        }
         let index = charIndex(forPoint: point)
         touchPressState.begin(
             kind: touchInputKind(for: touch), point: point,

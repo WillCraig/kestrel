@@ -986,3 +986,251 @@ final class DaemonStdioWireE2ETests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 5.0)
     }
 }
+
+// DAP channel coverage (issue #194) against the real kestrel-remote binary
+// driving the checked-in Python fake adapter over pipes.
+private final class DapFrameReader {
+    private var buffer = Data()
+    private var pending: [[String: Any]] = []
+
+    func append(_ text: String) {
+        buffer.append(Data(text.utf8))
+        while let message = next() { pending.append(message) }
+    }
+
+    private func next() -> [String: Any]? {
+        let separator = Data([13, 10, 13, 10])
+        guard let headerRange = buffer.range(of: separator) else { return nil }
+        let header = String(decoding: buffer.subdata(in: 0..<headerRange.lowerBound), as: UTF8.self)
+        var length: Int?
+        for line in header.components(separatedBy: "\r\n") {
+            let parts = line.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            if parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "content-length" {
+                length = Int(parts[1].trimmingCharacters(in: .whitespaces))
+            }
+        }
+        guard let length else { return nil }
+        let bodyStart = headerRange.upperBound
+        guard buffer.count >= bodyStart + length else { return nil }
+        let body = buffer.subdata(in: bodyStart..<(bodyStart + length))
+        buffer.removeSubrange(0..<(bodyStart + length))
+        return try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+    }
+
+    private func collect(
+        frames: DecodedFrames, sessionID: UInt64, timeout: TimeInterval,
+        until predicate: ([String: Any]) -> Bool
+    ) -> [String: Any]? {
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        while Date() < deadline {
+            if let index = pending.firstIndex(where: predicate) {
+                return pending.remove(at: index)
+            }
+            if let frame = frames.waitFor(timeout: 0.05, predicate: { response in
+                if case .dapData(let id, _) = response, id == sessionID { return true }
+                return false
+            }), case .dapData(_, let data) = frame {
+                append(data)
+            }
+        }
+        if let index = pending.firstIndex(where: predicate) {
+            return pending.remove(at: index)
+        }
+        return nil
+    }
+
+    func waitResponse(
+        requestSeq: Int, frames: DecodedFrames, sessionID: UInt64, timeout: TimeInterval = 5
+    ) -> [String: Any]? {
+        collect(frames: frames, sessionID: sessionID, timeout: timeout) { message in
+            (message["type"] as? String) == "response"
+                && (message["request_seq"] as? NSNumber)?.intValue == requestSeq
+        }
+    }
+
+    func waitEvent(
+        name: String, frames: DecodedFrames, sessionID: UInt64, timeout: TimeInterval = 5
+    ) -> [String: Any]? {
+        collect(frames: frames, sessionID: sessionID, timeout: timeout) { message in
+            (message["type"] as? String) == "event" && (message["event"] as? String) == name
+        }
+    }
+}
+
+final class DaemonStdioDapTests: XCTestCase {
+    private func fixturePath() -> String {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/fake_dap_adapter.py").path
+    }
+
+    private func dapFrame(_ object: [String: Any]) -> String {
+        let data = try! JSONSerialization.data(withJSONObject: object)
+        return "Content-Length: \(data.count)\r\n\r\n" + String(decoding: data, as: UTF8.self)
+    }
+
+    func testDapSpawnAndProtocolRoundTripAgainstFakeAdapter() throws {
+        let root = TempDir(label: "dap-e2e")
+        let program = root.write("main.swift", "print(\"hi\")\n")
+        let daemon = try DaemonHarness(args: ["--stdio", "--root", root.path])
+        defer { daemon.forceStop() }
+        try daemon.send(hello(id: 1, caps: .all()))
+        let pong = daemon.frames.collect(id: 1, timeout: 5)
+        guard case .pong(_, _, _, let negotiated) = pong.first else {
+            return XCTFail("expected Pong, got \(pong)")
+        }
+        XCTAssertTrue(negotiated.dap, "daemon must negotiate the dap capability")
+
+        // Spawn the fake adapter process through the daemon.
+        try daemon.send(
+            .dapSpawn(
+                id: 50, program: "python3", args: [fixturePath()], cwd: nil, env: []))
+        let spawned = daemon.frames.waitFor(timeout: 5) { response in
+            if case .dapSpawned(let id) = response { return id == 50 }
+            return false
+        }
+        XCTAssertNotNil(spawned, "expected dap_spawned for id 50")
+
+        let reader = DapFrameReader()
+        var nextSeq = 1
+        func sendRequest(_ command: String, _ arguments: [String: Any]? = nil) throws -> Int {
+            let seq = nextSeq
+            nextSeq += 1
+            var message: [String: Any] = [
+                "seq": seq, "type": "request", "command": command,
+            ]
+            if let arguments { message["arguments"] = arguments }
+            try daemon.send(.dapData(id: 50, data: dapFrame(message)))
+            return seq
+        }
+        func response(_ seq: Int) -> [String: Any] {
+            guard let message = reader.waitResponse(
+                requestSeq: seq, frames: daemon.frames, sessionID: 50)
+            else {
+                XCTFail("no DAP response for sequence \(seq)")
+                return [:]
+            }
+            return message
+        }
+
+        // initialize -> response + initialized event.
+        let initSeq = try sendRequest("initialize", [
+            "clientID": "daemon-test", "adapterID": "fake",
+            "linesStartAt1": true, "columnsStartAt1": true,
+        ])
+        let initResponse = response(initSeq)
+        XCTAssertEqual(initResponse["success"] as? Bool, true)
+        XCTAssertEqual(initResponse["command"] as? String, "initialize")
+        let initBody = initResponse["body"] as? [String: Any]
+        XCTAssertEqual(initBody?["supportsConfigurationDoneRequest"] as? Bool, true)
+        XCTAssertNotNil(
+            reader.waitEvent(name: "initialized", frames: daemon.frames, sessionID: 50))
+
+        // launch -> response.
+        let launchSeq = try sendRequest("launch", [
+            "program": program, "args": [], "cwd": root.path,
+        ])
+        XCTAssertEqual(response(launchSeq)["success"] as? Bool, true)
+
+        // setBreakpoints -> verified breakpoint.
+        let bpSeq = try sendRequest("setBreakpoints", [
+            "source": ["name": "main.swift", "path": program],
+            "breakpoints": [["line": 4]],
+        ])
+        let bpBody = response(bpSeq)["body"] as? [String: Any]
+        let breakpoints = bpBody?["breakpoints"] as? [[String: Any]]
+        XCTAssertEqual(breakpoints?.first?["verified"] as? Bool, true)
+        XCTAssertEqual(breakpoints?.first?["line"] as? Int, 4)
+
+        // configurationDone -> stopped at the breakpoint.
+        let doneSeq = try sendRequest("configurationDone")
+        XCTAssertEqual(response(doneSeq)["success"] as? Bool, true)
+        let stopped = reader.waitEvent(name: "stopped", frames: daemon.frames, sessionID: 50)
+        XCTAssertEqual((stopped?["body"] as? [String: Any])?["reason"] as? String, "breakpoint")
+        XCTAssertEqual((stopped?["body"] as? [String: Any])?["threadId"] as? Int, 1)
+
+        // threads + stackTrace resolve the host source path and line.
+        let threadsSeq = try sendRequest("threads")
+        let threads = (response(threadsSeq)["body"] as? [String: Any])?["threads"] as? [[String: Any]]
+        XCTAssertEqual(threads?.first?["name"] as? String, "main")
+
+        let stackSeq = try sendRequest("stackTrace", ["threadId": 1])
+        let frames = (response(stackSeq)["body"] as? [String: Any])?["stackFrames"] as? [[String: Any]]
+        XCTAssertEqual(frames?.first?["line"] as? Int, 4)
+        let source = frames?.first?["source"] as? [String: Any]
+        XCTAssertEqual(source?["path"] as? String, program)
+
+        // scopes + variables (first level and nested reference).
+        let scopesSeq = try sendRequest("scopes", ["frameId": 100])
+        let scopes = (response(scopesSeq)["body"] as? [String: Any])?["scopes"] as? [[String: Any]]
+        XCTAssertEqual(scopes?.first?["name"] as? String, "Locals")
+        XCTAssertEqual(scopes?.first?["variablesReference"] as? Int, 1000)
+
+        let varsSeq = try sendRequest("variables", ["variablesReference": 1000])
+        let vars = (response(varsSeq)["body"] as? [String: Any])?["variables"] as? [[String: Any]]
+        XCTAssertEqual(vars?.first?["name"] as? String, "x")
+        XCTAssertEqual(vars?.first?["value"] as? String, "42")
+        let objectVar = vars?.first { ($0["name"] as? String) == "obj" }
+        XCTAssertEqual(objectVar?["variablesReference"] as? Int, 1001)
+
+        let nestedSeq = try sendRequest("variables", ["variablesReference": 1001])
+        let nested = (response(nestedSeq)["body"] as? [String: Any])?["variables"] as? [[String: Any]]
+        XCTAssertEqual(nested?.first?["name"] as? String, "field")
+        XCTAssertEqual(nested?.first?["value"] as? String, "hello")
+
+        // continue -> response, exited + terminated events.
+        let continueSeq = try sendRequest("continue", ["threadId": 1])
+        XCTAssertEqual(response(continueSeq)["success"] as? Bool, true)
+        let exited = reader.waitEvent(name: "exited", frames: daemon.frames, sessionID: 50)
+        XCTAssertEqual((exited?["body"] as? [String: Any])?["exitCode"] as? Int, 0)
+        XCTAssertNotNil(reader.waitEvent(name: "terminated", frames: daemon.frames, sessionID: 50))
+
+        // disconnect -> response then adapter exit (terminal daemon Exit).
+        let disconnectSeq = try sendRequest("disconnect")
+        XCTAssertEqual(response(disconnectSeq)["success"] as? Bool, true)
+        let terminal = daemon.frames.collect(id: 50, timeout: 5)
+        guard case .exit(let exitID, let code) = terminal.last else {
+            return XCTFail("expected adapter Exit, got \(terminal)")
+        }
+        XCTAssertEqual(exitID, 50)
+        XCTAssertEqual(code, 0)
+
+        // Capability gate: a Hello without dap refuses dap_spawn.
+        let noDap = Capabilities(exec: true)
+        try daemon.send(hello(id: 60, caps: noDap))
+        _ = daemon.frames.collect(id: 60, timeout: 5)
+        try daemon.send(
+            .dapSpawn(id: 61, program: "python3", args: [fixturePath()], cwd: nil, env: []))
+        if case .error(_, let code, let message) = daemon.frames.collect(id: 61, timeout: 5).last {
+            XCTAssertEqual(code, .forbidden)
+            XCTAssertTrue(message.contains("Dap capability"), message)
+        } else {
+            XCTFail("expected Forbidden for unnegotiated Dap capability")
+        }
+
+        // Roots gate on cwd and spawn failure surface as terminal errors.
+        try daemon.send(hello(id: 62, caps: .all()))
+        _ = daemon.frames.collect(id: 62, timeout: 5)
+        let outside = TempDir(label: "dap-outside")
+        try daemon.send(
+            .dapSpawn(
+                id: 63, program: "python3", args: [fixturePath()], cwd: outside.path, env: []))
+        if case .error(_, let code, let message) = daemon.frames.collect(id: 63, timeout: 5).last {
+            XCTAssertEqual(code, .forbidden)
+            XCTAssertTrue(message.contains("debug adapter cwd forbidden"), message)
+        } else {
+            XCTFail("expected Forbidden for cwd outside roots")
+        }
+        try daemon.send(
+            .dapSpawn(
+                id: 64, program: "/nonexistent/kestrel-dap-nope", args: [], cwd: nil, env: []))
+        if case .error(_, let code, _) = daemon.frames.collect(id: 64, timeout: 5).last {
+            XCTAssertEqual(code, .io)
+        } else {
+            XCTFail("expected Io for missing adapter binary")
+        }
+        daemon.closeInput()
+        XCTAssertEqual(daemon.waitForExit(timeout: 5), 0)
+    }
+}

@@ -649,6 +649,40 @@ final class RemoteWorkspaceSession: ObservableObject {
         return (tasksFile(for: detectProjectKinds(paths: names)).tasks, nil)
     }
 
+    /// Discovers debug launch configurations for the open remote
+    /// workspace (issue #194): `.kestrel/launch.json` read through the
+    /// daemon (never local disk) plus the built-in lldb-dap default.
+    /// A missing file is normal (built-ins only); a malformed file or a
+    /// daemon read failure returns the built-ins with an explicit error
+    /// message for the picker.
+    func discoverLaunchConfigurations() async
+        -> (configs: [LaunchConfiguration], error: String?)
+    {
+        let builtIns = LaunchConfiguration.builtInConfigurations
+        guard let client, let workspace = openWorkspace else {
+            return (builtIns, nil)
+        }
+        let launchPath = Self.joined(workspace.rootPath, ".kestrel/launch.json")
+        do {
+            let data = try await client.readFile(path: launchPath).data
+            let parsed = try LaunchConfiguration.parse(data)
+            return (parsed + builtIns, nil)
+        } catch let error as LaunchConfigError {
+            return (builtIns, error.localizedDescription)
+        } catch let error as RemoteClientError {
+            if case .daemon(let code, _) = error, code == .notFound {
+                return (builtIns, nil)
+            }
+            return (
+                builtIns,
+                "Couldn't read `.kestrel/launch.json`: \(error.localizedDescription)")
+        } catch {
+            return (
+                builtIns,
+                "Couldn't read `.kestrel/launch.json`: \(error.localizedDescription)")
+        }
+    }
+
     /// Resolves the ⌘R "run what I'm looking at" plan for a file in
     /// the open remote workspace, probing project markers and puzzle
     /// inputs on the host (not on this device). The returned plan's

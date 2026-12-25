@@ -350,6 +350,7 @@ public struct EditorFrameBuilder {
         damage: [DisplayListDamageRect] = [],
         highlightSpans: [SyntaxHighlightSpan] = [],
         problemUnderlines: [RunProblemUnderline] = [],
+        breakpointLines: [Int] = [],
         easymotionLabels: [EasymotionLabelOverlay] = [],
         precomputedLines: [TextLine]? = nil,
         foldMap: FoldDisplayMap? = nil
@@ -536,6 +537,23 @@ public struct EditorFrameBuilder {
                     w: 4, h: Float(max(0, metrics.lineHeight - 6)),
                     rgba: diagnosticColor(severity, theme: theme)))
             }
+        // Breakpoint gutter dots (issue #194): red markers on the same
+        // fixed gutter strip as the problem bars above, independent of
+        // horizontal scroll. Painted with the gutter markers under glyphs.
+        if !breakpointLines.isEmpty {
+            let dotSize = min(max(6, metrics.lineHeight - 8), 10)
+            for lineIndex in Set(breakpointLines).sorted() {
+                if activeFoldMap?.isHidden(lineIndex) == true { continue }
+                let rowIndex = displayRow(forLogicalLine: lineIndex)
+                guard rowIndex >= firstVisible, rowIndex < lastVisible else { continue }
+                let top = contentInsetTop + CGFloat(rowIndex) * metrics.lineHeight
+                    - scrollOffset.y
+                primitives.append(.rect(
+                    x: 3, y: Float(top + max(0, (metrics.lineHeight - dotSize) / 2)),
+                    w: Float(dotSize), h: Float(dotSize),
+                    rgba: 0xE74C3CFF))
+            }
+        }
             for underline in problemUnderlines
             where underline.length > 0
                 && activeFoldMap?.isHidden(underline.lineIndex) != true {

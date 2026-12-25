@@ -16,7 +16,7 @@ import KestrelRemoteProto
 /// `RemoteDaemonClient` serialises calls on its actor.
 final class RemoteWorkspaceFrames {
     private enum PendingKind {
-        case unary, watch, search, lsp, pty
+        case unary, watch, search, lsp, pty, dap
     }
 
     private var nextID: UInt64 = 1
@@ -101,7 +101,8 @@ final class RemoteWorkspaceFrames {
             fsWrite: flag("fs_write"),
             fsWatch: flag("fs_watch"),
             search: flag("search"),
-            fsMutate: flag("fs_mutate"))
+            fsMutate: flag("fs_mutate"),
+            dap: flag("dap"))
     }
 
     /// Builds the session-opening `Hello` frame.
@@ -116,7 +117,8 @@ final class RemoteWorkspaceFrames {
         } else {
             caps = Capabilities(
                 exec: true, pty: true, lsp: true, fsRead: true,
-                fsWrite: true, fsWatch: true, search: true, fsMutate: true)
+                fsWrite: true, fsWatch: true, search: true, fsMutate: true,
+                dap: true)
         }
         let token = authToken.flatMap { $0.isEmpty ? nil : $0 }
         let id = allocID()
@@ -295,6 +297,43 @@ final class RemoteWorkspaceFrames {
         return frame
     }
 
+    /// Builds a `DapSpawn` frame spawning a debug adapter (issue #194).
+    func dapSpawn(
+        program: String, args: [String], cwd: String?, env: [String: String]?
+    ) throws -> (frame: Data, id: UInt64) {
+        guard !program.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw failure("program is empty")
+        }
+        let entries: [EnvEntry] = (env ?? [:]).keys.sorted().map { key in
+            EnvEntry(key: key, value: env?[key] ?? "")
+        }
+        let id = allocID()
+        return try build(
+            Request.dapSpawn(
+                id: id, program: program, args: args, cwd: cwd, env: entries),
+            kind: .dap)
+    }
+
+    /// Builds a `DapData` frame writing `data` to the adapter's stdin.
+    func dapData(sessionID: UInt64, data: String) throws -> Data {
+        guard pending[sessionID] == .dap else {
+            throw failure("no pending DAP session \(sessionID)")
+        }
+        let frame = try encode(Request.dapData(id: sessionID, data: data))
+        lastError = ""
+        return frame
+    }
+
+    /// Builds a `DapClose` frame ending the debug adapter session.
+    func dapClose(sessionID: UInt64) throws -> Data {
+        guard pending[sessionID] == .dap else {
+            throw failure("no pending DAP session \(sessionID)")
+        }
+        let frame = try encode(Request.dapClose(id: sessionID))
+        lastError = ""
+        return frame
+    }
+
     // MARK: - Feeding daemon frames
 
     /// Feeds exactly one daemon frame (prefix included) and drains
@@ -357,6 +396,7 @@ final class RemoteWorkspaceFrames {
             searchIDs: ids(.search),
             lspIDs: ids(.lsp),
             ptyIDs: ids(.pty),
+            dapIDs: ids(.dap),
             queuedEvents: queuedEvents.count)
     }
 
@@ -371,7 +411,8 @@ final class RemoteWorkspaceFrames {
                     exec: capabilities.exec, pty: capabilities.pty,
                     lsp: capabilities.lsp, fsRead: capabilities.fsRead,
                     fsWrite: capabilities.fsWrite, fsWatch: capabilities.fsWatch,
-                    search: capabilities.search, fsMutate: capabilities.fsMutate))
+                    search: capabilities.search, fsMutate: capabilities.fsMutate,
+                    dap: capabilities.dap))
         case .ack(let id):
             return .ack(id: id)
         case .output(let id, let stream, let data):
@@ -390,6 +431,10 @@ final class RemoteWorkspaceFrames {
             return .lspSpawned(id: id)
         case .lspData(let id, let data):
             return .lspData(id: id, data: data)
+        case .dapSpawned(let id):
+            return .dapSpawned(id: id)
+        case .dapData(let id, let data):
+            return .dapData(id: id, data: data)
         case .fsReadResult(let id, let path, let data, let eof):
             return .fsRead(id: id, path: path, data: data, eof: eof)
         case .fsListResult(let id, let path, let entries):
@@ -455,6 +500,8 @@ enum RemoteWorkspaceEvent: Equatable {
     case searchHit(id: UInt64, hit: RemoteSearchHit)
     case lspSpawned(id: UInt64)
     case lspData(id: UInt64, data: String)
+    case dapSpawned(id: UInt64)
+    case dapData(id: UInt64, data: String)
     case exit(id: UInt64, code: Int32)
     case error(id: UInt64, code: RemoteErrorCode, message: String)
     /// Pass-throughs for ids another surface tracks (exec/pty on a
@@ -468,6 +515,7 @@ enum RemoteWorkspaceEvent: Equatable {
         case .pong(let id, _, _, _), .ack(let id), .fsRead(let id, _, _, _),
              .fsList(let id, _, _), .fsStat(let id, _), .fsWatch(let id, _),
              .searchHit(let id, _), .lspSpawned(let id), .lspData(let id, _),
+             .dapSpawned(let id), .dapData(let id, _),
              .exit(let id, _), .error(let id, _, _), .output(let id, _, _),
              .ptyOpened(let id), .ptyOutput(let id, _):
             return id
@@ -480,7 +528,7 @@ enum RemoteWorkspaceEvent: Equatable {
         switch self {
         case .exit, .error, .pong, .ack, .fsRead, .fsList, .fsStat:
             return true
-        case .lspSpawned, .lspData, .fsWatch, .searchHit,
+        case .lspSpawned, .lspData, .dapSpawned, .dapData, .fsWatch, .searchHit,
              .output, .ptyOpened, .ptyOutput:
             return false
         }
@@ -495,5 +543,6 @@ struct RemoteWorkspaceStatus: Equatable {
     var searchIDs: [UInt64]
     var lspIDs: [UInt64]
     var ptyIDs: [UInt64]
+    var dapIDs: [UInt64]
     var queuedEvents: Int
 }

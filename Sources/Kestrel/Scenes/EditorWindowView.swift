@@ -163,6 +163,10 @@ public struct EditorWindowView: View {
     /// streaming, problems, rerun-last.
     @StateObject private var taskRunner = TaskRunViewModel()
     @State private var showRunPanel = false
+    /// Debugger state (issue #194): persisted breakpoints, live DAP
+    /// session, launch configurations from the remote workspace.
+    @StateObject private var debug = DebugWorkspaceModel()
+    @State private var showDebugConfigPicker = false
     /// Interactive remote terminal pane (issue #192): hosted by the
     /// window, wired to the connected remote workspace's daemon client.
     @StateObject private var terminalModel = RemoteTerminalModel()
@@ -336,7 +340,9 @@ public struct EditorWindowView: View {
                         hosts: remoteStore.hosts,
                         selectedHostID: selectedRemoteHostID,
                         remoteFolder: $remoteFolder,
+                        debug: debug,
                         onJumpToProblem: jumpToProblem,
+                        onJumpToDebugLocation: revealDebugLocation,
                         onClose: { showRunPanel = false },
                         onConfigureHosts: { showRemoteHosts = true }
                     )
@@ -573,8 +579,12 @@ public struct EditorWindowView: View {
             .onChange(of: showTerminalPane) { _, visible in
                 if visible { syncTerminal() }
             }
-            .onChange(of: remoteSession.connectionState) { _, _ in
+            .onChange(of: remoteSession.connectionState) { _, newState in
                 syncTerminal()
+                if case .connected = newState {} else { debug.connectionLost() }
+            }
+            .onChange(of: debug.stoppedLocation) { _, location in
+                if let location { revealDebugLocation(location) }
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background || phase == .inactive {
@@ -677,6 +687,17 @@ public struct EditorWindowView: View {
             allowsMultipleSelection: false
         ) { result in
             handleVimrcPick(result)
+        }
+        .sheet(isPresented: $showDebugConfigPicker) {
+            DebugConfigPickerView(
+                configurations: debug.launchConfigurations,
+                errorMessage: debug.launchConfigError,
+                explanation: LaunchConfiguration.builtInExplanation,
+                onStart: { configuration in
+                    startDebug(with: configuration)
+                },
+                onCancel: { showDebugConfigPicker = false }
+            )
         }
         .sheet(isPresented: $showTaskPicker) {
             TaskPickerView(
@@ -1152,6 +1173,14 @@ public struct EditorWindowView: View {
             .hidden()
             .accessibilityHidden(true)
             Button {
+                toggleBreakpointAtCaret()
+            } label: {
+                Label("Toggle Breakpoint", systemImage: "smallcircle.filled.circle")
+            }
+            .keyboardShortcut("b", modifiers: [.command, .option])
+            .hidden()
+            .accessibilityHidden(true)
+            Button {
                 requestHover()
             } label: {
                 Label("Show Hover", systemImage: "text.bubble")
@@ -1301,6 +1330,23 @@ public struct EditorWindowView: View {
             }
             .keyboardShortcut("r", modifiers: [.command, .shift])
             .disabled(!taskRunner.canRerunLast)
+            Divider()
+            Button {
+                startDebuggingFlow()
+            } label: {
+                Label("Start Debugging…", systemImage: "ladybug")
+            }
+            Button {
+                Task { await debug.stopDebugging() }
+            } label: {
+                Label("Stop Debugging", systemImage: "stop.fill")
+            }
+            .disabled(!debug.isActive)
+            Button {
+                toggleBreakpointAtCaret()
+            } label: {
+                Label("Toggle Breakpoint", systemImage: "smallcircle.filled.circle")
+            }
             Divider()
             Button {
                 refreshAvailableTasks()
@@ -1769,6 +1815,34 @@ public struct EditorWindowView: View {
                 .accessibilityIdentifier("remote.lsp.notice")
                 Divider()
             }
+            if debug.isActive {
+                DebugToolbarView(model: debug)
+                Divider()
+            }
+            if let notice = debug.notice {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                    Text(notice)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button {
+                        debug.clearNotice()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss debugger message")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .accessibilityIdentifier("debug.notice")
+                Divider()
+            }
             editorContent
                 .overlay(alignment: .topLeading) {
                     if let hoverCard {
@@ -1846,6 +1920,10 @@ public struct EditorWindowView: View {
                     findHighlights: showFindBar ? findModel.highlightRanges : [],
                     problemUnderlines: problemMarkers.underlines,
                     problemDiagnostics: taskRunner.isRunning ? [] : problemMarkers.diagnostics,
+                    breakpointLines: debugBreakpointLines(for: document),
+                    onGutterTap: { line in
+                        toggleBreakpointAtZeroBasedLine(line)
+                    },
                     pendingFindReplace: findReplaceRequest,
                     onFindKeyCommand: handleFindKeyCommand,
                     fontSize: editorSettings.fontSize.map { CGFloat($0) },
@@ -2498,7 +2576,87 @@ public struct EditorWindowView: View {
         revealRequest = EditorRevealRequest(line: line, column: column)
     }
 
-    /// Opens a host path in the remote workspace (if not already
+    // MARK: - Debugger (issue #194)
+
+    /// 0-based logical lines with breakpoints for the shown document
+    /// (the frame builder/overlay speaks 0-based lines; the store keeps
+    /// 1-based editor lines).
+    private func debugBreakpointLines(for document: EditorDocument) -> [Int] {
+        debug.breakpointLines(forPath: document.path)
+            .map { $0 - 1 }
+            .filter { $0 >= 0 }
+            .sorted()
+    }
+
+    private func toggleBreakpointAtZeroBasedLine(_ line: Int) {
+        guard let document = model.selectedDocument else { return }
+        toggleBreakpoint(path: document.path, line: line + 1)
+    }
+
+    private func toggleBreakpointAtCaret() {
+        guard let document = model.selectedDocument else { return }
+        toggleBreakpoint(path: document.path, line: max(1, model.cursorLine))
+    }
+
+    private func toggleBreakpoint(path: String, line: Int) {
+        let nowSet = debug.toggleBreakpoint(path: path, line: line)
+        UIAccessibility.post(
+            notification: .announcement,
+            argument: nowSet
+                ? "Breakpoint set at line \(line)" : "Breakpoint removed at line \(line)")
+    }
+
+    /// Opens the launch-configuration picker. Configurations come from the
+    /// remote workspace's `.kestrel/launch.json` (read via the daemon)
+    /// plus the built-in lldb-dap default; nothing is read from local disk.
+    private func startDebuggingFlow() {
+        guard remoteSession.openWorkspace != nil else {
+            debug.report(
+                "Connect to a remote host and open a workspace folder to debug. "
+                + "Debug adapters run on the remote host.")
+            return
+        }
+        Task { @MainActor in
+            await debug.refreshLaunchConfigurations(using: remoteSession)
+            showDebugConfigPicker = true
+        }
+    }
+
+    private func startDebug(with configuration: LaunchConfiguration) {
+        showDebugConfigPicker = false
+        let activeFile: String? = {
+            guard let document = model.selectedDocument, document.isRemote,
+                  !document.isPreviewOnly else { return nil }
+            return document.path
+        }()
+        Task { @MainActor in
+            await debug.startDebugging(
+                configuration: configuration,
+                remoteSession: remoteSession,
+                activeFile: activeFile)
+        }
+    }
+
+    /// Reveals a stopped/stack location: opens the host file through the
+    /// remote workspace session (never local disk) and moves the caret so
+    /// the current-line highlight lands on the stopped line.
+    private func revealDebugLocation(_ location: DebugLocation) {
+        Task { @MainActor in
+            guard await openRemoteDocument(location.path) else {
+                workspaceSession.errorMessage =
+                    "Can't open “\(ShortHostPath.name(location.path))” from the debugger. "
+                    + "It may be outside the open remote workspace."
+                return
+            }
+            model.select(path: location.path)
+            model.cursorLine = location.line
+            model.cursorColumn = location.column ?? 1
+            revealRequest = EditorRevealRequest(
+                line: location.line, column: location.column ?? 1)
+        }
+    }
+
+    /// Opens a host path in the remote workspace (if not already    /// Opens a host path in the remote workspace (if not already
     /// open) and reports whether it now has a document. Used by
     /// problem and diagnostic jumps.
     private func openRemoteDocument(_ path: String) async -> Bool {
@@ -2788,6 +2946,62 @@ public struct EditorWindowView: View {
             shortcutDisplay: "⌃⌘N",
             category: "Language Server",
             action: { requestRename() }))
+        registry.register(EditorCommand(
+            id: "toggle-breakpoint",
+            title: "Toggle Breakpoint",
+            subtitle: model.selectedDocument.map {
+                "\(($0.path as NSString).lastPathComponent):\(max(1, model.cursorLine))"
+            },
+            systemImage: "smallcircle.filled.circle",
+            shortcutDisplay: "⌥⌘B",
+            category: "Debug",
+            action: { toggleBreakpointAtCaret() }))
+        registry.register(EditorCommand(
+            id: "start-debugging",
+            title: "Start Debugging…",
+            subtitle: "Run a launch configuration on the remote host",
+            systemImage: "ladybug",
+            category: "Debug",
+            action: { startDebuggingFlow() }))
+        if debug.isActive {
+            registry.register(EditorCommand(
+                id: "debug-continue",
+                title: "Debug: Continue",
+                subtitle: debug.statusText,
+                systemImage: "play.fill",
+                category: "Debug",
+                action: { Task { await debug.perform(.continueExecution) } }))
+            registry.register(EditorCommand(
+                id: "debug-step-over",
+                title: "Debug: Step Over",
+                systemImage: "arrow.right",
+                category: "Debug",
+                action: { Task { await debug.perform(.stepOver) } }))
+            registry.register(EditorCommand(
+                id: "debug-step-in",
+                title: "Debug: Step In",
+                systemImage: "arrow.down.right",
+                category: "Debug",
+                action: { Task { await debug.perform(.stepIn) } }))
+            registry.register(EditorCommand(
+                id: "debug-step-out",
+                title: "Debug: Step Out",
+                systemImage: "arrow.up.left",
+                category: "Debug",
+                action: { Task { await debug.perform(.stepOut) } }))
+            registry.register(EditorCommand(
+                id: "debug-pause",
+                title: "Debug: Pause",
+                systemImage: "pause.fill",
+                category: "Debug",
+                action: { Task { await debug.perform(.pause) } }))
+            registry.register(EditorCommand(
+                id: "stop-debugging",
+                title: "Stop Debugging",
+                systemImage: "stop.fill",
+                category: "Debug",
+                action: { Task { await debug.stopDebugging() } }))
+        }
         return registry.search("").map { command in
             PaletteCommand(
                 id: command.id,

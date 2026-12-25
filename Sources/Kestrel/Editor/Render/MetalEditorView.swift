@@ -475,6 +475,21 @@ public final class MetalEditorView: UIView {
     /// `MetalEditorRepresentable`.
     public var onTerminalKeyCommand: (() -> Void)?
 
+    /// Gutter tap callback (issue #194): called with the 0-based logical
+    /// line when the user taps the gutter strip (where breakpoint dots
+    /// paint). Fold-indicator taps still toggle folds first.
+    public var onGutterTap: ((Int) -> Void)?
+
+    /// 0-based logical lines with breakpoint gutter dots (issue #194).
+    /// Purely visual; setting a new set repaints fully.
+    public var breakpointLines: [Int] = [] {
+        didSet {
+            if oldValue != breakpointLines {
+                requestRedraw(.full)
+            }
+        }
+    }
+
     /// Whether reveal/page scrolls animate (issue #32). The
     /// planner still forces instant jumps under Reduce Motion.
     public var smoothScrollingEnabled: Bool = true
@@ -1443,6 +1458,7 @@ public final class MetalEditorView: UIView {
                     firstLine: range.lowerBound, rowCount: range.count)
             },
             problemUnderlines: problemUnderlines,
+            breakpointLines: breakpointLines,
             easymotionLabels: vimEasymotionLabels ?? [],
             caretShape: vimCaretShape,
             caretColor: nil,
@@ -1504,6 +1520,7 @@ public final class MetalEditorView: UIView {
             damage: frameDamage,
             highlightSpans: spans,
             problemUnderlines: problemUnderlines,
+            breakpointLines: breakpointLines,
             easymotionLabels: vimEasymotionLabels ?? [],
             precomputedLines: frameLines,
             foldMap: currentFoldMap)
@@ -1807,6 +1824,26 @@ public final class MetalEditorView: UIView {
     func charIndex(forPoint point: CGPoint) -> Int {
         TouchSelectionPlanner.charIndex(
             forPoint: point, geometry: geometry, scrollOffset: scrollOffset)
+    }
+
+    /// Logical line under a tap in the fixed gutter strip (issue #194),
+    /// or nil for taps outside the gutter / vertical document bounds.
+    /// Shares the gutter geometry used by `foldToggleTarget` and the
+    /// frame builder's breakpoint/problem gutter markers.
+    func gutterLine(forPoint point: CGPoint) -> Int? {
+        guard onGutterTap != nil else { return nil }
+        let geometry = self.geometry
+        guard geometry.lineHeight > 0 else { return nil }
+        let rawRow = (point.y + scrollOffset.y - geometry.contentInsetTop)
+            / geometry.lineHeight
+        guard rawRow.isFinite, rawRow >= 0,
+              rawRow < Double(geometry.displayRowCount)
+        else { return nil }
+        let leftInset = geometry.textLeftInset
+        let gutterW = leftInset - geometry.contentInsetLeft
+        guard gutterW > 0, point.x >= 0, point.x < gutterW else { return nil }
+        let displayRow = Int(floor(rawRow))
+        return geometry.logicalLine(forDisplayRow: displayRow)
     }
 
     /// Logical header line of a closed fold when `point` lands on its
