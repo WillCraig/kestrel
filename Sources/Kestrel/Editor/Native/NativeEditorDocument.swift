@@ -1193,13 +1193,13 @@ public final class NativeEditorDocument {
     /// All non-overlapping matches of `query` found directly on this
     /// document's live engine buffer (no full-text copy, no stale snapshot).
     /// Ranges are shell `Character` indices (matched text/line/column match
-    /// `FindReplaceEngine` and `EditorFindEngine`), capped at `limit`
-    /// (default `FindReplaceEngine.maxMatches`). Throws
+    /// `EditorFindEngine`), capped at `limit`
+    /// (default `FindLimits.maxMatches`). Throws
     /// `KestrelEditor.FindError` for an invalid regex.
     public func findMatches(
         query: String,
         options: FindOptions,
-        limit: Int = FindReplaceEngine.maxMatches
+        limit: Int = FindLimits.maxMatches
     ) throws -> [FindMatch] {
         guard !query.isEmpty, limit > 0 else { return [] }
         let buffer = engine.snapshot()

@@ -9,11 +9,12 @@ import KestrelEditor
 /// (reveal-selection for navigation, one token edit for replace)
 /// from the results.
 ///
-/// Matching runs on the core find C ABI (core #530) through
-/// `EditorFindEngine` (issue #54), falling back to the Swift
-/// `FindReplaceEngine` mirror only when core cannot run; the
-/// navigation/wrap/status rules stay here and are unit-tested
-/// without views.
+/// Matching runs on `KestrelEditor`'s linear-time find engine — directly
+/// on the bound document's live buffer, or through `EditorFindEngine`
+/// for a plain text snapshot. There is no fallback engine: a pattern the
+/// linear engine rejects surfaces the invalid-pattern state. The
+/// navigation/wrap/status rules stay here and are unit-tested without
+/// views.
 @MainActor
 public final class FindReplaceViewModel: ObservableObject {
     /// Find field contents. Empty means "no search" (no matches,
@@ -195,7 +196,7 @@ public final class FindReplaceViewModel: ObservableObject {
         do {
             matches = try document.findMatches(query: query, options: options)
             errorMessage = nil
-            currentIndex = FindReplaceEngine.indexOfMatch(
+            currentIndex = FindNavigation.indexOfMatch(
                 containingOrAfter: caretCharIndex, in: matches)
         } catch let error as KestrelEditor.FindError {
             switch error {
@@ -237,25 +238,9 @@ public final class FindReplaceViewModel: ObservableObject {
         do {
             matches = try EditorFindEngine.findAll(query: query, options: options, in: text)
             errorMessage = nil
-            currentIndex = FindReplaceEngine.indexOfMatch(
+            currentIndex = FindNavigation.indexOfMatch(
                 containingOrAfter: caretCharIndex, in: matches)
         } catch EditorFindError.invalidPattern {
-            matches = []
-            currentIndex = nil
-            errorMessage = "Invalid regular expression"
-        } catch {
-            // Core unavailable: the Swift mirror answers instead.
-            refreshWithMirror(text: text, caretCharIndex: caretCharIndex)
-        }
-    }
-
-    private func refreshWithMirror(text: String, caretCharIndex: Int) {
-        do {
-            matches = try FindReplaceEngine.findAll(query: query, options: options, in: text)
-            errorMessage = nil
-            currentIndex = FindReplaceEngine.indexOfMatch(
-                containingOrAfter: caretCharIndex, in: matches)
-        } catch FindError.invalidRegex {
             matches = []
             currentIndex = nil
             errorMessage = "Invalid regular expression"
@@ -270,7 +255,7 @@ public final class FindReplaceViewModel: ObservableObject {
     /// the window to reveal; nil when there are no matches.
     @discardableResult
     public func next() -> FindMatch? {
-        guard let index = FindReplaceEngine.indexOfMatch(after: currentIndex, in: matches) else { return nil }
+        guard let index = FindNavigation.indexOfMatch(after: currentIndex, in: matches) else { return nil }
         currentIndex = index
         return matches[index]
     }
@@ -279,7 +264,7 @@ public final class FindReplaceViewModel: ObservableObject {
     /// nil when there are no matches.
     @discardableResult
     public func previous() -> FindMatch? {
-        guard let index = FindReplaceEngine.indexOfMatch(before: currentIndex, in: matches) else { return nil }
+        guard let index = FindNavigation.indexOfMatch(before: currentIndex, in: matches) else { return nil }
         currentIndex = index
         return matches[index]
     }
@@ -291,24 +276,17 @@ public final class FindReplaceViewModel: ObservableObject {
     public func replacementEdit(in text: String) -> (range: Range<Int>, insertion: String)? {
         guard let match = currentMatch, match.range.upperBound <= text.count else { return nil }
         guard match.range.lowerBound >= 0 else { return nil }
-        // Core first (#530): it expands captures itself and the
-        // read-back diff yields the one-edit range/insertion.
         do {
-            if let edit = try EditorFindEngine.replacementEdit(
+            return try EditorFindEngine.replacementEdit(
                 for: match, in: text, query: query,
-                replacement: replacement, options: options) {
-                return edit
-            }
+                replacement: replacement, options: options)
         } catch EditorFindError.invalidPattern {
-            // Fall through: the mirror expands (or falls back to
-            // the matched text) exactly as before.
+            errorMessage = "Invalid regular expression"
+            return nil
         } catch {
-            // Core unavailable: mirror fallback below.
+            errorMessage = "Replace failed"
+            return nil
         }
-        let insertion = (try? FindReplaceEngine.expandedReplacement(
-            for: match, in: text, query: query, replacement: replacement, options: options))
-            ?? match.matchedText
-        return (match.range, insertion)
     }
 
     /// Document-backed replacement edit for the current match (U2): uses
@@ -372,19 +350,8 @@ public final class FindReplaceViewModel: ObservableObject {
             errorMessage = "Invalid regular expression"
             return nil
         } catch {
-            // Core unavailable: the Swift mirror answers instead.
-            do {
-                let result = try FindReplaceEngine.replaceAll(
-                    in: text, query: query, replacement: replacement, options: options)
-                errorMessage = nil
-                return result
-            } catch FindError.invalidRegex {
-                errorMessage = "Invalid regular expression"
-                return nil
-            } catch {
-                errorMessage = "Replace failed"
-                return nil
-            }
+            errorMessage = "Replace failed"
+            return nil
         }
     }
 }

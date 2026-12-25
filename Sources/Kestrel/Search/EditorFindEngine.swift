@@ -4,8 +4,7 @@ import KestrelEditor
 
 /// Errors `EditorFindEngine` reports to the find UI (issue #54).
 enum EditorFindError: Error, Equatable {
-    /// The engine could not run: the caller falls back to the Swift
-    /// mirror engine.
+    /// The engine could not complete the edit (not a pattern error).
     case unavailable
     /// The pattern does not compile under the linear-time regex engine
     /// (or is empty with regex mode on): surface the find bar's
@@ -18,12 +17,11 @@ enum EditorFindError: Error, Equatable {
 /// Translates the engine's scalar offsets
 /// back into the shell's `Character` ranges and `FindMatch` coordinates.
 ///
-/// The Swift `FindReplaceEngine` mirror stays as the fallback for
-/// project search (which walks files rather than an editor buffer).
-/// Semantics differences are the engine's by design: patterns the
-/// linear-time engine rejects (lookaround, backreferences) are invalid
-/// here even though the ICU-backed mirror accepts them, and whole-word
-/// boundaries and capture expansion (`$1`, `${name}`, `$$`) follow it.
+/// This is the text-snapshot path for the find bar; the live document
+/// path calls `NativeEditorDocument`'s KestrelEditor find APIs directly.
+/// Both use the same linear-time dialect: patterns the engine rejects
+/// (lookaround, backreferences) are invalid and show the find bar's
+/// invalid-pattern state, never another engine's result.
 enum EditorFindEngine {
     private static func engineOptions(_ options: FindOptions) -> KestrelEditor.FindOptions {
         KestrelEditor.FindOptions(
@@ -45,7 +43,7 @@ enum EditorFindEngine {
     }
 
     /// Enumerates every non-overlapping match of `query` in `text`,
-    /// left to right, capped at `FindReplaceEngine.maxMatches`.
+    /// left to right, capped at `FindLimits.maxMatches`.
     static func findAll(
         query: String, options: FindOptions, in text: String
     ) throws -> [FindMatch] {
@@ -62,7 +60,7 @@ enum EditorFindEngine {
         let lines = EditorFrameBuilder().splitLines(text)
         var matches: [FindMatch] = []
         var lineIndex = 0
-        while matches.count < FindReplaceEngine.maxMatches,
+        while matches.count < FindLimits.maxMatches,
             let found = iterator.nextMatch()
         {
             let start16 = buffer.charToUTF16(found.range.lowerBound)

@@ -1,4 +1,5 @@
 import Foundation
+import KestrelRegex
 
 /// Severity of an editor diagnostic, mirroring the levels language
 /// servers report (LSP `DiagnosticSeverity`). The spoken names are
@@ -199,7 +200,7 @@ public enum TextSymbolExtractor {
         /// keyword/return-type group 1 precedes it). `kind`
         /// resolves keyword-dependent kinds (let vs var, class vs
         /// struct).
-        let regex: NSRegularExpression
+        let regex: KestrelRegex.Regex
         let kind: (String, Bool) -> EditorSymbolKind
         /// Optional veto on a match, given (group-1 keyword text,
         /// declared name) — the Java method pattern uses it to
@@ -212,16 +213,18 @@ public enum TextSymbolExtractor {
     /// document, and recompiling per line would dominate the cost.
     private static let compiledPatterns: [Pattern] = makePatterns()
 
-    private static let pythonAssignmentRegex = try! NSRegularExpression(
-        pattern: "^([A-Za-z_][A-Za-z0-9_]*)\\s*(?::[^=\\n]+)?=(?!=)")
+    // Linear-time dialect equivalent of the old negative lookahead
+    // `=(?!=)`: an assignment `=` followed by a non-`=` or line end.
+    private static let pythonAssignmentRegex = try! KestrelRegex.Regex(
+        pattern: "^([A-Za-z_][A-Za-z0-9_]*)\\s*(?::[^=\\n]+)?=(?:[^=]|$)")
 
     /// - Parameters: keyword text, is-indented (methods are the
     ///   indented form of a function declaration).
     private static func makePatterns() -> [Pattern] {
-        func regex(_ source: String) -> NSRegularExpression {
+        func regex(_ source: String) -> KestrelRegex.Regex {
             // Sources are literals above; a failure here is a bug,
             // not user input, so trapping beats a silently dead rotor.
-            try! NSRegularExpression(pattern: source)
+            try! KestrelRegex.Regex(source)
         }
         let name = "([A-Za-z_][A-Za-z0-9_]*)"
         // Java method: modifiers, optional type parameters, a
@@ -300,31 +303,27 @@ public enum TextSymbolExtractor {
         // Commented-out declarations are not jump targets.
         if trimmed.hasPrefix("//") || trimmed.hasPrefix("#") || trimmed.hasPrefix("/*") { return nil }
         let indented = trimmed.count < line.text.count
-        let nsLine = line.text as NSString
         for pattern in compiledPatterns {
-            for match in pattern.regex.matches(in: line.text, range: NSRange(location: 0, length: nsLine.length)) {
+            for match in pattern.regex.findAll(in: line.text) {
                 // Type-declaration patterns capture the keyword in
                 // group 1 and the name in group 2; the rest capture
                 // only the name.
-                let nameGroup = match.numberOfRanges > 2 ? 2 : 1
-                guard nameGroup < match.numberOfRanges,
-                      match.range(at: nameGroup).location != NSNotFound
-                else { continue }
+                let nameGroup = pattern.regex.captureCount > 1 ? 2 : 1
+                guard let capture = match[nameGroup] else { continue }
                 let keyword: String = nameGroup == 2
-                    ? nsLine.substring(with: match.range(at: 1))
+                    ? (match[1]?.text ?? "")
                     : ""
-                let declaredName = nsLine.substring(with: match.range(at: nameGroup))
+                let declaredName = capture.text
                 if let rejectIf = pattern.rejectIf, rejectIf(keyword, declaredName) {
                     continue
                 }
-                let nameRange16 = match.range(at: nameGroup)
-                let map = UTF16OffsetMap(line.text)
-                let nameStart = line.startCharIndex + map.charIndex(forUTF16Offset: nameRange16.location)
-                let nameEnd = line.startCharIndex + map.charIndex(forUTF16Offset: nameRange16.location + nameRange16.length)
+                let localRange = characterRange(
+                    forScalarRange: capture.start..<capture.end, in: line.text)
                 return EditorSymbol(
                     kind: pattern.kind(keyword, indented),
-                    name: nsLine.substring(with: nameRange16),
-                    charRange: nameStart..<nameEnd)
+                    name: declaredName,
+                    charRange: (line.startCharIndex + localRange.lowerBound)
+                        ..<(line.startCharIndex + localRange.upperBound))
             }
         }
         // Python module-level assignment (`answer = solve()`): a
@@ -338,18 +337,47 @@ public enum TextSymbolExtractor {
     }
 
     private static func pythonAssignment(in line: EditorFrameBuilder.TextLine) -> EditorSymbol? {
-        let nsLine = line.text as NSString
-        guard let match = pythonAssignmentRegex.firstMatch(
-            in: line.text, range: NSRange(location: 0, length: nsLine.length)),
-            match.range(at: 1).location != NSNotFound
+        guard let match = pythonAssignmentRegex.find(in: line.text),
+              let capture = match[1]
         else { return nil }
-        let nameRange16 = match.range(at: 1)
-        let map = UTF16OffsetMap(line.text)
-        let start = line.startCharIndex + map.charIndex(forUTF16Offset: nameRange16.location)
-        let end = line.startCharIndex + map.charIndex(forUTF16Offset: nameRange16.location + nameRange16.length)
+        let localRange = characterRange(
+            forScalarRange: capture.start..<capture.end, in: line.text)
         return EditorSymbol(
             kind: .variable,
-            name: nsLine.substring(with: nameRange16),
-            charRange: start..<end)
+            name: capture.text,
+            charRange: (line.startCharIndex + localRange.lowerBound)
+                ..<(line.startCharIndex + localRange.upperBound))
+    }
+
+    /// Maps a scalar range in `text` to Character (grapheme) indices,
+    /// snapping scalars inside a cluster to the cluster start.
+    private static func characterRange(
+        forScalarRange range: Range<Int>, in text: String
+    ) -> Range<Int> {
+        var offsets: [Int] = [0]
+        var scalar = 0
+        for character in text {
+            scalar += character.unicodeScalars.count
+            offsets.append(scalar)
+        }
+        let characterCount = offsets.count - 1
+        let scalarCount = scalar
+        func characterIndex(forScalar index: Int) -> Int {
+            let clamped = max(0, min(index, scalarCount))
+            var low = 0
+            var high = characterCount
+            while low < high {
+                let mid = (low + high + 1) / 2
+                if offsets[mid] <= clamped {
+                    low = mid
+                } else {
+                    high = mid - 1
+                }
+            }
+            return low
+        }
+        let lower = characterIndex(forScalar: range.lowerBound)
+        let upper = characterIndex(forScalar: range.upperBound)
+        return min(lower, upper)..<max(lower, upper)
     }
 }

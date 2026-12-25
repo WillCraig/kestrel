@@ -1272,7 +1272,7 @@ final class VimUITests: XCTestCase {
             "(?:a|b)")
         XCTAssertEqual(
             VimSearchCountPlanner.translatedRegexPattern("\\<cat\\>")?.pattern,
-            "(?<!\\w)(?=\\w)cat(?<=\\w)(?!\\w)")
+            "\\b{start}cat\\b{end}")
         XCTAssertEqual(
             VimSearchCountPlanner.translatedRegexPattern("a\\{,2}")?.pattern,
             "a{0,2}")

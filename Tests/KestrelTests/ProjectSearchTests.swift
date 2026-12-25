@@ -45,10 +45,10 @@ final class ProjectSearchTests: XCTestCase {
 
     private func search(
         _ query: String, options: FindOptions = FindOptions(caseSensitive: false),
-        glob: String? = nil, maxResults: Int = 1_000
+        glob: String? = nil, maxResults: Int = 1_000, root: URL? = nil
     ) -> ProjectSearchOutcome {
         let request = ProjectSearchRequest(
-            query: query, root: root.path, options: options,
+            query: query, root: (root ?? self.root).path, options: options,
             glob: glob, maxResults: maxResults)
         let outcomeBox = OutcomeBox()
         let finished = expectation(description: "search finished for \(query)")
@@ -144,18 +144,27 @@ final class ProjectSearchTests: XCTestCase {
     }
 
     func testLocalSearchInvalidRegexFails() {
-        let request = ProjectSearchRequest(
-            query: "[", root: root.path, options: FindOptions(useRegex: true))
-        let box = OutcomeBox()
-        let done = expectation(description: "invalid regex completion")
-        _ = LocalProjectSearchTransport().search(
-            request, onHit: { _ in },
-            onCompletion: { box.set($0); done.fulfill() })
-        wait(for: [done], timeout: 5)
-        guard case .failed(let message) = box.value else {
-            return XCTFail("expected failed, got \(String(describing: box.value))")
+        for query in ["[", "(?=a)", "(?<=a)b", "(a)\\1"] {
+            let request = ProjectSearchRequest(
+                query: query, root: root.path, options: FindOptions(useRegex: true))
+            let box = OutcomeBox()
+            let done = expectation(description: "invalid regex completion \(query)")
+            _ = LocalProjectSearchTransport().search(
+                request, onHit: { _ in },
+                onCompletion: { box.set($0); done.fulfill() })
+            wait(for: [done], timeout: 5)
+            guard case .failed(let message) = box.value else {
+                return XCTFail("expected failed for \(query), got \(String(describing: box.value))")
+            }
+            XCTAssertTrue(message.contains("Invalid regular expression"), "\(query): \(message)")
+            XCTAssertThrowsError(try ProjectSearchReplacer.replacedLine(
+                "ab", query: query, replacement: "x",
+                options: FindOptions(useRegex: true)), query) { error in
+                guard case FindError.invalidRegex = error else {
+                    return XCTFail("expected invalidRegex for \(query), got \(error)")
+                }
+            }
         }
-        XCTAssertTrue(message.contains("Invalid regular expression"))
     }
 
     func testLocalSearchGlobFilter() {
@@ -188,32 +197,105 @@ final class ProjectSearchTests: XCTestCase {
         XCTAssertEqual(outcome.totalMatches, 0)
     }
 
-    // MARK: - Glob matcher
+    // MARK: - Include globs (KestrelSearch)
 
-    func testGlobMatcherSemantics() {
-        let cases: [(pattern: String, path: String, expected: Bool)] = [
-            ("*.py", "day-01.py", true),
-            ("*.py", "sub/day-01.py", true),
-            ("*.py", "notes.md", false),
-            ("day-??.py", "day-01.py", true),
-            ("day-??.py", "day-1.py", false),
-            ("src/**/*.py", "src/a/b.py", true),
-            ("src/**/*.py", "src/b.py", true),
-            ("src/**/*.py", "lib/b.py", false),
-            ("sub/**", "sub/b.py", true),
-            ("a/*/c.txt", "a/b/c.txt", true),
-            ("a/*/c.txt", "a/b/d/c.txt", false),
-            ("/src/*.py", "src/x.py", true),
-            ("**/*.py", "a/b/c.py", true),
-            ("*.py", "a.py", true),
-            ("exact.txt", "exact.txt", true),
-            ("exact.txt", "exact.txt.bak", false),
+    /// Creates an isolated file tree for include-glob / parity tests.
+    private func makeTree(
+        _ files: [(String, String)]
+    ) throws -> URL {
+        let tree = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kestrel-search-tree-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: true)
+        for (relative, text) in files {
+            let url = tree.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try text.write(to: url, atomically: true, encoding: .utf8)
+        }
+        return tree
+    }
+
+    func testIncludeGlobPatternsLimitSearchedFiles() throws {
+        let tree = try makeTree([
+            ("day-01.py", "needle\n"),
+            ("day-1.py", "needle\n"),
+            ("notes.md", "needle\n"),
+            ("sub/day-01.py", "needle\n"),
+            ("src/a/b.py", "needle\n"),
+            ("src/b.py", "needle\n"),
+            ("src/x.py", "needle\n"),
+            ("lib/b.py", "needle\n"),
+            ("a/b/c.txt", "needle\n"),
+            ("a/b/d/c.txt", "needle\n"),
+            ("exact.txt", "needle\n"),
+            ("exact.txt.bak", "needle\n"),
+        ])
+        defer { try? FileManager.default.removeItem(at: tree) }
+        let cases: [(pattern: String, expected: [String])] = [
+            ("day-??.py", ["day-01.py", "sub/day-01.py"]),
+            ("src/**/*.py", ["src/a/b.py", "src/b.py"]),
+            ("sub/**", ["sub/day-01.py"]),
+            ("a/*/c.txt", ["a/b/c.txt"]),
+            ("/src/*.py", ["src/b.py", "src/x.py"]),
+            ("**/*.py", [
+                "day-01.py", "day-1.py", "lib/b.py", "src/a/b.py", "src/b.py",
+                "src/x.py", "sub/day-01.py",
+            ]),
+            ("*.py", [
+                "day-01.py", "day-1.py", "lib/b.py", "src/a/b.py", "src/b.py",
+                "src/x.py", "sub/day-01.py",
+            ]),
+            ("exact.txt", ["exact.txt"]),
         ]
         for testCase in cases {
+            let outcome = search("needle", glob: testCase.pattern, root: tree)
             XCTAssertEqual(
-                globMatches(pattern: testCase.pattern, path: testCase.path),
-                testCase.expected,
-                "\(testCase.pattern) vs \(testCase.path)")
+                outcome.groups.map(\.relativePath), testCase.expected.sorted(),
+                "include glob \(testCase.pattern)")
+            XCTAssertEqual(
+                outcome.totalMatches, testCase.expected.count, testCase.pattern)
+            XCTAssertEqual(
+                outcome.filesSearched, testCase.expected.count,
+                "include glob \(testCase.pattern) limits files searched")
+        }
+    }
+
+    func testInFileFindAndProjectSearchAgreeAcrossModes() throws {
+        let content = "Café cafe CAFE\nfoo_bar foo\nx=1 y=22\nide café\n"
+        let tree = try makeTree([("parity.txt", content)])
+        defer { try? FileManager.default.removeItem(at: tree) }
+        let document = NativeEditorDocument(path: "parity.txt", text: content, baseline: .currentText)
+        let lines = EditorFrameBuilder().splitLines(content)
+        let cases: [(query: String, options: FindOptions)] = [
+            ("foo", FindOptions(caseSensitive: false)),
+            ("foo", FindOptions(caseSensitive: true)),
+            ("foo", FindOptions(caseSensitive: false, wholeWord: true)),
+            ("café", FindOptions(caseSensitive: false)),
+            ("[a-z]+\\d+", FindOptions(caseSensitive: true, useRegex: true)),
+            ("\\w+", FindOptions(caseSensitive: false, useRegex: true)),
+            ("foo", FindOptions(caseSensitive: false, wholeWord: true, useRegex: true)),
+        ]
+        for testCase in cases {
+            let inFile = try document.findMatches(
+                query: testCase.query, options: testCase.options)
+            let outcome = search(
+                testCase.query, options: testCase.options, root: tree)
+            let hits = outcome.groups.first?.hits ?? []
+            XCTAssertEqual(hits.count, inFile.count, "\(testCase)")
+            XCTAssertEqual(outcome.groups.map(\.relativePath), ["parity.txt"], "\(testCase)")
+            for (hit, match) in zip(hits, inFile) {
+                XCTAssertEqual(hit.line, match.line + 1, "\(testCase)")
+                XCTAssertEqual(hit.column, match.column + 1, "\(testCase)")
+                let lineInfo = lines[match.line]
+                let localRange =
+                    (match.range.lowerBound - lineInfo.startCharIndex)
+                    ..<(match.range.upperBound - lineInfo.startCharIndex)
+                XCTAssertEqual(hit.lineText, lineInfo.text, "\(testCase)")
+                XCTAssertEqual(hit.matchRangeInLine, localRange, "\(testCase)")
+                XCTAssertEqual(
+                    String(hit.lineText.dropFirst(localRange.lowerBound).prefix(localRange.count)),
+                    match.matchedText, "\(testCase)")
+            }
         }
     }
 
@@ -258,6 +340,57 @@ final class ProjectSearchTests: XCTestCase {
         XCTAssertTrue(planned.text.contains("def solve()!:"), planned.text)
         XCTAssertTrue(planned.text.contains("solve()!\r\n"), planned.text)
         XCTAssertTrue(planned.text.contains("\r\n"), "CRLF line endings preserved")
+    }
+
+    func testProjectReplacePreviewMatchesActualWrites() throws {
+        let files = [
+            ("replace.py", "def solve(a):\n    return solve(a)\n# solve solve\n"),
+            ("notes.md", "solve = 1\nsolved\nsolve\n"),
+        ]
+        let cases: [(query: String, replacement: String, options: FindOptions)] = [
+            ("(\\w+)\\(([^)]*)\\)", "$1($2) /*$0*/",
+             FindOptions(caseSensitive: true, useRegex: true)),
+            ("solve", "answer", FindOptions(caseSensitive: false, wholeWord: true)),
+            ("solve", "SOLVE", FindOptions(caseSensitive: true)),
+        ]
+        for testCase in cases {
+            let tree = try makeTree(files)
+            defer { try? FileManager.default.removeItem(at: tree) }
+            let outcome = search(
+                testCase.query, options: testCase.options, root: tree)
+            XCTAssertFalse(outcome.groups.isEmpty, testCase.query)
+            let previews = try ProjectSearchReplacer.previewFiles(
+                groups: outcome.groups, query: testCase.query,
+                replacement: testCase.replacement, options: testCase.options)
+            var previewedCount = 0
+            for group in outcome.groups {
+                let preview = previews.first { $0.filePath == group.filePath }
+                XCTAssertNotNil(preview, group.relativePath)
+                let original = try String(contentsOfFile: group.filePath, encoding: .utf8)
+                let planned = try ProjectSearchReplacer.replacedContent(
+                    original: original, group: group, query: testCase.query,
+                    replacement: testCase.replacement, options: testCase.options)
+                XCTAssertEqual(planned.count, preview?.replacementCount, group.relativePath)
+                previewedCount += preview?.replacementCount ?? 0
+                XCTAssertTrue(
+                    writeProjectFileText(planned.text, toPath: group.filePath),
+                    group.relativePath)
+                let written = try String(contentsOfFile: group.filePath, encoding: .utf8)
+                XCTAssertEqual(written, planned.text, group.relativePath)
+                // Every previewed line change is exactly what was written.
+                let writtenLines = written.components(separatedBy: "\n")
+                for change in preview?.lineChanges ?? [] {
+                    XCTAssertLessThanOrEqual(change.line, writtenLines.count)
+                    XCTAssertEqual(
+                        writtenLines[change.line - 1], change.newLine,
+                        "\(group.relativePath):\(change.line) preview != actual write")
+                }
+            }
+            let totalPreviewed = previews.reduce(0) { $0 + $1.replacementCount }
+            XCTAssertEqual(previewedCount, totalPreviewed)
+            XCTAssertEqual(totalPreviewed, outcome.groups.reduce(0) { $0 + $1.matchCount },
+                           "hit count equals preview/replace count")
+        }
     }
 
     func testWriteProjectFileTextRoundTrip() throws {
