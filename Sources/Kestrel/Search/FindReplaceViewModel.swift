@@ -143,6 +143,7 @@ public final class FindReplaceViewModel: ObservableObject {
 
     /// Ends the live-document binding (does not clear existing matches).
     public func detach() {
+        cancelPendingRefresh()
         if let token = boundObserverToken {
             boundDocument?.removeChangeObserver(token)
         }
@@ -150,6 +151,9 @@ public final class FindReplaceViewModel: ObservableObject {
         boundDocument = nil
         boundCaretProvider = nil
     }
+
+    /// Whether this model is currently observing a live document.
+    var isAttached: Bool { boundDocument != nil }
 
     /// Debounced document-backed refresh (U2): the pending work captures the
     /// live document reference and reads its current buffer when it fires,
@@ -318,7 +322,11 @@ public final class FindReplaceViewModel: ObservableObject {
         } catch KestrelEditor.FindError.invalidRegex {
             errorMessage = "Invalid regular expression"
             return nil
+        } catch KestrelEditor.FindError.emptyQuery {
+            errorMessage = "Invalid regular expression"
+            return nil
         } catch {
+            errorMessage = "Replace failed"
             return nil
         }
     }

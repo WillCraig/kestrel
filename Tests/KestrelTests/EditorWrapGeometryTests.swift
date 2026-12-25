@@ -438,6 +438,62 @@ final class EditorWrapGeometryTests: XCTestCase {
         XCTAssertFalse(rects.isEmpty)
         XCTAssertEqual(key.version, view.document!.editor.buffer.version)
     }
+
+    // 15. Wrapped documents never scroll horizontally (content width
+    //    includes shell insets but rows wrap at the viewport width).
+    func testWrappedViewClampsHorizontalScrollToZero() {
+        let view = makeWrappedView(text: wrappedText)
+        let geometry = view.geometry
+        view.applyPointerScrollOffset(CGPoint(x: 5_000, y: 0))
+        XCTAssertEqual(view.scrollOffset.x, 0, accuracy: 0.001)
+        XCTAssertEqual(geometry.contentSize().height,
+            geometry.contentInsetTop * 2
+                + CGFloat(geometry.displayRowCount) * geometry.lineHeight,
+            accuracy: 0.5)
+        // Pointer clamping follows the same rule.
+        XCTAssertEqual(
+            view.pointerClampedScrollOffset(CGPoint(x: 100, y: 0)).x, 0,
+            accuracy: 0.001)
+    }
+
+    // 16. App model documents wrap by default; the persisted soft-wrap
+    //    preference toggles live views and keeps horizontal scroll off
+    //    while wrapped and available when unwrapped.
+    func testModelSoftWrapPreferenceTogglesLiveDocumentGeometry() {
+        let model = EditorWindowModel(memoryWatchdog: MemoryWatchdog(
+            availableMemoryProvider: { 8 * 1024 * 1024 * 1024 },
+            observeMemoryWarnings: false))
+        let document = try! XCTUnwrap(
+            model.nativeDocument(forPath: SampleProject.solutionPath))
+        XCTAssertTrue(document.editor.config.wrapEnabled,
+            "normal app documents soft-wrap by default")
+        let view = MetalEditorView(document: document)
+        view.preferredPointSize = 14
+        view.frame = CGRect(x: 0, y: 0, width: 320, height: 400)
+        let geometry = view.geometry
+        let wrappedRows = geometry.displayRowCount
+        XCTAssertGreaterThan(wrappedRows, geometry.logicalLineCount)
+        XCTAssertEqual(
+            geometry.contentSize().height,
+            geometry.contentInsetTop * 2
+                + CGFloat(wrappedRows) * geometry.lineHeight,
+            accuracy: 0.5)
+        view.applyPointerScrollOffset(CGPoint(x: 500, y: 0))
+        XCTAssertEqual(view.scrollOffset.x, 0, accuracy: 0.001)
+
+        model.softWrapEnabled = false
+        XCTAssertFalse(document.editor.config.wrapEnabled)
+        XCTAssertEqual(view.geometry.displayRowCount, view.geometry.logicalLineCount)
+        view.applyPointerScrollOffset(CGPoint(x: 500, y: 0))
+        XCTAssertGreaterThan(view.scrollOffset.x, 0,
+            "unwrapped long lines keep horizontal scrolling")
+
+        model.softWrapEnabled = true
+        XCTAssertTrue(document.editor.config.wrapEnabled)
+        XCTAssertEqual(view.scrollOffset.x, 0,
+            "re-enabling wrap clamps away the horizontal scroll offset")
+        XCTAssertEqual(view.geometry.displayRowCount, wrappedRows)
+    }
 }
 
 private extension MetalEditorView {

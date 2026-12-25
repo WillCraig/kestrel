@@ -101,6 +101,12 @@ public struct EditorSettingsView: View {
                 .accessibilityHint(
                     "Animate scrolling to the caret instead of jumping instantly. "
                     + "Reduce Motion still disables animation.")
+                Toggle(isOn: $store.softWrapEnabled) {
+                    Label("Soft Wrap", systemImage: "arrow.turn.down.right")
+                }
+                .accessibilityLabel("Soft wrap")
+                .accessibilityHint(
+                    "Wrap long lines at the editor width instead of scrolling horizontally.")
             }
         }
         .navigationTitle("Settings")

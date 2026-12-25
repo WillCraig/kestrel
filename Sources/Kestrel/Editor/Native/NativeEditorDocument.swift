@@ -909,6 +909,17 @@ public final class NativeEditorDocument {
         engine.displayRowCount(widthPoints: widthPoints)
     }
 
+    /// Enables/disables soft wrap on the live engine buffer and emits the
+    /// coalesced `Change` so attached views invalidate their layout caches
+    /// and re-clamp scroll. Returns whether the setting changed.
+    @discardableResult
+    public func setWrapEnabled(_ enabled: Bool) -> Bool {
+        guard engine.config.wrapEnabled != enabled else { return false }
+        engine.setWrapEnabled(enabled)
+        notifyChange()
+        return true
+    }
+
     public func logicalLineForDisplayRow(_ row: Int, widthPoints: Float) -> Int? {
         engine.logicalLineForDisplayRow(row, widthPoints: widthPoints)
     }

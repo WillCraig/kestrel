@@ -84,6 +84,34 @@ final class EditorLiveSyntaxFindTests: XCTestCase {
         }
     }
 
+    func testDocumentBackedHighlighterPreservesThemeTokenRemap() {
+        let document = NativeEditorDocument(
+            path: "A.java", text: javaNonASCII, baseline: .currentText)
+        for theme in [
+            EditorFrameBuilder.Theme.draculaColorful,
+            EditorFrameBuilder.Theme.kestrelDay,
+            EditorFrameBuilder.Theme.kestrelNightHighContrast,
+        ] {
+            let textSpans = SyntaxHighlighter().spans(
+                text: javaNonASCII, filename: "A.java", firstLine: 0,
+                rowCount: 4, theme: theme)
+            let docSpans = SyntaxHighlighter().spans(
+                in: document, filename: "A.java", firstLine: 0, rowCount: 4,
+                theme: theme)
+            XCTAssertFalse(textSpans.isEmpty)
+            XCTAssertEqual(docSpans, textSpans)
+            // The theme remap actually changes at least one colour on the
+            // light theme (no accidental identity fallback).
+            if theme == .kestrelDay {
+                XCTAssertNotEqual(
+                    Set(docSpans.map(\.rgba)),
+                    Set(SyntaxHighlighter().spans(
+                        in: document, filename: "A.java", firstLine: 0,
+                        rowCount: 4, theme: .draculaColorful).map(\.rgba)))
+            }
+        }
+    }
+
     func testLiveFrameProviderUsesVisibleLineWindowNotWholeBuffer() throws {
         let line = "public class A {}\n"
         let text = String(repeating: line, count: 10_000)
@@ -221,6 +249,50 @@ final class EditorLiveSyntaxFindTests: XCTestCase {
         XCTAssertEqual(docEdit?.insertion, textEdit?.insertion)
     }
 
+    func testDocumentBackedReplacementEditMatchesTextPathOnUnicode() throws {
+        let text = "😀a中a e\u{301}a\r\na"
+        let document = NativeEditorDocument(
+            path: "", text: text, baseline: .currentText)
+        for options in [
+            AppFindOptions(caseSensitive: true),
+            AppFindOptions(caseSensitive: true, useRegex: true),
+        ] {
+            let query = options.useRegex ? "(a)" : "a"
+            let replacement = options.useRegex ? "[$1]" : "Z"
+            let documentModel = FindReplaceViewModel()
+            documentModel.query = query
+            documentModel.options = options
+            documentModel.replacement = replacement
+            let textModel = FindReplaceViewModel()
+            textModel.query = query
+            textModel.options = options
+            textModel.replacement = replacement
+
+            documentModel.refresh(document: document, caretCharIndex: 0)
+            textModel.refresh(text: text, caretCharIndex: 0)
+            XCTAssertEqual(documentModel.matches, textModel.matches)
+            XCTAssertEqual(documentModel.matches.count, 4)
+
+            for _ in 0..<documentModel.matches.count {
+                let docEdit = try XCTUnwrap(
+                    documentModel.replacementEdit(in: document))
+                let textEdit = try XCTUnwrap(
+                    textModel.replacementEdit(in: text))
+                XCTAssertEqual(docEdit.range, textEdit.range)
+                XCTAssertEqual(docEdit.insertion, textEdit.insertion)
+                documentModel.next()
+                textModel.next()
+            }
+            let docAll = try XCTUnwrap(documentModel.replaceAllResult(in: document))
+            let textAll = try XCTUnwrap(textModel.replaceAllResult(in: text))
+            XCTAssertEqual(docAll.text, textAll.text)
+            XCTAssertEqual(docAll.count, textAll.count)
+            XCTAssertEqual(docAll.count, 4)
+            // Result computation is non-mutating.
+            XCTAssertEqual(document.text, text)
+        }
+    }
+
     func testViewModelDocumentRefreshAndAttachUpdatesAfterEditReplaceUndo() throws {
         let document = NativeEditorDocument(
             path: "", text: "😀a中a", baseline: .currentText)
@@ -311,5 +383,32 @@ final class EditorLiveSyntaxFindTests: XCTestCase {
         XCTAssertEqual(model.matches.map(\.range), [1..<4, 9..<12])
         view.findHighlightRanges = model.highlightRanges
         XCTAssertEqual(selectionRects().count, 2)
+        model.detach()
+        XCTAssertFalse(model.isAttached)
+        // Detached models stop tracking document changes.
+        try document.replaceRange(0..<0, with: "x")
+        XCTAssertEqual(model.matches.map(\.range), [1..<4, 9..<12])
+    }
+
+    func testViewModelDetachesOnDocumentSwitchAndCancelsPendingRefresh() throws {
+        let first = NativeEditorDocument(
+            path: "", text: "alpha alpha", baseline: .currentText)
+        let second = NativeEditorDocument(
+            path: "", text: "beta beta", baseline: .currentText)
+        let model = FindReplaceViewModel()
+        model.query = "alpha"
+        model.options = AppFindOptions(caseSensitive: true)
+        model.attach(document: first)
+        XCTAssertEqual(model.matches.count, 2)
+        model.scheduleRefresh(document: first, caretCharIndex: 0)
+        model.detach()
+        XCTAssertFalse(model.isAttached)
+        // Re-attaching to another document refreshes against its live buffer.
+        model.attach(document: second)
+        model.query = "beta"
+        model.refresh(document: second, caretCharIndex: 0)
+        XCTAssertEqual(model.matches.count, 2)
+        XCTAssertTrue(model.matches.allSatisfy { $0.matchedText == "beta" })
+        model.detach()
     }
 }

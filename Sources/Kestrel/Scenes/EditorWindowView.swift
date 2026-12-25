@@ -462,6 +462,7 @@ public struct EditorWindowView: View {
                 LaunchProfiler.shared.withInterval(.sessionRestore) {
                     restoreIfNeeded()
                 }
+                model.softWrapEnabled = editorSettings.softWrapEnabled
                 refreshAvailableTasks()
                 lastLayoutMode = mode
                 scheduleDeferredStartupIfNeeded()
@@ -502,6 +503,9 @@ public struct EditorWindowView: View {
                     ?? ScratchpadQuickActionCenter.createdFileURL(from: note)
                 handleScratchpadQuickAction(pending.action, createdFileURL: createdFileURL)
             }
+            .onChange(of: editorSettings.softWrapEnabled) { _, enabled in
+                model.softWrapEnabled = enabled
+            }
             .onChange(of: mode) { _, newMode in
                 lastLayoutMode = newMode
                 persist()
@@ -513,16 +517,14 @@ public struct EditorWindowView: View {
                 // is recreated per document, issue #37).
                 caretCharIndex = 0
                 findReplaceRequest = nil
-                if showFindBar { refreshFindModel() }
+                if showFindBar { bindFindModelToSelectedDocument() }
             }
             .onChange(of: model.selectedDocument?.text) { _, _ in
-                // Typing/replacing moves matches; keep the bar's
-                // matches, highlights and current match current.
-                // Debounced (wave-2C S3): a keystroke burst runs
-                // one trailing search instead of a synchronous
-                // whole-document scan per keystroke. Explicit
-                // open/navigation still refresh synchronously.
-                if showFindBar { scheduleFindModelRefresh() }
+                // Attached document observers refresh matches and
+                // highlights synchronously on every edit/replace/undo
+                // (issue #182); only the snapshot fallback needs the
+                // debounced path.
+                if showFindBar, !findModel.isAttached { scheduleFindModelRefresh() }
             }
             .onChange(of: model.documents) { _, _ in
                 persist()
@@ -2954,11 +2956,12 @@ public struct EditorWindowView: View {
 
     private func openFindBar() {
         showFindBar = true
-        refreshFindModel()
+        bindFindModelToSelectedDocument()
     }
 
     private func closeFindBar() {
         findModel.cancelPendingRefresh()
+        findModel.detach()
         showFindBar = false
         // Return keyboard focus to the editor (a reveal makes
         // the Metal view first responder), keeping the current
@@ -2969,17 +2972,48 @@ public struct EditorWindowView: View {
     }
 
     private func refreshFindModel() {
-        findModel.refresh(
-            text: model.selectedDocument?.text ?? "",
-            caretCharIndex: caretCharIndex)
+        if let native = selectedNativeDocument {
+            findModel.refresh(
+                document: native,
+                caretCharIndex: metalEditorRef.view?.caretCharIndex ?? caretCharIndex)
+        } else {
+            findModel.refresh(
+                text: model.selectedDocument?.text ?? "",
+                caretCharIndex: caretCharIndex)
+        }
+    }
+
+    private var selectedNativeDocument: NativeEditorDocument? {
+        guard let selected = model.selectedDocument else { return nil }
+        return model.nativeDocument(forPath: selected.path)
+    }
+
+    /// Binds the find model to the selected document's live engine buffer
+    /// (issue #182) so edits, replace-all and undo refresh matches and
+    /// highlight ranges synchronously without a stale text snapshot.
+    private func bindFindModelToSelectedDocument() {
+        guard let native = selectedNativeDocument else {
+            findModel.detach()
+            return
+        }
+        let editorView = metalEditorRef.view
+        findModel.attach(document: native) {
+            editorView?.caretCharIndex ?? 0
+        }
     }
 
     /// Debounced variant for the per-keystroke document-edit
     /// path (wave-2C S3); see `FindReplaceViewModel.scheduleRefresh`.
     private func scheduleFindModelRefresh() {
-        findModel.scheduleRefresh(
-            text: model.selectedDocument?.text ?? "",
-            caretCharIndex: caretCharIndex)
+        if let native = selectedNativeDocument {
+            findModel.scheduleRefresh(
+                document: native,
+                caretCharIndex: metalEditorRef.view?.caretCharIndex ?? caretCharIndex)
+        } else {
+            findModel.scheduleRefresh(
+                text: model.selectedDocument?.text ?? "",
+                caretCharIndex: caretCharIndex)
+        }
     }
 
     private func findNextOccurrence() {
@@ -2987,7 +3021,7 @@ public struct EditorWindowView: View {
             // ⌘G with the bar closed opens it and reveals the
             // match at/after the caret; the next press advances.
             showFindBar = true
-            refreshFindModel()
+            bindFindModelToSelectedDocument()
             if let match = findModel.currentMatch {
                 revealFindMatch(match)
             }
@@ -3001,7 +3035,7 @@ public struct EditorWindowView: View {
     private func findPreviousOccurrence() {
         if !showFindBar {
             showFindBar = true
-            refreshFindModel()
+            bindFindModelToSelectedDocument()
         }
         if let match = findModel.previous() {
             revealFindMatch(match)
@@ -3009,27 +3043,42 @@ public struct EditorWindowView: View {
     }
 
     /// Reveals a find match: caret at its end, match selected,
-    /// scrolled into view (the reveal path does all three).
+    /// scrolled into view (the reveal path does all three). The
+    /// document-backed find engine already reports the 0-based
+    /// logical line and Character column, so no text snapshot is
+    /// needed here and offsets stay current after edits.
     private func revealFindMatch(_ match: FindMatch) {
-        guard let text = model.selectedDocument?.text else { return }
-        let (line, column) = EditorFrameBuilder().lineAndCharacterColumn(
-            forCharIndex: match.range.lowerBound, in: text)
         revealRequest = EditorRevealRequest(
-            line: line + 1, column: column + 1, selectionRange: match.range)
+            line: match.line + 1, column: match.column + 1,
+            selectionRange: match.range)
     }
 
     private func replaceCurrentFindMatch() {
         guard let document = model.selectedDocument, !document.isPreviewOnly else { return }
-        guard let edit = findModel.replacementEdit(in: document.text) else { return }
+        let edit: (range: Range<Int>, insertion: String)?
+        if let native = model.nativeDocument(forPath: document.path) {
+            edit = findModel.replacementEdit(in: native)
+        } else {
+            edit = findModel.replacementEdit(in: document.text)
+        }
+        guard let edit else { return }
         applyFindReplaceEdit(range: edit.range, insertion: edit.insertion, in: document)
     }
 
     private func replaceAllFindMatches() {
         guard let document = model.selectedDocument, !document.isPreviewOnly else { return }
-        guard let result = findModel.replaceAllResult(in: document.text),
-              result.count > 0 else { return }
+        let result: (text: String, count: Int)?
+        let fullRange: Range<Int>
+        if let native = model.nativeDocument(forPath: document.path) {
+            result = findModel.replaceAllResult(in: native)
+            fullRange = 0..<native.text.count
+        } else {
+            result = findModel.replaceAllResult(in: document.text)
+            fullRange = 0..<document.text.count
+        }
+        guard let result, result.count > 0 else { return }
         applyFindReplaceEdit(
-            range: 0..<document.text.count, insertion: result.text, in: document)
+            range: fullRange, insertion: result.text, in: document)
     }
 
     /// Applies one replace edit: through the Metal view (one undo

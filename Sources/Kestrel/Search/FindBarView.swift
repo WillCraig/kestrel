@@ -73,7 +73,8 @@ struct FindBarView: View {
 
                 TextField("Find", text: $model.query)
                     .textFieldStyle(.roundedBorder)
-                    .frame(minWidth: 160, idealWidth: 260)
+                    .frame(minWidth: 80, idealWidth: 180, maxWidth: 260)
+                    .layoutPriority(1)
                     .disableAutocorrection(true)
                     .autocapitalization(.none)
                     .submitLabel(.search)
@@ -128,12 +129,10 @@ struct FindBarView: View {
 
             if model.isReplaceExpanded {
                 HStack(spacing: 6) {
-                    // Spacer aligns the replace field under the
-                    // find field (past the option toggles).
-                    Spacer().frame(width: 132)
                     TextField("Replace", text: $model.replacement)
                         .textFieldStyle(.roundedBorder)
-                        .frame(minWidth: 160, idealWidth: 260)
+                        .frame(minWidth: 80, idealWidth: 180, maxWidth: 260)
+                        .layoutPriority(1)
                         .disableAutocorrection(true)
                         .autocapitalization(.none)
                         .focused($focusedField, equals: .replace)
@@ -142,11 +141,13 @@ struct FindBarView: View {
                         .accessibilityIdentifier("findBar.replacement")
                     Button("Replace") { onReplace() }
                         .disabled(model.currentMatch == nil)
+                        .fixedSize()
                         .accessibilityIdentifier("findBar.replace")
                     Button("Replace All") { onReplaceAll() }
                         .disabled(model.matches.isEmpty)
+                        .fixedSize()
                         .accessibilityIdentifier("findBar.replaceAll")
-                    Spacer()
+                    Spacer(minLength: 0)
                 }
             }
         }

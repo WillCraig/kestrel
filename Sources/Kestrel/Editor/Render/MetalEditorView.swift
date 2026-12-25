@@ -112,6 +112,7 @@ public final class MetalEditorView: UIView {
     private var isSwitchingDocument = false
     private var lastObservedBufferKey: DocumentBufferKey?
     private var lastObservedFoldVersion: UInt64 = 0
+    private var lastObservedWrapEnabled = false
     private var lastObservedSelectionAnchor: Int?
     private var lastObservedSelectionHead: Int?
 
@@ -761,6 +762,7 @@ public final class MetalEditorView: UIView {
         document = nil
         lastObservedBufferKey = nil
         lastObservedFoldVersion = 0
+        lastObservedWrapEnabled = false
         lastObservedSelectionAnchor = nil
         lastObservedSelectionHead = nil
         resetFoldCoordinator()
@@ -849,12 +851,14 @@ public final class MetalEditorView: UIView {
         guard let document else {
             lastObservedBufferKey = nil
             lastObservedFoldVersion = 0
+            lastObservedWrapEnabled = false
             lastObservedSelectionAnchor = nil
             lastObservedSelectionHead = nil
             return
         }
         lastObservedBufferKey = documentBufferKey()
         lastObservedFoldVersion = document.foldVersion
+        lastObservedWrapEnabled = document.editor.config.wrapEnabled
         let selection = document.primarySelection
         lastObservedSelectionAnchor = selection?.anchor
         lastObservedSelectionHead = selection?.head
@@ -1057,6 +1061,8 @@ public final class MetalEditorView: UIView {
         let bufferChanged = previousBuffer != newBuffer
         let previousFold = lastObservedFoldVersion
         var foldChanged = change.foldVersion != previousFold
+        let previousWrap = lastObservedWrapEnabled
+        let wrapChanged = document.editor.config.wrapEnabled != previousWrap
 
         if bufferChanged {
             invalidateBufferCaches()
@@ -1066,7 +1072,7 @@ public final class MetalEditorView: UIView {
                 foldChanged = true
             }
         }
-        if foldChanged {
+        if foldChanged || wrapChanged {
             cachedFoldMapKey = nil
             cachedFoldMap = nil
             geometryAdapter.invalidateContentSizeCache()
@@ -1076,12 +1082,13 @@ public final class MetalEditorView: UIView {
             || selection?.head != lastObservedSelectionHead
         lastObservedBufferKey = documentBufferKey()
         lastObservedFoldVersion = document.foldVersion
+        lastObservedWrapEnabled = document.editor.config.wrapEnabled
         lastObservedSelectionAnchor = selection?.anchor
         lastObservedSelectionHead = selection?.head
 
         guard viewMutationDepth == 0 else { return }
 
-        if bufferChanged || foldChanged {
+        if bufferChanged || foldChanged || wrapChanged {
             clampScrollOffset()
             refreshTouchOverlays()
             requestRedraw(.full)
@@ -1621,7 +1628,8 @@ public final class MetalEditorView: UIView {
     func clampScrollOffset() {
         guard bounds.width > 0, bounds.height > 0 else { return }
         let content = currentContentSize()
-        let maxX = max(0, content.width - bounds.width)
+        let maxX = (document?.editor.config.wrapEnabled ?? false)
+            ? 0 : max(0, content.width - bounds.width)
         let maxY = max(0, content.height - bounds.height)
         scrollOffset = CGPoint(x: min(max(scrollOffset.x, 0), maxX),
                                y: min(max(scrollOffset.y, 0), maxY))
@@ -2470,8 +2478,9 @@ extension MetalEditorView {
     func pointerClampedScrollOffset(_ offset: CGPoint) -> CGPoint {
         guard bounds.width > 0, bounds.height > 0 else { return offset }
         let content = currentContentSize()
+        let wrapped = document?.editor.config.wrapEnabled ?? false
         return CGPoint(
-            x: min(max(offset.x, 0), max(0, content.width - bounds.width)),
+            x: wrapped ? 0 : min(max(offset.x, 0), max(0, content.width - bounds.width)),
             y: min(max(offset.y, 0), max(0, content.height - bounds.height)))
     }
 
