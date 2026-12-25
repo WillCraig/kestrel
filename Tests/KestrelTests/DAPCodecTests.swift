@@ -407,4 +407,84 @@ final class DAPCodecTests: XCTestCase {
         XCTAssertTrue(memory.toggle(path: "/w/x.swift", line: 4))
         XCTAssertEqual(memory.sortedLines(forPath: "/w/x.swift"), [4])
     }
+
+    // MARK: - Phase 2 payloads (console, evaluate, exception info)
+
+    func testCapabilitiesParsePhase2Flags() {
+        let caps = DAPCapabilities(body: .object([
+            "supportsConfigurationDoneRequest": .bool(true),
+            "supportsConditionalBreakpoints": .bool(true),
+            "supportsHitConditionalBreakpoints": .bool(true),
+            "supportsEvaluateForHooks": .bool(true),
+            "supportsExceptionInfoRequest": .bool(true),
+            "supportsRestartRequest": .bool(true),
+            "supportsSetVariable": .bool(true),
+            "supportsStepBack": .bool(true),
+        ]))
+        XCTAssertTrue(caps.supportsConfigurationDoneRequest)
+        XCTAssertTrue(caps.supportsConditionalBreakpoints)
+        XCTAssertTrue(caps.supportsHitConditionalBreakpoints)
+        XCTAssertTrue(caps.supportsEvaluateForHooks)
+        XCTAssertTrue(caps.supportsExceptionInfoRequest)
+        XCTAssertTrue(caps.supportsRestartRequest)
+        XCTAssertTrue(caps.supportsSetVariable)
+        XCTAssertTrue(caps.supportsStepBack)
+        let empty = DAPCapabilities(body: nil)
+        XCTAssertFalse(empty.supportsExceptionInfoRequest)
+        XCTAssertFalse(empty.supportsConditionalBreakpoints)
+    }
+
+    func testOutputEventMapsCategoriesAndParsesEvaluateWatchAndExceptionInfo() {
+        let stdout = DAPOutputEvent(body: .object([
+            "category": .string("stdout"), "output": .string("hello\n"),
+        ]))
+        XCTAssertEqual(stdout.stream, .stdout)
+        XCTAssertEqual(stdout.output, "hello\n")
+        let stderr = DAPOutputEvent(body: .object([
+            "category": .string("stderr"), "output": .string("warn\n"),
+        ]))
+        XCTAssertEqual(stderr.stream, .stderr)
+        let console = DAPOutputEvent(body: .object([
+            "category": .string("console"), "output": .string("info\n"),
+        ]))
+        XCTAssertEqual(console.stream, .console)
+        // DAP says a missing category means stdout; unknown categories map
+        // to console instead of being dropped.
+        XCTAssertEqual(
+            DAPOutputEvent(body: .object(["output": .string("x")])).stream, .stdout)
+        XCTAssertEqual(
+            DAPOutputEvent(body: .object([
+                "category": .string("telemetry"), "output": .string("metric"),
+            ])).stream, .console)
+        XCTAssertEqual(
+            DAPOutputEvent(body: .object(["category": .string("telemetry")])).output, "")
+
+        let ok = DAPEvaluateOutcome(expression: "x + 1", body: .object([
+            "result": .string("42"), "type": .string("int"),
+            "variablesReference": .int(7),
+        ]))
+        XCTAssertTrue(ok.isSuccess)
+        XCTAssertEqual(ok.result, "42")
+        XCTAssertEqual(ok.type, "int")
+        XCTAssertEqual(ok.variablesReference, 7)
+        let failed = DAPEvaluateOutcome(expression: "x", error: "no symbol")
+        XCTAssertFalse(failed.isSuccess)
+
+        let watch = DAPWatch(expression: "x", result: "42", isLoading: false)
+        XCTAssertEqual(watch.id, "x")
+        XCTAssertEqual(watch.displayValue, "42")
+        XCTAssertEqual(DAPWatch(expression: "x", error: "bad").displayValue, "bad")
+        XCTAssertEqual(DAPWatch(expression: "x", isLoading: true).displayValue, "…")
+
+        let info = DAPExceptionInfo(body: .object([
+            "exceptionId": .string("NSRangeException"),
+            "description": .string("index out of range"),
+            "breakMode": .string("always"),
+            "details": .object(["message": .string("i=4")]),
+        ]))
+        XCTAssertEqual(info.exceptionID, "NSRangeException")
+        XCTAssertEqual(info.description, "index out of range")
+        XCTAssertEqual(info.breakMode, "always")
+        XCTAssertEqual(info.detailMessage, "i=4")
+    }
 }

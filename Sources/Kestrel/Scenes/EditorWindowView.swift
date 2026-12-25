@@ -569,17 +569,22 @@ public struct EditorWindowView: View {
                     debug.resendBreakpoints(forPath: path)
                 }
             }
-            .onChange(of: model.selectedDocument?.text) { _, _ in
+            .onChange(of: model.selectedDocument?.text) { oldText, newText in
                 // Attached document observers refresh matches and
                 // highlights synchronously on every edit/replace/undo
                 // (issue #182); only the snapshot fallback needs the
                 // debounced path.
                 if showFindBar, !findModel.isAttached { scheduleFindModelRefresh() }
+                if let oldText, let newText, let path = model.selectedDocument?.path {
+                    debug.documentTextDidChange(
+                        path: path, oldText: oldText, newText: newText)
+                }
                 scheduleDebugBreakpointResync()
             }
-            .onChange(of: model.documents) { _, _ in
+            .onChange(of: model.documents) { _, documents in
                 persist()
                 scheduleRemoteLspSync()
+                debug.syncDocumentTexts(documents)
             }
             .onChange(of: showTerminalPane) { _, visible in
                 if visible { syncTerminal() }
@@ -2643,8 +2648,9 @@ public struct EditorWindowView: View {
     }
 
     /// Debounced breakpoint resync after edits (issue #194): line moves
-    /// from edits are not anchored yet (phase 2), but the adapter gets the
-    /// file's current breakpoint lines on the same file once edits settle.
+    /// are anchored synchronously via `DebugWorkspaceModel.documentTextDidChange`
+    /// (phase 2) and resent there; this also re-syncs the settled lines for
+    /// the adapter once typing pauses.
     private func scheduleDebugBreakpointResync() {
         guard debug.isActive, let path = model.selectedDocument?.path else { return }
         debugBreakpointSyncTask?.cancel()
