@@ -27,8 +27,21 @@ final class DebugWorkspaceModel: ObservableObject {
         LaunchConfiguration.builtInConfigurations
     @Published private(set) var launchConfigError: String?
     @Published private(set) var startError: String?
+    /// Watch expressions persisted across sessions in this window.
+    @Published private(set) var watchExpressions: [String] = []
 
     private var cancellables: Set<AnyCancellable> = []
+    /// Last projected text per open document path, used to map edits into
+    /// breakpoint line shifts (phase 2). Cleared when a document closes.
+    private var lastTextByPath: [String: String] = [:]
+    private var breakpointEditHistory: [String: [BreakpointEditRecord]] = [:]
+
+    private struct BreakpointEditRecord {
+        var beforeFingerprint: BreakpointLineAnchor.Fingerprint
+        var afterFingerprint: BreakpointLineAnchor.Fingerprint
+        var beforeLines: Set<Int>
+        var afterLines: Set<Int>
+    }
 
     init(breakpoints: BreakpointStore? = nil) {
         let store = breakpoints ?? BreakpointStore()
@@ -118,6 +131,94 @@ final class DebugWorkspaceModel: ObservableObject {
         }
     }
 
+    // MARK: - Breakpoint anchoring across edits (phase 2)
+
+    /// Call when an edited document's text changes (from the editor's
+    /// onChange or explicit model wiring). Remaps that file's stored
+    /// breakpoint lines through the edit, persists them, and resends
+    /// `setBreakpoints` when a session is live. Undo/redo of a recorded
+    /// edit restores the exact previous breakpoint lines (including a
+    /// breakpoint removed with its deleted line).
+    func documentTextDidChange(path: String, oldText: String, newText: String) {
+        guard oldText != newText else {
+            lastTextByPath[path] = newText
+            return
+        }
+        if lastTextByPath[path] == newText { return }
+        lastTextByPath[path] = newText
+        applyDocumentTextChange(path: path, oldText: oldText, newText: newText)
+    }
+
+    /// Reconciles the current open documents against the cached text
+    /// snapshots, adjusting breakpoints for every document whose text
+    /// changed (including non-selected documents edited by replace-all).
+    func syncDocumentTexts(_ documents: [EditorDocument]) {
+        var open = Set<String>()
+        for document in documents {
+            open.insert(document.path)
+            let previous = lastTextByPath[document.path]
+            if let previous, previous != document.text {
+                documentTextDidChange(
+                    path: document.path, oldText: previous, newText: document.text)
+            } else if previous == nil {
+                lastTextByPath[document.path] = document.text
+            }
+        }
+        for path in lastTextByPath.keys where !open.contains(path) {
+            lastTextByPath.removeValue(forKey: path)
+            breakpointEditHistory.removeValue(forKey: path)
+        }
+    }
+
+    private func applyDocumentTextChange(path: String, oldText: String, newText: String) {
+        let beforeFingerprint = BreakpointLineAnchor.fingerprint(oldText)
+        let afterFingerprint = BreakpointLineAnchor.fingerprint(newText)
+        let current = breakpoints.lines(forPath: path)
+        var history = breakpointEditHistory[path] ?? []
+
+        // Exact undo/redo reversal of the last recorded edit: restore the
+        // previous line set verbatim so a breakpoint deleted with its line
+        // comes back when the deletion is undone.
+        if let last = history.last,
+           last.afterFingerprint == beforeFingerprint,
+           last.beforeFingerprint == afterFingerprint,
+           current == last.afterLines
+        {
+            history.removeLast()
+            breakpointEditHistory[path] = history
+            applyAnchoredBreakpoints(
+                path: path, lines: last.beforeLines, previousLines: current)
+            return
+        }
+
+        let mapped = BreakpointLineAnchor.remap(
+            lines: current, oldText: oldText, newText: newText)
+        guard mapped != current else { return }
+        if !current.isEmpty || !mapped.isEmpty {
+            history.append(BreakpointEditRecord(
+                beforeFingerprint: beforeFingerprint,
+                afterFingerprint: afterFingerprint,
+                beforeLines: current,
+                afterLines: mapped))
+            if history.count > 32 { history.removeFirst(history.count - 32) }
+            breakpointEditHistory[path] = history
+        }
+        applyAnchoredBreakpoints(path: path, lines: mapped, previousLines: current)
+    }
+
+    private func applyAnchoredBreakpoints(
+        path: String, lines: Set<Int>, previousLines: Set<Int>
+    ) {
+        guard lines != previousLines else { return }
+        breakpoints.set(path: path, lines: lines)
+        if let session, session.isActive {
+            let updated = breakpoints.lines(forPath: path)
+            Task { [weak session] in
+                await session?.updateBreakpoints(path: path, lines: updated)
+            }
+        }
+    }
+
     // MARK: - Launch
 
     /// Refreshes launch configurations from the open remote workspace
@@ -159,6 +260,7 @@ final class DebugWorkspaceModel: ObservableObject {
         }
         let newSession = RemoteDapSession(client: client)
         newSession.seedBreakpoints(breakpoints.linesByPath)
+        newSession.seedWatches(watchExpressions)
         observe(newSession)
         session = newSession
         do {
@@ -207,12 +309,58 @@ final class DebugWorkspaceModel: ObservableObject {
         await session?.selectFrame(frameID)
     }
 
+    func selectThread(_ threadID: Int) async {
+        await session?.selectThread(threadID)
+    }
+
+    // MARK: - Evaluate, watches, console (phase 2)
+
+    /// Evaluates a console expression against the active session.
+    @discardableResult
+    func evaluateConsole(_ expression: String) async -> DAPEvaluateOutcome? {
+        await session?.evaluateConsole(expression)
+    }
+
+    /// Adds a watch expression (kept for future sessions too).
+    @discardableResult
+    func addWatch(_ expression: String) -> Bool {
+        let trimmed = expression.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !watchExpressions.contains(trimmed) else { return false }
+        watchExpressions.append(trimmed)
+        if let session {
+            session.addWatch(trimmed)
+        }
+        return true
+    }
+
+    func removeWatch(_ expression: String) {
+        watchExpressions.removeAll { $0 == expression }
+        session?.removeWatch(expression)
+    }
+
+    func clearConsole() {
+        session?.clearConsole()
+    }
+
     /// Stops the active debug session (sends `disconnect`, closes the
     /// adapter). Keeps the session object for its final state.
     func stopDebugging() async {
         guard let session else { return }
         await session.stop()
     }
+
+    #if DEBUG
+    /// UI-test seam (issue #194 phase 2): installs a populated demo
+    /// session so Debug-tab UI tests can render console/watches/scopes
+    /// without a remote host. Release builds never compile this.
+    func installUITestDemoSession() {
+        let demo = RemoteDapSession.uiTestDemoSession()
+        observe(demo)
+        watchExpressions = demo.watches.map(\.expression)
+        session = demo
+    }
+    #endif
 
     /// Drops the session when the remote workspace disconnects.
     func connectionLost() {

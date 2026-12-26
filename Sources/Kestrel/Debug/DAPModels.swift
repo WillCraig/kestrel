@@ -77,6 +77,10 @@ struct DAPCapabilities: Equatable, Sendable {
     var supportsConditionalBreakpoints = false
     var supportsHitConditionalBreakpoints = false
     var supportsEvaluateForHooks = false
+    var supportsExceptionInfoRequest = false
+    var supportsRestartRequest = false
+    var supportsSetVariable = false
+    var supportsStepBack = false
 
     init(body: DAPValue?) {
         supportsConfigurationDoneRequest = body?["supportsConfigurationDoneRequest"]?.boolValue ?? false
@@ -84,6 +88,10 @@ struct DAPCapabilities: Equatable, Sendable {
         supportsConditionalBreakpoints = body?["supportsConditionalBreakpoints"]?.boolValue ?? false
         supportsHitConditionalBreakpoints = body?["supportsHitConditionalBreakpoints"]?.boolValue ?? false
         supportsEvaluateForHooks = body?["supportsEvaluateForHooks"]?.boolValue ?? false
+        supportsExceptionInfoRequest = body?["supportsExceptionInfoRequest"]?.boolValue ?? false
+        supportsRestartRequest = body?["supportsRestartRequest"]?.boolValue ?? false
+        supportsSetVariable = body?["supportsSetVariable"]?.boolValue ?? false
+        supportsStepBack = body?["supportsStepBack"]?.boolValue ?? false
     }
 }
 
@@ -209,5 +217,100 @@ struct DAPExitedEvent: Equatable, Sendable {
     var exitCode: Int
     init(body: DAPValue?) {
         exitCode = body?["exitCode"]?.intValue ?? 0
+    }
+}
+
+
+// MARK: - Console, evaluate, watch, exception info (phase 2)
+
+/// Which stream produced one debug-console line.
+enum DAPConsoleStream: String, Equatable, Sendable {
+    /// DAP `output` event with category `stdout` (debuggee standard output).
+    case stdout
+    /// DAP `output` event with category `stderr` (debuggee standard error).
+    case stderr
+    /// DAP `output` events with category `console` (adapter messages) or
+    /// Kestrel's own console echoes/results.
+    case console
+    /// The debug adapter process's own stderr, forwarded by the daemon as
+    /// `dap_stderr` frames (not part of the DAP protocol stream).
+    case adapter
+}
+
+struct DAPConsoleLine: Identifiable, Equatable, Sendable {
+    let id: Int
+    var stream: DAPConsoleStream
+    var text: String
+}
+
+/// Parsed DAP `output` event body.
+struct DAPOutputEvent: Equatable, Sendable {
+    var stream: DAPConsoleStream
+    var output: String
+
+    init(body: DAPValue?) {
+        let category = body?["category"]?.stringValue?.lowercased() ?? "stdout"
+        switch category {
+        case "stdout": stream = .stdout
+        case "stderr": stream = .stderr
+        default: stream = .console
+        }
+        output = body?["output"]?.stringValue ?? ""
+    }
+}
+
+/// Outcome of a DAP `evaluate` request (console `repl` input or a watch
+/// expression). Failures are values (shown inline), not thrown.
+struct DAPEvaluateOutcome: Equatable, Sendable {
+    var expression: String
+    var result: String?
+    var type: String?
+    var variablesReference: Int = 0
+    var error: String?
+
+    init(expression: String, body: DAPValue?) {
+        self.expression = expression
+        result = body?["result"]?.stringValue
+        type = body?["type"]?.stringValue
+        variablesReference = body?["variablesReference"]?.intValue ?? 0
+    }
+
+    init(expression: String, error: String) {
+        self.expression = expression
+        self.error = error
+    }
+
+    var isSuccess: Bool { error == nil }
+}
+
+/// One user watch expression and its latest evaluated value (phase 2).
+struct DAPWatch: Identifiable, Equatable, Sendable {
+    var expression: String
+    var result: String?
+    var type: String?
+    var error: String?
+    var isLoading = false
+
+    var id: String { expression }
+    var displayValue: String {
+        if let error { return error }
+        if let result { return result }
+        return isLoading ? "…" : "not evaluated"
+    }
+}
+
+/// Parsed DAP `exceptionInfo` body (fetched only when the adapter
+/// advertises `supportsExceptionInfoRequest` and stopped for an exception).
+struct DAPExceptionInfo: Equatable, Sendable {
+    var exceptionID: String
+    var description: String?
+    var breakMode: String?
+    var detailMessage: String?
+
+    init(body: DAPValue?) {
+        exceptionID = body?["exceptionId"]?.stringValue ?? ""
+        description = body?["description"]?.stringValue
+        breakMode = body?["breakMode"]?.stringValue
+        detailMessage = body?["details"]?["message"]?.stringValue
     }
 }

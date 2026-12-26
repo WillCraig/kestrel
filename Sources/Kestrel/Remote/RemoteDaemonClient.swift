@@ -57,6 +57,7 @@ enum RemoteLspEvent: Equatable {
 enum RemoteDapEvent: Equatable {
     case spawned
     case data(String)
+    case stderr(String)
     case exited(code: Int32)
 }
 
@@ -464,6 +465,8 @@ actor RemoteDaemonClient {
                 yield(.spawned)
             case .dapData(_, let data):
                 yield(.data(data))
+            case .dapStderr(_, let data):
+                yield(.stderr(data))
             case .exit(_, let code):
                 yield(.exited(code: code))
                 finish(nil)

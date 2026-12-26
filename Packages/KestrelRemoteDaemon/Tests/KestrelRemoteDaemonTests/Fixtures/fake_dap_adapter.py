@@ -192,6 +192,10 @@ class Adapter:
 
 
 def main():
+    # Adapter diagnostics go to stderr; the daemon forwards them as
+    # dap_stderr frames (issue #194 phase 2).
+    sys.stderr.write("fake-dap: adapter started\n")
+    sys.stderr.flush()
     adapter = Adapter()
     inp = sys.stdin.buffer
     out = sys.stdout.buffer

@@ -22,13 +22,14 @@ final class RemoteDapSessionTests: XCTestCase {
     }
 
     private func makeClient(
-        supportsDap: Bool = true
+        supportsDap: Bool = true, dapMultiThread: Bool = false
     ) async throws -> (RemoteDaemonClient, ScriptedDaemonChannel) {
         let fake = ScriptedDaemonChannel(
             root: root,
             files: [sourcePath: "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n"],
             dirs: [root, root + "/src", root + "/.kestrel"],
-            supportsDap: supportsDap)
+            supportsDap: supportsDap,
+            dapMultiThread: dapMultiThread)
         let client = RemoteDaemonClient()
         try await client.connect(channel: fake)
         return (client, fake)
@@ -256,6 +257,203 @@ final class RemoteDapSessionTests: XCTestCase {
         await client.disconnect()
     }
 
+    // MARK: - Debug console (phase 2)
+
+    func testDebugConsoleCollectsOutputEventsAdapterStderrAndClears() async throws {
+        let (client, fake) = try await makeClient()
+        let session = RemoteDapSession(client: client)
+        session.seedBreakpoints([sourcePath: [7]])
+        try await session.start(launch: try resolvedFakeLaunch())
+        let stopped = await waitUntil { session.isStopped && session.variablesByReference[1000] != nil }
+        XCTAssertTrue(stopped)
+
+        // Adapter process stderr arrives via the daemon's dap_stderr frame.
+        fake.emitDapAdapterStderr("adapter log line\n")
+        // DAP output events: stdout chunks join per stream, stderr/console
+        // keep their own kinds and never interleave partial lines.
+        fake.emitDapOutput(category: "stdout", output: "hello ")
+        fake.emitDapOutput(category: "stdout", output: "world\n")
+        fake.emitDapOutput(category: "stdout", output: "partial")
+        fake.emitDapOutput(category: "stderr", output: "warn line\n")
+        fake.emitDapOutput(category: "console", output: "adapter console\n")
+        fake.emitDapOutput(category: "stdout", output: " rest\n")
+        let collected = await waitUntil {
+            session.consoleLines.contains { $0.text == "hello world" && $0.stream == .stdout }
+                && session.consoleLines.contains { $0.text == "warn line" && $0.stream == .stderr }
+                && session.consoleLines.contains { $0.text == "adapter console" && $0.stream == .console }
+                && session.consoleLines.contains { $0.text == "adapter log line" && $0.stream == .adapter }
+                && session.consoleLines.contains { $0.text == "partial rest" && $0.stream == .stdout }
+        }
+        XCTAssertTrue(collected, "console lines: \(session.consoleLines)")
+        XCTAssertEqual(session.outputLines, session.consoleLines.map(\.text))
+
+        // Clear button empties the console; the session stays live.
+        session.clearConsole()
+        XCTAssertTrue(session.consoleLines.isEmpty)
+        XCTAssertTrue(session.isActive)
+
+        // Debuggee stdout/stderr output events emitted during continue are
+        // routed to the same console.
+        await session.continueExecution()
+        let terminated = await waitUntil {
+            if case .terminated = session.state {
+                return session.consoleLines.contains {
+                    $0.text == "debuggee stdout" && $0.stream == .stdout
+                } && session.consoleLines.contains {
+                    $0.text == "debuggee stderr" && $0.stream == .stderr
+                }
+            }
+            return false
+        }
+        XCTAssertTrue(terminated, "console lines: \(session.consoleLines), state \(session.state)")
+        await client.disconnect()
+    }
+
+    // MARK: - Evaluate and watch (phase 2)
+
+    func testEvaluateConsoleWatchRefreshAndErrors() async throws {
+        let (client, fake) = try await makeClient()
+        let session = RemoteDapSession(client: client)
+        session.seedBreakpoints([sourcePath: [7]])
+        try await session.start(launch: try resolvedFakeLaunch())
+        let stopped = await waitUntil { session.isStopped && session.scopes.isEmpty == false }
+        XCTAssertTrue(stopped)
+        XCTAssertTrue(session.canEvaluate)
+
+        let outcome = await session.evaluateConsole("x + 1")
+        XCTAssertEqual(outcome.result, "43")
+        XCTAssertEqual(outcome.type, "int")
+        XCTAssertTrue(outcome.isSuccess)
+        XCTAssertEqual(session.lastEvaluation, outcome)
+        XCTAssertTrue(session.consoleLines.contains { $0.text == "> x + 1" })
+        XCTAssertTrue(session.consoleLines.contains { $0.text == "43" })
+
+        let failed = await session.evaluateConsole("missing")
+        XCTAssertFalse(failed.isSuccess)
+        XCTAssertTrue(failed.error?.contains("no variable named missing") == true, failed.error ?? "nil")
+        XCTAssertTrue(session.consoleLines.contains {
+            $0.text.contains("no variable named missing") && $0.stream == .stderr
+        })
+
+        let empty = await session.evaluateConsole("   ")
+        XCTAssertFalse(empty.isSuccess)
+
+        // Console evaluate used repl context and the selected stopped frame.
+        let repl = try XCTUnwrap(
+            fake.dapEvaluateArgumentsReceived().first { ($0["expression"] as? String) == "x + 1" })
+        XCTAssertEqual(repl["context"] as? String, "repl")
+        XCTAssertEqual((repl["frameId"] as? NSNumber)?.intValue, 100)
+
+        // Watch list: add evaluates immediately, step refreshes on the new
+        // stop, remove drops the row.
+        XCTAssertTrue(session.addWatch("counter"))
+        XCTAssertFalse(session.addWatch("counter"), "duplicate watch must be rejected")
+        let watched = await waitUntil {
+            session.watches.first?.result == "7" && session.watches.first?.isLoading == false
+        }
+        XCTAssertTrue(watched, "watches: \(session.watches)")
+        let watchRequest = try XCTUnwrap(
+            fake.dapEvaluateArgumentsReceived().last { ($0["expression"] as? String) == "counter" })
+        XCTAssertEqual(watchRequest["context"] as? String, "watch")
+
+        await session.stepOver()
+        let refreshed = await waitUntil {
+            if case .stopped(let reason, _, let location) = session.state {
+                return reason == "step" && location?.line == 8
+                    && session.watches.first?.result == "8"
+            }
+            return false
+        }
+        XCTAssertTrue(refreshed, "watch did not refresh on stop: \(session.watches), \(session.state)")
+
+        session.removeWatch("counter")
+        XCTAssertTrue(session.watches.isEmpty)
+        await session.stop()
+        await client.disconnect()
+    }
+
+    // MARK: - Thread picker and frame selection (phase 2)
+
+    func testThreadPickerAndFrameSelectionDriveScopesAndWatches() async throws {
+        let (client, fake) = try await makeClient(dapMultiThread: true)
+        let session = RemoteDapSession(client: client)
+        session.seedBreakpoints([sourcePath: [7]])
+        try await session.start(launch: try resolvedFakeLaunch())
+        let stopped = await waitUntil {
+            session.isStopped && session.stackFrames.count == 2
+                && session.variablesByReference[1000] != nil
+        }
+        XCTAssertTrue(stopped, "state \(session.state)")
+        XCTAssertEqual(session.threads.map(\.name), ["main", "worker"])
+        XCTAssertEqual(session.selectedThreadID, 1)
+        XCTAssertEqual(session.selectedFrameID, 100)
+        XCTAssertEqual(session.stackFrames.map(\.name), ["main", "helper"])
+        XCTAssertEqual(session.scopes.map(\.name), ["Locals", "Globals"])
+
+        XCTAssertTrue(session.addWatch("counter"))
+        let watched = await waitUntil {
+            session.watches.first?.result == "7" && session.watches.first?.isLoading == false
+        }
+        XCTAssertTrue(watched)
+
+        // Selecting another thread loads that thread's stack and its top
+        // frame's scopes/variables; watches re-evaluate in that frame.
+        await session.selectThread(2)
+        let worker = await waitUntil {
+            session.selectedThreadID == 2 && session.selectedFrameID == 200
+                && session.scopes.map(\.name) == ["WorkerLocals"]
+                && session.variablesByReference[2000]?.first?.value == "render"
+                && (fake.dapEvaluateArgumentsReceived().last?["frameId"] as? NSNumber)?.intValue == 200
+        }
+        XCTAssertTrue(worker, "scope \(session.scopes) vars \(session.variablesByReference)")
+        XCTAssertEqual(session.stackFrames.map(\.name), ["workerLoop"])
+
+        // Selecting a non-top frame on thread 1 swaps scopes, variables and
+        // the watch evaluation frame.
+        await session.selectThread(1)
+        let back = await waitUntil {
+            session.selectedFrameID == 100 && session.stackFrames.count == 2
+        }
+        XCTAssertTrue(back)
+        await session.selectFrame(101)
+        let helper = await waitUntil {
+            session.selectedFrameID == 101
+                && session.scopes.map(\.name) == ["HelperLocals"]
+                && session.variablesByReference[1010]?.first?.value == "99"
+                && (fake.dapEvaluateArgumentsReceived().last?["frameId"] as? NSNumber)?.intValue == 101
+        }
+        XCTAssertTrue(helper, "scope \(session.scopes) vars \(session.variablesByReference)")
+        await session.stop()
+        await client.disconnect()
+    }
+
+    func testExceptionInfoIsFetchedOnlyForExceptionStopWithCapability() async throws {
+        let (client, fake) = try await makeClient()
+        let session = RemoteDapSession(client: client)
+        session.seedBreakpoints([sourcePath: [7]])
+        try await session.start(launch: try resolvedFakeLaunch())
+        let stopped = await waitUntil { session.isStopped && session.scopes.isEmpty == false }
+        XCTAssertTrue(stopped)
+        XCTAssertTrue(session.capabilities?.supportsExceptionInfoRequest == true)
+        XCTAssertNil(session.exceptionInfo)
+        XCTAssertFalse(fake.dapCommandsReceived().contains("exceptionInfo"))
+
+        fake.emitDapStopped(reason: "exception", threadID: 1)
+        let exception = await waitUntil {
+            if case .stopped(let reason, _, _) = session.state {
+                return reason == "exception" && session.exceptionInfo != nil
+            }
+            return false
+        }
+        XCTAssertTrue(exception, "state \(session.state), info \(String(describing: session.exceptionInfo))")
+        XCTAssertEqual(session.exceptionInfo?.exceptionID, "TestException")
+        XCTAssertEqual(session.exceptionInfo?.detailMessage, "boom at line 7")
+        XCTAssertTrue(fake.dapCommandsReceived().contains("exceptionInfo"))
+
+        await session.stop()
+        await client.disconnect()
+    }
+
     // MARK: - Window model + remote workspace discovery
 
     func testDebugWorkspaceModelDiscoversLaunchJSONAndDrivesSession() async throws {
@@ -365,5 +563,69 @@ final class RemoteDapSessionTests: XCTestCase {
             model.notice?.contains("Connect to a remote host") == true,
             model.notice ?? "nil notice")
         XCTAssertEqual(model.statusText, "No debug session")
+    }
+
+    @MainActor
+    func testDebugWorkspaceModelStoresWatchesAndDelegatesConsoleAndEvaluate() async throws {
+        let launchJSON = """
+        {"configurations": [{
+          "name": "Fake App", "type": "fake", "request": "launch",
+          "program": "${workspaceRoot}/src/main.swift",
+          "adapter": "python3", "adapterArgs": ["fake.py"]
+        }]}
+        """
+        let fake = ScriptedDaemonChannel(
+            root: root,
+            files: [sourcePath: "line1\nline2\nline3\nline4\nline5\nline6\nline7\n",
+                    root + "/.kestrel/launch.json": launchJSON],
+            dirs: [root, root + "/src", root + "/.kestrel"])
+        let remoteSession = RemoteWorkspaceSession()
+        let host = RemoteHost(
+            name: "Fake Host", host: "fake.local", username: "will", roots: [root])
+        await remoteSession.connect(host: host, channelFactory: { _, _ in fake })
+        await remoteSession.openFolder(at: root)
+        let suiteName = "com.willcraig.kestrel.tests.debugmodel.watches.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let model = DebugWorkspaceModel(
+            breakpoints: BreakpointStore(defaults: defaults, scopeKey: "watches"))
+
+        // Watches added before a session persist on the model and seed the
+        // next started session, evaluating as soon as it stops.
+        XCTAssertTrue(model.addWatch("x + 1"))
+        XCTAssertFalse(model.addWatch("x + 1"))
+        XCTAssertEqual(model.watchExpressions, ["x + 1"])
+        await model.refreshLaunchConfigurations(using: remoteSession)
+        let config = try XCTUnwrap(
+            model.launchConfigurations.first { $0.name == "Fake App" })
+        _ = await model.startDebugging(
+            configuration: config, remoteSession: remoteSession, activeFile: sourcePath)
+        let stopped = await waitUntil {
+            model.session?.watches.first?.result == "43"
+        }
+        XCTAssertTrue(stopped, "watches: \(String(describing: model.session?.watches))")
+
+        XCTAssertTrue(model.addWatch("counter"))
+        let second = await waitUntil {
+            model.session?.watches.count == 2
+                && model.session?.watches.last?.result == "7"
+        }
+        XCTAssertTrue(second)
+        model.removeWatch("counter")
+        XCTAssertEqual(model.watchExpressions, ["x + 1"])
+        XCTAssertEqual(model.session?.watches.map(\.expression), ["x + 1"])
+
+        let outcome = await model.evaluateConsole("x + 1")
+        XCTAssertEqual(outcome?.result, "43")
+        let consoleCount = model.session?.consoleLines.count ?? 0
+        XCTAssertGreaterThan(consoleCount, 0)
+        model.clearConsole()
+        XCTAssertEqual(model.session?.consoleLines.count, 0)
+
+        // Selecting a thread through the model delegates to the session.
+        await model.selectThread(1)
+        await model.stopDebugging()
+        remoteSession.disconnect()
+        try? await Task.sleep(nanoseconds: 20_000_000)
     }
 }

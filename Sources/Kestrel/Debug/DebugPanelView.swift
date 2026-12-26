@@ -1,14 +1,18 @@
 import SwiftUI
 
-/// Debug tab of the bottom run panel (issue #194): live session status,
-/// call stack (tap a frame to open its host file), and scope variables
-/// with lazy expansion through `variablesReference`.
+/// Debug tab of the bottom run panel (issue #194, phase 2): live session
+/// status, thread picker, call stack (tap a frame to select it and open
+/// its host file), watch expressions, scope variables with lazy expansion,
+/// and a debug console fed by DAP `output` events plus adapter stderr,
+/// with a REPL evaluate input.
 struct DebugPanelView: View {
     @ObservedObject var model: DebugWorkspaceModel
     var onJumpToLocation: (DebugLocation) -> Void
 
     @State private var expandedScopes: Set<String> = []
     @State private var expandedVariables: Set<Int> = []
+    @State private var watchInput = ""
+    @State private var consoleInput = ""
 
     var body: some View {
         Group {
@@ -36,8 +40,12 @@ struct DebugPanelView: View {
                 Text(model.statusText)
                     .font(.caption.weight(.medium))
                     .lineLimit(1)
+                    .layoutPriority(1)
                     .accessibilityIdentifier("debug.panel.status")
-                Spacer()
+                Spacer(minLength: 6)
+                if !session.threads.isEmpty {
+                    threadPicker(session)
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
@@ -63,34 +71,368 @@ struct DebugPanelView: View {
                 .padding(.bottom, 4)
                 .accessibilityIdentifier("debug.panel.notice")
             }
+            if let info = session.exceptionInfo {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.octagon.fill")
+                        .foregroundStyle(.red)
+                        .accessibilityHidden(true)
+                    Text(exceptionSummary(info))
+                        .font(.caption)
+                        .lineLimit(2)
+                        .accessibilityIdentifier("debug.panel.exception")
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 4)
+            }
             Divider()
-            if session.stackFrames.isEmpty && session.scopes.isEmpty {
-                ContentUnavailableView(
-                    "No Stopped Thread",
-                    systemImage: "pause.circle",
-                    description: Text(emptyDescription(for: model.state)))
-                    .frame(maxHeight: .infinity)
+            HStack(spacing: 0) {
+                leftColumn(session)
+                    .frame(width: 300)
+                Divider()
+                rightColumn(session)
+            }
+        }
+    }
+
+    private func exceptionSummary(_ info: DAPExceptionInfo) -> String {
+        if let detail = info.detailMessage, !detail.isEmpty { return detail }
+        return info.description ?? info.exceptionID
+    }
+
+    // MARK: - Left column: threads, stack, watches
+
+    private func leftColumn(_ session: RemoteDapSession) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 6) {
+                callStackSection(session)
+                watchSection(session)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+        }
+    }
+
+    private func threadPicker(_ session: RemoteDapSession) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "point.3.connected.trianglepath.dotted")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Picker(
+                "Thread",
+                selection: Binding<Int>(
+                    get: {
+                        session.selectedThreadID ?? session.threads.first?.id ?? 0
+                    },
+                    set: { threadID in
+                        Task { await model.selectThread(threadID) }
+                    })
+            ) {
+                ForEach(session.threads) { thread in
+                    Text(thread.name).tag(thread.id)
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .font(.caption)
+            .disabled(!session.isStopped || session.threads.count < 2)
+            .accessibilityLabel("Debugger thread")
+            .accessibilityIdentifier("debug.threadPicker")
+            if session.threads.count > 1 {
+                Text("\(session.threads.count)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    private func callStackSection(_ session: RemoteDapSession) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            sectionTitle("Call Stack (\(session.stackFrames.count))")
+            if session.stackFrames.isEmpty {
+                Text(emptyDescription(for: model.state))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if !session.stackFrames.isEmpty {
-                            sectionTitle("Call Stack (\(session.stackFrames.count))")
-                            ForEach(Array(session.stackFrames.enumerated()), id: \.element.id) { index, frame in
-                                frameRow(index: index, frame: frame, session: session)
-                            }
-                        }
-                        if !session.scopes.isEmpty {
-                            sectionTitle("Variables")
-                            ForEach(session.scopes) { scope in
-                                scopeView(scope, session: session)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
+                ForEach(Array(session.stackFrames.enumerated()), id: \.element.id) { index, frame in
+                    frameRow(index: index, frame: frame, session: session)
                 }
             }
         }
+    }
+
+    private func frameRow(
+        index: Int, frame: DAPStackFrame, session: RemoteDapSession
+    ) -> some View {
+        let location = resolvedLocation(for: frame, session: session)
+        let selected = session.selectedFrameID == frame.id
+            || (session.selectedFrameID == nil && index == 0)
+        return Button {
+            Task { await model.selectFrame(frame.id) }
+            if let location { onJumpToLocation(location) }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: selected ? "arrow.right.circle.fill" : "arrow.right")
+                    .font(.caption2)
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(frame.name)
+                        .font(.system(.caption, design: .monospaced).weight(selected ? .semibold : .regular))
+                    if let location {
+                        Text("\(ShortHostPath.name(location.path)):\(location.line)")
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                selected ? Color.accentColor.opacity(0.16) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 4))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(frameAccessibilityLabel(index: index, frame: frame, location: location))
+        .accessibilityValue(selected ? "selected" : "")
+        .accessibilityHint(location == nil ? "Selects this frame" : "Selects this frame and opens the file on the remote host at that line")
+        .accessibilityIdentifier("debug.frame")
+    }
+
+    private func frameAccessibilityLabel(
+        index: Int, frame: DAPStackFrame, location: DebugLocation?
+    ) -> String {
+        var label = "Frame \(index + 1): \(frame.name)"
+        if let location {
+            label += ", \(ShortHostPath.name(location.path)) line \(location.line)"
+        }
+        return label
+    }
+
+    private func resolvedLocation(
+        for frame: DAPStackFrame, session: RemoteDapSession
+    ) -> DebugLocation? {
+        let candidate = frame.source?.path ?? frame.source?.name
+        guard let candidate,
+              let path = DebugHostPathResolver.resolve(
+                  path: candidate, workspaceRoot: session.workspaceRoot) else { return nil }
+        return DebugLocation(path: path, line: frame.line, column: frame.column)
+    }
+
+    private func watchSection(_ session: RemoteDapSession) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            sectionTitle("Watches (\(session.watches.count))")
+            if session.watches.isEmpty {
+                Text("Add an expression to watch it while stopped.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            } else {
+                ForEach(session.watches) { watch in
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Text(watch.expression)
+                            .font(.system(.caption2, design: .monospaced))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if watch.isLoading {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Text(watch.displayValue)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(
+                                    watch.error == nil ? Color.secondary : Color.orange)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 2)
+                        Button {
+                            model.removeWatch(watch.expression)
+                        } label: {
+                            Image(systemName: "xmark.circle")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Remove watch \(watch.expression)")
+                        .accessibilityIdentifier("debug.watch.remove")
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(watchAccessibilityLabel(watch))
+                    .accessibilityIdentifier("debug.watch")
+                }
+            }
+            HStack(spacing: 4) {
+                TextField("Add watch expression", text: $watchInput)
+                    .textFieldStyle(.plain)
+                    .font(.system(.caption, design: .monospaced))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .onSubmit { submitWatch(session) }
+                    .accessibilityIdentifier("debug.watch.input")
+                Button {
+                    submitWatch(session)
+                } label: {
+                    Image(systemName: "plus.circle.fill")
+                }
+                .buttonStyle(.plain)
+                .disabled(trimmed(watchInput).isEmpty)
+                .accessibilityLabel("Add watch expression")
+                .accessibilityIdentifier("debug.watch.add")
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+        }
+    }
+
+    private func watchAccessibilityLabel(_ watch: DAPWatch) -> String {
+        if watch.isLoading { return "Watch \(watch.expression), evaluating" }
+        return "Watch \(watch.expression) equals \(watch.displayValue)"
+    }
+
+    private func submitWatch(_ session: RemoteDapSession) {
+        let expression = trimmed(watchInput)
+        guard !expression.isEmpty else { return }
+        model.addWatch(expression)
+        watchInput = ""
+    }
+
+    // MARK: - Right column: variables + console
+
+    private func rightColumn(_ session: RemoteDapSession) -> some View {
+        HStack(spacing: 0) {
+            variablesPane(session)
+                .frame(width: 200)
+            Divider()
+            consoleSection(session)
+        }
+    }
+
+    private func variablesPane(_ session: RemoteDapSession) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 4) {
+                sectionTitle("Variables")
+                if session.scopes.isEmpty {
+                    Text(emptyDescription(for: model.state))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ForEach(session.scopes) { scope in
+                        scopeView(scope, session: session)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+        }
+        .frame(maxHeight: .infinity)
+    }
+
+    private func consoleSection(_ session: RemoteDapSession) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                sectionTitle("Console")
+                Spacer()
+                Button {
+                    model.clearConsole()
+                } label: {
+                    Label("Clear", systemImage: "clear.fill")
+                        .labelStyle(.iconOnly)
+                        .font(.caption2)
+                }
+                .buttonStyle(.plain)
+                .disabled(session.consoleLines.isEmpty)
+                .accessibilityLabel("Clear debug console")
+                .accessibilityIdentifier("debug.console.clear")
+            }
+            .padding(.horizontal, 8)
+            .padding(.top, 2)
+            .padding(.bottom, 1)
+            HStack(spacing: 4) {
+                TextField("Evaluate expression…", text: $consoleInput)
+                    .textFieldStyle(.plain)
+                    .font(.system(.caption, design: .monospaced))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .onSubmit { submitConsole(session) }
+                    .disabled(!session.canEvaluate)
+                    .accessibilityIdentifier("debug.console.input")
+                Button {
+                    submitConsole(session)
+                } label: {
+                    Image(systemName: "return")
+                        .font(.caption2)
+                }
+                .buttonStyle(.plain)
+                .disabled(trimmed(consoleInput).isEmpty || !session.canEvaluate)
+                .accessibilityLabel("Evaluate console expression")
+                .accessibilityIdentifier("debug.console.evaluate")
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
+            .padding(.horizontal, 8)
+            .padding(.bottom, 2)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        ForEach(session.consoleLines) { line in
+                            Text(line.text.isEmpty ? " " : line.text)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(consoleColor(line.stream))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                                .id(line.id)
+                                .accessibilityIdentifier("debug.console.line")
+                        }
+                        if session.consoleLines.isEmpty {
+                            Text("Adapter and debuggee output appears here.")
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 1)
+                }
+                .defaultScrollAnchor(.bottom)
+                .onChange(of: session.consoleLines.count) { _, _ in
+                    if let last = session.consoleLines.last {
+                        withAnimation(.easeOut(duration: 0.12)) {
+                            proxy.scrollTo(last.id, anchor: .bottom)
+                        }
+                    }
+                }
+            }
+            .accessibilityLabel("Debug console")
+            .accessibilityIdentifier("debug.console")
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    private func consoleColor(_ stream: DAPConsoleStream) -> Color {
+        switch stream {
+        case .stdout: return .primary
+        case .stderr: return .orange
+        case .console: return .secondary
+        case .adapter: return .purple
+        }
+    }
+
+    private func submitConsole(_ session: RemoteDapSession) {
+        let expression = trimmed(consoleInput)
+        guard !expression.isEmpty else { return }
+        consoleInput = ""
+        Task { _ = await model.evaluateConsole(expression) }
+    }
+
+    private func trimmed(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func emptyDescription(for state: DAPSessionState) -> String {
@@ -113,59 +455,6 @@ struct DebugPanelView: View {
             .font(.caption2.weight(.semibold))
             .foregroundStyle(.secondary)
             .textCase(.uppercase)
-    }
-
-    private func frameRow(
-        index: Int, frame: DAPStackFrame, session: RemoteDapSession
-    ) -> some View {
-        let location = resolvedLocation(for: frame, session: session)
-        return Button {
-            if let location { onJumpToLocation(location) }
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "arrow.right")
-                    .font(.caption2)
-                    .foregroundStyle(index == 0 ? Color.accentColor : Color.secondary)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(frame.name)
-                        .font(.system(.caption, design: .monospaced).weight(index == 0 ? .semibold : .regular))
-                    if let location {
-                        Text("\(ShortHostPath.name(location.path)):\(location.line)")
-                            .font(.system(.caption2, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-                Spacer()
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(location == nil)
-        .accessibilityLabel(frameAccessibilityLabel(index: index, frame: frame, location: location))
-        .accessibilityHint(location == nil ? "" : "Opens the file on the remote host at that line")
-        .accessibilityIdentifier("debug.frame")
-    }
-
-    private func frameAccessibilityLabel(
-        index: Int, frame: DAPStackFrame, location: DebugLocation?
-    ) -> String {
-        var label = "Frame \(index + 1): \(frame.name)"
-        if let location {
-            label += ", \(ShortHostPath.name(location.path)) line \(location.line)"
-        }
-        return label
-    }
-
-    private func resolvedLocation(
-        for frame: DAPStackFrame, session: RemoteDapSession
-    ) -> DebugLocation? {
-        let candidate = frame.source?.path ?? frame.source?.name
-        guard let candidate,
-              let path = DebugHostPathResolver.resolve(
-                  path: candidate, workspaceRoot: session.workspaceRoot) else { return nil }
-        return DebugLocation(path: path, line: frame.line, column: frame.column)
     }
 
     private func scopeView(_ scope: DAPScope, session: RemoteDapSession) -> some View {
@@ -223,7 +512,7 @@ struct DebugPanelView: View {
             .accessibilityLabel("Scope \(scope.name)")
             .accessibilityIdentifier("debug.scope")
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 0)
     }
 }
 

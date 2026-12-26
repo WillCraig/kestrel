@@ -561,6 +561,8 @@ public enum Response: Equatable, Sendable, WireMessage {
     case dapSpawned(id: UInt64)
     /// Bytes from a debug adapter's stdout.
     case dapData(id: UInt64, data: String)
+    /// Bytes from a debug adapter's stderr (diagnostics, adapter logs).
+    case dapStderr(id: UInt64, data: String)
     /// Terminal answer to `fsRead`.
     case fsReadResult(id: UInt64, path: String, data: String, eof: Bool)
     /// Terminal answer to `fsList`.
@@ -586,6 +588,7 @@ public enum Response: Equatable, Sendable, WireMessage {
             .lspData(let id, _),
             .dapSpawned(let id),
             .dapData(let id, _),
+            .dapStderr(let id, _),
             .fsReadResult(let id, _, _, _),
             .fsListResult(let id, _, _),
             .fsStatResult(let id, _),
@@ -601,7 +604,7 @@ public enum Response: Equatable, Sendable, WireMessage {
         case .exit, .error, .pong, .ack, .fsReadResult, .fsListResult, .fsStatResult:
             return true
         case .output, .ptyOpened, .ptyOutput, .lspSpawned, .lspData,
-            .dapSpawned, .dapData, .fsWatchEvent, .searchResult:
+            .dapSpawned, .dapData, .dapStderr, .fsWatchEvent, .searchResult:
             return false
         }
     }
@@ -652,6 +655,11 @@ public enum Response: Equatable, Sendable, WireMessage {
             return tagged("dap_spawned", [JSONMember(key: "id", value: .uint(id))])
         case .dapData(let id, let data):
             return tagged("dap_data", [
+                JSONMember(key: "id", value: .uint(id)),
+                JSONMember(key: "data", value: .string(data)),
+            ])
+        case .dapStderr(let id, let data):
+            return tagged("dap_stderr", [
                 JSONMember(key: "id", value: .uint(id)),
                 JSONMember(key: "data", value: .string(data)),
             ])
@@ -742,6 +750,11 @@ public enum Response: Equatable, Sendable, WireMessage {
             return .dapSpawned(id: try object.requiredUInt64("id"))
         case "dap_data":
             return .dapData(
+                id: try object.requiredUInt64("id"),
+                data: try object.requiredString("data")
+            )
+        case "dap_stderr":
+            return .dapStderr(
                 id: try object.requiredUInt64("id"),
                 data: try object.requiredString("data")
             )

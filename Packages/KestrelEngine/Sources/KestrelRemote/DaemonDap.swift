@@ -13,6 +13,7 @@ import KestrelRemoteProto
 
 private enum DapSessionMessage {
     case data([UInt8])
+    case stderr(String)
     case eof
     case exited(Int32)
 }
@@ -167,10 +168,22 @@ public final class DapManager: @unchecked Sendable {
             Darwin.close(stdinFD)
         }
 
-        // Drain and discard stderr so a chatty adapter cannot fill its pipe.
+        // Forward stderr as dap_stderr frames (lossy UTF-8) so adapter
+        // diagnostics reach the debug console instead of filling the pipe.
         let stderrFD = child.stderrReadFD
         Thread.detachNewThread {
-            readPipeLoop(fd: stderrFD) { _ in true }
+            var decoder = LossyUtf8Decoder()
+            readPipeLoop(fd: stderrFD) { bytes in
+                let text = decoder.push(bytes)
+                if !text.isEmpty {
+                    return session.aggregateQueue.push(.stderr(text))
+                }
+                return true
+            }
+            let tail = decoder.finish()
+            if !tail.isEmpty {
+                _ = session.aggregateQueue.push(.stderr(tail))
+            }
             Darwin.close(stderrFD)
         }
 
@@ -249,6 +262,11 @@ public final class DapManager: @unchecked Sendable {
                         outputDead = true
                         stop = true
                     }
+                case .item(.stderr(let text)):
+                    if !sink.send(.dapStderr(id: id, data: text)) {
+                        outputDead = true
+                        stop = true
+                    }
                 case .item(.eof):
                     sawEOF = true
                 case .item(.exited(let code)):
@@ -283,6 +301,7 @@ public final class DapManager: @unchecked Sendable {
             if !tail.isEmpty {
                 if !sink.send(.dapData(id: id, data: tail)) { return }
             }
+            session.aggregateQueue.close()
             sink.send(terminal)
         }
         return .success(())
