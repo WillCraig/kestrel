@@ -22,14 +22,16 @@ final class RemoteDapSessionTests: XCTestCase {
     }
 
     private func makeClient(
-        supportsDap: Bool = true, dapMultiThread: Bool = false
+        supportsDap: Bool = true, dapMultiThread: Bool = false,
+        dapExtraCapabilities: [String: Any] = [:]
     ) async throws -> (RemoteDaemonClient, ScriptedDaemonChannel) {
         let fake = ScriptedDaemonChannel(
             root: root,
             files: [sourcePath: "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n"],
             dirs: [root, root + "/src", root + "/.kestrel"],
             supportsDap: supportsDap,
-            dapMultiThread: dapMultiThread)
+            dapMultiThread: dapMultiThread,
+            dapExtraCapabilities: dapExtraCapabilities)
         let client = RemoteDaemonClient()
         try await client.connect(channel: fake)
         return (client, fake)
@@ -450,6 +452,322 @@ final class RemoteDapSessionTests: XCTestCase {
         XCTAssertEqual(session.exceptionInfo?.detailMessage, "boom at line 7")
         XCTAssertTrue(fake.dapCommandsReceived().contains("exceptionInfo"))
 
+        await session.stop()
+        await client.disconnect()
+    }
+
+    // MARK: - Conditional breakpoints, hit count, log message (phase 3)
+
+    func testConditionalHitAndLogBreakpointsSentOnlyWithCapabilities() async throws {
+        let (client, fake) = try await makeClient(dapExtraCapabilities: [
+            "supportsConditionalBreakpoints": true,
+            "supportsHitConditionalBreakpoints": true,
+            "supportsLogPoints": true,
+        ])
+        let session = RemoteDapSession(client: client)
+        session.seedBreakpointSpecs([sourcePath: [
+            BreakpointSpec(
+                line: 3, condition: "  x > 1 ", hitCount: "3", logMessage: "x=\\(x)"),
+            BreakpointSpec(line: 7),
+        ]])
+        try await session.start(launch: try resolvedFakeLaunch())
+        let stopped = await waitUntil { self.isStopped(session) }
+        XCTAssertTrue(stopped, "session never stopped, state \(session.state)")
+
+        let payloads = try XCTUnwrap(fake.dapBreakpointPayloadsReceived()[sourcePath])
+        XCTAssertEqual(payloads.count, 2)
+        XCTAssertEqual(payloads[0]["line"] as? Int, 3)
+        XCTAssertEqual(payloads[0]["condition"] as? String, "x > 1")
+        XCTAssertEqual(payloads[0]["hitCondition"] as? String, "3")
+        XCTAssertEqual(payloads[0]["logMessage"] as? String, "x=\\(x)")
+        XCTAssertEqual(payloads[1]["line"] as? Int, 7)
+        XCTAssertNil(payloads[1]["condition"])
+        XCTAssertNil(payloads[1]["hitCondition"])
+        XCTAssertNil(payloads[1]["logMessage"])
+
+        // Live edit resends just the changed condition; cleared fields
+        // disappear from the wire payload and the line is now a log point.
+        await session.updateBreakpoints(path: sourcePath, specs: [
+            BreakpointSpec(line: 3, condition: "y == 2"),
+            BreakpointSpec(line: 7, logMessage: "hit"),
+        ])
+        let resent = await waitUntil {
+            let updated = fake.dapBreakpointPayloadsReceived()[sourcePath] ?? []
+            return updated.count == 2
+                && updated[0]["condition"] as? String == "y == 2"
+                && updated[0]["hitCondition"] == nil
+                && updated[0]["logMessage"] == nil
+                && updated[1]["logMessage"] as? String == "hit"
+        }
+        XCTAssertTrue(resent, "payloads: \(String(describing: fake.dapBreakpointPayloadsReceived()))")
+        await session.stop()
+        await client.disconnect()
+    }
+
+    func testBreakpointOptionsDroppedWhenAdapterLacksCapabilitiesAndNotedInUI() async throws {
+        let capabilities: [String: Any] = [
+            "supportsConditionalBreakpoints": false,
+            "supportsHitConditionalBreakpoints": false,
+            "supportsLogPoints": false,
+        ]
+        let (client, fake) = try await makeClient(dapExtraCapabilities: capabilities)
+        let session = RemoteDapSession(client: client)
+        session.seedBreakpointSpecs([sourcePath: [
+            BreakpointSpec(line: 3, condition: "x > 1", hitCount: "2", logMessage: "hi"),
+            BreakpointSpec(line: 7),
+        ]])
+        try await session.start(launch: try resolvedFakeLaunch())
+        let stopped = await waitUntil { self.isStopped(session) }
+        XCTAssertTrue(stopped)
+
+        // Options are dropped silently from setBreakpoints, lines remain.
+        let payloads = try XCTUnwrap(fake.dapBreakpointPayloadsReceived()[sourcePath])
+        XCTAssertEqual(payloads.map { $0["line"] as? Int }, [3, 7])
+        for payload in payloads {
+            XCTAssertNil(payload["condition"])
+            XCTAssertNil(payload["hitCondition"])
+            XCTAssertNil(payload["logMessage"])
+        }
+        XCTAssertEqual(session.breakpointsByPath[sourcePath]?.count, 2)
+        XCTAssertNil(session.failureMessage)
+
+        // The stored settings survive for a future capable adapter, and
+        // the model exposes a notice explaining what wasn't sent.
+        XCTAssertEqual(session.breakpointSpecsByPath[sourcePath]?.first?.condition, "x > 1")
+        let suiteName = "com.willcraig.kestrel.tests.debugmodel.capnotice.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = BreakpointStore(defaults: defaults, scopeKey: "notice")
+        let model = DebugWorkspaceModel(breakpoints: store)
+        let remoteSession = RemoteWorkspaceSession()
+        let host = RemoteHost(
+            name: "Fake Host", host: "fake.local", username: "will", roots: [root])
+        let modelFake = ScriptedDaemonChannel(
+            root: root,
+            files: [sourcePath: "line1\nline2\nline3\nline4\nline5\nline6\nline7\n"],
+            dirs: [root, root + "/src", root + "/.kestrel"],
+            dapExtraCapabilities: capabilities)
+        await remoteSession.connect(host: host, channelFactory: { _, _ in modelFake })
+        await remoteSession.openFolder(at: root)
+        XCTAssertTrue(model.toggleBreakpoint(path: sourcePath, line: 3))
+        XCTAssertTrue(model.updateBreakpoint(
+            path: sourcePath, line: 3,
+            condition: "x > 1", hitCount: "2", logMessage: "hi"))
+        let config = LaunchConfiguration(
+            name: "Fake", type: "fake", request: "launch",
+            program: "${workspaceRoot}/src/main.swift",
+            adapter: "python3", adapterArgs: ["fake.py"])
+        let started = await model.startDebugging(
+            configuration: config, remoteSession: remoteSession, activeFile: sourcePath)
+        XCTAssertNotNil(started)
+        let modelStopped = await waitUntil { model.stoppedLocation?.line == 3 }
+        XCTAssertTrue(modelStopped)
+        let notice = try XCTUnwrap(model.breakpointCapabilityNotice)
+        XCTAssertTrue(notice.contains("conditional breakpoints"), notice)
+        XCTAssertTrue(notice.contains("hit-count conditions"), notice)
+        XCTAssertTrue(notice.contains("log points"), notice)
+        let modelPayload = try XCTUnwrap(modelFake.dapBreakpointPayloadsReceived()[sourcePath]?.first)
+        XCTAssertNil(modelPayload["condition"])
+        XCTAssertNil(modelPayload["hitCondition"])
+        XCTAssertNil(modelPayload["logMessage"])
+
+        await model.stopDebugging()
+        remoteSession.disconnect()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        await session.stop()
+        await client.disconnect()
+    }
+
+    // MARK: - Adapter→client requests (phase 3)
+
+    func testAdapterSourceRequestReadsHostFileAndSessionContinues() async throws {
+        let (client, fake) = try await makeClient()
+        let session = RemoteDapSession(client: client)
+        session.seedBreakpoints([sourcePath: [7]])
+        try await session.start(launch: try resolvedFakeLaunch())
+        let stopped = await waitUntil { self.isStopped(session) }
+        XCTAssertTrue(stopped)
+
+        fake.emitDapAdapterRequest(command: "source", arguments: [
+            "source": ["name": "main.swift", "path": sourcePath],
+        ])
+        let responded = await waitUntil {
+            fake.dapResponsesReceived().contains { $0["command"] as? String == "source" }
+        }
+        XCTAssertTrue(responded, "responses: \(fake.dapResponsesReceived())")
+        let response = try XCTUnwrap(
+            fake.dapResponsesReceived().first { $0["command"] as? String == "source" })
+        XCTAssertEqual(response["type"] as? String, "response")
+        XCTAssertEqual(response["success"] as? Bool, true)
+        let body = try XCTUnwrap(response["body"] as? [String: Any])
+        XCTAssertEqual(body["content"] as? String, "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n")
+        XCTAssertEqual(body["mimeType"] as? String, "text/x-swift")
+        XCTAssertNotNil(response["request_seq"] as? NSNumber)
+
+        // The session is still live after serving the request: stepping
+        // still works and no failure notice was posted.
+        XCTAssertNil(session.failureMessage)
+        await session.stepOver()
+        let stepped = await waitUntil {
+            if case .stopped(let reason, _, let location) = session.state {
+                return reason == "step" && location?.line == 8
+            }
+            return false
+        }
+        XCTAssertTrue(stepped, "state \(session.state)")
+        await session.stop()
+        await client.disconnect()
+    }
+
+    func testAdapterSourceFailuresAndUnsupportedRequestsRespondWithDAPErrors() async throws {
+        let (client, fake) = try await makeClient()
+        let session = RemoteDapSession(client: client)
+        session.seedBreakpoints([sourcePath: [7]])
+        try await session.start(launch: try resolvedFakeLaunch())
+        let stopped = await waitUntil { self.isStopped(session) }
+        XCTAssertTrue(stopped)
+
+        // Missing host file: error response, session stays alive.
+        fake.emitDapAdapterRequest(command: "source", arguments: [
+            "source": ["path": root + "/src/missing.swift"],
+        ])
+        let missing = await waitUntil {
+            fake.dapResponsesReceived().contains {
+                $0["command"] as? String == "source" && ($0["success"] as? Bool) == false
+            }
+        }
+        XCTAssertTrue(missing, "responses: \(fake.dapResponsesReceived())")
+        let missingResponse = try XCTUnwrap(fake.dapResponsesReceived().first {
+            $0["command"] as? String == "source" && ($0["success"] as? Bool) == false
+        })
+        XCTAssertFalse((missingResponse["message"] as? String ?? "").isEmpty)
+        let errorBody = try XCTUnwrap(
+            (missingResponse["body"] as? [String: Any])?["error"] as? [String: Any])
+        XCTAssertTrue((errorBody["format"] as? String ?? "").contains("Couldn't read source"))
+        XCTAssertEqual(errorBody["showUser"] as? Bool, true)
+        XCTAssertNotNil(errorBody["id"] as? NSNumber)
+
+        // sourceReference-only source has no host path to read.
+        fake.emitDapAdapterRequest(command: "source", arguments: [
+            "source": ["name": "memory", "sourceReference": 7],
+        ])
+        let referenced = await waitUntil {
+            fake.dapResponsesReceived().contains {
+                ($0["command"] as? String) == "source"
+                    && ($0["message"] as? String ?? "").contains("source reference 7")
+            }
+        }
+        XCTAssertTrue(referenced, "responses: \(fake.dapResponsesReceived())")
+
+        // runInTerminal gets a graceful unsupported error (never hangs).
+        fake.emitDapAdapterRequest(command: "runInTerminal", arguments: [
+            "kind": "integrated", "args": ["/bin/sh"], "cwd": root,
+        ])
+        let terminal = await waitUntil {
+            fake.dapResponsesReceived().contains { $0["command"] as? String == "runInTerminal" }
+        }
+        XCTAssertTrue(terminal, "responses: \(fake.dapResponsesReceived())")
+        let terminalResponse = try XCTUnwrap(fake.dapResponsesReceived().first {
+            $0["command"] as? String == "runInTerminal"
+        })
+        XCTAssertEqual(terminalResponse["success"] as? Bool, false)
+        XCTAssertTrue(
+            (terminalResponse["message"] as? String ?? "").contains("runInTerminal is not supported"),
+            terminalResponse["message"] as? String ?? "nil")
+
+        // Unknown adapter request also gets a DAP error response.
+        fake.emitDapAdapterRequest(command: "startDebugging", arguments: [:])
+        let unknown = await waitUntil {
+            fake.dapResponsesReceived().contains { $0["command"] as? String == "startDebugging" }
+        }
+        XCTAssertTrue(unknown, "responses: \(fake.dapResponsesReceived())")
+        let unknownResponse = try XCTUnwrap(fake.dapResponsesReceived().first {
+            $0["command"] as? String == "startDebugging"
+        })
+        XCTAssertEqual(unknownResponse["success"] as? Bool, false)
+        XCTAssertTrue(
+            (unknownResponse["message"] as? String ?? "").contains("not supported by Kestrel"))
+
+        // Still alive and stopped after all the failures.
+        XCTAssertTrue(session.isStopped)
+        XCTAssertNil(session.failureMessage)
+        await session.stepOver()
+        let stepped = await waitUntil {
+            if case .stopped(let reason, _, let location) = session.state {
+                return reason == "step" && location?.line == 8
+            }
+            return false
+        }
+        XCTAssertTrue(stepped, "state \(session.state)")
+        await session.stop()
+        await client.disconnect()
+    }
+
+    // MARK: - Restart / restartFrame capability gating (phase 3)
+
+    func testRestartAndRestartFrameNoOpWithoutCapability() async throws {
+        let (client, fake) = try await makeClient()
+        let session = RemoteDapSession(client: client)
+        session.seedBreakpoints([sourcePath: [7]])
+        try await session.start(launch: try resolvedFakeLaunch())
+        let stopped = await waitUntil { self.isStopped(session) }
+        XCTAssertTrue(stopped)
+        XCTAssertFalse(session.canRestart)
+        XCTAssertFalse(session.canRestartFrame)
+
+        await session.restart()
+        await session.restartFrame()
+        // Give any stray request a moment; none should be sent.
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let commands = fake.dapCommandsReceived()
+        XCTAssertFalse(commands.contains("restart"), "commands: \(commands)")
+        XCTAssertFalse(commands.contains("restartFrame"), "commands: \(commands)")
+        XCTAssertTrue(fake.dapRestartArgumentsReceived().isEmpty)
+        XCTAssertTrue(fake.dapRestartFrameArgumentsReceived().isEmpty)
+        XCTAssertTrue(session.isStopped)
+        XCTAssertNil(session.failureMessage)
+        await session.stop()
+        await client.disconnect()
+    }
+
+    func testRestartAndRestartFrameRunWhenAdapterAdvertisesCapabilities() async throws {
+        let (client, fake) = try await makeClient(dapExtraCapabilities: [
+            "supportsRestartRequest": true,
+            "supportsRestartFrame": true,
+        ])
+        let session = RemoteDapSession(client: client)
+        session.seedBreakpoints([sourcePath: [7]])
+        try await session.start(launch: try resolvedFakeLaunch())
+        let stopped = await waitUntil {
+            self.isStopped(session) && session.selectedFrameID == 100
+        }
+        XCTAssertTrue(stopped, "state \(session.state)")
+        XCTAssertTrue(session.canRestart)
+        XCTAssertTrue(session.canRestartFrame)
+
+        await session.restart()
+        let restarted = await waitUntil {
+            if case .stopped(let reason, _, _) = session.state { return reason == "entry" }
+            return false
+        }
+        XCTAssertTrue(restarted, "state \(session.state), commands: \(fake.dapCommandsReceived())")
+        XCTAssertTrue(fake.dapCommandsReceived().contains("restart"))
+        let restartArguments = try XCTUnwrap(fake.dapRestartArgumentsReceived().first)
+        let launchArgs = try XCTUnwrap(restartArguments["arguments"] as? [String: Any])
+        XCTAssertEqual(launchArgs["program"] as? String, sourcePath)
+        XCTAssertEqual(launchArgs["args"] as? [String], ["--demo"])
+        XCTAssertTrue(session.isStopped)
+        XCTAssertTrue(session.canRestartFrame, "frame info refreshed after restart")
+
+        await session.restartFrame()
+        let frameRestarted = await waitUntil {
+            if case .stopped(let reason, _, _) = session.state { return reason == "restart" }
+            return false
+        }
+        XCTAssertTrue(frameRestarted, "state \(session.state), commands: \(fake.dapCommandsReceived())")
+        let frameArguments = try XCTUnwrap(fake.dapRestartFrameArgumentsReceived().first)
+        XCTAssertEqual((frameArguments["frameId"] as? NSNumber)?.intValue, 100)
+        XCTAssertNil(session.failureMessage)
         await session.stop()
         await client.disconnect()
     }

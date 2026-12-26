@@ -408,6 +408,93 @@ final class DAPCodecTests: XCTestCase {
         XCTAssertEqual(memory.sortedLines(forPath: "/w/x.swift"), [4])
     }
 
+    // MARK: - Phase 3: breakpoint details persistence + legacy decode
+
+    @MainActor
+    func testBreakpointDetailsPersistRoundTripAndClearIndividually() throws {
+        let suiteName = "com.willcraig.kestrel.tests.breakpoints.details.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = BreakpointStore(defaults: defaults, scopeKey: "details")
+        XCTAssertTrue(store.toggle(path: "/w/a.swift", line: 3))
+        XCTAssertTrue(store.toggle(path: "/w/a.swift", line: 7))
+        XCTAssertTrue(store.update(
+            path: "/w/a.swift", line: 3,
+            condition: "  count > 3 ", hitCount: " 2 ", logMessage: " x=\\(x) "))
+        // Whitespace is trimmed; empty fields normalize to nil.
+        let saved = try XCTUnwrap(store.spec(forPath: "/w/a.swift", line: 3))
+        XCTAssertEqual(saved.condition, "count > 3")
+        XCTAssertEqual(saved.hitCount, "2")
+        XCTAssertEqual(saved.logMessage, "x=\\(x)")
+        XCTAssertTrue(store.update(
+            path: "/w/a.swift", line: 7,
+            condition: nil, hitCount: nil, logMessage: "trace"))
+        XCTAssertFalse(store.update(
+            path: "/w/a.swift", line: 99, condition: "nope",
+            hitCount: nil, logMessage: nil), "unknown line must not be created")
+
+        let reloaded = BreakpointStore(defaults: defaults, scopeKey: "details")
+        XCTAssertEqual(reloaded.sortedLines(forPath: "/w/a.swift"), [3, 7])
+        XCTAssertEqual(reloaded.specs(forPath: "/w/a.swift").map(\.line), [3, 7])
+        XCTAssertEqual(reloaded.spec(forPath: "/w/a.swift", line: 3)?.condition, "count > 3")
+        XCTAssertEqual(reloaded.spec(forPath: "/w/a.swift", line: 3)?.hitCount, "2")
+        XCTAssertEqual(reloaded.spec(forPath: "/w/a.swift", line: 3)?.logMessage, "x=\\(x)")
+        XCTAssertNil(reloaded.spec(forPath: "/w/a.swift", line: 7)?.condition)
+        XCTAssertEqual(reloaded.spec(forPath: "/w/a.swift", line: 7)?.logMessage, "trace")
+        XCTAssertEqual(reloaded.snapshot["/w/a.swift"], [3, 7])
+
+        // Clearing an option updates the persisted spec; clearing all
+        // fields leaves a plain line breakpoint.
+        XCTAssertTrue(reloaded.update(
+            path: "/w/a.swift", line: 7,
+            condition: nil, hitCount: nil, logMessage: "  "))
+        XCTAssertNil(reloaded.spec(forPath: "/w/a.swift", line: 7)?.logMessage)
+        XCTAssertFalse(reloaded.spec(forPath: "/w/a.swift", line: 7)?.hasDetails ?? false)
+        XCTAssertEqual(reloaded.specs(forPath: "/w/a.swift").map(\.line), [3, 7])
+
+        // Setting lines via the legacy API preserves details on retained
+        // lines and drops them for removed lines.
+        reloaded.set(path: "/w/a.swift", lines: [3, 9])
+        XCTAssertEqual(reloaded.spec(forPath: "/w/a.swift", line: 3)?.condition, "count > 3")
+        XCTAssertEqual(reloaded.specs(forPath: "/w/a.swift").map(\.line), [3, 9])
+        XCTAssertNil(reloaded.spec(forPath: "/w/a.swift", line: 9)?.condition)
+        XCTAssertNil(reloaded.spec(forPath: "/w/a.swift", line: 7))
+    }
+
+    @MainActor
+    func testLegacyLineOnlyStoredBreakpointsDecodeBackwardsCompatible() throws {
+        let suiteName = "com.willcraig.kestrel.tests.breakpoints.legacy.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // Phase 1/2 format: [path: [line, ...]] stored under the same key.
+        let legacy = #"{"/w/a.swift":[9,4,0],"/w/b.swift":[]}"#
+        defaults.set(Data(legacy.utf8), forKey: "kestrel.debug.breakpoints.legacy")
+        let store = BreakpointStore(defaults: defaults, scopeKey: "legacy")
+        XCTAssertEqual(store.sortedLines(forPath: "/w/a.swift"), [4, 9])
+        XCTAssertEqual(store.specs(forPath: "/w/a.swift").map(\.line), [4, 9])
+        XCTAssertTrue(store.specs(forPath: "/w/a.swift").allSatisfy { !$0.hasDetails })
+        XCTAssertNil(store.specs(forPath: "/w/b.swift").first)
+
+        // Plain-only stores still encode as the legacy integer arrays.
+        XCTAssertTrue(store.toggle(path: "/w/a.swift", line: 4))
+        let data = try XCTUnwrap(defaults.data(forKey: "kestrel.debug.breakpoints.legacy"))
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: data) as? [String: [Int]])
+        XCTAssertEqual(object["/w/a.swift"], [9])
+
+        // Adding details writes objects while keeping plain lines as ints;
+        // both decode on reload.
+        XCTAssertTrue(store.toggle(path: "/w/a.swift", line: 12))
+        XCTAssertTrue(store.update(
+            path: "/w/a.swift", line: 12, condition: "flag", hitCount: nil, logMessage: nil))
+        let reloaded = BreakpointStore(defaults: defaults, scopeKey: "legacy")
+        XCTAssertEqual(reloaded.sortedLines(forPath: "/w/a.swift"), [9, 12])
+        XCTAssertEqual(reloaded.spec(forPath: "/w/a.swift", line: 9)?.hasDetails, false)
+        XCTAssertEqual(reloaded.spec(forPath: "/w/a.swift", line: 12)?.condition, "flag")
+    }
+
     // MARK: - Phase 2 payloads (console, evaluate, exception info)
 
     func testCapabilitiesParsePhase2Flags() {
@@ -415,18 +502,22 @@ final class DAPCodecTests: XCTestCase {
             "supportsConfigurationDoneRequest": .bool(true),
             "supportsConditionalBreakpoints": .bool(true),
             "supportsHitConditionalBreakpoints": .bool(true),
+            "supportsLogPoints": .bool(true),
             "supportsEvaluateForHooks": .bool(true),
             "supportsExceptionInfoRequest": .bool(true),
             "supportsRestartRequest": .bool(true),
+            "supportsRestartFrame": .bool(true),
             "supportsSetVariable": .bool(true),
             "supportsStepBack": .bool(true),
         ]))
         XCTAssertTrue(caps.supportsConfigurationDoneRequest)
         XCTAssertTrue(caps.supportsConditionalBreakpoints)
         XCTAssertTrue(caps.supportsHitConditionalBreakpoints)
+        XCTAssertTrue(caps.supportsLogPoints)
         XCTAssertTrue(caps.supportsEvaluateForHooks)
         XCTAssertTrue(caps.supportsExceptionInfoRequest)
         XCTAssertTrue(caps.supportsRestartRequest)
+        XCTAssertTrue(caps.supportsRestartFrame)
         XCTAssertTrue(caps.supportsSetVariable)
         XCTAssertTrue(caps.supportsStepBack)
         let empty = DAPCapabilities(body: nil)

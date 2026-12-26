@@ -151,4 +151,98 @@ final class BreakpointAnchorTests: XCTestCase {
         remoteSession.disconnect()
         try? await Task.sleep(nanoseconds: 20_000_000)
     }
+
+    func testConditionedBreakpointSurvivesShiftUndoAndDeleteRestore() async throws {
+        let launchJSON = """
+        {"configurations": []}
+        """
+        let fake = ScriptedDaemonChannel(
+            root: root,
+            files: [sourcePath: oldText],
+            dirs: [root, root + "/src", root + "/.kestrel"],
+            dapExtraCapabilities: [
+                "supportsHitConditionalBreakpoints": true,
+                "supportsLogPoints": true,
+            ])
+        let remoteSession = RemoteWorkspaceSession()
+        let host = RemoteHost(
+            name: "Fake Host", host: "fake.local", username: "will", roots: [root])
+        await remoteSession.connect(host: host, channelFactory: { _, _ in fake })
+        await remoteSession.openFolder(at: root)
+        _ = launchJSON
+
+        let suiteName = "com.willcraig.kestrel.tests.anchor.condition.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let model = DebugWorkspaceModel(
+            breakpoints: BreakpointStore(defaults: defaults, scopeKey: "anchorCondition"))
+
+        XCTAssertTrue(model.toggleBreakpoint(path: sourcePath, line: 7))
+        XCTAssertTrue(model.updateBreakpoint(
+            path: sourcePath, line: 7,
+            condition: "count > 2", hitCount: "3", logMessage: nil))
+        let config = LaunchConfiguration(
+            name: "Fake", type: "fake", request: "launch",
+            program: "${workspaceRoot}/src/main.swift",
+            adapter: "python3", adapterArgs: ["fake.py"])
+        let started = await model.startDebugging(
+            configuration: config, remoteSession: remoteSession, activeFile: sourcePath)
+        XCTAssertNotNil(started)
+        let stopped = await waitUntil { model.stoppedLocation?.line == 7 }
+        XCTAssertTrue(stopped, "state \(model.state)")
+        let initial = try XCTUnwrap(fake.dapBreakpointPayloadsReceived()[sourcePath]?.first)
+        XCTAssertEqual(initial["line"] as? Int, 7)
+        XCTAssertEqual(initial["condition"] as? String, "count > 2")
+        XCTAssertEqual(initial["hitCondition"] as? String, "3")
+
+        // Two lines inserted above: the conditioned breakpoint shifts to 9
+        // with its options intact and is resent that way.
+        let inserted = "newA\nnewB\n" + oldText
+        model.documentTextDidChange(path: sourcePath, oldText: oldText, newText: inserted)
+        XCTAssertEqual(model.breakpointLines(forPath: sourcePath), [9])
+        let shiftedSpec = try XCTUnwrap(model.breakpointSpec(forPath: sourcePath, line: 9))
+        XCTAssertEqual(shiftedSpec.condition, "count > 2")
+        XCTAssertEqual(shiftedSpec.hitCount, "3")
+        let shifted = await waitUntil {
+            let payload = fake.dapBreakpointPayloadsReceived()[sourcePath]?.first
+            return (payload?["line"] as? Int) == 9
+                && (payload?["condition"] as? String) == "count > 2"
+                && (payload?["hitCondition"] as? String) == "3"
+        }
+        XCTAssertTrue(shifted, "payloads: \(String(describing: fake.dapBreakpointPayloadsReceived()))")
+
+        // Undo the insertion: back to 7 with the condition still attached.
+        model.documentTextDidChange(path: sourcePath, oldText: inserted, newText: oldText)
+        XCTAssertEqual(model.breakpointSpec(forPath: sourcePath, line: 7)?.condition, "count > 2")
+        let undone = await waitUntil {
+            let payload = fake.dapBreakpointPayloadsReceived()[sourcePath]?.first
+            return (payload?["line"] as? Int) == 7
+                && (payload?["condition"] as? String) == "count > 2"
+        }
+        XCTAssertTrue(undone)
+
+        // Delete the breakpoint's line: dropped; undo restores the whole
+        // conditioned spec (history carries options, not just lines).
+        let deletedLine7 = "line1\nline2\nline3\nline4\nline5\nline6\nline8\n"
+        model.documentTextDidChange(path: sourcePath, oldText: oldText, newText: deletedLine7)
+        XCTAssertEqual(model.breakpointLines(forPath: sourcePath), [])
+        let cleared = await waitUntil { fake.dapBreakpointsReceived()[sourcePath] == [] }
+        XCTAssertTrue(cleared)
+        model.documentTextDidChange(path: sourcePath, oldText: deletedLine7, newText: oldText)
+        XCTAssertEqual(model.breakpointLines(forPath: sourcePath), [7])
+        let restored = try XCTUnwrap(model.breakpointSpec(forPath: sourcePath, line: 7))
+        XCTAssertEqual(restored.condition, "count > 2")
+        XCTAssertEqual(restored.hitCount, "3")
+        let resent = await waitUntil {
+            let payload = fake.dapBreakpointPayloadsReceived()[sourcePath]?.first
+            return (payload?["line"] as? Int) == 7
+                && (payload?["condition"] as? String) == "count > 2"
+                && (payload?["hitCondition"] as? String) == "3"
+        }
+        XCTAssertTrue(resent)
+
+        await model.stopDebugging()
+        remoteSession.disconnect()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+    }
 }

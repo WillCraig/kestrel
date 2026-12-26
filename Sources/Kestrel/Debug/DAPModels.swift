@@ -76,9 +76,11 @@ struct DAPCapabilities: Equatable, Sendable {
     var supportsTerminateRequest = false
     var supportsConditionalBreakpoints = false
     var supportsHitConditionalBreakpoints = false
+    var supportsLogPoints = false
     var supportsEvaluateForHooks = false
     var supportsExceptionInfoRequest = false
     var supportsRestartRequest = false
+    var supportsRestartFrame = false
     var supportsSetVariable = false
     var supportsStepBack = false
 
@@ -87,9 +89,11 @@ struct DAPCapabilities: Equatable, Sendable {
         supportsTerminateRequest = body?["supportsTerminateRequest"]?.boolValue ?? false
         supportsConditionalBreakpoints = body?["supportsConditionalBreakpoints"]?.boolValue ?? false
         supportsHitConditionalBreakpoints = body?["supportsHitConditionalBreakpoints"]?.boolValue ?? false
+        supportsLogPoints = body?["supportsLogPoints"]?.boolValue ?? false
         supportsEvaluateForHooks = body?["supportsEvaluateForHooks"]?.boolValue ?? false
         supportsExceptionInfoRequest = body?["supportsExceptionInfoRequest"]?.boolValue ?? false
         supportsRestartRequest = body?["supportsRestartRequest"]?.boolValue ?? false
+        supportsRestartFrame = body?["supportsRestartFrame"]?.boolValue ?? false
         supportsSetVariable = body?["supportsSetVariable"]?.boolValue ?? false
         supportsStepBack = body?["supportsStepBack"]?.boolValue ?? false
     }

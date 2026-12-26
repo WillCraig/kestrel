@@ -39,8 +39,8 @@ final class DebugWorkspaceModel: ObservableObject {
     private struct BreakpointEditRecord {
         var beforeFingerprint: BreakpointLineAnchor.Fingerprint
         var afterFingerprint: BreakpointLineAnchor.Fingerprint
-        var beforeLines: Set<Int>
-        var afterLines: Set<Int>
+        var beforeBreakpoints: [BreakpointSpec]
+        var afterBreakpoints: [BreakpointSpec]
     }
 
     init(breakpoints: BreakpointStore? = nil) {
@@ -94,6 +94,64 @@ final class DebugWorkspaceModel: ObservableObject {
         breakpoints.lines(forPath: path)
     }
 
+    /// One row of the Debug tab breakpoint list.
+    struct BreakpointRow: Identifiable, Equatable {
+        var path: String
+        var spec: BreakpointSpec
+        var id: String { "\(path):\(spec.line)" }
+    }
+
+    /// Every persisted breakpoint across files, sorted by path and line,
+    /// for the Debug tab list (phase 3).
+    var breakpointRows: [BreakpointRow] {
+        breakpoints.allSpecs.map { BreakpointRow(path: $0.path, spec: $0.spec) }
+    }
+
+    func breakpointSpec(forPath path: String, line: Int) -> BreakpointSpec? {
+        breakpoints.spec(forPath: path, line: line)
+    }
+
+    /// Saves condition / hit count / log message edits for a breakpoint and
+    /// resends its file's `setBreakpoints` when a session is live.
+    @discardableResult
+    func updateBreakpoint(
+        path: String, line: Int,
+        condition: String?, hitCount: String?, logMessage: String?
+    ) -> Bool {
+        let changed = breakpoints.update(
+            path: path, line: line,
+            condition: condition, hitCount: hitCount, logMessage: logMessage)
+        guard changed else { return false }
+        if let session, session.isActive {
+            let specs = breakpoints.specs(forPath: path)
+            Task { [weak session] in
+                await session?.updateBreakpoints(path: path, specs: specs)
+            }
+        }
+        return true
+    }
+
+    /// Non-nil when the live adapter lacks a capability for a saved
+    /// breakpoint option; those fields are dropped from `setBreakpoints`
+    /// and this note explains why in the Debug tab.
+    var breakpointCapabilityNotice: String? {
+        guard let caps = session?.capabilities else { return nil }
+        let specs = breakpoints.breakpointsByPath.values.flatMap { $0 }
+        var missing: [String] = []
+        if specs.contains(where: { $0.condition != nil }), !caps.supportsConditionalBreakpoints {
+            missing.append("conditional breakpoints")
+        }
+        if specs.contains(where: { $0.hitCount != nil }), !caps.supportsHitConditionalBreakpoints {
+            missing.append("hit-count conditions")
+        }
+        if specs.contains(where: { $0.logMessage != nil }), !caps.supportsLogPoints {
+            missing.append("log points")
+        }
+        guard !missing.isEmpty else { return nil }
+        return "This adapter doesn't support \(missing.joined(separator: ", ")); "
+            + "saved values aren't sent."
+    }
+
     /// Clears the transient debugger notice/error banner.
     func clearNotice() {
         startError = nil
@@ -114,9 +172,9 @@ final class DebugWorkspaceModel: ObservableObject {
     func toggleBreakpoint(path: String, line: Int) -> Bool {
         let nowSet = breakpoints.toggle(path: path, line: line)
         if let session {
-            let lines = breakpoints.lines(forPath: path)
+            let specs = breakpoints.specs(forPath: path)
             Task { [weak session] in
-                await session?.updateBreakpoints(path: path, lines: lines)
+                await session?.updateBreakpoints(path: path, specs: specs)
             }
         }
         return nowSet
@@ -173,48 +231,49 @@ final class DebugWorkspaceModel: ObservableObject {
     private func applyDocumentTextChange(path: String, oldText: String, newText: String) {
         let beforeFingerprint = BreakpointLineAnchor.fingerprint(oldText)
         let afterFingerprint = BreakpointLineAnchor.fingerprint(newText)
-        let current = breakpoints.lines(forPath: path)
+        let current = breakpoints.specs(forPath: path)
         var history = breakpointEditHistory[path] ?? []
 
         // Exact undo/redo reversal of the last recorded edit: restore the
-        // previous line set verbatim so a breakpoint deleted with its line
-        // comes back when the deletion is undone.
+        // previous breakpoint specs verbatim so a breakpoint (and its
+        // condition/log point) removed with its line comes back when the
+        // deletion is undone.
         if let last = history.last,
            last.afterFingerprint == beforeFingerprint,
            last.beforeFingerprint == afterFingerprint,
-           current == last.afterLines
+           current == last.afterBreakpoints
         {
             history.removeLast()
             breakpointEditHistory[path] = history
-            applyAnchoredBreakpoints(
-                path: path, lines: last.beforeLines, previousLines: current)
+            applyAnchoredBreakpoints(path: path, specs: last.beforeBreakpoints)
             return
         }
 
         let mapped = BreakpointLineAnchor.remap(
-            lines: current, oldText: oldText, newText: newText)
+            specs: current, oldText: oldText, newText: newText)
         guard mapped != current else { return }
         if !current.isEmpty || !mapped.isEmpty {
             history.append(BreakpointEditRecord(
                 beforeFingerprint: beforeFingerprint,
                 afterFingerprint: afterFingerprint,
-                beforeLines: current,
-                afterLines: mapped))
+                beforeBreakpoints: current,
+                afterBreakpoints: mapped))
             if history.count > 32 { history.removeFirst(history.count - 32) }
             breakpointEditHistory[path] = history
         }
-        applyAnchoredBreakpoints(path: path, lines: mapped, previousLines: current)
+        applyAnchoredBreakpoints(path: path, specs: mapped)
     }
 
     private func applyAnchoredBreakpoints(
-        path: String, lines: Set<Int>, previousLines: Set<Int>
+        path: String, specs: [BreakpointSpec]
     ) {
-        guard lines != previousLines else { return }
-        breakpoints.set(path: path, lines: lines)
+        let previous = breakpoints.specs(forPath: path)
+        guard specs != previous else { return }
+        breakpoints.set(path: path, specs: specs)
         if let session, session.isActive {
-            let updated = breakpoints.lines(forPath: path)
+            let updated = breakpoints.specs(forPath: path)
             Task { [weak session] in
-                await session?.updateBreakpoints(path: path, lines: updated)
+                await session?.updateBreakpoints(path: path, specs: updated)
             }
         }
     }
@@ -259,7 +318,7 @@ final class DebugWorkspaceModel: ObservableObject {
             await existing.stop()
         }
         let newSession = RemoteDapSession(client: client)
-        newSession.seedBreakpoints(breakpoints.linesByPath)
+        newSession.seedBreakpointSpecs(breakpoints.breakpointsByPath)
         newSession.seedWatches(watchExpressions)
         observe(newSession)
         session = newSession
@@ -313,6 +372,18 @@ final class DebugWorkspaceModel: ObservableObject {
         await session?.selectThread(threadID)
     }
 
+    /// Capability-gated DAP `restart` (phase 3): delegates to the session,
+    /// which is a no-op when the adapter doesn't advertise
+    /// `supportsRestartRequest`.
+    func restart() async {
+        await session?.restart()
+    }
+
+    /// Capability-gated DAP `restartFrame` on the selected stopped frame.
+    func restartFrame() async {
+        await session?.restartFrame()
+    }
+
     // MARK: - Evaluate, watches, console (phase 2)
 
     /// Evaluates a console expression against the active session.
@@ -359,6 +430,7 @@ final class DebugWorkspaceModel: ObservableObject {
         observe(demo)
         watchExpressions = demo.watches.map(\.expression)
         session = demo
+        breakpoints.loadDemoBreakpoints()
     }
     #endif
 

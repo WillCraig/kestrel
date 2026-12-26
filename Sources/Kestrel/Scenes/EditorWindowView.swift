@@ -3024,6 +3024,24 @@ public struct EditorWindowView: View {
                 systemImage: "pause.fill",
                 category: "Debug",
                 action: { Task { await debug.perform(.pause) } }))
+            if debug.session?.canRestart == true {
+                registry.register(EditorCommand(
+                    id: "debug-restart",
+                    title: "Debug: Restart",
+                    subtitle: "Ask the adapter to restart the debuggee",
+                    systemImage: "arrow.clockwise",
+                    category: "Debug",
+                    action: { Task { await debug.restart() } }))
+            }
+            if debug.session?.canRestartFrame == true {
+                registry.register(EditorCommand(
+                    id: "debug-restart-frame",
+                    title: "Debug: Restart Frame",
+                    subtitle: "Restart the selected stack frame",
+                    systemImage: "arrow.uturn.backward",
+                    category: "Debug",
+                    action: { Task { await debug.restartFrame() } }))
+            }
             registry.register(EditorCommand(
                 id: "stop-debugging",
                 title: "Stop Debugging",

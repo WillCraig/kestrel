@@ -50,6 +50,22 @@ struct DebugToolbarView: View {
             ) {
                 Task { await model.perform(.pause) }
             }
+            if let session = model.session, session.canRestart {
+                debugButton(
+                    "Restart", systemImage: "arrow.clockwise", id: "debug.restart",
+                    disabled: false
+                ) {
+                    Task { await model.restart() }
+                }
+            }
+            if let session = model.session, session.canRestartFrame {
+                debugButton(
+                    "Restart Frame", systemImage: "arrow.uturn.backward",
+                    id: "debug.restartFrame", disabled: false
+                ) {
+                    Task { await model.restartFrame() }
+                }
+            }
             debugButton(
                 "Stop", systemImage: "stop.fill", id: "debug.stop",
                 disabled: false
