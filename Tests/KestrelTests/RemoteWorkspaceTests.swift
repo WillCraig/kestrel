@@ -536,7 +536,7 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
     }
 
     func dapEvaluateArgumentsReceived() -> [[String: Any]] {
-        queue.sync { dapEvaluate }
+        queue.sync { dapEvaluateArguments }
     }
 
     /// Full breakpoint objects sent by the app in each `setBreakpoints`

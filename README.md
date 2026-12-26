@@ -379,7 +379,9 @@ at the caret; they persist on the device in the window's breakpoint store
 and are re-sent on file open/save/edit. The Debug tab always lists
 breakpoints across files, and each row's edit button opens a sheet for a
 **condition**, **hit count** (`hitCondition`) and **log message** (a DAP
-log point that prints instead of stopping). `setBreakpoints` sends
+log point that prints instead of stopping); this list + sheet is the
+single edit path (the gutter only toggles, there is no long-press menu).
+`setBreakpoints` sends
 `condition` only when the adapter advertises
 `supportsConditionalBreakpoints`, `hitCondition` for
 `supportsHitConditionalBreakpoints`, and `logMessage` for
@@ -596,6 +598,7 @@ Sources/Kestrel/
   Workspace/     local folders, file tree, file operations, watcher
   Scratchpad/    iCloud/local scratch folder, hot action, App Intents
   Remote/        hosts, SSH/TCP carriers, daemon client, LSP sessions
+  Debug/         DAP session, launch.json, breakpoints, debug panel/toolbar
   Tasks/         run panel, task specs/defaults, run plans, problems
   Search/        find bar + project search
   SourceControl/ Git panel + KestrelGit wiring (model, diff view)

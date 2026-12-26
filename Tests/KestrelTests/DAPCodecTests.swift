@@ -478,7 +478,7 @@ final class DAPCodecTests: XCTestCase {
         XCTAssertNil(store.specs(forPath: "/w/b.swift").first)
 
         // Plain-only stores still encode as the legacy integer arrays.
-        XCTAssertTrue(store.toggle(path: "/w/a.swift", line: 4))
+        XCTAssertFalse(store.toggle(path: "/w/a.swift", line: 4))
         let data = try XCTUnwrap(defaults.data(forKey: "kestrel.debug.breakpoints.legacy"))
         let object = try XCTUnwrap(
             JSONSerialization.jsonObject(with: data) as? [String: [Int]])

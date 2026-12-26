@@ -747,7 +747,10 @@ final class RemoteDapSessionTests: XCTestCase {
 
         await session.restart()
         let restarted = await waitUntil {
-            if case .stopped(let reason, _, _) = session.state { return reason == "entry" }
+            if case .stopped(let reason, _, let location) = session.state {
+                return reason == "entry" && location?.line == 7
+                    && session.selectedFrameID == 100
+            }
             return false
         }
         XCTAssertTrue(restarted, "state \(session.state), commands: \(fake.dapCommandsReceived())")
