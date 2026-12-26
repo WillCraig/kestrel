@@ -1056,6 +1056,18 @@ private final class DapFrameReader {
             (message["type"] as? String) == "event" && (message["event"] as? String) == name
         }
     }
+
+    /// Waits for the first DAP event whose name is in `names` (e.g.
+    /// `stopped` or `exited` after `configurationDone`).
+    func waitAnyEvent(
+        names: Set<String>, frames: DecodedFrames, sessionID: UInt64,
+        timeout: TimeInterval = 5
+    ) -> [String: Any]? {
+        collect(frames: frames, sessionID: sessionID, timeout: timeout) { message in
+            (message["type"] as? String) == "event"
+                && names.contains(message["event"] as? String ?? "")
+        }
+    }
 }
 
 final class DaemonStdioDapTests: XCTestCase {
@@ -1471,6 +1483,226 @@ final class DaemonStdioDapTests: XCTestCase {
         }
         XCTAssertEqual(exitID, sessionID)
         XCTAssertEqual(code, 0)
+
+        daemon.closeInput()
+        XCTAssertEqual(daemon.waitForExit(timeout: 5), 0)
+    }
+
+    // MARK: - Real lldb-dap conditional breakpoint (issue #194 phase 3)
+
+    /// Compiles a C loop and runs two real lldb-dap sessions through the
+    /// daemon's dap_* channel: a condition that is never true must not
+    /// stop (program exits 0), and `i == 2` must stop on the loop body
+    /// with `i` evaluating to 2 and then run to exit 0 without another
+    /// stop (the false iterations 0, 1, 3, 4 are skipped). Skips cleanly
+    /// when lldb-dap or cc is unavailable.
+    func testDapRealLldbConditionalBreakpointFalseThenTrue() throws {
+        guard FileManager.default.isExecutableFile(atPath: "/usr/bin/cc") else {
+            throw XCTSkip("cc is not installed; skipping real lldb-dap conditional E2E")
+        }
+        guard lldbDapExecutable() != nil else {
+            throw XCTSkip("xcrun lldb-dap is not available (no Xcode); skipping real lldb-dap conditional E2E")
+        }
+        let root = TempDir(label: "dap-reallldb-cond")
+        let source = root.write("main.c", """
+            #include <stdio.h>
+            int main(void) {
+                int total = 0;
+                for (int i = 0; i < 5; i++) {
+                    total += i;
+                }
+                printf("total=%d\\n", total);
+                return 0;
+            }
+
+            """)
+        let binary = root.full("main")
+        let compile = Process()
+        compile.executableURL = URL(fileURLWithPath: "/usr/bin/cc")
+        compile.arguments = ["-g", "-O0", "-o", binary, source]
+        let compileErr = Pipe()
+        compile.standardError = compileErr
+        compile.standardOutput = Pipe()
+        try compile.run()
+        let compileErrData = compileErr.fileHandleForReading.readDataToEndOfFile()
+        compile.waitUntilExit()
+        guard compile.terminationStatus == 0 else {
+            return XCTFail(
+                "cc failed to build lldb conditional fixture: "
+                + String(decoding: compileErrData, as: UTF8.self))
+        }
+
+        let daemon = try DaemonHarness(args: ["--stdio", "--root", root.path])
+        defer { daemon.forceStop() }
+        try daemon.send(hello(id: 1, caps: .all()))
+        let pong = daemon.frames.collect(id: 1, timeout: 5)
+        guard case .pong(_, _, _, let negotiated) = pong.first else {
+            return XCTFail("expected Pong, got \(pong)")
+        }
+        XCTAssertTrue(negotiated.dap)
+
+        struct ConditionalRun {
+            var stopped: [String: Any]?
+            var frame: [String: Any]?
+            var iValue: String?
+            var exitCode: Int?
+            var extraStop: [String: Any]?
+        }
+
+        func run(condition: String, sessionID: UInt64) throws -> ConditionalRun {
+            try daemon.send(.dapSpawn(
+                id: sessionID, program: "xcrun", args: ["lldb-dap"],
+                cwd: root.path, env: []))
+            let spawned = daemon.frames.waitFor(timeout: 10) { response in
+                if case .dapSpawned(let id) = response { return id == sessionID }
+                return false
+            }
+            XCTAssertNotNil(spawned, "expected dap_spawned for session \(sessionID)")
+
+            let reader = DapFrameReader()
+            var nextSeq = 1
+            func sendRequest(_ command: String, _ arguments: [String: Any]? = nil) throws -> Int {
+                let seq = nextSeq
+                nextSeq += 1
+                var message: [String: Any] = [
+                    "seq": seq, "type": "request", "command": command,
+                ]
+                if let arguments { message["arguments"] = arguments }
+                try daemon.send(.dapData(id: sessionID, data: dapFrame(message)))
+                return seq
+            }
+            func response(_ seq: Int, timeout: TimeInterval = 15) -> [String: Any] {
+                guard let message = reader.waitResponse(
+                    requestSeq: seq, frames: daemon.frames, sessionID: sessionID,
+                    timeout: timeout)
+                else {
+                    XCTFail("no DAP response for sequence \(seq)")
+                    return [:]
+                }
+                return message
+            }
+
+            let initSeq = try sendRequest("initialize", [
+                "clientID": "daemon-test", "clientName": "Kestrel", "adapterID": "lldb",
+                "pathFormat": "path", "linesStartAt1": true, "columnsStartAt1": true,
+                "supportsConfigurationDoneRequest": true,
+                "supportsRunInTerminalRequest": false,
+            ])
+            let initResponse = response(initSeq)
+            XCTAssertEqual(initResponse["success"] as? Bool, true)
+            let caps = initResponse["body"] as? [String: Any]
+            XCTAssertEqual(
+                caps?["supportsConditionalBreakpoints"] as? Bool, true,
+                "lldb-dap should advertise supportsConditionalBreakpoints: \(String(describing: caps))")
+
+            let launchSeq = try sendRequest("launch", [
+                "program": binary, "args": [], "cwd": root.path,
+            ])
+            XCTAssertEqual(response(launchSeq)["success"] as? Bool, true)
+            XCTAssertNotNil(
+                reader.waitEvent(
+                    name: "initialized", frames: daemon.frames, sessionID: sessionID,
+                    timeout: 15),
+                "lldb-dap never emitted initialized")
+
+            // `total += i;` is line 5 in main.c.
+            let bpSeq = try sendRequest("setBreakpoints", [
+                "source": ["name": "main.c", "path": source],
+                "breakpoints": [["line": 5, "condition": condition]],
+            ])
+            let bpResponse = response(bpSeq)
+            XCTAssertEqual(bpResponse["success"] as? Bool, true)
+            let breakpoints = (bpResponse["body"] as? [String: Any])?["breakpoints"] as? [[String: Any]]
+            XCTAssertEqual(
+                breakpoints?.first?["verified"] as? Bool, true,
+                "conditional breakpoint should verify: \(String(describing: breakpoints))")
+
+            let doneSeq = try sendRequest("configurationDone")
+            XCTAssertEqual(response(doneSeq)["success"] as? Bool, true)
+            let first = reader.waitAnyEvent(
+                names: ["stopped", "exited"], frames: daemon.frames,
+                sessionID: sessionID, timeout: 20)
+            if (first?["event"] as? String) == "stopped" {
+                let stoppedBody = first?["body"] as? [String: Any]
+                let threadID = (stoppedBody?["threadId"] as? NSNumber)?.intValue ?? 1
+                XCTAssertEqual(stoppedBody?["reason"] as? String, "breakpoint")
+                let threadsSeq = try sendRequest("threads")
+                _ = response(threadsSeq)
+                let stackSeq = try sendRequest("stackTrace", [
+                    "threadId": threadID, "startFrame": 0, "levels": 20,
+                ])
+                let stackResponse = response(stackSeq)
+                let stackBody = stackResponse["body"] as? [String: Any]
+                let stackFrames = stackBody?["stackFrames"] as? [[String: Any]]
+                let frame = stackFrames?.first
+                let frameID = (frame?["id"] as? NSNumber)?.intValue ?? 0
+                XCTAssertEqual(frame?["name"] as? String, "main")
+                XCTAssertEqual((frame?["line"] as? NSNumber)?.intValue, 5)
+                let evalSeq = try sendRequest("evaluate", [
+                    "expression": "i", "frameId": frameID, "context": "repl",
+                ])
+                let evalResponse = response(evalSeq)
+                let iValue = (evalResponse["body"] as? [String: Any])?["result"] as? String
+                let continueSeq = try sendRequest("continue", ["threadId": threadID])
+                XCTAssertEqual(response(continueSeq)["success"] as? Bool, true)
+                let exited = reader.waitEvent(
+                    name: "exited", frames: daemon.frames, sessionID: sessionID,
+                    timeout: 20)
+                let exitCode = (exited?["body"] as? [String: Any])?["exitCode"] as? Int
+                // Any second stop on the false iterations would have been
+                // emitted before `exited` and still be pending here.
+                let extraStop = reader.waitEvent(
+                    name: "stopped", frames: daemon.frames, sessionID: sessionID,
+                    timeout: 1)
+                _ = reader.waitEvent(
+                    name: "terminated", frames: daemon.frames, sessionID: sessionID,
+                    timeout: 5)
+                let discSeq = try sendRequest("disconnect")
+                _ = response(discSeq, timeout: 5)
+                _ = daemon.frames.waitFor(timeout: 10) { response in
+                    if case .exit(let id, _) = response { return id == sessionID }
+                    return false
+                }
+                return ConditionalRun(
+                    stopped: first, frame: frame, iValue: iValue,
+                    exitCode: exitCode, extraStop: extraStop)
+            } else {
+                let exitCode = (first?["body"] as? [String: Any])?["exitCode"] as? Int
+                _ = reader.waitEvent(
+                    name: "terminated", frames: daemon.frames, sessionID: sessionID,
+                    timeout: 5)
+                let strayStop = reader.waitEvent(
+                    name: "stopped", frames: daemon.frames, sessionID: sessionID,
+                    timeout: 1)
+                let discSeq = try sendRequest("disconnect")
+                _ = response(discSeq, timeout: 5)
+                _ = daemon.frames.waitFor(timeout: 10) { response in
+                    if case .exit(let id, _) = response { return id == sessionID }
+                    return false
+                }
+                return ConditionalRun(
+                    stopped: nil, frame: nil, iValue: nil,
+                    exitCode: exitCode, extraStop: strayStop)
+            }
+        }
+
+        // Condition never true: lldb-dap must run to exit 0 with no stop.
+        let falseRun = try run(condition: "i == 99", sessionID: 71)
+        XCTAssertNil(falseRun.stopped, "false condition must not stop: \(String(describing: falseRun.stopped))")
+        XCTAssertNil(falseRun.extraStop, "false condition must not stop: \(String(describing: falseRun.extraStop))")
+        XCTAssertEqual(falseRun.exitCode, 0, "false-condition run should exit 0")
+
+        // Condition true only at i == 2: first stop has i == 2, and
+        // continue runs to exit 0 without another stop.
+        let trueRun = try run(condition: "i == 2", sessionID: 72)
+        XCTAssertNotNil(trueRun.stopped, "condition i == 2 must stop")
+        XCTAssertEqual(trueRun.frame?["name"] as? String, "main")
+        XCTAssertEqual((trueRun.frame?["line"] as? NSNumber)?.intValue, 5)
+        XCTAssertTrue(
+            trueRun.iValue?.contains("2") == true,
+            "condition i == 2 stopped with i = \(trueRun.iValue ?? "nil")")
+        XCTAssertNil(trueRun.extraStop, "continue from i == 2 must not stop again: \(String(describing: trueRun.extraStop))")
+        XCTAssertEqual(trueRun.exitCode, 0)
 
         daemon.closeInput()
         XCTAssertEqual(daemon.waitForExit(timeout: 5), 0)

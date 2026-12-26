@@ -13,18 +13,40 @@ struct DebugPanelView: View {
     @State private var expandedVariables: Set<Int> = []
     @State private var watchInput = ""
     @State private var consoleInput = ""
+    @State private var editingBreakpoint: BreakpointSelection?
+
+    private struct BreakpointSelection: Identifiable, Equatable {
+        var path: String
+        var line: Int
+        var id: String { "\(path):\(line)" }
+    }
 
     var body: some View {
         Group {
             if let session = model.session {
                 sessionContent(session)
             } else {
-                ContentUnavailableView(
-                    "Not Debugging",
-                    systemImage: "ladybug",
-                    description: Text(
-                        "Start debugging from the Run menu (or ⌘⇧P → Start Debugging). Toggle breakpoints with ⌥⌘B or by tapping the gutter."))
-                    .frame(maxHeight: .infinity)
+                VStack(alignment: .leading, spacing: 0) {
+                    ScrollView {
+                        breakpointsSection()
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                    }
+                    .frame(maxHeight: 180)
+                    Divider()
+                    ContentUnavailableView(
+                        "Not Debugging",
+                        systemImage: "ladybug",
+                        description: Text(
+                            "Start debugging from the Run menu (or ⌘⇧P → Start Debugging). Toggle breakpoints with ⌥⌘B or by tapping the gutter."))
+                        .frame(maxHeight: .infinity)
+                }
+            }
+        }
+        .sheet(item: $editingBreakpoint) { target in
+            if let spec = model.breakpointSpec(forPath: target.path, line: target.line) {
+                BreakpointEditSheet(
+                    model: model, path: target.path, line: target.line, spec: spec)
             }
         }
         .accessibilityElement(children: .contain)
@@ -104,12 +126,101 @@ struct DebugPanelView: View {
     private func leftColumn(_ session: RemoteDapSession) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 6) {
+                breakpointsSection()
                 callStackSection(session)
                 watchSection(session)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
         }
+    }
+
+    // MARK: - Breakpoints list + edit (phase 3)
+
+    private func breakpointsSection() -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            sectionTitle("Breakpoints (\(model.breakpointRows.count))")
+            if let notice = model.breakpointCapabilityNotice {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                    Text(notice)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("debug.breakpoint.capabilityNotice")
+            }
+            if model.breakpointRows.isEmpty {
+                Text("Tap the gutter or press ⌥⌘B to add a breakpoint.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ForEach(model.breakpointRows) { row in
+                    breakpointRow(row)
+                }
+            }
+        }
+    }
+
+    private func breakpointRow(_ row: DebugWorkspaceModel.BreakpointRow) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Circle()
+                .fill(Color.red)
+                .frame(width: 7, height: 7)
+                .padding(.top, 4)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("\(ShortHostPath.name(row.path)):\(row.spec.line)")
+                    .font(.system(.caption, design: .monospaced).weight(.medium))
+                    .lineLimit(1)
+                Text(breakpointSummary(row.spec))
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(row.spec.hasDetails ? .secondary : .tertiary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 2)
+            Button {
+                editingBreakpoint = BreakpointSelection(path: row.path, line: row.spec.line)
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                "Edit breakpoint \(ShortHostPath.name(row.path)) line \(row.spec.line)")
+            .accessibilityIdentifier("debug.breakpoint.edit")
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 4))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(breakpointAccessibilityLabel(row))
+        .accessibilityIdentifier("debug.breakpoint")
+    }
+
+    private func breakpointSummary(_ spec: BreakpointSpec) -> String {
+        var parts: [String] = []
+        if let condition = spec.condition { parts.append("if \(condition)") }
+        if let hitCount = spec.hitCount { parts.append("hits \(hitCount)") }
+        if let logMessage = spec.logMessage { parts.append("log: \(logMessage)") }
+        return parts.isEmpty ? "always" : parts.joined(separator: " · ")
+    }
+
+    private func breakpointAccessibilityLabel(
+        _ row: DebugWorkspaceModel.BreakpointRow
+    ) -> String {
+        let name = ShortHostPath.name(row.path)
+        let summary = breakpointSummary(row.spec)
+        if summary == "always" { return "Breakpoint \(name) line \(row.spec.line)" }
+        return "Breakpoint \(name) line \(row.spec.line), \(summary)"
     }
 
     private func threadPicker(_ session: RemoteDapSession) -> some View {
@@ -513,6 +624,115 @@ struct DebugPanelView: View {
             .accessibilityIdentifier("debug.scope")
         }
         .padding(.vertical, 0)
+    }
+}
+
+/// Sheet for editing one breakpoint's DAP options (phase 3): condition,
+/// hit count (`hitCondition`) and log message (log point). Shows which
+/// options the live adapter cannot honor; values are still saved for
+/// adapters that can (they are just not sent to the current one).
+private struct BreakpointEditSheet: View {
+    @ObservedObject var model: DebugWorkspaceModel
+    let path: String
+    let line: Int
+    @Environment(\.dismiss) private var dismiss
+    @State private var condition: String
+    @State private var hitCount: String
+    @State private var logMessage: String
+
+    init(model: DebugWorkspaceModel, path: String, line: Int, spec: BreakpointSpec) {
+        self.model = model
+        self.path = path
+        self.line = line
+        _condition = State(initialValue: spec.condition ?? "")
+        _hitCount = State(initialValue: spec.hitCount ?? "")
+        _logMessage = State(initialValue: spec.logMessage ?? "")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    LabeledContent("Location", value: "\(ShortHostPath.name(path)):\(line)")
+                        .accessibilityIdentifier("breakpoint.edit.location")
+                    TextField("Condition (e.g. count > 3)", text: $condition)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .font(.system(.body, design: .monospaced))
+                        .accessibilityIdentifier("breakpoint.condition.input")
+                    TextField("Hit count (e.g. 3 or >= 5)", text: $hitCount)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .font(.system(.body, design: .monospaced))
+                        .accessibilityIdentifier("breakpoint.hitCount.input")
+                    TextField("Log message (log point; doesn't stop)", text: $logMessage)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .font(.system(.body, design: .monospaced))
+                        .accessibilityIdentifier("breakpoint.logMessage.input")
+                } header: {
+                    Text("Breakpoint Options")
+                } footer: {
+                    Text(
+                        "A condition stops only when the expression is true; a hit count stops after that many hits; a log message prints instead of stopping (log point).")
+                        .font(.caption2)
+                }
+                if let capabilities = model.session?.capabilities {
+                    let missing = missingCapabilities(capabilities)
+                    if !missing.isEmpty {
+                        Section {
+                            Label(
+                                "This adapter doesn't support \(missing.joined(separator: ", ")). These values are saved but won't be sent to it.",
+                                systemImage: "exclamationmark.triangle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .accessibilityIdentifier("breakpoint.edit.capabilityNotice")
+                        }
+                    }
+                }
+                Section {
+                    Button("Remove Breakpoint", role: .destructive) {
+                        model.toggleBreakpoint(path: path, line: line)
+                        dismiss()
+                    }
+                    .accessibilityIdentifier("breakpoint.remove")
+                }
+            }
+            .navigationTitle("Edit Breakpoint")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .accessibilityIdentifier("breakpoint.cancel")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        model.updateBreakpoint(
+                            path: path, line: line,
+                            condition: condition, hitCount: hitCount,
+                            logMessage: logMessage)
+                        dismiss()
+                    }
+                    .accessibilityIdentifier("breakpoint.save")
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("breakpoint.editSheet")
+    }
+
+    private func missingCapabilities(_ caps: DAPCapabilities) -> [String] {
+        var missing: [String] = []
+        if BreakpointSpec.normalized(condition) != nil, !caps.supportsConditionalBreakpoints {
+            missing.append("conditional breakpoints")
+        }
+        if BreakpointSpec.normalized(hitCount) != nil, !caps.supportsHitConditionalBreakpoints {
+            missing.append("hit-count conditions")
+        }
+        if BreakpointSpec.normalized(logMessage) != nil, !caps.supportsLogPoints {
+            missing.append("log points")
+        }
+        return missing
     }
 }
 

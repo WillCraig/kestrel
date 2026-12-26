@@ -431,20 +431,28 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
     private var dapCommands: [String] = []
     private var dapLaunchArgs: [[String: Any]] = []
     private var dapBreakpoints: [String: [Int]] = [:]
+    private var dapBreakpointPayloads: [String: [[String: Any]]] = [:]
     private var dapStackLine = 7
     private var dapDisconnectCount = 0
     private var dapLastSessionID: UInt64?
     private var dapEvaluateArguments: [[String: Any]] = []
+    private var dapExtraCapabilities: [String: Any] = [:]
+    /// Responses the app sent back to adapter→client requests.
+    private var dapClientResponses: [[String: Any]] = []
+    private var dapRestartArgs: [[String: Any]] = []
+    private var dapRestartFrameArgs: [[String: Any]] = []
 
     init(root: String, files: [String: String], dirs: Set<String>,
          lspCapabilities: [String: Any]? = nil, supportsPty: Bool = true,
-         supportsDap: Bool = true, dapMultiThread: Bool = false) {
+         supportsDap: Bool = true, dapMultiThread: Bool = false,
+         dapExtraCapabilities: [String: Any] = [:]) {
         self.root = root
         self.files = files
         self.dirs = dirs
         self.supportsPty = supportsPty
         self.supportsDap = supportsDap
         self.dapMultiThread = dapMultiThread
+        self.dapExtraCapabilities = dapExtraCapabilities
         let defaultCapabilities: [String: Any] = [
             "textDocumentSync": 1,
             "completionProvider": [String: Any](),
@@ -529,6 +537,36 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
 
     func dapEvaluateArgumentsReceived() -> [[String: Any]] {
         queue.sync { dapEvaluateArguments }
+    }
+
+    /// Full breakpoint objects sent by the app in each `setBreakpoints`
+    /// request (phase 3: condition/hitCondition/logMessage assertions).
+    func dapBreakpointPayloadsReceived() -> [String: [[String: Any]]] {
+        queue.sync { dapBreakpointPayloads }
+    }
+
+    /// Responses the app wrote back for adapter→client requests.
+    func dapResponsesReceived() -> [[String: Any]] {
+        queue.sync { dapClientResponses }
+    }
+
+    func dapRestartArgumentsReceived() -> [[String: Any]] {
+        queue.sync { dapRestartArgs }
+    }
+
+    func dapRestartFrameArgumentsReceived() -> [[String: Any]] {
+        queue.sync { dapRestartFrameArgs }
+    }
+
+    /// Sends an adapter→client request (e.g. `source`, `runInTerminal`)
+    /// mid-session on the live DAP buffer (phase 3).
+    func emitDapAdapterRequest(command: String, arguments: [String: Any] = [:]) {
+        queue.async { [weak self] in
+            guard let self, let id = self.dapLastSessionID else { return }
+            self.sendDapMessage(sessionID: id, [
+                "type": "request", "command": command, "arguments": arguments,
+            ])
+        }
     }
 
     /// Emits a daemon-level `dap_stderr` frame (adapter process stderr),
@@ -805,17 +843,26 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
     }
 
     private func handleDapMessage(sessionID: UInt64, message: [String: Any]) {
+        // Adapter→client requests are answered by the app with a DAP
+        // response; record it instead of treating it as a client request.
+        if (message["type"] as? String) == "response" {
+            dapClientResponses.append(message)
+            return
+        }
+        guard (message["type"] as? String) == "request" else { return }
         let command = message["command"] as? String ?? ""
         dapCommands.append(command)
         let arguments = message["arguments"] as? [String: Any] ?? [:]
         switch command {
         case "initialize":
-            sendDapResponse(sessionID: sessionID, request: message, body: [
+            var capabilities: [String: Any] = [
                 "supportsConfigurationDoneRequest": true,
                 "supportsConditionalBreakpoints": true,
                 "supportsTerminateRequest": true,
                 "supportsExceptionInfoRequest": true,
-            ])
+            ]
+            for (key, value) in dapExtraCapabilities { capabilities[key] = value }
+            sendDapResponse(sessionID: sessionID, request: message, body: capabilities)
             sendDapEvent(sessionID: sessionID, name: "initialized")
         case "launch", "attach":
             dapLaunchArgs.append(arguments)
@@ -826,6 +873,7 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
             let breakpoints = arguments["breakpoints"] as? [[String: Any]] ?? []
             let lines = breakpoints.compactMap { ($0["line"] as? NSNumber)?.intValue }
             dapBreakpoints[path] = lines
+            dapBreakpointPayloads[path] = breakpoints
             if let first = lines.first { dapStackLine = first }
             sendDapResponse(sessionID: sessionID, request: message, body: [
                 "breakpoints": lines.enumerated().map { index, line in
@@ -979,6 +1027,18 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
             sendDapResponse(sessionID: sessionID, request: message)
             sendDapEvent(sessionID: sessionID, name: "stopped", body: [
                 "reason": "pause", "threadId": 1, "allThreadsStopped": true,
+            ])
+        case "restart":
+            dapRestartArgs.append(arguments)
+            sendDapResponse(sessionID: sessionID, request: message)
+            sendDapEvent(sessionID: sessionID, name: "stopped", body: [
+                "reason": "entry", "threadId": 1, "allThreadsStopped": true,
+            ])
+        case "restartFrame":
+            dapRestartFrameArgs.append(arguments)
+            sendDapResponse(sessionID: sessionID, request: message)
+            sendDapEvent(sessionID: sessionID, name: "stopped", body: [
+                "reason": "restart", "threadId": 1, "allThreadsStopped": true,
             ])
         case "disconnect":
             dapDisconnectCount += 1

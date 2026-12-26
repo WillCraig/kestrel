@@ -88,9 +88,19 @@ final class RemoteDapSession: ObservableObject {
     /// reply, …) shown by the debug panel.
     @Published var failureMessage: String?
 
-    /// Requested breakpoint lines per host file path (1-based); seeded
-    /// from the persisted ``BreakpointStore`` before `start`.
-    private(set) var breakpointLinesByPath: [String: Set<Int>] = [:]
+    /// Requested breakpoints (line + condition/hit count/log message) per
+    /// host file path (1-based); seeded from the persisted
+    /// ``BreakpointStore`` before `start` (phase 3).
+    private(set) var breakpointSpecsByPath: [String: [BreakpointSpec]] = [:]
+    /// 1-based lines per host path (derived from ``breakpointSpecsByPath``).
+    var breakpointLinesByPath: [String: Set<Int>] {
+        var result: [String: Set<Int>] = [:]
+        for (path, specs) in breakpointSpecsByPath {
+            let lines = Set(specs.map(\.line).filter { $0 > 0 })
+            if !lines.isEmpty { result[path] = lines }
+        }
+        return result
+    }
 
     private let client: RemoteDaemonClient
     private var adapterSessionID: UInt64?
@@ -102,6 +112,7 @@ final class RemoteDapSession: ObservableObject {
     private var initializedSeen = false
     private var initializedWaiter: CheckedContinuation<Void, Error>?
     private(set) var workspaceRoot = ""
+    private var launchArguments: DAPValue?
     private var refreshGeneration = 0
     private var selectionToken = 0
     private var debuggeeExitCode: Int32?
@@ -156,12 +167,39 @@ final class RemoteDapSession: ObservableObject {
         return adapterSessionID != nil && state.isActive
     }
 
+    /// Whether the adapter advertises DAP `restart` (`supportsRestartRequest`)
+    /// while a session is live (phase 3). lldb-dap doesn't advertise it, so
+    /// restart stays hidden there.
+    var canRestart: Bool {
+        capabilities?.supportsRestartRequest == true
+            && adapterSessionID != nil && state.isActive
+    }
+
+    /// Whether the adapter advertises `restartFrame` and the session is
+    /// stopped on a selected frame (phase 3).
+    var canRestartFrame: Bool {
+        capabilities?.supportsRestartFrame == true && isStopped && selectedFrameID != nil
+    }
+
     /// Seeds breakpoints for the initial configuration handshake. Only
     /// meaningful before `start`; later edits go through
-    /// ``updateBreakpoints(path:lines:)``.
+    /// ``updateBreakpoints(path:lines:)`` / ``updateBreakpoints(path:specs:)``.
     func seedBreakpoints(_ linesByPath: [String: Set<Int>]) {
+        seedBreakpointSpecs(linesByPath.mapValues { lines in
+            lines.filter { $0 > 0 }.sorted().map { BreakpointSpec(line: $0) }
+        })
+    }
+
+    /// Seeds breakpoints with their condition / hit count / log message
+    /// options for the initial configuration handshake.
+    func seedBreakpointSpecs(_ specsByPath: [String: [BreakpointSpec]]) {
         guard adapterSessionID == nil else { return }
-        breakpointLinesByPath = linesByPath.filter { !$0.value.isEmpty }
+        var normalized: [String: [BreakpointSpec]] = [:]
+        for (path, specs) in specsByPath {
+            let sorted = Self.normalizedSpecs(specs)
+            if !sorted.isEmpty { normalized[path] = sorted }
+        }
+        breakpointSpecsByPath = normalized
     }
 
     /// Seeds watch expressions carried over from a previous session.
@@ -188,6 +226,7 @@ final class RemoteDapSession: ObservableObject {
         state = .launching
         failureMessage = nil
         workspaceRoot = launch.workspaceRoot
+        launchArguments = launch.launchArguments
         do {
             let spawned = try await client.spawnDap(
                 program: launch.adapterProgram,
@@ -234,9 +273,9 @@ final class RemoteDapSession: ObservableObject {
             }
             try await waitForInitialized()
             canSendBreakpoints = true
-            for (path, lines) in breakpointLinesByPath.sorted(by: { $0.key < $1.key }) {
+            for (path, specs) in breakpointSpecsByPath.sorted(by: { $0.key < $1.key }) {
                 try Task.checkCancellation()
-                try await applyBreakpoints(path: path, lines: lines)
+                try await applyBreakpoints(path: path, specs: specs)
             }
             if capabilities?.supportsConfigurationDoneRequest ?? false {
                 _ = try await perform(command: "configurationDone", arguments: nil)
@@ -287,53 +326,98 @@ final class RemoteDapSession: ObservableObject {
 
     // MARK: - Breakpoints
 
-    /// Replaces the breakpoint lines for a host path and resends the
-    /// file's `setBreakpoints` request when the session is live. Before
-    /// `start` (or after it ends) this only records the lines for the next
+    /// Replaces the breakpoint lines for a host path (preserving stored
+    /// condition options on lines that remain) and resends the file's
+    /// `setBreakpoints` request when the session is live. Before `start`
+    /// (or after it ends) this only records the specs for the next
     /// `start`/handshake.
     func updateBreakpoints(path: String, lines: Set<Int>) async {
-        let valid = lines.filter { $0 > 0 }
-        let previous = breakpointLinesByPath[path]
-        if valid.isEmpty {
-            breakpointLinesByPath.removeValue(forKey: path)
-        } else {
-            breakpointLinesByPath[path] = valid
+        let existing = Dictionary(
+            (breakpointSpecsByPath[path] ?? []).map { ($0.line, $0) },
+            uniquingKeysWith: { first, _ in first })
+        let specs = lines.filter { $0 > 0 }.sorted().map { line in
+            existing[line] ?? BreakpointSpec(line: line)
         }
-        guard canSendBreakpoints, previous != (valid.isEmpty ? nil : valid) else { return }
+        await updateBreakpoints(path: path, specs: specs)
+    }
+
+    /// Replaces the breakpoint specs (line + condition / hit count / log
+    /// message) for a host path and resends `setBreakpoints` when live.
+    func updateBreakpoints(path: String, specs: [BreakpointSpec]) async {
+        let normalized = Self.normalizedSpecs(specs)
+        let previous = breakpointSpecsByPath[path]
+        if normalized.isEmpty {
+            breakpointSpecsByPath.removeValue(forKey: path)
+        } else {
+            breakpointSpecsByPath[path] = normalized
+        }
+        guard canSendBreakpoints, previous != (normalized.isEmpty ? nil : normalized) else { return }
         do {
-            try await applyBreakpoints(path: path, lines: valid)
+            try await applyBreakpoints(path: path, specs: normalized)
         } catch {
             failureMessage = "Couldn't set breakpoints: \(error.localizedDescription)"
         }
     }
 
     /// Re-sends the tracked breakpoints for `path` to the adapter even
-    /// when the line set is unchanged (on file open/save/edit resync).
+    /// when the spec set is unchanged (on file open/save/edit resync).
     /// No-op before the session is live or when the file has none.
     func resendBreakpoints(path: String) async {
         guard canSendBreakpoints else { return }
-        let lines = breakpointLinesByPath[path] ?? []
-        guard !lines.isEmpty else { return }
+        let specs = breakpointSpecsByPath[path] ?? []
+        guard !specs.isEmpty else { return }
         do {
-            try await applyBreakpoints(path: path, lines: lines)
+            try await applyBreakpoints(path: path, specs: specs)
             failureMessage = nil
         } catch {
             failureMessage = "Couldn't set breakpoints: \(error.localizedDescription)"
         }
     }
 
-    private func applyBreakpoints(path: String, lines: Set<Int>) async throws {
-        let sorted = lines.filter { $0 > 0 }.sorted()
-        let arguments: DAPValue = .object([
+    private static func normalizedSpecs(_ specs: [BreakpointSpec]) -> [BreakpointSpec] {
+        var byLine: [Int: BreakpointSpec] = [:]
+        for spec in specs where spec.line > 0 {
+            byLine[spec.line] = BreakpointSpec(
+                line: spec.line, condition: spec.condition,
+                hitCount: spec.hitCount, logMessage: spec.logMessage)
+        }
+        return byLine.values.sorted { $0.line < $1.line }
+    }
+
+    /// Builds each DAP `SourceBreakpoint`, including `condition`,
+    /// `hitCondition` (hit count) and `logMessage` only when the adapter
+    /// advertised the matching capability. Unsupported options are
+    /// dropped silently here; the Debug tab shows a capability notice.
+    func breakpointArguments(path: String, specs: [BreakpointSpec]) -> DAPValue {
+        let sorted = Self.normalizedSpecs(specs)
+        let caps = capabilities
+        return .object([
             "source": .object([
                 "name": .string((path as NSString).lastPathComponent),
                 "path": .string(path),
             ]),
-            "breakpoints": .array(sorted.map { line in
-                .object(["line": .int(line)])
+            "breakpoints": .array(sorted.map { spec in
+                var object: [String: DAPValue] = ["line": .int(spec.line)]
+                if let condition = spec.condition,
+                   caps?.supportsConditionalBreakpoints == true {
+                    object["condition"] = .string(condition)
+                }
+                if let hitCount = spec.hitCount,
+                   caps?.supportsHitConditionalBreakpoints == true {
+                    object["hitCondition"] = .string(hitCount)
+                }
+                if let logMessage = spec.logMessage,
+                   caps?.supportsLogPoints == true {
+                    object["logMessage"] = .string(logMessage)
+                }
+                return .object(object)
             }),
             "sourceModified": .bool(false),
         ])
+    }
+
+    private func applyBreakpoints(path: String, specs: [BreakpointSpec]) async throws {
+        let arguments = breakpointArguments(path: path, specs: specs)
         let body = try await perform(command: "setBreakpoints", arguments: arguments)
         breakpointsByPath[path] = DAPBreakpoint.list(from: body)
     }
@@ -358,6 +442,51 @@ final class RemoteDapSession: ObservableObject {
 
     func pause() async {
         await sendControl("pause", clearsStopData: false)
+    }
+
+    /// Asks the adapter to restart the debuggee (DAP `restart`). Only
+    /// available when the adapter advertised `supportsRestartRequest`;
+    /// otherwise this is a clean no-op. Sends the original launch/attach
+    /// arguments per the DAP `RestartArguments` contract.
+    func restart() async {
+        guard canRestart else { return }
+        let generationBefore = refreshGeneration
+        var arguments: [String: DAPValue] = [:]
+        if let launchArguments { arguments["arguments"] = launchArguments }
+        do {
+            _ = try await perform(
+                command: "restart",
+                arguments: arguments.isEmpty ? nil : .object(arguments))
+            failureMessage = nil
+            // If the adapter already emitted a fresh stopped/terminated
+            // event, don't clobber it with .running.
+            if generationBefore == refreshGeneration, state.isActive {
+                clearStopDataForRunning()
+            }
+        } catch {
+            if case .terminated = state { return }
+            if case .failed = state { return }
+            failureMessage = "restart failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// Restarts the selected stopped stack frame (DAP `restartFrame`).
+    /// Only available when the adapter advertised `supportsRestartFrame`
+    /// and a frame is selected; otherwise a clean no-op. The adapter is
+    /// expected to answer and then emit a `stopped` event (reason
+    /// `restart`) which refreshes the panel through the normal event path.
+    func restartFrame() async {
+        guard canRestartFrame, let frameID = selectedFrameID else { return }
+        do {
+            _ = try await perform(
+                command: "restartFrame",
+                arguments: .object(["frameId": .int(frameID)]))
+            failureMessage = nil
+        } catch {
+            if case .terminated = state { return }
+            if case .failed = state { return }
+            failureMessage = "restartFrame failed: \(error.localizedDescription)"
+        }
     }
 
     private func sendControl(_ command: String, clearsStopData: Bool) async {
@@ -745,18 +874,144 @@ final class RemoteDapSession: ObservableObject {
         }
     }
 
-    /// Answers adapter→client requests (e.g. `runInTerminal`,
-    /// `startDebugging`) with an explicit failure so the adapter never
-    /// stalls waiting for a reply this shell does not implement.
+    /// Answers adapter→client requests (phase 3): `source` reads a host
+    /// file through the daemon filesystem and returns its content;
+    /// `runInTerminal` and unknown requests get an explicit DAP error
+    /// response so the adapter never stalls waiting for a reply this
+    /// shell does not implement. Failures never end the session.
     private func handleAdapterRequest(_ message: DAPMessage) {
         guard let command = message.command else { return }
+        switch command {
+        case "source":
+            Task { [weak self] in
+                await self?.handleSourceRequest(message)
+            }
+        case "runInTerminal":
+            enqueueAdapterResponse(makeAdapterErrorResponse(
+                for: message,
+                message: "runInTerminal is not supported by Kestrel: "
+                    + "debug adapters must launch the debuggee themselves."))
+        default:
+            enqueueAdapterResponse(makeAdapterErrorResponse(
+                for: message,
+                message: "\(command) is not supported by Kestrel"))
+        }
+    }
+
+    private func enqueueAdapterResponse(_ message: DAPMessage) {
+        enqueueSend(message)
+    }
+
+    private func makeAdapterResponse(for request: DAPMessage, body: DAPValue) -> DAPMessage {
         let seq = nextSeq
         nextSeq += 1
-        let response = DAPMessage(
-            seq: seq, type: .response, command: command,
-            requestSeq: message.seq, success: false,
-            message: "\(command) is not supported by Kestrel")
-        enqueueSend(response)
+        return DAPMessage(
+            seq: seq, type: .response, command: request.command ?? "",
+            requestSeq: request.seq, success: true, body: body)
+    }
+
+    /// DAP error response form: `success: false`, short `message`, and
+    /// `body.error` with `id`/`format`/`showUser` (matching real adapters
+    /// such as lldb-dap).
+    private func makeAdapterErrorResponse(for request: DAPMessage, message: String) -> DAPMessage {
+        let seq = nextSeq
+        nextSeq += 1
+        return DAPMessage(
+            seq: seq, type: .response, command: request.command ?? "",
+            requestSeq: request.seq, success: false, message: message,
+            body: .object([
+                "error": .object([
+                    "id": .int(1001),
+                    "format": .string(message),
+                    "showUser": .bool(true),
+                ]),
+            ]))
+    }
+
+    /// DAP `source` request: `{source: {path?, sourceReference?}, sourceReference?}`.
+    /// Host paths (absolute, workspace-relative or file://) are read in
+    /// chunks through the daemon's `fs_read`; in-memory `sourceReference`s
+    /// have no daemon-side mapping and get an error response.
+    private func handleSourceRequest(_ message: DAPMessage) async {
+        let source = message.body?["source"]
+        let rawPath = source?["path"]?.stringValue
+        let reference = message.body?["sourceReference"]?.intValue
+            ?? source?["sourceReference"]?.intValue
+        guard let rawPath,
+              !rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            let detail: String
+            if let reference, reference > 0 {
+                detail = "Kestrel can't serve source reference \(reference): "
+                    + "only host files with a path can be read."
+            } else {
+                detail = "source request has no path."
+            }
+            enqueueAdapterResponse(makeAdapterErrorResponse(for: message, message: detail))
+            return
+        }
+        guard let resolved = DebugHostPathResolver.resolve(
+            path: rawPath, workspaceRoot: workspaceRoot) else {
+            enqueueAdapterResponse(makeAdapterErrorResponse(
+                for: message, message: "source request has an invalid path."))
+            return
+        }
+        do {
+            let content = try await readHostSource(path: resolved)
+            enqueueAdapterResponse(makeAdapterResponse(
+                for: message,
+                body: .object([
+                    "content": .string(content),
+                    "mimeType": .string(Self.mimeType(forPath: resolved)),
+                ])))
+        } catch {
+            enqueueAdapterResponse(makeAdapterErrorResponse(
+                for: message,
+                message: "Couldn't read source \(resolved): \(error.localizedDescription)"))
+        }
+    }
+
+    /// Reads a whole host source file through the daemon in `fs_read`
+    /// slices (each at most 1 MiB, bounded to 16 MiB total).
+    private func readHostSource(path: String) async throws -> String {
+        let chunk = 1024 * 1024
+        let limit = 16 * 1024 * 1024
+        var content = ""
+        var offset: UInt64 = 0
+        while true {
+            let read = try await client.readFile(
+                path: path, offset: offset, maxBytes: chunk)
+            content += read.data
+            offset += UInt64(read.data.utf8.count)
+            if read.eof { break }
+            if read.data.isEmpty { break }
+            if content.utf8.count >= limit {
+                throw DAPSessionError.adapter("source file is larger than 16 MiB")
+            }
+        }
+        return content
+    }
+
+    /// MIME type hint for a DAP `source` response, by file extension.
+    static func mimeType(forPath path: String) -> String {
+        switch (path as NSString).pathExtension.lowercased() {
+        case "swift": return "text/x-swift"
+        case "c", "h": return "text/x-c"
+        case "m", "mm": return "text/x-objc"
+        case "cc", "cpp", "cxx", "hpp", "hh": return "text/x-c++"
+        case "py": return "text/x-python"
+        case "rs": return "text/x-rust"
+        case "go": return "text/x-go"
+        case "java": return "text/x-java"
+        case "kt", "kts": return "text/x-kotlin"
+        case "js", "mjs", "cjs": return "text/javascript"
+        case "ts", "tsx": return "text/typescript"
+        case "json": return "application/json"
+        case "md": return "text/markdown"
+        case "html", "htm": return "text/html"
+        case "css": return "text/css"
+        case "sh", "bash", "zsh": return "text/x-shellscript"
+        default: return "text/plain"
+        }
     }
 
     private func handleEvent(name: String, body: DAPValue?) {
@@ -955,6 +1210,8 @@ final class RemoteDapSession: ObservableObject {
         demo.capabilities = DAPCapabilities(body: .object([
             "supportsConfigurationDoneRequest": .bool(true),
             "supportsConditionalBreakpoints": .bool(true),
+            "supportsHitConditionalBreakpoints": .bool(true),
+            "supportsLogPoints": .bool(true),
             "supportsExceptionInfoRequest": .bool(true),
         ]))
         demo.threads = [

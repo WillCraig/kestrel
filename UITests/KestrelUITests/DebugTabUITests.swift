@@ -44,6 +44,30 @@ final class DebugTabUITests: XCTestCase {
         let panel = app.descendants(matching: .any)
             .matching(identifier: "debug.panel").firstMatch
         XCTAssertTrue(wait(panel, timeout: 10), "debug panel should appear")
+        // Phase 3: breakpoint list with condition + Edit sheet for hit
+        // count / log message, saved back to the persisted store.
+        XCTAssertTrue(wait(element("debug.breakpoint"), timeout: 5), "breakpoint rows")
+        let editBreakpoint = app.buttons.matching(identifier: "debug.breakpoint.edit").firstMatch
+        XCTAssertTrue(wait(editBreakpoint, timeout: 5), "breakpoint edit button")
+        editBreakpoint.tap()
+        XCTAssertTrue(wait(element("breakpoint.editSheet"), timeout: 5), "breakpoint edit sheet")
+        let hitField = element("breakpoint.hitCount.input")
+        XCTAssertTrue(wait(hitField, timeout: 5), "hit count field")
+        hitField.tap()
+        hitField.typeText("2")
+        let logField = element("breakpoint.logMessage.input")
+        XCTAssertTrue(wait(logField, timeout: 5), "log message field")
+        logField.tap()
+        logField.typeText("log hit")
+        let save = app.buttons.matching(identifier: "breakpoint.save").firstMatch
+        XCTAssertTrue(wait(save, timeout: 5), "save breakpoint button")
+        save.tap()
+        XCTAssertTrue(
+            waitForNonExistence(element("breakpoint.editSheet"), timeout: 5),
+            "edit sheet should dismiss after save")
+        XCTAssertTrue(
+            app.staticTexts["if a > 0 · hits 2 · log: log hit"].waitForExistence(timeout: 5),
+            "saved breakpoint options should show in the list")
         XCTAssertTrue(wait(element("debug.threadPicker"), timeout: 5), "thread picker")
         XCTAssertTrue(wait(element("debug.frame"), timeout: 5), "stack frame rows")
         XCTAssertTrue(wait(element("debug.watch"), timeout: 5), "watch rows")

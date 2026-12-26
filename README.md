@@ -355,6 +355,77 @@ A daemon that predates the capability gets an honest "Host daemon too old"
 state with Update/Retry guidance instead of a crash. Tasks keep their
 separate `exec` connection.
 
+## Debugging on a remote host
+
+The bottom run panel's **Debug** tab (`Debug/`, issue #194; **⌘J** opens
+the panel) drives a real Debug Adapter Protocol session running on the
+connected remote host, spawned by the daemon's `dap_*` channel. Starting a
+session (**⌘⇧P** → "Start Debugging…") picks a configuration from the
+workspace's `.kestrel/launch.json` (`launch` or `attach`, `program`, `args`,
+`cwd`, `env`, plus `adapter`/`adapterArgs`) or the built-in default that
+runs `xcrun lldb-dap` on the active file. The app performs the DAP
+`initialize` → `launch`/`attach` → `setBreakpoints` → `configurationDone`
+handshake, then shows session status, a thread picker, the call stack
+(tapping a frame selects it and opens its host file through the remote
+workspace), scope variables with lazy child expansion, watches, and a debug
+console that merges debuggee `output` events, adapter stderr and Kestrel's
+own evaluate echoes. Still stopped, you can step over/in/out, pause,
+continue, stop, and evaluate expressions (REPL) against the selected
+thread/frame; an adapter that stopped on an exception gets `exceptionInfo`
+when it advertises `supportsExceptionInfoRequest`.
+
+**Breakpoints.** Tap the gutter strip to toggle a breakpoint, or **⌥⌘B**
+at the caret; they persist on the device in the window's breakpoint store
+and are re-sent on file open/save/edit. The Debug tab always lists
+breakpoints across files, and each row's edit button opens a sheet for a
+**condition**, **hit count** (`hitCondition`) and **log message** (a DAP
+log point that prints instead of stopping); this list + sheet is the
+single edit path (the gutter only toggles, there is no long-press menu).
+`setBreakpoints` sends
+`condition` only when the adapter advertises
+`supportsConditionalBreakpoints`, `hitCondition` for
+`supportsHitConditionalBreakpoints`, and `logMessage` for
+`supportsLogPoints`; values for unsupported capabilities are still saved
+for later adapters, dropped from the wire request, and called out by a
+notice in the Debug tab and the edit sheet. Breakpoints track document
+edits: inserting/removing lines above shifts them, deleting their line
+drops them, and undo restores the previous specs including their
+condition/hit count/log message (user edits to the options are kept on
+the anchored line).
+
+**Adapter→client requests.** When an adapter asks the client mid-session
+for a `source`, Kestrel resolves the source path against the open remote
+workspace (absolute, relative or `file://` host paths) and reads it in
+chunks through the daemon's `fs_read`, answering with `content` and a
+`mimeType` hint; failures (missing file, in-memory `sourceReference`,
+unreadable path) get a DAP error response and never end the session.
+`runInTerminal` is not implemented and is answered with an explicit DAP
+error response (adapters must run the debuggee themselves); any other
+unknown adapter request also receives a DAP error response instead of
+hanging.
+
+**Restart.** `Debug: Restart` (`restart`) and `Debug: Restart Frame`
+(`restartFrame`) appear in the debug toolbar and command palette only when
+the adapter advertises `supportsRestartRequest` / `supportsRestartFrame`
+and the session has a selected stopped frame. They are clean no-ops when
+not advertised; `xcrun lldb-dap` as of Xcode 27 does not advertise either,
+so with lldb-dap those buttons are hidden rather than faked — the fake
+adapter in `RemoteDapSessionTests` covers both requests.
+
+**Evidence.** `Packages/KestrelRemoteDaemon` tests cover the daemon DAP
+channel with a scripted fake adapter and with the real `xcrun lldb-dap`
+end-to-end (hit breakpoint, real locals/evaluate, continue/exit, and a
+conditional breakpoint that skips false iterations and stops when `i == 2`
+in `testDapRealLldbConditionalBreakpointFalseThenTrue`). App-level
+`RemoteDapSessionTests` drive the full journey through a scripted fake
+daemon channel (handshake, conditional/hit/log breakpoint payloads,
+capability gating, stepping, console, watches/evaluate, thread/frame
+selection, adapter `source`/`runInTerminal`/unknown requests, restart and
+restartFrame); `DebugTabUITests` exercises the Debug tab and breakpoint
+edit sheet on the simulator with a demo session. These are
+simulator/fake-daemon and host-daemon tests — not yet a real-SSH-host +
+iPad device pass (#190).
+
 ## Run, build and test on a remote host
 
 `Tasks/` wires the `KestrelTasks` engine into the window. The toolbar
@@ -495,6 +566,18 @@ banner says which features are paused. See `LargeFileTests` for the table.
   long-press-drag (⌘A selects all retained rows, ⌘C copies the selection);
   scrollback scrolls by drag or Shift-PageUp/PageDown. The Run panel's
   task execution stays on its own `exec` connection.
+- **Debugging is not yet verified on a real SSH host from the iPad
+  (#194, #190 device pass).** DAP sessions, launch.json, breakpoints
+  (including condition/hit count/log message), stepping, variables/watches/
+  evaluate, console, threads/frames, adapter `source` requests and
+  capability-gated restart/restartFrame work against the fake adapter and
+  the real `xcrun lldb-dap` on the host daemon and in simulator tests. Known
+  gaps: there is no attach process picker (use a `launch.json` `attach`
+  config), no exception-breakpoint filter UI, `runInTerminal` is answered
+  as unsupported (adapters must run the debuggee themselves), DAP
+  `sourceReference` memory sources are not served (only host files with a
+  path), and `lldb-dap` does not advertise `supportsRestartRequest` /
+  `supportsRestartFrame`, so restart controls stay hidden there.
 - **Plaintext TCP is not encrypted.** File contents, output and the daemon
   token cross the wire readable/replayable by anyone on the path. Prefer
   SSH; see Remote workspaces above.
@@ -515,6 +598,7 @@ Sources/Kestrel/
   Workspace/     local folders, file tree, file operations, watcher
   Scratchpad/    iCloud/local scratch folder, hot action, App Intents
   Remote/        hosts, SSH/TCP carriers, daemon client, LSP sessions
+  Debug/         DAP session, launch.json, breakpoints, debug panel/toolbar
   Tasks/         run panel, task specs/defaults, run plans, problems
   Search/        find bar + project search
   SourceControl/ Git panel + KestrelGit wiring (model, diff view)
