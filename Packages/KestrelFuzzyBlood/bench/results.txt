@@ -1,0 +1,15 @@
+old batch_scores_mrs_100k	mean=56361758.4 ns	best=55540292.0 ns	checksum=22111100
+new batch_scores_mrs_100k	mean=14253008.4 ns	best=14139875.0 ns	checksum=22111100
+old batch_scores_nomatch_100k	mean=18624899.8 ns	best=18403875.0 ns	checksum=500000
+new batch_scores_nomatch_100k	mean=5525891.4 ns	best=5409583.0 ns	checksum=500000
+old batch_scores_unicode_100k	mean=179212472.3 ns	best=178474209.0 ns	checksum=1266666
+new batch_scores_unicode_100k	mean=8539944.3 ns	best=8421292.0 ns	checksum=1266666
+old topk_mrs_100k	mean=59148777.7 ns	best=57429041.0 ns	checksum=1560
+new topk_mrs_100k	mean=14672041.7 ns	best=14621625.0 ns	checksum=1560
+old single_match_4k	mean=692821.7 ns	best=673083.0 ns	checksum=2250000
+new single_match_4k	mean=351555.8 ns	best=342625.0 ns	checksum=2250000
+old long_match	mean=5177.3 ns	best=5083.0 ns	checksum=-86200
+new long_match	mean=4088.3 ns	best=4000.0 ns	checksum=-86200
+old unicode_long_match	mean=14275.9 ns	best=14041.0 ns	checksum=-9600
+new unicode_long_match	mean=2053.3 ns	best=1917.0 ns	checksum=-9600
+paths=100000 mixed=100000

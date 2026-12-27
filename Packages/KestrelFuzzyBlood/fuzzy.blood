@@ -1,0 +1,819 @@
+namespace kestrel.fuzzy
+
+// Port of KestrelSearch.Fuzzy: smart-case fuzzy scoring over ASCII bytes or
+// Unicode scalars, with reusable scratch for batch scoring.
+
+const SCORE_MATCH: i32 = 16
+const BONUS_EXACT_CASE: i32 = 1
+const BONUS_CONSECUTIVE: i32 = 5
+const BONUS_BOUNDARY_START: i32 = 8
+const BONUS_PATH_SEPARATOR: i32 = 8
+const BONUS_WORD_BOUNDARY: i32 = 7
+const BONUS_CAMEL_CASE: i32 = 7
+const BONUS_NUMBER_TRANSITION: i32 = 6
+const BONUS_FILENAME_START: i32 = 4
+const BONUS_IN_FILENAME: i32 = 2
+const PENALTY_LEADING_PER_CHAR: i32 = -1
+const PENALTY_GAP_START: i32 = -3
+const PENALTY_GAP_EXTENSION: i32 = -1
+const PENALTY_TRAILING_PER_CHAR: i32 = -1
+const NEG_INF: i32 = -536_870_912
+
+pub struct FuzzyResult {
+    pub score: i32
+    pub indices: Vec<u32>
+}
+
+@inline
+fn candidate_unit(ascii: bool, bytes: [u8], scalars: [u32], i: u64) -> u32 {
+    if ascii { bytes[i].to_u32() } else { scalars[i] }
+}
+
+@inline
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+@inline
+fn is_subsequence_bytes(q_eq: [u8], c_eq: [u8]) -> bool {
+    let q_len = q_eq.len()
+    let c_len = c_eq.len()
+    let ci: u64 = 0
+    let qi: u64 = 0
+    while qi < q_len {
+        let q = q_eq[qi]
+        while ci < c_len && c_eq[ci] != q { ci += 1 }
+        if ci >= c_len { return false }
+        ci += 1
+        qi += 1
+    }
+    true
+}
+
+fn filename_start_ascii(c: [u8]) -> u64 {
+    let i = c.len()
+    while i > 0 {
+        i -= 1
+        let b = c[i]
+        if b == 47 || b == 92 { return i + 1 }
+    }
+    0
+}
+
+fn position_bonus_ascii(c: [u8], c_len: u64, pos: u64, start: u64) -> i32 {
+    let has_prev = pos > 0
+    let prev = if has_prev { c[pos - 1].to_u32() } else { 0 }
+    let curr = c[pos].to_u32()
+    let has_next = pos + 1 < c_len
+    let next = if has_next { c[pos + 1].to_u32() } else { 0 }
+    bonus_for(prev, has_prev, curr, next, has_next, pos >= start, pos == start)
+}
+
+fn bonus_for(
+    prev: u32,
+    has_prev: bool,
+    curr: u32,
+    next: u32,
+    has_next: bool,
+    in_filename: bool,
+    is_filename_start: bool
+) -> i32 {
+    let bonus: i32 = 0
+    if in_filename { bonus += BONUS_IN_FILENAME }
+    if is_filename_start { bonus += BONUS_FILENAME_START }
+    if has_prev {
+        if is_path_separator(prev) {
+            bonus += BONUS_PATH_SEPARATOR
+        } else if !is_alphanumeric(prev) {
+            bonus += BONUS_WORD_BOUNDARY
+        } else {
+            let camel = (is_lowercase(prev) && is_uppercase(curr))
+                || (is_uppercase(prev) && is_uppercase(curr) && has_next && is_lowercase(next))
+            if camel {
+                bonus += BONUS_CAMEL_CASE
+            } else if (is_alphabetic(prev) && is_digit(curr))
+                || (is_digit(prev) && is_alphabetic(curr)) {
+                bonus += BONUS_NUMBER_TRANSITION
+            }
+        }
+    } else {
+        bonus += BONUS_BOUNDARY_START
+    }
+    bonus
+}
+
+fn position_bonus(
+    ascii: bool,
+    bytes: [u8],
+    scalars: [u32],
+    c_len: u64,
+    pos: u64,
+    start: u64
+) -> i32 {
+    let has_prev = pos > 0
+    let prev = if has_prev { candidate_unit(ascii, bytes, scalars, pos - 1) } else { 0 }
+    let curr = candidate_unit(ascii, bytes, scalars, pos)
+    let has_next = pos + 1 < c_len
+    let next = if has_next { candidate_unit(ascii, bytes, scalars, pos + 1) } else { 0 }
+    bonus_for(prev, has_prev, curr, next, has_next, pos >= start, pos == start)
+}
+
+@inline
+fn gap_penalty(gap_len: u64) -> i32 {
+    PENALTY_GAP_START + PENALTY_GAP_EXTENSION * (gap_len - 1).to_i32()
+}
+
+@inline
+fn exact_bonus(candidate: u32, query: u32) -> i32 {
+    if candidate == query { BONUS_EXACT_CASE } else { 0 }
+}
+
+fn filename_start(ascii: bool, bytes: [u8], scalars: [u32], c_len: u64) -> u64 {
+    let i = c_len
+    while i > 0 {
+        i -= 1
+        if is_path_separator(candidate_unit(ascii, bytes, scalars, i)) {
+            return i + 1
+        }
+    }
+    0
+}
+
+fn is_subsequence(
+    query: [u32],
+    ascii: bool,
+    bytes: [u8],
+    scalars: [u32],
+    c_len: u64,
+    cs: bool
+) -> bool {
+    let ci: u64 = 0
+    let qi: u64 = 0
+    let q_len = query.len()
+    while qi < q_len {
+        let q = query[qi]
+        while ci < c_len && !fuzzy_eq_unit(ascii, candidate_unit(ascii, bytes, scalars, ci), q, cs) {
+            ci += 1
+        }
+        if ci >= c_len { return false }
+        ci += 1
+        qi += 1
+    }
+    true
+}
+
+struct DpScratch {
+    prev_pos: Vec<u32>
+    cur_pos: Vec<u32>
+    prev_scores: Vec<i32>
+    cur_scores: Vec<i32>
+}
+
+fn DpScratch.new() -> DpScratch {
+    DpScratch {
+        prev_pos: Vec.new<u32>(),
+        cur_pos: Vec.new<u32>(),
+        prev_scores: Vec.new<i32>(),
+        cur_scores: Vec.new<i32>()
+    }
+}
+
+fn dp_score(
+    query: [u32],
+    ascii: bool,
+    bytes: [u8],
+    scalars: [u32],
+    c_len: u64,
+    cs: bool,
+    mut scratch: DpScratch
+) -> Option<i32> {
+    let q_len = query.len()
+    if q_len == 0 { return .Some(0) }
+    if q_len > c_len { return .None }
+    if !is_subsequence(query, ascii, bytes, scalars, c_len, cs) { return .None }
+    let start = filename_start(ascii, bytes, scalars, c_len)
+    scratch.prev_pos.clear()
+    scratch.prev_scores.clear()
+
+    let i: u64 = 0
+    while i < q_len {
+        scratch.cur_pos.clear()
+        scratch.cur_scores.clear()
+        let q = query[i]
+        let j: u64 = 0
+        while j < c_len {
+            let c = candidate_unit(ascii, bytes, scalars, j)
+            if fuzzy_eq_unit(ascii, c, q, cs) {
+                scratch.cur_pos.push(j.to_u32())
+            }
+            j += 1
+        }
+        if scratch.cur_pos.len() == 0 { return .None }
+        while scratch.cur_scores.len() < scratch.cur_pos.len() {
+            scratch.cur_scores.push(NEG_INF)
+        }
+        let any_valid = false
+        if i == 0 {
+            let idx: u64 = 0
+            while idx < scratch.cur_pos.len() {
+                let pos = scratch.cur_pos[idx].to_u64()
+                let c = candidate_unit(ascii, bytes, scalars, pos)
+                let matched = SCORE_MATCH + exact_bonus(c, q)
+                let bonus = position_bonus(ascii, bytes, scalars, c_len, pos, start)
+                scratch.cur_scores[idx] = matched + bonus + PENALTY_LEADING_PER_CHAR * pos.to_i32()
+                any_valid = true
+                idx += 1
+            }
+        } else {
+            let gap_ptr: u64 = 0
+            let gap_best_key: Option<i32> = .None
+            let idx: u64 = 0
+            while idx < scratch.cur_pos.len() {
+                let pos = scratch.cur_pos[idx].to_u64()
+                while gap_ptr < scratch.prev_pos.len()
+                    && scratch.prev_pos[gap_ptr].to_u64() + 1 < pos {
+                    let prev_score = scratch.prev_scores[gap_ptr]
+                    if prev_score != NEG_INF {
+                        let key = prev_score + scratch.prev_pos[gap_ptr].to_i32()
+                        gap_best_key = match gap_best_key {
+                            .Some(existing) => .Some(if existing > key { existing } else { key }),
+                            .None => .Some(key)
+                        }
+                    }
+                    gap_ptr += 1
+                }
+                let c = candidate_unit(ascii, bytes, scalars, pos)
+                let bonus = position_bonus(ascii, bytes, scalars, c_len, pos, start)
+                let matched = SCORE_MATCH + exact_bonus(c, q)
+                let best: Option<i32> = .None
+                if gap_ptr < scratch.prev_pos.len()
+                    && scratch.prev_pos[gap_ptr].to_u64() + 1 == pos {
+                    let prev_score = scratch.prev_scores[gap_ptr]
+                    if prev_score != NEG_INF {
+                        let consec = if bonus > BONUS_CONSECUTIVE { bonus } else { BONUS_CONSECUTIVE }
+                        best = .Some(prev_score + consec)
+                    }
+                }
+                if gap_best_key is .Some(_) {
+                    let key = match gap_best_key {
+                        .Some(k) => k,
+                        .None => 0
+                    }
+                    let via_gap = key - pos.to_i32() - 1 + bonus
+                    best = match best {
+                        .Some(existing) => .Some(if existing > via_gap { existing } else { via_gap }),
+                        .None => .Some(via_gap)
+                    }
+                }
+                if best is .Some(_) {
+                    let b = match best {
+                        .Some(x) => x,
+                        .None => 0
+                    }
+                    scratch.cur_scores[idx] = matched + b
+                    any_valid = true
+                }
+                idx += 1
+            }
+        }
+        if !any_valid { return .None }
+        std.mem.swap(mut scratch.prev_pos, mut scratch.cur_pos)
+        std.mem.swap(mut scratch.prev_scores, mut scratch.cur_scores)
+        i += 1
+    }
+
+    let best: Option<i32> = .None
+    let idx: u64 = 0
+    while idx < scratch.prev_pos.len() {
+        let pos = scratch.prev_pos[idx].to_u64()
+        let score = scratch.prev_scores[idx]
+        if score != NEG_INF {
+            let total = score + PENALTY_TRAILING_PER_CHAR * (c_len - 1 - pos).to_i32()
+            best = match best {
+                .Some(existing) => .Some(if existing > total { existing } else { total }),
+                .None => .Some(total)
+            }
+        }
+        idx += 1
+    }
+    best
+}
+
+struct BatchScratch {
+    dp: DpScratch
+    candidate_scalars: Vec<u32>
+    candidate_folded: Vec<u8>
+    query_folded: Vec<u8>
+}
+
+fn BatchScratch.new() -> BatchScratch {
+    BatchScratch {
+        dp: DpScratch.new(),
+        candidate_scalars: Vec.new<u32>(),
+        candidate_folded: Vec.new<u8>(),
+        query_folded: Vec.new<u8>()
+    }
+}
+
+fn query_is_ascii(bytes: [u8]) -> bool {
+    std.bytes.find_non_ascii(bytes, 0, bytes.len()) >= bytes.len()
+}
+
+fn query_case_sensitive(units: [u32]) -> bool {
+    for unit in units {
+        if is_uppercase(unit) { return true }
+    }
+    false
+}
+
+fn query_ascii_incompatible(units: [u32], cs: bool) -> bool {
+    for unit in units {
+        if unit >= 128 {
+            if cs { return true }
+            if lower_key(unit) >= 128 { return true }
+        }
+    }
+    false
+}
+
+fn score_candidate(
+    query_raw: [u8],
+    query_units: [u32],
+    query_ascii: bool,
+    cs: bool,
+    ascii_incompatible: bool,
+    candidate: [u8],
+    mut scratch: BatchScratch
+) -> Option<i32> {
+    if query_units.len() == 0 { return .Some(0) }
+    let candidate_ascii = query_is_ascii(candidate)
+    if candidate_ascii && ascii_incompatible { return .None }
+    if query_ascii && candidate_ascii {
+        if cs {
+            return dp_score_ascii(
+                query_raw, query_raw, candidate, candidate, mut scratch.dp
+            )
+        }
+        scratch.candidate_folded.clear()
+        for b in candidate {
+            scratch.candidate_folded.push(ascii_lower_byte(b))
+        }
+        return dp_score_ascii(
+            query_raw,
+            scratch.query_folded.view_of(),
+            candidate,
+            scratch.candidate_folded.view_of(),
+            mut scratch.dp
+        )
+    }
+    decode_units(candidate, mut scratch.candidate_scalars)
+    let c_len = scratch.candidate_scalars.len()
+    dp_score(
+        query_units,
+        false,
+        candidate,
+        scratch.candidate_scalars.view_of(),
+        c_len,
+        cs,
+        mut scratch.dp
+    )
+}
+
+pub fn fuzzy_match_bytes(query: [u8], candidate: [u8]) -> Option<FuzzyResult> {
+    let query_units = Vec.with_capacity<u32>(query.len())
+    decode_units(query, mut query_units)
+    if query_units.len() == 0 {
+        return .Some(FuzzyResult { score: 0, indices: Vec.new<u32>() })
+    }
+    let query_ascii = query_is_ascii(query)
+    let cs = query_case_sensitive(query_units.view_of())
+    let candidate_ascii = query_is_ascii(candidate)
+    let ascii = query_ascii && candidate_ascii
+    let incompatible = query_ascii_incompatible(query_units.view_of(), cs)
+    if candidate_ascii && incompatible { return .None }
+    let candidate_scalars = Vec.new<u32>()
+    if !ascii {
+        decode_units(candidate, mut candidate_scalars)
+    }
+    let c_len = if ascii { candidate.len() } else { candidate_scalars.len() }
+    if query_units.len() > c_len { return .None }
+    if !is_subsequence(
+        query_units.view_of(), ascii, candidate, candidate_scalars.view_of(), c_len, cs
+    ) {
+        return .None
+    }
+    dp_match(
+        query_units.view_of(),
+        ascii,
+        candidate,
+        candidate_scalars.view_of(),
+        c_len,
+        cs
+    )
+}
+
+fn dp_score_ascii(
+    q_raw: [u8],
+    q_eq: [u8],
+    c_raw: [u8],
+    c_eq: [u8],
+    mut scratch: DpScratch
+) -> Option<i32> {
+    let q_len = q_raw.len()
+    let c_len = c_raw.len()
+    if q_len == 0 { return .Some(0) }
+    if q_len > c_len { return .None }
+    if !is_subsequence_bytes(q_eq, c_eq) { return .None }
+    let start = filename_start_ascii(c_raw)
+    scratch.prev_pos.clear()
+    scratch.prev_scores.clear()
+    let i: u64 = 0
+    while i < q_len {
+        scratch.cur_pos.clear()
+        scratch.cur_scores.clear()
+        let q = q_eq[i]
+        let j: u64 = 0
+        while j < c_len {
+            if c_eq[j] == q {
+                scratch.cur_pos.push(j.to_u32())
+            }
+            j += 1
+        }
+        if scratch.cur_pos.len() == 0 { return .None }
+        while scratch.cur_scores.len() < scratch.cur_pos.len() {
+            scratch.cur_scores.push(NEG_INF)
+        }
+        let any_valid = false
+        if i == 0 {
+            let idx: u64 = 0
+            while idx < scratch.cur_pos.len() {
+                let pos = scratch.cur_pos[idx].to_u64()
+                let matched = SCORE_MATCH + if c_raw[pos] == q_raw[i] { BONUS_EXACT_CASE } else { 0 }
+                let bonus = position_bonus_ascii(c_raw, c_len, pos, start)
+                scratch.cur_scores[idx] = matched + bonus + PENALTY_LEADING_PER_CHAR * pos.to_i32()
+                any_valid = true
+                idx += 1
+            }
+        } else {
+            let gap_ptr: u64 = 0
+            let gap_best_key: Option<i32> = .None
+            let idx: u64 = 0
+            while idx < scratch.cur_pos.len() {
+                let pos = scratch.cur_pos[idx].to_u64()
+                while gap_ptr < scratch.prev_pos.len()
+                    && scratch.prev_pos[gap_ptr].to_u64() + 1 < pos {
+                    let prev_score = scratch.prev_scores[gap_ptr]
+                    if prev_score != NEG_INF {
+                        let key = prev_score + scratch.prev_pos[gap_ptr].to_i32()
+                        gap_best_key = match gap_best_key {
+                            .Some(existing) => .Some(if existing > key { existing } else { key }),
+                            .None => .Some(key)
+                        }
+                    }
+                    gap_ptr += 1
+                }
+                let bonus = position_bonus_ascii(c_raw, c_len, pos, start)
+                let matched = SCORE_MATCH + if c_raw[pos] == q_raw[i] { BONUS_EXACT_CASE } else { 0 }
+                let best: Option<i32> = .None
+                if gap_ptr < scratch.prev_pos.len()
+                    && scratch.prev_pos[gap_ptr].to_u64() + 1 == pos {
+                    let prev_score = scratch.prev_scores[gap_ptr]
+                    if prev_score != NEG_INF {
+                        let consec = if bonus > BONUS_CONSECUTIVE { bonus } else { BONUS_CONSECUTIVE }
+                        best = .Some(prev_score + consec)
+                    }
+                }
+                if gap_best_key is .Some(_) {
+                    let key = match gap_best_key {
+                        .Some(k) => k,
+                        .None => 0
+                    }
+                    let via_gap = key - pos.to_i32() - 1 + bonus
+                    best = match best {
+                        .Some(existing) => .Some(if existing > via_gap { existing } else { via_gap }),
+                        .None => .Some(via_gap)
+                    }
+                }
+                if best is .Some(_) {
+                    let b = match best {
+                        .Some(x) => x,
+                        .None => 0
+                    }
+                    scratch.cur_scores[idx] = matched + b
+                    any_valid = true
+                }
+                idx += 1
+            }
+        }
+        if !any_valid { return .None }
+        std.mem.swap(mut scratch.prev_pos, mut scratch.cur_pos)
+        std.mem.swap(mut scratch.prev_scores, mut scratch.cur_scores)
+        i += 1
+    }
+    let best: Option<i32> = .None
+    let idx: u64 = 0
+    while idx < scratch.prev_pos.len() {
+        let pos = scratch.prev_pos[idx].to_u64()
+        let score = scratch.prev_scores[idx]
+        if score != NEG_INF {
+            let total = score + PENALTY_TRAILING_PER_CHAR * (c_len - 1 - pos).to_i32()
+            best = match best {
+                .Some(existing) => .Some(if existing > total { existing } else { total }),
+                .None => .Some(total)
+            }
+        }
+        idx += 1
+    }
+    best
+}
+
+fn compute_row(
+    q: u32,
+    ascii: bool,
+    bytes: [u8],
+    scalars: [u32],
+    c_len: u64,
+    start: u64,
+    cs: bool,
+    prev_row: [i32],
+    has_prev: bool,
+    mut cur_row: Vec<i32>
+) {
+    let gap_best = NEG_INF
+    let j: u64 = 0
+    while j < c_len {
+        if has_prev && j >= 2 {
+            let from_new = prev_row[j - 2]
+            let new_gap = if from_new == NEG_INF { NEG_INF } else { from_new + PENALTY_GAP_START }
+            let extended = if gap_best == NEG_INF { NEG_INF } else { gap_best + PENALTY_GAP_EXTENSION }
+            gap_best = if new_gap > extended { new_gap } else { extended }
+        }
+        cur_row[j] = NEG_INF
+        let c = candidate_unit(ascii, bytes, scalars, j)
+        if !fuzzy_eq_unit(ascii, c, q, cs) {
+            j += 1
+            continue
+        }
+        let matched = SCORE_MATCH + exact_bonus(c, q)
+        let bonus = position_bonus(ascii, bytes, scalars, c_len, j, start)
+        if has_prev {
+            let best: Option<i32> = .None
+            if j > 0 && prev_row[j - 1] != NEG_INF {
+                let consec = if bonus > BONUS_CONSECUTIVE { bonus } else { BONUS_CONSECUTIVE }
+                best = .Some(prev_row[j - 1] + consec)
+            }
+            if gap_best != NEG_INF {
+                let via_gap = gap_best + bonus
+                best = match best {
+                    .Some(existing) => .Some(if existing > via_gap { existing } else { via_gap }),
+                    .None => .Some(via_gap)
+                }
+            }
+            match best {
+                .Some(b) => cur_row[j] = matched + b,
+                .None => {}
+            }
+        } else {
+            cur_row[j] = matched + bonus + PENALTY_LEADING_PER_CHAR * j.to_i32()
+        }
+        j += 1
+    }
+}
+
+fn best_final_score(last_row: [i32]) -> Option<(i32, u64)> {
+    let n = last_row.len()
+    let best: Option<(i32, u64)> = .None
+    let j: u64 = 0
+    while j < n {
+        let value = last_row[j]
+        if value != NEG_INF {
+            let total = value + PENALTY_TRAILING_PER_CHAR * (n - 1 - j).to_i32()
+            let better = match best {
+                .Some(b) => total > b.0,
+                .None => true
+            }
+            if better {
+                best = .Some((total, j))
+            }
+        }
+        j += 1
+    }
+    best
+}
+
+fn dp_match(
+    query: [u32],
+    ascii: bool,
+    bytes: [u8],
+    scalars: [u32],
+    c_len: u64,
+    cs: bool
+) -> Option<FuzzyResult> {
+    let q_len = query.len()
+    if q_len == 0 { return .Some(FuzzyResult { score: 0, indices: Vec.new<u32>() }) }
+    let start = filename_start(ascii, bytes, scalars, c_len)
+    let rows = Vec.with_capacity<Vec<i32>>(q_len)
+    let empty_row = Vec.new<i32>()
+    let i: u64 = 0
+    while i < q_len {
+        let cur = Vec.with_capacity<i32>(c_len)
+        let fill: u64 = 0
+        while fill < c_len {
+            cur.push(NEG_INF)
+            fill += 1
+        }
+        let has_prev = i > 0
+        let prev_slice: [i32] = if has_prev { rows[i - 1].view_of() } else { empty_row.view_of() }
+        compute_row(
+            query[i], ascii, bytes, scalars, c_len, start, cs,
+            prev_slice, has_prev, mut cur
+        )
+        rows.push(cur)
+        i += 1
+    }
+    let last_row = rows[rows.len() - 1].view_of()
+    let final_best = best_final_score(last_row)
+    let best_pair = match final_best {
+        .Some(pair) => pair,
+        .None => return .None
+    }
+    let best_score = best_pair.0
+    let pos = best_pair.1
+    let positions = Vec.with_capacity<u32>(q_len)
+    let fill: u64 = 0
+    while fill < q_len {
+        positions.push(0)
+        fill += 1
+    }
+    let ii = q_len.to_i64() - 1
+    while ii >= 0 {
+        let iu = ii.to_u64()
+        positions[iu] = pos.to_u32()
+        if ii == 0 { break }
+        let bonus = position_bonus(ascii, bytes, scalars, c_len, pos, start)
+        let c = candidate_unit(ascii, bytes, scalars, pos)
+        let matched = SCORE_MATCH + exact_bonus(c, query[iu])
+        let target = rows[iu][pos]
+        let found: Option<u64> = .None
+        let k = pos.to_i64() - 1
+        while k >= 0 {
+            let ku = k.to_u64()
+            let prev_value = rows[iu - 1][ku]
+            if prev_value != NEG_INF {
+                let transition: i32 = if ku + 1 == pos {
+                    let consec = if bonus > BONUS_CONSECUTIVE { bonus } else { BONUS_CONSECUTIVE }
+                    prev_value + matched + consec
+                } else {
+                    prev_value + matched + bonus + gap_penalty(pos - ku - 1)
+                }
+                if transition == target {
+                    found = .Some(ku)
+                    break
+                }
+            }
+            k -= 1
+        }
+        let found_value = match found {
+            .Some(v) => v,
+            .None => return .None
+        }
+        pos = found_value
+        ii -= 1
+    }
+    .Some(FuzzyResult { score: best_score, indices: positions })
+}
+
+pub fn fuzzy_score_bytes(query: [u8], candidate: [u8]) -> Option<i32> {
+    let query_units = Vec.with_capacity<u32>(query.len())
+    decode_units(query, mut query_units)
+    if query_units.len() == 0 { return .Some(0) }
+    let query_ascii = query_is_ascii(query)
+    let cs = query_case_sensitive(query_units.view_of())
+    let incompatible = query_ascii_incompatible(query_units.view_of(), cs)
+    let scratch = BatchScratch.new()
+    if query_ascii && !cs {
+        for b in query {
+            scratch.query_folded.push(ascii_lower_byte(b))
+        }
+    }
+    score_candidate(
+        query, query_units.view_of(), query_ascii, cs, incompatible, candidate, mut scratch
+    )
+}
+
+pub fn fuzzy_batch_scores_bytes(
+    query: [u8],
+    candidates: [u8],
+    offsets: [u32],
+    mut scores: [i32]
+) -> i32 {
+    let query_units = Vec.with_capacity<u32>(query.len())
+    decode_units(query, mut query_units)
+    let query_ascii = query_is_ascii(query)
+    let cs = query_case_sensitive(query_units.view_of())
+    let incompatible = query_ascii_incompatible(query_units.view_of(), cs)
+    let scratch = BatchScratch.new()
+    if query_ascii && !cs {
+        for b in query {
+            scratch.query_folded.push(ascii_lower_byte(b))
+        }
+    }
+    let count = if offsets.len() == 0 { 0 } else { offsets.len() - 1 }
+    let i: u64 = 0
+    while i < count {
+        let start = offsets[i].to_u64()
+        let end = offsets[i + 1].to_u64()
+        if start > end || end > candidates.len() { return -1 }
+        let candidate: [u8] = candidates[start..end]
+        let result = score_candidate(
+            query, query_units.view_of(), query_ascii, cs, incompatible, candidate, mut scratch
+        )
+        if i < scores.len() {
+            match result {
+                .Some(score) => { scores[i] = score }
+                .None => { scores[i] = std.i32.MIN }
+            }
+        }
+        i += 1
+    }
+    0
+}
+
+@derive(Copy)
+pub struct RankedHit {
+    pub index: u64
+    pub score: i32
+}
+
+pub fn fuzzy_top_k_flat(
+    query: [u8],
+    candidates: [u8],
+    offsets: [u32],
+    k: u64
+) -> Vec<RankedHit> {
+    let count = if offsets.len() == 0 { 0 } else { offsets.len() - 1 }
+    if k == 0 || count == 0 { return Vec.new<RankedHit>() }
+    let query_units = Vec.with_capacity<u32>(query.len())
+    decode_units(query, mut query_units)
+    let query_ascii = query_is_ascii(query)
+    let cs = query_case_sensitive(query_units.view_of())
+    let incompatible = query_ascii_incompatible(query_units.view_of(), cs)
+    let scratch = BatchScratch.new()
+    if query_ascii && !cs {
+        for b in query {
+            scratch.query_folded.push(ascii_lower_byte(b))
+        }
+    }
+    let cap = if k < count { k } else { count }
+    let entries = Vec.with_capacity<RankedHit>(cap)
+    let i: u64 = 0
+    while i < count {
+        let start = offsets[i].to_u64()
+        let end = offsets[i + 1].to_u64()
+        if start > end || end > candidates.len() { return Vec.new<RankedHit>() }
+        let candidate: [u8] = candidates[start..end]
+        let result = score_candidate(
+            query, query_units.view_of(), query_ascii, cs, incompatible, candidate, mut scratch
+        )
+        match result {
+            .Some(score) => {
+                if entries.len() < k {
+                    entries.push(RankedHit { index: i, score })
+                } else {
+                    let worst_idx: u64 = 0
+                    let j: u64 = 1
+                    while j < entries.len() {
+                        let e = entries[j]
+                        let w = entries[worst_idx]
+                        if e.score < w.score || (e.score == w.score && e.index > w.index) {
+                            worst_idx = j
+                        }
+                        j += 1
+                    }
+                    let worst = entries[worst_idx]
+                    if score > worst.score || (score == worst.score && i < worst.index) {
+                        entries[worst_idx] = RankedHit { index: i, score }
+                    }
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    entries.sort_by(|a: RankedHit, b: RankedHit| -> std.Ordering {
+        if a.score != b.score {
+            if a.score > b.score { return .Less }
+            return .Greater
+        }
+        if a.index < b.index { return .Less }
+        if a.index > b.index { return .Greater }
+        .Equal
+    })
+    entries
+}
+
+pub fn fuzzy_match_str(query: str, candidate: str) -> Option<FuzzyResult> {
+    let q: [u8] = query
+    let c: [u8] = candidate
+    fuzzy_match_bytes(q, c)
+}

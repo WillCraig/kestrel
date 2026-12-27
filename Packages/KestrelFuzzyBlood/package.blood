@@ -1,0 +1,8 @@
+/// KestrelSearch fuzzy matcher rewritten in Blood: smart-case fuzzy scoring with
+/// subsequence prefilter and batch scoring for the finder/palette hot path.
+Package {
+    name: "kestrel.fuzzy"
+    toolchain: "0.0.24"
+    caps: []
+    ffi: Ffi { symbols: ["kestrel_fuzzy_*"] }
+}

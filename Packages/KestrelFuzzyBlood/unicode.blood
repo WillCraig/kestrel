@@ -1,0 +1,148 @@
+namespace kestrel.fuzzy
+
+@inline
+fn is_ascii_alpha(v: u32) -> bool {
+    (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
+}
+
+@inline
+fn is_ascii_digit(v: u32) -> bool { v >= 48 && v <= 57 }
+
+@inline
+fn is_ascii_alnum(v: u32) -> bool { is_ascii_alpha(v) || is_ascii_digit(v) }
+
+fn in_ranges(ranges: [u32], count: u64, v: u32) -> bool {
+    if count == 0 { return false }
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let start = ranges[mid * 2]
+        let end = ranges[mid * 2 + 1]
+        if v < start {
+            hi = mid
+        } else if v > end {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+@inline
+fn is_path_separator(v: u32) -> bool { v == 47 || v == 92 }
+
+fn is_alphanumeric(v: u32) -> bool {
+    if v < 128 { return is_ascii_alnum(v) }
+    in_ranges(ALNUM_RANGES, ALNUM_COUNT, v)
+}
+
+fn is_alphabetic(v: u32) -> bool {
+    if v < 128 { return is_ascii_alpha(v) }
+    in_ranges(ALPHA_RANGES, ALPHA_COUNT, v)
+}
+
+fn is_lowercase(v: u32) -> bool {
+    if v < 128 { return v >= 97 && v <= 122 }
+    in_ranges(LOWERCASE_RANGES, LOWERCASE_COUNT, v)
+}
+
+fn is_uppercase(v: u32) -> bool {
+    if v < 128 { return v >= 65 && v <= 90 }
+    in_ranges(UPPERCASE_RANGES, UPPERCASE_COUNT, v)
+}
+
+fn is_digit(v: u32) -> bool {
+    if v < 128 { return is_ascii_digit(v) }
+    in_ranges(DIGIT_RANGES, DIGIT_COUNT, v)
+}
+
+fn lower_key(v: u32) -> u32 {
+    if v < 128 {
+        if v >= 65 && v <= 90 { return v + 32 }
+        return v
+    }
+    let lo: u64 = 0
+    let hi: u64 = LOWER_KEY_COUNT
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let key = LOWER_KEY_FROM[mid]
+        if v < key {
+            hi = mid
+        } else if v > key {
+            lo = mid + 1
+        } else {
+            return LOWER_KEY_TO[mid]
+        }
+    }
+    v
+}
+
+@inline
+fn fuzzy_eq_scalar(a: u32, b: u32, cs: bool) -> bool {
+    if a == b { return true }
+    if cs { return false }
+    lower_key(a) == lower_key(b)
+}
+
+@inline
+fn fuzzy_eq_unit(ascii: bool, a: u32, b: u32, cs: bool) -> bool {
+    if ascii {
+        if a == b { return true }
+        if cs { return false }
+        let la = if a >= 65 && a <= 90 { a + 32 } else { a }
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        return la == lb
+    }
+    fuzzy_eq_scalar(a, b, cs)
+}
+
+@derive(Copy)
+struct DecodedUnits {
+    value: u32
+    len: u64
+}
+
+@inline
+fn decode_utf8(bytes: [u8], at: u64) -> DecodedUnits {
+    let n = bytes.len()
+    if at >= n { return DecodedUnits { value: 0, len: 0 } }
+    let b0 = bytes[at]
+    if b0 < 0x80 { return DecodedUnits { value: b0.to_u32(), len: 1 } }
+    if (b0 & 0xE0) == 0xC0 && at + 1 < n {
+        let b1 = bytes[at + 1]
+        let value = ((b0 & 0x1F).to_u32() << 6) | (b1 & 0x3F).to_u32()
+        return DecodedUnits { value, len: 2 }
+    }
+    if (b0 & 0xF0) == 0xE0 && at + 2 < n {
+        let b1 = bytes[at + 1]
+        let b2 = bytes[at + 2]
+        let value = ((b0 & 0x0F).to_u32() << 12)
+            | ((b1 & 0x3F).to_u32() << 6)
+            | (b2 & 0x3F).to_u32()
+        return DecodedUnits { value, len: 3 }
+    }
+    if (b0 & 0xF8) == 0xF0 && at + 3 < n {
+        let b1 = bytes[at + 1]
+        let b2 = bytes[at + 2]
+        let b3 = bytes[at + 3]
+        let value = ((b0 & 0x07).to_u32() << 18)
+            | ((b1 & 0x3F).to_u32() << 12)
+            | ((b2 & 0x3F).to_u32() << 6)
+            | (b3 & 0x3F).to_u32()
+        return DecodedUnits { value, len: 4 }
+    }
+    DecodedUnits { value: 0xFFFD, len: 1 }
+}
+
+fn decode_units(bytes: [u8], mut out: Vec<u32>) {
+    out.clear()
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let d = decode_utf8(bytes, i)
+        out.push(d.value)
+        i += d.len
+    }
+}

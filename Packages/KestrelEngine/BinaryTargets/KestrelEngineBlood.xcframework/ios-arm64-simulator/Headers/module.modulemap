@@ -2,3 +2,7 @@ module KestrelRegexBlood {
     header "kestrel_regex.h"
     export *
 }
+module KestrelFuzzyBlood {
+    header "kestrel_fuzzy.h"
+    export *
+}

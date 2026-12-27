@@ -1,0 +1,73 @@
+namespace kestrel.fuzzy
+
+// C ABI for the Swift KestrelSearch fuzzy wrapper. All calls are stateless
+// and operate on caller-owned UTF-8 byte buffers.
+
+@export("kestrel_fuzzy_match")
+pub fn kestrel_fuzzy_match(
+    query: [u8],
+    candidate: [u8],
+    mut out_indices: [u32],
+    mut out_count: [u32]
+) -> i64 {
+    let result = fuzzy_match_bytes(query, candidate)
+    match result {
+        .None => std.i64.MIN,
+        .Some(found) => {
+            let count = found.indices.len()
+            if out_count.len() > 0 {
+                out_count[0] = count.to_u32()
+            }
+            let limit = if count < out_indices.len() { count } else { out_indices.len() }
+            let i: u64 = 0
+            while i < limit {
+                out_indices[i] = found.indices[i]
+                i += 1
+            }
+            found.score.to_i64()
+        }
+    }
+}
+
+@export("kestrel_fuzzy_score")
+pub fn kestrel_fuzzy_score(query: [u8], candidate: [u8]) -> i64 {
+    match fuzzy_score_bytes(query, candidate) {
+        .None => std.i64.MIN,
+        .Some(score) => score.to_i64()
+    }
+}
+
+@export("kestrel_fuzzy_batch_scores")
+pub fn kestrel_fuzzy_batch_scores(
+    query: [u8],
+    candidates: [u8],
+    offsets: [u32],
+    mut scores: [i32]
+) -> i32 {
+    fuzzy_batch_scores_bytes(query, candidates, offsets, mut scores)
+}
+
+@export("kestrel_fuzzy_top_k")
+pub fn kestrel_fuzzy_top_k(
+    query: [u8],
+    candidates: [u8],
+    offsets: [u32],
+    k: u64,
+    mut out_indices: [u64],
+    mut out_scores: [i32],
+    mut out_count: [u32]
+) -> i32 {
+    let hits = fuzzy_top_k_flat(query, candidates, offsets, k)
+    let limit = if hits.len() < out_indices.len() { hits.len() } else { out_indices.len() }
+    let hard_limit = if limit < out_scores.len() { limit } else { out_scores.len() }
+    let i: u64 = 0
+    while i < hard_limit {
+        out_indices[i] = hits[i].index
+        out_scores[i] = hits[i].score
+        i += 1
+    }
+    if out_count.len() > 0 {
+        out_count[0] = hard_limit.to_u32()
+    }
+    0
+}

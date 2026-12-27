@@ -1,0 +1,4 @@
+module KestrelFuzzyBlood {
+    header "kestrel_fuzzy.h"
+    export *
+}
