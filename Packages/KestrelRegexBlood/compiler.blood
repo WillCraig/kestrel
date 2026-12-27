@@ -3,7 +3,9 @@ namespace kestrel.regex
 // Flat bytecode program layout (all u64 words):
 //   header: [magic, capture_count, inst_count, class_count, atom_count,
 //            names_count, names_offset, prefix_byte_len, prefix_scalar_len,
-//            prefix_offset, flags, reserved, first_lo, first_hi, first_flags, 0]
+//            prefix_offset, flags, reserved, first_lo, first_hi, first_flags, 0,
+//            probe_flags, probe_offset, probe_lo, probe_hi,
+//            probe_prefix[0..4] lo/hi, 0, 0, 0, 0]
 //   insts:  inst_count * 2 words [opcode, operand]
 //   classes: class_count * 4 words [flags, ascii_lo, ascii_hi, start | count<<32]
 //   atoms:  atom_count * 2 words (range: [lo, hi]; predicate: packed word, 0)
@@ -11,7 +13,7 @@ namespace kestrel.regex
 //   names:  names_count entries [index, byte_len, packed UTF-8 bytes...]
 
 pub const PROGRAM_MAGIC: u64 = 0x4B52_5832
-pub const HEADER_WORDS: u64 = 16
+pub const HEADER_WORDS: u64 = 32
 pub const INST_WORDS: u64 = 2
 pub const CLASS_WORDS: u64 = 4
 pub const ATOM_WORDS: u64 = 2
@@ -31,6 +33,14 @@ pub struct CompiledProgram {
     pub words: Vec<u64>
 }
 
+@derive(Copy)
+struct AtomProbe {
+    lo: u64
+    hi: u64
+    high_allowed: bool
+    ascii_only: bool
+}
+
 struct PatternInfo {
     prefix_scalars: Vec<u32>
     prefix_bytes: Vec<u8>
@@ -38,6 +48,13 @@ struct PatternInfo {
     first_lo: u64
     first_hi: u64
     can_skip: bool
+    probe_present: bool
+    probe_high_allowed: bool
+    probe_offset: u64
+    probe_lo: u64
+    probe_hi: u64
+    probe_prefix_lo: [u64; 4]
+    probe_prefix_hi: [u64; 4]
 }
 
 struct Compiler {
@@ -333,6 +350,10 @@ fn pure_literal(expr: Expr) -> Option<Vec<u32>> {
             }
             .Some(out)
         }
+        Expr.Alt { branches } => {
+            if branches.len() == 1 { return pure_literal(branches[0]) }
+            .None
+        }
         _ => .None
     }
 }
@@ -403,6 +424,95 @@ fn first_set(expr: Expr) -> (u64, u64, bool) {
     }
 }
 
+fn class_may_match_non_ascii(cc: CharClass) -> bool {
+    if cc.negated || cc.case_insensitive { return true }
+    for atom in cc.atoms {
+        match atom {
+            ClassAtom.Range { lo, hi } => {
+                if hi >= 128 { return true }
+            }
+            ClassAtom.Predicate { pred, negated } => {
+                if negated { return true }
+                match pred {
+                    PropertyPredicate.Ascii => {}
+                    _ => return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn atom_from_literal(scalar: u32, ci: bool) -> AtomProbe {
+    let mask = literal_ascii_mask(scalar, ci)
+    let high_allowed = ci || scalar >= 128
+    AtomProbe {
+        lo: mask.0,
+        hi: mask.1,
+        high_allowed,
+        ascii_only: !high_allowed
+    }
+}
+
+fn atom_from_class(cc: CharClass) -> AtomProbe {
+    let high_allowed = class_may_match_non_ascii(cc)
+    AtomProbe {
+        lo: cc.ascii_bits_lo,
+        hi: cc.ascii_bits_hi,
+        high_allowed,
+        ascii_only: !high_allowed
+    }
+}
+
+fn atom_prefix(expr: Expr) -> (Vec<AtomProbe>, bool) {
+    match expr {
+        Expr.Empty => (Vec.new<AtomProbe>(), true),
+        Expr.Anchor { .. } => (Vec.new<AtomProbe>(), true),
+        Expr.Literal { scalar, case_insensitive } => {
+            let out = Vec.with_capacity<AtomProbe>(1)
+            out.push(atom_from_literal(scalar, case_insensitive))
+            (out, true)
+        }
+        Expr.Class { class } => {
+            let out = Vec.with_capacity<AtomProbe>(1)
+            out.push(atom_from_class(class))
+            (out, true)
+        }
+        Expr.Any { dot_all } => {
+            let out = Vec.with_capacity<AtomProbe>(1)
+            let lo = if dot_all { 0xFFFF_FFFF_FFFF_FFFF } else { 0xFFFF_FFFF_FFFF_FFFF ^ (1u64 << 10) }
+            out.push(AtomProbe {
+                lo,
+                hi: 0xFFFF_FFFF_FFFF_FFFF,
+                high_allowed: true,
+                ascii_only: false
+            })
+            (out, true)
+        }
+        Expr.Group { inner, .. } => atom_prefix(inner),
+        Expr.Repeat { inner, min, max, .. } => {
+            if max == 0 || min == 0 { return (Vec.new<AtomProbe>(), false) }
+            let part = atom_prefix(inner)
+            (part.0, false)
+        }
+        Expr.Alt { branches } => {
+            if branches.len() == 1 { return atom_prefix(branches[0]) }
+            (Vec.new<AtomProbe>(), false)
+        }
+        Expr.Concat { items } => {
+            let out = Vec.new<AtomProbe>()
+            let complete = true
+            for item in items {
+                if !complete { break }
+                let part = atom_prefix(item)
+                for probe in move part.0 { out.push(probe) }
+                if !part.1 { complete = false }
+            }
+            (out, complete)
+        }
+    }
+}
+
 fn analyze_pattern(ast: Expr) -> PatternInfo {
     let literal = pure_literal(ast)
     let is_pure = literal is .Some(_)
@@ -419,13 +529,55 @@ fn analyze_pattern(ast: Expr) -> PatternInfo {
         append_scalar_utf8(mut bytes, scalar)
     }
     let first = first_set(ast)
+    let atoms = atom_prefix(ast).0
+    let probe_present = false
+    let probe_high_allowed = false
+    let probe_offset: u64 = 0
+    let probe_lo: u64 = 0
+    let probe_hi: u64 = 0
+    let probe_prefix_lo: [u64; 4] = [0, 0, 0, 0]
+    let probe_prefix_hi: [u64; 4] = [0, 0, 0, 0]
+    let best_score: u64 = 999
+    let ai: u64 = 0
+    while ai < atoms.len() && ai <= 4 {
+        let atom = atoms[ai]
+        let ascii_bits = atom.lo.popcount() + atom.hi.popcount()
+        let total_bits = ascii_bits + if atom.high_allowed { 64 } else { 0 }
+        let score = ascii_bits + if atom.high_allowed { 32 } else { 0 }
+        if total_bits != 0 && score < best_score {
+            best_score = score
+            probe_present = true
+            probe_high_allowed = atom.high_allowed
+            probe_offset = ai
+            probe_lo = atom.lo
+            probe_hi = atom.hi
+            let pj: u64 = 0
+            while pj < ai {
+                probe_prefix_lo[pj] = atoms[pj].lo
+                probe_prefix_hi[pj] = atoms[pj].hi
+                pj += 1
+            }
+        }
+        if !atom.ascii_only { break }
+        ai += 1
+    }
+    if best_score > 64 {
+        probe_present = false
+    }
     PatternInfo {
         prefix_scalars: scalars,
         prefix_bytes: bytes,
         full_literal: is_pure,
         first_lo: first.0,
         first_hi: first.1,
-        can_skip: !first.2
+        can_skip: !first.2,
+        probe_present,
+        probe_high_allowed,
+        probe_offset,
+        probe_lo,
+        probe_hi,
+        probe_prefix_lo,
+        probe_prefix_hi
     }
 }
 
@@ -462,6 +614,22 @@ fn Compiler.finish(mut c: Compiler, names: Vec<NameEntry>, info: PatternInfo) ->
     words.push(info.first_lo)
     words.push(info.first_hi)
     words.push(if info.can_skip { 1 } else { 0 })
+    words.push(0)
+    let probe_flags: u64 = (if info.probe_present { 1 } else { 0 })
+        | (if info.probe_high_allowed { 2 } else { 0 })
+    words.push(probe_flags)
+    words.push(info.probe_offset)
+    words.push(info.probe_lo)
+    words.push(info.probe_hi)
+    let pj: u64 = 0
+    while pj < 4 {
+        words.push(info.probe_prefix_lo[pj])
+        words.push(info.probe_prefix_hi[pj])
+        pj += 1
+    }
+    words.push(0)
+    words.push(0)
+    words.push(0)
     words.push(0)
     for word in c.inst_words {
         words.push(word)

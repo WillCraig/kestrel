@@ -64,6 +64,3 @@ pub fn kestrel_regex_search(
     let found = search_into(program, text, from_byte, from_scalar, mut out_slots)
     if found { 1 } else { 0 }
 }
-
-@export("kestrel_regex_probe")
-pub fn kestrel_regex_probe(x: u32) -> u32 { x + 1 }

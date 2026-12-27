@@ -23,7 +23,6 @@ extern "C" {
 #endif
 
 extern uint64_t kestrel_regex_compile(const uint8_t *pattern_ptr, size_t pattern_len, uint32_t options, uint64_t *out_program_ptr, size_t out_program_len, uint8_t *err_ptr, size_t err_len);
-extern uint32_t kestrel_regex_probe(uint32_t x);
 extern int32_t kestrel_regex_search(const uint64_t *program_ptr, size_t program_len, const uint8_t *text_ptr, size_t text_len, uint64_t from_byte, uint64_t from_scalar, uint64_t *out_slots_ptr, size_t out_slots_len);
 
 /* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted

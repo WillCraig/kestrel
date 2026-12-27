@@ -578,6 +578,7 @@ fn Parser.parse_escape(mut p: Parser) -> Expr fails { RegexError } {
     Expr.Literal { scalar: value, case_insensitive: p.flags.case_insensitive }
 }
 
+@derive(Copy)
 struct SpecialBoundary {
     kind: AnchorKind
     end: u64

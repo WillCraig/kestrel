@@ -16,6 +16,7 @@ pub fn format_error(e: RegexError) -> str {
     }
 }
 
+@derive(Copy)
 pub struct RegexOptions {
     bits: u32
 }
