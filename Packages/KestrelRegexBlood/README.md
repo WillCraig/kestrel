@@ -22,8 +22,8 @@ The regex engine behind `KestrelRegex`, rewritten in Blood 0.0.24.
 ## Build the xcframework
 
 The SwiftPM target `KestrelRegex` links the prebuilt
-`Packages/KestrelEngine/BinaryTargets/KestrelRegexBlood.xcframework` (macOS
-arm64, iOS arm64, iOS simulator arm64). Rebuild all three slices with:
+`Packages/KestrelEngine/BinaryTargets/KestrelEngineBlood.xcframework` (macOS
+arm64, iOS arm64, iOS simulator arm64). Rebuild the combined regex+fuzzy xcframework with:
 
 ```sh
 Packages/KestrelRegexBlood/build-xcframework.sh

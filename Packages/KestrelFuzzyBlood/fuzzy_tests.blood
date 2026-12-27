@@ -1,5 +1,9 @@
 namespace kestrel.fuzzy
 
+fn helper_match(q: str, c: str) -> Option<FuzzyResult> {
+    fuzzy_match_str(q, c)
+}
+
 fn helper_is_match(q: str, c: str) -> bool {
     fuzzy_match_str(q, c) is .Some(_)
 }
@@ -7,7 +11,7 @@ fn helper_is_match(q: str, c: str) -> bool {
 fn helper_score(q: str, c: str) -> i32 {
     match fuzzy_match_str(q, c) {
         .Some(m) => m.score,
-        .None => -99999
+        .None => -999999
     }
 }
 
@@ -18,7 +22,57 @@ fn helper_indices(q: str, c: str) -> Vec<u32> {
     }
 }
 
-test "test_subsequence" {
+fn helper_score_clamped(q: str, c: str) -> Option<u32> {
+    let qb: [u8] = q
+    let cb: [u8] = c
+    match fuzzy_score_bytes(qb, cb) {
+        .Some(s) => {
+            let v: i32 = if s < 0 { 0 } else { s }
+            .Some(v.to_u32())
+        }
+        .None => .None
+    }
+}
+
+fn helper_flatten(cands: [str]) -> (Vec<u8>, Vec<u32>) {
+    let flat = Vec.new<u8>()
+    let offsets = Vec.with_capacity<u32>(cands.len() + 1)
+    offsets.push(0)
+    for cand in cands {
+        let bytes: [u8] = cand
+        for b in bytes { flat.push(b) }
+        offsets.push(flat.len().to_u32())
+    }
+    (flat, offsets)
+}
+
+fn helper_top_k(q: str, cands: [str], k: u64) -> Vec<RankedHit> {
+    let pair = helper_flatten(cands)
+    let flat = pair.0
+    let offsets = pair.1
+    let qb: [u8] = q
+    fuzzy_top_k_flat(qb, flat.view_of(), offsets.view_of(), k)
+}
+
+fn helper_batch(q: str, cands: [str]) -> Vec<i32> {
+    let pair = helper_flatten(cands)
+    let flat = pair.0
+    let offsets = pair.1
+    let scores = Vec.with_capacity<i32>(cands.len())
+    let i: u64 = 0
+    while i < cands.len() {
+        scores.push(std.i32.MIN)
+        i += 1
+    }
+    let qb: [u8] = q
+    let status = fuzzy_batch_scores_bytes(
+        qb, flat.view_of(), offsets.view_of(), mut scores.view_of_mut()
+    )
+    assert(status == 0)
+    scores
+}
+
+test "testSubsequenceOrNone" {
     assert(helper_is_match("mrs", "src/main.rs"))
     assert(!helper_is_match("xyz", "src/main.rs"))
     assert(!helper_is_match("main", ""))
@@ -26,19 +80,29 @@ test "test_subsequence" {
     assert(!helper_is_match("nm", "main"))
 }
 
-test "test_indices" {
-    let i1 = helper_indices("mrs", "src/main.rs")
-    assert(i1.len() == 3)
-    assert(i1[0] == 4)
-    assert(i1[1] == 9)
-    assert(i1[2] == 10)
-    let i2 = helper_indices("main", "src/main.rs")
-    assert(i2.len() == 4)
-    assert(i2[0] == 4)
-    assert(i2[3] == 7)
+test "testEmptyQueryMatchesEverything" {
+    let m = helper_match("", "src/main.rs")
+    let .Some(found) = m else { assert(false); return }
+    assert(found.score == 0)
+    assert(found.indices.len() == 0)
+    assert(helper_score_clamped("", "") == .Some(0))
 }
 
-test "test_smart_case" {
+test "testMatchedIndicesAreReported" {
+    let r1 = helper_indices("mrs", "src/main.rs")
+    assert(r1.len() == 3)
+    assert(r1[0] == 4)
+    assert(r1[1] == 9)
+    assert(r1[2] == 10)
+    let r2 = helper_indices("main", "src/main.rs")
+    assert(r2.len() == 4)
+    assert(r2[0] == 4)
+    assert(r2[1] == 5)
+    assert(r2[2] == 6)
+    assert(r2[3] == 7)
+}
+
+test "testSmartCase" {
     assert(helper_is_match("main", "src/MAIN.rs"))
     assert(helper_is_match("MAIN", "src/MAIN.rs"))
     assert(helper_is_match("Main", "src/Main.rs"))
@@ -47,46 +111,429 @@ test "test_smart_case" {
     assert(!helper_is_match("maiN", "src/main.rs"))
 }
 
-test "test_scoring_preferences" {
+test "testExactCasePreferred" {
     assert(helper_score("main", "src/main.rs") > helper_score("main", "src/MAIN.rs"))
-    assert(helper_score("main", "src/main.rs") > helper_score("main", "src/my_app/init.rs"))
-    assert(helper_score("tb", "test_bar.rs") > helper_score("tb", "testbar.rs"))
-    assert(helper_score("fb", "fooBar.rs") > helper_score("fb", "foobar.rs"))
-    assert(helper_score("sr", "src/file.rs") > helper_score("sr", "asr/file.rs"))
-    assert(helper_score("util", "src/util.rs") > helper_score("util", "util/file.rs"))
 }
 
-test "test_empty_and_unicode" {
-    let empty = fuzzy_match_str("", "src/main.rs")
-    let .Some(m) = empty else { assert(false); return }
-    assert(m.score == 0)
-    assert(m.indices.len() == 0)
+test "testConsecutiveBeatsScattered" {
+    assert(helper_score("main", "src/main.rs") > helper_score("main", "src/my_app/init.rs"))
+    let a = helper_score_clamped("main", "src/main.rs")
+    let b = helper_score_clamped("main", "src/my_app/init.rs")
+    assert(a is .Some(_))
+    assert(b is .Some(_))
+    let .Some(va) = a else { return }
+    let .Some(vb) = b else { return }
+    assert(va > vb)
+}
+
+test "testWordBoundaryBonus" {
+    assert(helper_score("tb", "test_bar.rs") > helper_score("tb", "testbar.rs"))
+    assert(helper_score("tb", "test-bar.rs") > helper_score("tb", "testbar.rs"))
+    assert(helper_score("tb", "test.bar.rs") > helper_score("tb", "testbar.rs"))
+}
+
+test "testCamelCaseBonus" {
+    assert(helper_score("fb", "fooBar.rs") > helper_score("fb", "foobar.rs"))
+    assert(helper_score("mw", "myWidget.rs") > helper_score("mw", "mywidget.rs"))
+    assert(helper_score("xp", "XMLParser.rs") > helper_score("xp", "XMLparser.rs"))
+}
+
+test "testPathSeparatorBonus" {
+    assert(helper_score("sr", "src/file.rs") > helper_score("sr", "asr/file.rs"))
+    assert(helper_score("fb", "foo/bar.rs") > helper_score("fb", "fobar.rs"))
+}
+
+test "testFilenameBeatsDirectory" {
+    assert(helper_score("util", "src/util.rs") > helper_score("util", "util/file.rs"))
+    assert(helper_score("m", "src/main.rs") > helper_score("m", "src/xm.rs"))
+}
+
+test "testRankingMRSPrefersMain" {
+    let cands = [
+        "src/models.rs", "murus/file.txt", "src/mouse.rs", "src/main.rs", "README.md",
+        "src/lib.rs"
+    ]
+    let hits = helper_top_k("mrs", cands, 3)
+    assert(hits.len() == 3)
+    assert(hits[0].index == 3)
+    let idx = helper_indices("mrs", "src/main.rs")
+    assert(idx.len() == 3)
+    assert(idx[0] == 4)
+    assert(idx[1] == 9)
+    assert(idx[2] == 10)
+    let j: u64 = 1
+    while j < hits.len() {
+        assert(hits[j - 1].score >= hits[j].score)
+        j += 1
+    }
+}
+
+test "testRankingOrdersExpectedFirst" {
+    let cands = ["src/my_app/init.rs", "src/main.rs", "domain.rs"]
+    let hits = helper_top_k("main", cands, 3)
+    assert(hits.len() == 3)
+    assert(hits[0].index == 1)
+}
+
+test "testUnicodeIndicesAreCharacterIndices" {
+    let i1 = helper_indices("mé", "src/mé.rs")
+    assert(i1.len() == 2)
+    assert(i1[0] == 4)
+    assert(i1[1] == 5)
+    assert(!helper_is_match("mé", "src/me.rs"))
+    assert(!helper_is_match("Mé", "src/mé.rs"))
+    assert(helper_is_match("Mé", "src/Mé.rs"))
+    let i2 = helper_indices("rs", "sré/main.rs")
+    assert(i2.len() == 2)
+    assert(i2[0] == 9)
+    assert(i2[1] == 10)
+}
+
+test "testUnicodeCaseFolding" {
     assert(helper_is_match("ä", "ÄPFEL.rs"))
     assert(!helper_is_match("Ä", "äpfel.rs"))
+    assert(helper_is_match("Ä", "Äpfel.rs"))
+    assert(helper_is_match("σ", "ΣΣ.rs"))
+    assert(!helper_is_match("Σ", "σωσ"))
+    assert(!helper_is_match("ς", "ΣΣ.rs"))
     assert(!helper_is_match("i", "İ.rs"))
     assert(!helper_is_match("ss", "ß.rs"))
-    assert(helper_is_match("σ", "ΣΣ.rs"))
-    assert(!helper_is_match("ς", "ΣΣ.rs"))
+    assert(!helper_is_match("ß", "SS.rs"))
 }
 
-test "test_batch" {
-    let flat_bytes: [u8] = "src/main.rssrc/lib.rssrc/models.rs"
-    let offsets: [u32] = [0, 11, 21, 34]
-    let scores = Vec.with_capacity<i32>(3)
-    scores.push(0)
-    scores.push(0)
-    scores.push(0)
-    let found = Vec.with_capacity<u8>(3)
-    found.push(0)
-    found.push(0)
-    found.push(0)
-    let status = fuzzy_batch_scores_bytes(
-        "mrs", flat_bytes, offsets, mut scores.view_of_mut(), mut found.view_of_mut()
-    )
+test "testLongCandidatesMatch" {
+    let candidate = ""
+    let i: u64 = 0
+    while i < 500 {
+        std.text.push_scalar(mut candidate, 97)
+        i += 1
+    }
+    candidate.push("src/main.rs")
+    let m = helper_match("mrs", candidate)
+    let .Some(found) = m else { assert(false); return }
+    assert(found.indices.len() == 3)
+    assert(found.indices[0] == 504)
+    assert(found.indices[1] == 509)
+    assert(found.indices[2] == 510)
+}
+
+test "testTopKEdgeCases" {
+    let cands = ["src/main.rs", "src/lib.rs"]
+    assert(helper_top_k("mrs", cands, 0).len() == 0)
+    let empty = Vec.new<str>()
+    assert(helper_top_k("mrs", empty.view_of(), 5).len() == 0)
+    let hits = helper_top_k("mrs", cands, 10)
+    assert(hits.len() == 1)
+    assert(hits[0].index == 0)
+    let empty_hits = helper_top_k("", cands, 2)
+    assert(empty_hits.len() == 2)
+    assert(empty_hits[0].index == 0)
+    let hi: u64 = 0
+    while hi < empty_hits.len() {
+        assert(empty_hits[hi].score == 0)
+        assert(helper_match("", cands[hi]).unwrap_or(FuzzyResult { score: -1, indices: Vec.new<u32>() }).indices.len() == 0)
+        hi += 1
+    }
+    let ties = ["a/main.rs", "b/main.rs", "c/main.rs"]
+    let tie_hits = helper_top_k("main", ties, 3)
+    assert(tie_hits.len() == 3)
+    assert(tie_hits[0].index == 0)
+    assert(tie_hits[1].index == 1)
+    assert(tie_hits[2].index == 2)
+    assert(tie_hits[0].score == tie_hits[1].score)
+    assert(tie_hits[1].score == tie_hits[2].score)
+}
+
+test "testTopKOverManyCandidatesFindsExpected" {
+    let cands = Vec.with_capacity<str>(20001)
+    let i: u64 = 0
+    while i < 20000 {
+        let s = "src/module_"
+        std.text.push_u64(mut s, i)
+        s.push("/file_")
+        std.text.push_u64(mut s, i)
+        s.push(".rs")
+        cands.push(move s)
+        i += 1
+    }
+    cands.push("src/main.rs")
+    let hits = helper_top_k("mrs", cands.view_of(), 5)
+    assert(hits.len() == 5)
+    assert(hits[0].index == 20000)
+    let j: u64 = 1
+    while j < hits.len() {
+        assert(hits[j - 1].score >= hits[j].score)
+        j += 1
+    }
+}
+
+fn helper_batch_one(q: str, c: str) -> i32 {
+    let qb: [u8] = q
+    let cb: [u8] = c
+    let offsets: [u32] = [0, cb.len().to_u32()]
+    let scores = Vec.with_capacity<i32>(1)
+    scores.push(std.i32.MIN)
+    let status = fuzzy_batch_scores_bytes(qb, cb, offsets, mut scores.view_of_mut())
     assert(status == 0)
-    assert(found[0] == 1)
-    assert(found[1] == 0)
-    assert(found[2] == 1)
-    assert(scores[0] == helper_score("mrs", "src/main.rs"))
-    assert(scores[2] == helper_score("mrs", "src/models.rs"))
+    scores[0]
+}
+
+fn helper_check_agree(q: str, c: str) {
+    let m = helper_match(q, c)
+    let batch = helper_batch_one(q, c)
+    let clamped = helper_score_clamped(q, c)
+    match m {
+        .Some(found) => {
+            assert(batch == found.score)
+            let clamped_want: i32 = if found.score < 0 { 0 } else { found.score }
+            assert(clamped == .Some(clamped_want.to_u32()))
+        }
+        .None => {
+            assert(batch == std.i32.MIN)
+            assert(clamped is .None)
+        }
+    }
+}
+
+test "testScoreAndMatchAgree" {
+    helper_check_agree("mrs", "src/main.rs")
+    helper_check_agree("main", "src/my_app/init.rs")
+    helper_check_agree("fb", "fooBar.rs")
+    helper_check_agree("util", "util/file.rs")
+    helper_check_agree("Mé", "src/Mé.rs")
+    helper_check_agree("xyz", "src/main.rs")
+
+    let long = ""
+    let li: u64 = 0
+    while li < 64 {
+        std.text.push_scalar(mut long, 97)
+        li += 1
+    }
+    let cands = Vec.with_capacity<str>(6)
+    cands.push("src/main.rs")
+    cands.push("src/models.rs")
+    cands.push("README.md")
+    cands.push("src/Mé.rs")
+    cands.push("")
+    cands.push(move long)
+
+    let queries = ["", "mrs", "Mé", "xyz", "a"]
+    for q in queries {
+        let batch = helper_batch(q, cands.view_of())
+        assert(batch.len() == cands.len())
+        let i: u64 = 0
+        while i < cands.len() {
+            match helper_match(q, cands[i]) {
+                .Some(found) => assert(batch[i] == found.score)
+                .None => assert(batch[i] == std.i32.MIN)
+            }
+            i += 1
+        }
+    }
+    let empty = Vec.new<str>()
+    assert(helper_batch("mrs", empty.view_of()).len() == 0)
+}
+
+test "testFuzzyScoreClampsNegative" {
+    let candidate = ""
+    let i: u64 = 0
+    while i < 200 {
+        std.text.push_scalar(mut candidate, 97)
+        i += 1
+    }
+    candidate.push("z")
+    let m = helper_match("z", candidate)
+    let .Some(found) = m else { assert(false); return }
+    assert(found.indices.len() == 1)
+    assert(found.indices[0] == 200)
+    assert(found.score < 0)
+    assert(helper_score_clamped("z", candidate) == .Some(0))
+    assert(helper_batch_one("z", candidate) == found.score)
+}
+
+test "testCombiningQuery" {
+    let comb = "e"
+    std.text.push_scalar(mut comb, 769)
+    let pre = "é"
+    let i1 = helper_indices(comb, comb)
+    assert(i1.len() == 2)
+    assert(i1[0] == 0)
+    assert(i1[1] == 1)
+    assert(!helper_is_match(comb, pre))
+    assert(!helper_is_match(pre, comb))
+    let i2 = helper_indices(pre, "xéy")
+    assert(i2.len() == 1)
+    assert(i2[0] == 1)
+}
+
+test "testTopKWithMaxK" {
+    let cands = ["src/main.rs", "src/lib.rs", "src/models.rs", "README.md"]
+    let hits = helper_top_k("mrs", cands, std.u64.MAX)
+    assert(hits.len() == 2)
+    assert(hits[0].index == 0)
+    let j: u64 = 0
+    while j < hits.len() {
+        assert(cands[hits[j].index] != "README.md")
+        j += 1
+    }
+}
+
+@derive(Copy)
+struct SplitMixLite {
+    state: u64
+}
+
+@overflow(wrap)
+fn SplitMixLite.next(mut r: SplitMixLite) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z1 = (r.state ^ (r.state >> 30)) * 0xBF58_476D_1CE4_E5B9
+    let z2 = (z1 ^ (z1 >> 27)) * 0x94D0_49BB_1331_11EB
+    z2 ^ (z2 >> 31)
+}
+
+const PROP_ALPHABET: [u8; 11] = [97, 98, 109, 114, 115, 65, 77, 47, 95, 46, 32]
+
+fn prop_rand_string(mut rng: SplitMixLite, max_len: u64) -> str {
+    let n = rng.next() % (max_len + 1)
+    let s = std.text.with_capacity(16)
+    let i: u64 = 0
+    while i < n {
+        let idx = rng.next() % 11
+        let b = PROP_ALPHABET[idx]
+        std.text.push_scalar(mut s, b.to_u32())
+        i += 1
+    }
+    s
+}
+
+fn align_score_ascii(q: [u8], c: [u8], positions: [u32], start: u64) -> i32 {
+    let total: i32 = 0
+    let prev: Option<u64> = .None
+    let i: u64 = 0
+    while i < q.len() {
+        let pos = positions[i].to_u64()
+        let exact: i32 = if c[pos] == q[i] { 1 } else { 0 }
+        total += SCORE_MATCH + exact
+        let bonus = position_bonus_ascii(c, c.len(), pos, start)
+        match prev {
+            .Some(p) => {
+                if p + 1 == pos {
+                    total += if bonus > BONUS_CONSECUTIVE { bonus } else { BONUS_CONSECUTIVE }
+                } else {
+                    total += bonus + gap_penalty(pos - p - 1)
+                }
+            }
+            .None => {
+                total += bonus + PENALTY_LEADING_PER_CHAR * pos.to_i32()
+            }
+        }
+        prev = .Some(pos)
+        i += 1
+    }
+    match prev {
+        .Some(last) => {
+            total += PENALTY_TRAILING_PER_CHAR * (c.len() - 1 - last).to_i32()
+        }
+        .None => {}
+    }
+    total
+}
+
+fn brute_rec(
+    q: [u8],
+    c: [u8],
+    cs: bool,
+    qi: u64,
+    from: u64,
+    start: u64,
+    chosen: Vec<u32>
+) -> Option<i32> {
+    if qi == q.len() {
+        return .Some(align_score_ascii(q, c, chosen.view_of(), start))
+    }
+    let qv = q[qi]
+    let best: Option<i32> = .None
+    let pos: u64 = from
+    while pos < c.len() {
+        let eq = if cs {
+            c[pos] == qv
+        } else {
+            ascii_lower_byte(c[pos]) == ascii_lower_byte(qv)
+        }
+        if eq {
+            let next_chosen = chosen.clone()
+            next_chosen.push(pos.to_u32())
+            let result = brute_rec(q, c, cs, qi + 1, pos + 1, start, next_chosen)
+            match result {
+                .Some(score) => {
+                    best = match best {
+                        .Some(existing) => .Some(if existing > score { existing } else { score }),
+                        .None => .Some(score)
+                    }
+                }
+                .None => {}
+            }
+        }
+        pos += 1
+    }
+    best
+}
+
+fn brute_best(q: [u8], c: [u8], cs: bool) -> Option<i32> {
+    if q.len() == 0 { return .Some(0) }
+    if q.len() > c.len() { return .None }
+    brute_rec(q, c, cs, 0, 0, filename_start_ascii(c), Vec.new<u32>())
+}
+
+fn query_has_ascii_upper(q: [u8]) -> bool {
+    for b in q {
+        if b >= 65 && b <= 90 { return true }
+    }
+    false
+}
+
+test "testPropertyAlignmentOptimalAndSubsequence" {
+    let rng = SplitMixLite { state: 0xABCDE }
+    let iteration: u64 = 0
+    while iteration < 300 {
+        let q = prop_rand_string(mut rng, 5)
+        let c = prop_rand_string(mut rng, 9)
+        let qb: [u8] = q
+        let cb: [u8] = c
+        let m = fuzzy_match_str(q, c)
+        let mut_checked: u64 = 0
+        match m {
+            .Some(found) => {
+                mut_checked += 1
+                assert(found.indices.len() == qb.len())
+                let prev: i64 = -1
+                let i: u64 = 0
+                while i < found.indices.len() {
+                    let ci = found.indices[i]
+                    assert(ci.to_i64() > prev)
+                    assert(ascii_lower_byte(cb[ci.to_u64()]) == ascii_lower_byte(qb[i]))
+                    prev = ci.to_i64()
+                    i += 1
+                }
+            }
+            .None => {}
+        }
+        if qb.len() == 0 {
+            match m {
+                .Some(found) => assert(found.score == 0),
+                .None => assert(false)
+            }
+        } else if qb.len() <= 3 {
+            let cs = query_has_ascii_upper(qb)
+            let best = brute_best(qb, cb, cs)
+            mut_checked += 1
+            match (m, best) {
+                (.Some(found), .Some(bs)) => assert(found.score == bs),
+                (.None, .None) => {}
+                _ => assert(false)
+            }
+        }
+        assert(mut_checked > 0 || qb.len() > 3)
+        iteration += 1
+    }
 }

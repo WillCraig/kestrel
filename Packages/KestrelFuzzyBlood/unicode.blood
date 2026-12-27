@@ -98,6 +98,7 @@ fn fuzzy_eq_unit(ascii: bool, a: u32, b: u32, cs: bool) -> bool {
     fuzzy_eq_scalar(a, b, cs)
 }
 
+@derive(Copy)
 struct DecodedUnits {
     value: u32
     len: u64

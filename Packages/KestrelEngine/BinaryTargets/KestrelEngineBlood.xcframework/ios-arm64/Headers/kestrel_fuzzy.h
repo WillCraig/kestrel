@@ -22,9 +22,10 @@
 extern "C" {
 #endif
 
-extern int32_t kestrel_fuzzy_batch_scores(const uint8_t *query_ptr, size_t query_len, const uint8_t *candidates_ptr, size_t candidates_len, const uint32_t *offsets_ptr, size_t offsets_len, int32_t *scores_ptr, size_t scores_len, uint8_t *found_ptr, size_t found_len);
+extern int32_t kestrel_fuzzy_batch_scores(const uint8_t *query_ptr, size_t query_len, const uint8_t *candidates_ptr, size_t candidates_len, const uint32_t *offsets_ptr, size_t offsets_len, int32_t *scores_ptr, size_t scores_len);
 extern int64_t kestrel_fuzzy_match(const uint8_t *query_ptr, size_t query_len, const uint8_t *candidate_ptr, size_t candidate_len, uint32_t *out_indices_ptr, size_t out_indices_len, uint32_t *out_count_ptr, size_t out_count_len);
 extern int64_t kestrel_fuzzy_score(const uint8_t *query_ptr, size_t query_len, const uint8_t *candidate_ptr, size_t candidate_len);
+extern int32_t kestrel_fuzzy_top_k(const uint8_t *query_ptr, size_t query_len, const uint8_t *candidates_ptr, size_t candidates_len, const uint32_t *offsets_ptr, size_t offsets_len, uint64_t k, uint64_t *out_indices_ptr, size_t out_indices_len, int32_t *out_scores_ptr, size_t out_scores_len, uint32_t *out_count_ptr, size_t out_count_len);
 
 /* Embedding runtime: a foreign thread registers its exit hook (its arena is adopted
    by its first allocation), and every refused call leaves a zero sentinel plus this

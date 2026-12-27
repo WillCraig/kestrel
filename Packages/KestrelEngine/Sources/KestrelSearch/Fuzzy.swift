@@ -188,9 +188,8 @@ public func fuzzyScore(_ query: String, _ candidate: String) -> UInt32? {
     return UInt32(max(0, Int32(score)))
 }
 
-public func fuzzyBatchScores(_ query: String, _ candidates: [String]) -> [Int32?] {
+private func flattenCandidates(_ candidates: [String]) -> ([UInt8], [UInt32]) {
     let n = candidates.count
-    if n == 0 { return [] }
     var flat = [UInt8]()
     flat.reserveCapacity(n * 16)
     var offsets = [UInt32](repeating: 0, count: n + 1)
@@ -198,64 +197,64 @@ public func fuzzyBatchScores(_ query: String, _ candidates: [String]) -> [Int32?
         flat.append(contentsOf: candidate.utf8)
         offsets[i + 1] = UInt32(flat.count)
     }
-    var scores = [Int32](repeating: 0, count: n)
-    var found = [UInt8](repeating: 0, count: n)
+    return (flat, offsets)
+}
+
+public func fuzzyBatchScores(_ query: String, _ candidates: [String]) -> [Int32?] {
+    let n = candidates.count
+    if n == 0 { return [] }
+    let (flat, offsets) = flattenCandidates(candidates)
+    var scores = [Int32](repeating: Int32.min, count: n)
     _ = withUTF8(query) { qb in
         flat.withUnsafeBufferPointer { fb in
             offsets.withUnsafeBufferPointer { ob in
                 scores.withUnsafeMutableBufferPointer { sb in
-                    found.withUnsafeMutableBufferPointer { nb in
-                        kestrel_fuzzy_batch_scores(
-                            qb.baseAddress, qb.count, fb.baseAddress, fb.count,
-                            ob.baseAddress, ob.count, sb.baseAddress, sb.count,
-                            nb.baseAddress, nb.count)
-                    }
+                    kestrel_fuzzy_batch_scores(
+                        qb.baseAddress, qb.count, fb.baseAddress, fb.count,
+                        ob.baseAddress, ob.count, sb.baseAddress, sb.count)
                 }
             }
         }
     }
     var result = [Int32?](repeating: nil, count: n)
-    for i in 0..<n where found[i] != 0 {
+    for i in 0..<n where scores[i] != Int32.min {
         result[i] = scores[i]
     }
     return result
 }
 
 public func fuzzyTopK(_ query: String, _ candidates: [String], _ k: Int) -> [ScoredCandidate] {
-    if k == 0 || candidates.isEmpty { return [] }
-    let scores = fuzzyBatchScores(query, candidates)
-    struct Entry {
-        var score: Int32
-        var index: Int
-    }
-    var entries: [Entry] = []
-    entries.reserveCapacity(min(k, candidates.count))
-    for (idx, scoreOpt) in scores.enumerated() {
-        guard let score = scoreOpt else { continue }
-        if entries.count < k {
-            entries.append(Entry(score: score, index: idx))
-        } else {
-            var worstIdx = 0
-            var j = 1
-            while j < entries.count {
-                let e = entries[j]
-                let w = entries[worstIdx]
-                if e.score < w.score || (e.score == w.score && e.index > w.index) {
-                    worstIdx = j
+    if k <= 0 || candidates.isEmpty { return [] }
+    let capacity = min(k, candidates.count)
+    let (flat, offsets) = flattenCandidates(candidates)
+    var outIndices = [UInt64](repeating: 0, count: capacity)
+    var outScores = [Int32](repeating: 0, count: capacity)
+    var outCount: UInt32 = 0
+    _ = withUTF8(query) { qb in
+        flat.withUnsafeBufferPointer { fb in
+            offsets.withUnsafeBufferPointer { ob in
+                outIndices.withUnsafeMutableBufferPointer { ib in
+                    outScores.withUnsafeMutableBufferPointer { sb in
+                        kestrel_fuzzy_top_k(
+                            qb.baseAddress, qb.count, fb.baseAddress, fb.count,
+                            ob.baseAddress, ob.count, UInt64(k),
+                            ib.baseAddress, ib.count, sb.baseAddress, sb.count,
+                            &outCount, 1)
+                    }
                 }
-                j += 1
-            }
-            let worst = entries[worstIdx]
-            if score > worst.score || (score == worst.score && idx < worst.index) {
-                entries[worstIdx] = Entry(score: score, index: idx)
             }
         }
     }
-    entries.sort { a, b in a.score != b.score ? a.score > b.score : a.index < b.index }
-    return entries.prefix(k).map { e in
-        let matched = fuzzyMatch(query, candidates[e.index])
-        return ScoredCandidate(
-            candidate: candidates[e.index], index: e.index, score: e.score,
-            indices: matched?.indices ?? [])
+    let n = Int(outCount)
+    var result: [ScoredCandidate] = []
+    result.reserveCapacity(n)
+    for i in 0..<n {
+        let idx = Int(outIndices[i])
+        let score = outScores[i]
+        let matched = fuzzyMatch(query, candidates[idx])
+        result.append(ScoredCandidate(
+            candidate: candidates[idx], index: idx, score: score,
+            indices: matched?.indices ?? []))
     }
+    return result
 }
