@@ -1,0 +1,92 @@
+namespace kestrel.fuzzy
+
+fn helper_is_match(q: str, c: str) -> bool {
+    fuzzy_match_str(q, c) is .Some(_)
+}
+
+fn helper_score(q: str, c: str) -> i32 {
+    match fuzzy_match_str(q, c) {
+        .Some(m) => m.score,
+        .None => -99999
+    }
+}
+
+fn helper_indices(q: str, c: str) -> Vec<u32> {
+    match fuzzy_match_str(q, c) {
+        .Some(m) => m.indices,
+        .None => Vec.new<u32>()
+    }
+}
+
+test "test_subsequence" {
+    assert(helper_is_match("mrs", "src/main.rs"))
+    assert(!helper_is_match("xyz", "src/main.rs"))
+    assert(!helper_is_match("main", ""))
+    assert(!helper_is_match("longerquery", "short"))
+    assert(!helper_is_match("nm", "main"))
+}
+
+test "test_indices" {
+    let i1 = helper_indices("mrs", "src/main.rs")
+    assert(i1.len() == 3)
+    assert(i1[0] == 4)
+    assert(i1[1] == 9)
+    assert(i1[2] == 10)
+    let i2 = helper_indices("main", "src/main.rs")
+    assert(i2.len() == 4)
+    assert(i2[0] == 4)
+    assert(i2[3] == 7)
+}
+
+test "test_smart_case" {
+    assert(helper_is_match("main", "src/MAIN.rs"))
+    assert(helper_is_match("MAIN", "src/MAIN.rs"))
+    assert(helper_is_match("Main", "src/Main.rs"))
+    assert(!helper_is_match("Main", "src/main.rs"))
+    assert(!helper_is_match("M", "src/main.rs"))
+    assert(!helper_is_match("maiN", "src/main.rs"))
+}
+
+test "test_scoring_preferences" {
+    assert(helper_score("main", "src/main.rs") > helper_score("main", "src/MAIN.rs"))
+    assert(helper_score("main", "src/main.rs") > helper_score("main", "src/my_app/init.rs"))
+    assert(helper_score("tb", "test_bar.rs") > helper_score("tb", "testbar.rs"))
+    assert(helper_score("fb", "fooBar.rs") > helper_score("fb", "foobar.rs"))
+    assert(helper_score("sr", "src/file.rs") > helper_score("sr", "asr/file.rs"))
+    assert(helper_score("util", "src/util.rs") > helper_score("util", "util/file.rs"))
+}
+
+test "test_empty_and_unicode" {
+    let empty = fuzzy_match_str("", "src/main.rs")
+    let .Some(m) = empty else { assert(false); return }
+    assert(m.score == 0)
+    assert(m.indices.len() == 0)
+    assert(helper_is_match("ä", "ÄPFEL.rs"))
+    assert(!helper_is_match("Ä", "äpfel.rs"))
+    assert(!helper_is_match("i", "İ.rs"))
+    assert(!helper_is_match("ss", "ß.rs"))
+    assert(helper_is_match("σ", "ΣΣ.rs"))
+    assert(!helper_is_match("ς", "ΣΣ.rs"))
+}
+
+test "test_batch" {
+    let flat_bytes: [u8] = "src/main.rssrc/lib.rssrc/models.rs"
+    let offsets: [u32] = [0, 11, 21, 34]
+    let scores = Vec.with_capacity<i32>(3)
+    scores.push(0)
+    scores.push(0)
+    scores.push(0)
+    let found = Vec.with_capacity<u8>(3)
+    found.push(0)
+    found.push(0)
+    found.push(0)
+    let status = fuzzy_batch_scores_bytes(
+        "mrs", flat_bytes, offsets, mut scores.view_of_mut(), mut found.view_of_mut()
+    )
+    assert(status == 0)
+    assert(found[0] == 1)
+    assert(found[1] == 0)
+    assert(found[2] == 1)
+    assert(scores[0] == helper_score("mrs", "src/main.rs"))
+    assert(scores[2] == helper_score("mrs", "src/models.rs"))
+}
