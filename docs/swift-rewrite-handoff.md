@@ -174,17 +174,25 @@ Fresh starter brief for the next execution thread. Contracts and per-module stat
    - Flip `Packages/KestrelEngine` and `Packages/KestrelRemoteDaemon` targets from Swift 5 language
      mode to Swift 6 strict concurrency and keep package tests/benches green. App target may follow
      after S11.
-7. **S11 — Rust removal (approval given, execute only after S4–S10 green and Rust baselines/test
-   ports captured):**
-   - Will granted explicit S11 approval on 2026-12-23 ("if you feel it is time, then you could
-     delete the rust"). Coordinator policy: land S11 as a separate PR **after** S4–S10 are green and
-     Rust criterion baselines / remaining Rust test references are captured (needed for S10 report).
-   - Delete `core/`, `Frameworks/KestrelCore.xcframework`, `Sources/Kestrel/Bridge/*`, and core build
-     scripts; move any still-used pure-Swift files out of `Bridge/` so it can be removed; update
-     `project.yml` (drop XCFramework dependency), `.github/workflows/ci.yml`, README, CONTRIBUTING,
-     LICENSING; regenerate Xcode project; run full local gate (package tests, app unit, serial UI +
-     strict accessibility audit on iPad simulator, device build, licenses). Never commit generated
-     `Kestrel.xcodeproj`, `Sources/Kestrel/Info.plist`, `.build`, `DerivedData`, `Frameworks`.
+7. **S11 — Rust removal: DONE 2026-12-26** (Will's direct instruction:
+   "Delete rust core. Do it right now and merge to main. I don't want rust";
+   supersedes the execute-after-S10 sequencing policy above).
+   - Deleted `core/` (266 `.rs` files, 19 crates), `scripts/build-core-xcframework.sh`,
+     and `Sources/Kestrel/Bridge/KestrelEditorHandle.swift` (the last Rust C-ABI
+     importer; zero callers remained — tests had been ported off it in S4-T).
+     The gitignored `Frameworks/KestrelCore.xcframework` is gone locally and
+     nothing regenerates it.
+   - Moved the still-used pure-Swift files out of `Bridge/` into
+     `Sources/Kestrel/EngineBridge/` (CoreFindEngine, CoreRecoveryStore,
+     CoreRemoteWorkspace, CoreTaskProblems, CoreTaskRunner, KestrelCore).
+   - Updated `project.yml` (XCFramework dependency dropped), `.github/workflows/ci.yml`
+     (Rust toolchain/cache/build steps removed), README, CONTRIBUTING, LICENSING,
+     `.gitignore`, `codegraph.json`, and `scripts/check-vendored-licenses.sh`
+     (Swift resources are now canonical; the byte-compare against `core/` is gone).
+   - Verification: package tests, app unit tests, license check, and simulator +
+     device builds run on the S11 branch before merge (see the PR). Never commit
+     generated `Kestrel.xcodeproj`, `Sources/Kestrel/Info.plist`, `.build`,
+     `DerivedData`, `Frameworks`.
 
 ## Known remaining module gaps / documented limits
 
@@ -251,16 +259,9 @@ Fresh starter brief for the next execution thread. Contracts and per-module stat
   `xcodebuild` across agents — do not overwrite it). Do not run parallel heavy gates outside it.
   If `/tmp/kestrel-shell-gate.lock` is stale from a dead PID, shlock handles it; verify no live
   waiter or remove only if holder PID is dead.
-- **Simulator / XCFramework:** simulator `2EDAB2B7-71E6-4D04-B27B-C3693F2F0D62`
-  (`Keyflow-Rune-iPad-Air-4`). Prebuilt dual-slice (device + simulator) XCFramework cache is at
-  `/Users/willy/Library/Caches/kestrel-rewrite/KestrelCore-dual.xcframework`; copy it into the
-  worktree:
-  ```sh
-  mkdir -p Frameworks
-  cp -R /Users/willy/Library/Caches/kestrel-rewrite/KestrelCore-dual.xcframework Frameworks/KestrelCore.xcframework
-  ```
-  Never run `scripts/build-core-xcframework.sh` or swap slices unless intentionally rebuilding Rust
-  (not needed while the cache works). Always use worktree-local `-derivedDataPath "$PWD/DerivedData"`,
+- **Simulator:** use a booted iPad Air (4th gen) simulator by UDID from
+  `xcrun simctl list devices available`. There is no XCFramework to copy or
+  rebuild since S11 removed Rust (2026-12-26). Always use worktree-local `-derivedDataPath "$PWD/DerivedData"`,
   `CODE_SIGNING_ALLOWED=NO` (and `CODE_SIGNING_REQUIRED=NO` for simulator resource-bundle signing
   quirks), and `-parallel-testing-enabled NO` for serial UI suites. Run `xcodegen generate` after
   any `project.yml` edit; never commit generated `Kestrel.xcodeproj` or `Sources/Kestrel/Info.plist`.
@@ -288,5 +289,6 @@ Fresh starter brief for the next execution thread. Contracts and per-module stat
     -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO -derivedDataPath "$PWD/DerivedData"
   scripts/check-vendored-licenses.sh
   ```
-- **S11 approval note:** recorded above; keep Rust baseline/remote fixtures until S10 report and
-  remaining test references have been captured in a separate S11 PR.
+- **S11 executed 2026-12-26** on Will's direct instruction (see item 7 above); the Rust
+  tree, its XCFramework build, and the C-ABI editor handle are deleted. Historical
+  Rust references in the test ledger / older docs are kept as port history.

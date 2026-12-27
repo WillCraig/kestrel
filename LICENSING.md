@@ -17,11 +17,11 @@ our own designs from first principles.
 ## Dependencies
 
 Only permissive licenses: MIT, Apache-2.0, BSD-2/3, ISC, Zlib, Unicode-3.0, MPL-2.0 (file-level,
-case by case). No GPL, LGPL, AGPL or SSPL dependencies. A cargo-deny license check enforces this
-(tracked in the backlog).
+case by case). No GPL, LGPL, AGPL or SSPL dependencies. `scripts/check-vendored-licenses.sh`
+enforces the vendored-tree-sitter provenance and license-marker rules.
 
-Preferred building blocks: `ropey` (or our own SumTree rope), `tree-sitter` + permissive grammar
-crates, `gix` (gitoxide), `lsp-types`, `russh`, `wgpu` / Metal, `criterion`.
+Preferred building blocks: our own Swift engine (`Packages/KestrelEngine`: rope buffer,
+tree-sitter syntax via the vendored C grammars, git, LSP, SSH/remote), Metal rendering.
 
 Tree-sitter query files (`highlights.scm` etc.) must come from MIT/Apache grammar repos or be
 written here — never from Zed's `languages/` directory.

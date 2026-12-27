@@ -23,19 +23,19 @@ if [ -d "$ROOT/Packages" ]; then
     fi
 fi
 
-# 3. Resource bytes must match the Rust core copies (doc §3 byte-identical assets).
-for pair in \
-  "core/assets/themes/kestrel-day.json:Packages/KestrelEngine/Sources/KestrelTheme/Resources/kestrel-day.json" \
-  "core/assets/themes/kestrel-night.json:Packages/KestrelEngine/Sources/KestrelTheme/Resources/kestrel-night.json" \
-  "core/assets/themes/kestrel-night-high-contrast.json:Packages/KestrelEngine/Sources/KestrelTheme/Resources/kestrel-night-high-contrast.json" \
-  "core/crates/commands/assets/keymaps/default.json:Packages/KestrelEngine/Sources/KestrelCommands/Resources/default.json" \
-  "core/crates/commands/assets/keymaps/vim.json:Packages/KestrelEngine/Sources/KestrelCommands/Resources/vim.json" \
-  "core/crates/vim/assets/ideavimrc:Packages/KestrelEngine/Sources/KestrelVim/Resources/ideavimrc"
+# 3. The Swift engine's bundled resources (formerly byte-identical copies
+# of the Rust core's assets; the Swift copies are canonical since S11)
+# must be present and non-empty.
+for dst in \
+  "Packages/KestrelEngine/Sources/KestrelTheme/Resources/kestrel-day.json" \
+  "Packages/KestrelEngine/Sources/KestrelTheme/Resources/kestrel-night.json" \
+  "Packages/KestrelEngine/Sources/KestrelTheme/Resources/kestrel-night-high-contrast.json" \
+  "Packages/KestrelEngine/Sources/KestrelCommands/Resources/default.json" \
+  "Packages/KestrelEngine/Sources/KestrelCommands/Resources/vim.json" \
+  "Packages/KestrelEngine/Sources/KestrelVim/Resources/ideavimrc"
 do
-    src=${pair%%:*}
-    dst=${pair#*:}
-    if ! cmp -s "$ROOT/$src" "$ROOT/$dst"; then
-        echo "resource drift: $dst differs from $src" >&2
+    if [ ! -s "$ROOT/$dst" ]; then
+        echo "missing or empty resource: $dst" >&2
         fail=1
     fi
 done

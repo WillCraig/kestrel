@@ -75,12 +75,8 @@ targets:
             UIApplicationShortcutItemTitle: New Scratch File
             UIApplicationShortcutItemIconType: UIApplicationShortcutIconTypeAdd
     dependencies:
-      # Built by scripts/build-core-xcframework.sh (gitignored; regenerate
-      # after cloning). Static library — linked into the app, not embedded.
-      - framework: Frameworks/KestrelCore.xcframework
-        embed: false
-      # Native Swift engine modules adopted slice by slice (S4 onward);
-      # the legacy C ABI stays linked until S11 removes Rust.
+      # Native Swift engine modules (S11 removed the Rust core;
+      # Packages/KestrelEngine is the engine).
       - package: KestrelEngine
         product: KestrelBuffer
       - package: KestrelEngine
