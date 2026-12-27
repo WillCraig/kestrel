@@ -1,0 +1,198 @@
+namespace kestrel.regex
+
+fn test_find(pattern: str, options_bits: u32, text: str, from_byte: u64, from_scalar: u64) -> Option<Vec<u64>> {
+    let options = RegexOptions.from_bits(options_bits)
+    let program = try { compile_pattern(pattern, options)? } catch { RegexError.InvalidPattern(_) => return .None }
+    let slots_len = 2 * (program.words[1].to_u32().to_u64() + 1)
+    let out = Vec.with_capacity<u64>(slots_len)
+    let i: u64 = 0
+    while i < slots_len {
+        out.push(SLOT_UNSET)
+        i += 1
+    }
+    let bytes: [u8] = text
+    if !search_into(program.words.view_of(), bytes, from_byte, from_scalar, mut out.view_of_mut()) {
+        return .None
+    }
+    .Some(out)
+}
+
+fn span(pattern: str, options_bits: u32, text: str) -> Option<(u64, u64)> {
+    match test_find(pattern, options_bits, text, 0, 0) {
+        .Some(slots) => .Some((slot_scalar(slots[0]), slot_scalar(slots[1]))),
+        .None => .None
+    }
+}
+
+fn assert_span(pattern: str, options_bits: u32, text: str, start: u64, end: u64) {
+    match span(pattern, options_bits, text) {
+        .Some(r) => {
+            assert(r.0 == start)
+            assert(r.1 == end)
+        }
+        .None => assert(false)
+    }
+}
+
+fn assert_no_span(pattern: str, options_bits: u32, text: str) {
+    assert(span(pattern, options_bits, text) is .None)
+}
+
+const DEFAULT_OPTIONS: u32 = 2
+const CI_OPTIONS: u32 = 3
+
+test "test_literals" {
+    assert_span("abc", DEFAULT_OPTIONS, "xxabcxx", 2, 5)
+    assert_no_span("abc", DEFAULT_OPTIONS, "ab")
+    assert_span("a\\.b\\+c", DEFAULT_OPTIONS, "--a.b+c--", 2, 7)
+    assert_span("a\\tb", DEFAULT_OPTIONS, "x\ta\tb", 2, 5)
+    assert_span("\\x41\\x{3B1}", DEFAULT_OPTIONS, "Aα", 0, 2)
+    assert_span("\\u03B1\\U0001F600", DEFAULT_OPTIONS, "α😀", 0, 2)
+}
+
+test "test_scalar_offsets" {
+    assert_span("hello", DEFAULT_OPTIONS, "héllo hello", 6, 11)
+    assert_span("hé", DEFAULT_OPTIONS, "héllo", 0, 2)
+    assert_span("a", DEFAULT_OPTIONS, "😀a", 1, 2)
+    assert_span("😀b", DEFAULT_OPTIONS, "x😀b", 1, 3)
+}
+
+test "test_dot_and_anchors" {
+    assert_span("(?s).", DEFAULT_OPTIONS, "\na", 0, 1)
+    assert_span("(?s:.)(?-s:.)", DEFAULT_OPTIONS, "\na", 0, 2)
+    assert_no_span("(?s:.)(?-s:.)", DEFAULT_OPTIONS, "\n\n")
+    assert_span("^[0-9]+", DEFAULT_OPTIONS, "a1\n22 b333\n4", 3, 5)
+    assert_span("[0-9]+$", DEFAULT_OPTIONS, "a1\n22 b333\n4", 1, 2)
+    assert_span("(?m)^b", 0, "a\nb", 2, 3)
+    assert_no_span("^b", 0, "a\nb")
+    assert_no_span("\\Ab", 0, "a\nb")
+    assert_span("\\A", 0, "abc", 0, 0)
+}
+
+test "test_word_boundaries" {
+    assert_span("\\bcat\\b", DEFAULT_OPTIONS, "cat scatter cat _cat cat_", 0, 3)
+    assert_span("\\Bcat\\B", DEFAULT_OPTIONS, "scatter cat", 1, 4)
+    assert_span("\\<cat\\>", DEFAULT_OPTIONS, "cat scatter cat", 0, 3)
+    assert_span("\\b{start}cat", DEFAULT_OPTIONS, "cat scatter", 0, 3)
+    assert_span("cat\\b{end}", DEFAULT_OPTIONS, "cat scatter", 0, 3)
+    assert_span("\\bé\\b", DEFAULT_OPTIONS, "aé é", 3, 4)
+}
+
+test "test_classes_and_unicode" {
+    assert_span("[a-z]+", DEFAULT_OPTIONS, "ab12cd", 0, 2)
+    assert_span("[^0-9]+", DEFAULT_OPTIONS, "ab12cd34", 0, 2)
+    assert_span("[\\dA-F]+", DEFAULT_OPTIONS, "x12AFz", 1, 5)
+    assert_span("[\\p{Greek}]+", DEFAULT_OPTIONS, "abαβγz", 2, 5)
+    assert_span("\\d+", DEFAULT_OPTIONS, "a12b٣4c", 1, 3)
+    assert_span("\\w+", DEFAULT_OPTIONS, "héllo_42!", 0, 8)
+    assert_span("\\p{L}+", DEFAULT_OPTIONS, "abc123αβγ", 0, 3)
+    assert_span("\\p{Greek}+", DEFAULT_OPTIONS, "abc αβγ ς", 4, 7)
+    assert_span("\\p{gc=Lu}", DEFAULT_OPTIONS, "aB", 1, 2)
+    assert_span("\\p{Cyrillic}+", DEFAULT_OPTIONS, "abЖЯ", 2, 4)
+    assert_span("\\P{Greek}+", DEFAULT_OPTIONS, "aαb", 0, 1)
+    assert_span("\\p{Any}+", DEFAULT_OPTIONS, "a\n😀", 0, 3)
+    assert_span("\\p{White_Space}+", DEFAULT_OPTIONS, "a \tb", 1, 3)
+}
+
+test "test_groups_captures" {
+    let m = test_find("(\\w+)-(\\d+)", DEFAULT_OPTIONS, "ab-12 cd-3", 0, 0)
+    let .Some(slots) = m else { assert(false); return }
+    assert(slot_scalar(slots[0]) == 0)
+    assert(slot_scalar(slots[1]) == 5)
+    assert(slot_scalar(slots[2]) == 0)
+    assert(slot_scalar(slots[3]) == 2)
+    assert(slot_scalar(slots[4]) == 3)
+    assert(slot_scalar(slots[5]) == 5)
+
+    let optional = test_find("(a)(b)?", DEFAULT_OPTIONS, "a", 0, 0)
+    let .Some(s2) = optional else { assert(false); return }
+    assert(s2[4] == SLOT_UNSET)
+
+    let repeated = test_find("(?:(\\w)(\\d))+", DEFAULT_OPTIONS, "a1b2", 0, 0)
+    let .Some(s3) = repeated else { assert(false); return }
+    assert(slot_scalar(s3[2]) == 2)
+    assert(slot_scalar(s3[3]) == 3)
+}
+
+test "test_alternation_priority" {
+    assert_span("a|ab", DEFAULT_OPTIONS, "ab", 0, 1)
+    assert_span("ab|a", DEFAULT_OPTIONS, "ab", 0, 2)
+    assert_span("(?:foo|foobar)baz", DEFAULT_OPTIONS, "foobarbaz", 0, 9)
+    assert_span("(a|ab)c", DEFAULT_OPTIONS, "abc", 0, 3)
+    assert_span("a|", DEFAULT_OPTIONS, "ba", 0, 0)
+}
+
+test "test_quantifiers" {
+    assert_span("a+", DEFAULT_OPTIONS, "baaa", 1, 4)
+    assert_span("a+?", DEFAULT_OPTIONS, "baaa", 1, 2)
+    assert_span("a*", DEFAULT_OPTIONS, "baa", 0, 0)
+    assert_span("a{2,3}", DEFAULT_OPTIONS, "aaaa", 0, 3)
+    assert_span("a{2,3}?", DEFAULT_OPTIONS, "aaaa", 0, 2)
+    assert_span("a{2,}", DEFAULT_OPTIONS, "aaaa", 0, 4)
+    assert_span("a{0,2}", DEFAULT_OPTIONS, "aaa", 0, 2)
+    assert_span("ab+", DEFAULT_OPTIONS, "abbb", 0, 4)
+    assert_span("a.*b", DEFAULT_OPTIONS, "a1b2b", 0, 5)
+    assert_span("a.*?b", DEFAULT_OPTIONS, "a1b2b", 0, 3)
+    assert_span("(?U)a+", DEFAULT_OPTIONS, "aaa", 0, 1)
+    assert_span("(?U)a+?", DEFAULT_OPTIONS, "aaa", 0, 3)
+    assert_span("(?:a?){2,4}", DEFAULT_OPTIONS, "aaa", 0, 3)
+    assert_span("(?:(?:a*)*)b", DEFAULT_OPTIONS, "aaab", 0, 4)
+}
+
+test "test_flags_and_unicode_folding" {
+    assert_span("(?i)abc", DEFAULT_OPTIONS, "xAbC", 1, 4)
+    assert_no_span("(?i:ab)c", DEFAULT_OPTIONS, "ABC")
+    assert_span("a(?i)b", DEFAULT_OPTIONS, "aB", 0, 2)
+    assert_span("(?x)a b  # comment\nc", DEFAULT_OPTIONS, "xxabcxx", 2, 5)
+    assert_span("école", CI_OPTIONS, "ÉCOLE école", 0, 5)
+    assert_span("(?i)é", DEFAULT_OPTIONS, "É", 0, 1)
+    assert_span("(?i)ς", DEFAULT_OPTIONS, "Σ", 0, 1)
+    assert_span("(?i)k", DEFAULT_OPTIONS, "\u{212A}", 0, 1)
+    assert_no_span("(?i)ß", DEFAULT_OPTIONS, "SS")
+    assert_span("(?i)[^a]", DEFAULT_OPTIONS, "b", 0, 1)
+    assert_no_span("(?i)[^a]", DEFAULT_OPTIONS, "A")
+    assert_span("(?i)\\p{Lu}+", DEFAULT_OPTIONS, "abc", 0, 3)
+}
+
+test "test_find_from_context" {
+    assert_span_from("a", "a b a", 1, 4, 5)
+    let word = test_find("\\bfoo", DEFAULT_OPTIONS, "foo", 1, 1)
+    assert(word is .None)
+    let later = test_find("\\bfoo", DEFAULT_OPTIONS, "xfoo foo", 1, 1)
+    let .Some(slots) = later else { assert(false); return }
+    assert(slot_scalar(slots[0]) == 5)
+}
+
+fn assert_span_from(pattern: str, text: str, from_scalar: u64, start: u64, end: u64) {
+    // Compute byte offset for ASCII here.
+    let m = test_find(pattern, DEFAULT_OPTIONS, text, from_scalar, from_scalar)
+    let .Some(slots) = m else { assert(false); return }
+    assert(slot_scalar(slots[0]) == start)
+    assert(slot_scalar(slots[1]) == end)
+}
+
+test "test_errors" {
+    let invalid = [
+        "(?=a)", "(?!a)", "(?<=a)", "(?>a)", "(?#comment)", "(?P>name)",
+        "(a)\\1", "\\0", "\\1", "\\k<name>", "\\g<1>", "\\", "a\\", "\\q",
+        "\\x", "\\xG0", "\\x{", "\\x{110000}", "\\x{D800}", "\\u12",
+        "\\p", "\\p{}", "\\p{UnknownProperty}", "\\p{sc=NoSuchScript}",
+        "(", "(abc", ")", "(?:abc", "(?i:abc", "(?i", "(?P<name>abc",
+        "[", "[abc", "[a-", "[^", "[]", "[z-a]", "[a-\\d]", "[a[b]]",
+        "[a&&b]", "[a--b]", "[a~~b]", "[\\b]", "*a", "+", "?", "{2}a",
+        "a{", "a{2", "a{2,", "a{2,3", "a{2,1}", "a{,2}", "a{foo}",
+        "a{2}{3}", "a**", "a++", "a*+", "a+?+", "a???", "a{10001}",
+        "(?:a{1000}){1000}", "(?z)", "(?i-i)", "(?i-)", "(?-)", "(?)",
+        "(?imsx!", "(?R)a", "(?-u)a", "(?P<>a)", "(?P<1a>a)",
+        "(?P<a>a)(?P<a>b)", "(?<abc"
+    ]
+    for pattern in invalid {
+        let ok = try { let _ = compile_pattern(pattern, RegexOptions.from_bits(DEFAULT_OPTIONS))?; true } catch { RegexError.InvalidPattern(_) => false }
+        assert(!ok)
+    }
+    let valid = ["", "a|", "(?:)", "}", "]", "^*", "(?u)é", "a{300}"]
+    for pattern in valid {
+        let ok = try { let _ = compile_pattern(pattern, RegexOptions.from_bits(DEFAULT_OPTIONS))?; true } catch { RegexError.InvalidPattern(_) => false }
+        assert(ok)
+    }
+}

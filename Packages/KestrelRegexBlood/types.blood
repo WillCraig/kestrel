@@ -1,0 +1,59 @@
+namespace kestrel.regex
+
+/// Typed error for pattern compilation failures.
+@derive(Eq)
+pub enum RegexError {
+    InvalidPattern(str)
+}
+
+pub fn format_error(e: RegexError) -> str {
+    match e {
+        RegexError.InvalidPattern(msg) => {
+            let out = "invalid regex: "
+            out.push(msg)
+            out
+        }
+    }
+}
+
+@derive(Copy)
+pub struct RegexOptions {
+    bits: u32
+}
+
+const OPT_CASE_INSENSITIVE: u32 = 1
+const OPT_MULTI_LINE: u32 = 2
+const OPT_DOT_MATCHES_NEWLINE: u32 = 4
+const OPT_IGNORE_WHITESPACE: u32 = 8
+
+pub fn RegexOptions.from_bits(bits: u32) -> RegexOptions {
+    RegexOptions { bits }
+}
+
+pub fn RegexOptions.case_insensitive(o: RegexOptions) -> bool { (o.bits & OPT_CASE_INSENSITIVE) != 0 }
+pub fn RegexOptions.multi_line(o: RegexOptions) -> bool { (o.bits & OPT_MULTI_LINE) != 0 }
+pub fn RegexOptions.dot_matches_newline(o: RegexOptions) -> bool { (o.bits & OPT_DOT_MATCHES_NEWLINE) != 0 }
+pub fn RegexOptions.ignore_whitespace(o: RegexOptions) -> bool { (o.bits & OPT_IGNORE_WHITESPACE) != 0 }
+
+@derive(Copy, Eq)
+enum AnchorKind {
+    StartLine
+    EndLine
+    StartText
+    EndText
+    WordBoundary
+    NonWordBoundary
+    WordStart
+    WordEnd
+    WordStartHalf
+    WordEndHalf
+}
+
+@derive(Copy, Eq)
+struct ParseFlags {
+    case_insensitive: bool
+    multi_line: bool
+    dot_matches_newline: bool
+    ignore_whitespace: bool
+    swap_greed: bool
+}

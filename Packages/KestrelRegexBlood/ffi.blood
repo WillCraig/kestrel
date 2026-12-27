@@ -1,0 +1,66 @@
+namespace kestrel.regex
+
+// C ABI for the Swift KestrelRegex wrapper. Programs are flat u64 word
+// buffers owned by the caller; there are no handles or global state.
+
+fn write_error(msg: str, mut err: [u8]) {
+    let cap = err.len()
+    if cap == 0 { return }
+    let n = msg.len()
+    let i: u64 = 0
+    while i < n && i + 1 < cap {
+        err[i] = std.text.byte(msg, i)
+        i += 1
+    }
+    err[i] = 0
+}
+
+@export("kestrel_regex_compile")
+pub fn kestrel_regex_compile(
+    pattern: [u8],
+    options: u32,
+    mut out_program: [u64],
+    mut err: [u8]
+) -> u64 {
+    let pattern_str = try {
+        std.text.from_utf8_slice(pattern)?
+    } catch {
+        std.Malformed { .. } => {
+            write_error("pattern is not valid UTF-8", mut err)
+            return 0
+        }
+    }
+    let program = try {
+        compile_pattern(pattern_str, RegexOptions.from_bits(options))?
+    } catch {
+        RegexError.InvalidPattern(msg) => {
+            write_error(msg, mut err)
+            return 0
+        }
+    }
+    let words = program.words
+    let needed = words.len()
+    if out_program.len() >= needed {
+        let i: u64 = 0
+        while i < needed {
+            out_program[i] = words[i]
+            i += 1
+        }
+    }
+    needed
+}
+
+@export("kestrel_regex_search")
+pub fn kestrel_regex_search(
+    program: [u64],
+    text: [u8],
+    from_byte: u64,
+    from_scalar: u64,
+    mut out_slots: [u64]
+) -> i32 {
+    if program.len() < 8 || program[0] != PROGRAM_MAGIC {
+        return -1
+    }
+    let found = search_into(program, text, from_byte, from_scalar, mut out_slots)
+    if found { 1 } else { 0 }
+}

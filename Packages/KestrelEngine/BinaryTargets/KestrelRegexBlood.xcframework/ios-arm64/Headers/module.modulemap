@@ -1,0 +1,4 @@
+module KestrelRegexBlood {
+    header "kestrel_regex.h"
+    export *
+}

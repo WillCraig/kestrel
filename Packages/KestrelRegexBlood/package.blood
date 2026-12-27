@@ -1,0 +1,8 @@
+/// KestrelRegex rewritten in Blood: linear-time Thompson NFA regex engine with
+/// a C ABI for the Swift KestrelRegex module.
+Package {
+    name: "kestrel.regex"
+    toolchain: "0.0.24"
+    caps: []
+    ffi: Ffi { symbols: ["kestrel_regex_*"] }
+}

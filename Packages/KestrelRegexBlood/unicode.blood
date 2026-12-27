@@ -1,0 +1,619 @@
+namespace kestrel.regex
+
+// Unicode predicates, property resolution, simple case folding and
+// character-class matching. Tables live in unicode_tables.blood and
+// script_tables.blood.
+
+@inline
+fn ascii_lower_value(v: u32) -> u32 {
+    if v >= 65 && v <= 90 { v + 32 } else { v }
+}
+
+@inline
+fn is_ascii_digit_value(v: u32) -> bool { v >= 48 && v <= 57 }
+
+@inline
+fn is_ascii_alpha_value(v: u32) -> bool {
+    (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
+}
+
+@inline
+fn is_ascii_alnum_value(v: u32) -> bool {
+    is_ascii_alpha_value(v) || is_ascii_digit_value(v)
+}
+
+fn hex_digit(v: u32) -> Option<u32> {
+    if v >= 48 && v <= 57 { return .Some(v - 48) }
+    if v >= 65 && v <= 70 { return .Some(v - 65 + 10) }
+    if v >= 97 && v <= 102 { return .Some(v - 97 + 10) }
+    .None
+}
+
+fn general_category_id(v: u32) -> u32 {
+    let lo: u64 = 0
+    let hi: u64 = CAT_COUNT
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if CAT_STARTS[mid] <= v { lo = mid } else { hi = mid }
+    }
+    CAT_IDS[lo]
+}
+
+fn general_category(v: u32) -> GenCat {
+    let lo: u64 = 0
+    let hi: u64 = CAT_COUNT
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if CAT_STARTS[mid] <= v { lo = mid } else { hi = mid }
+    }
+    match CAT_IDS[lo] {
+        0 => .UppercaseLetter
+        1 => .LowercaseLetter
+        2 => .TitlecaseLetter
+        3 => .ModifierLetter
+        4 => .OtherLetter
+        5 => .NonspacingMark
+        6 => .SpacingMark
+        7 => .EnclosingMark
+        8 => .DecimalNumber
+        9 => .LetterNumber
+        10 => .OtherNumber
+        11 => .ConnectorPunctuation
+        12 => .DashPunctuation
+        13 => .OpenPunctuation
+        14 => .ClosePunctuation
+        15 => .InitialPunctuation
+        16 => .FinalPunctuation
+        17 => .OtherPunctuation
+        18 => .MathSymbol
+        19 => .CurrencySymbol
+        20 => .ModifierSymbol
+        21 => .OtherSymbol
+        22 => .SpaceSeparator
+        23 => .LineSeparator
+        24 => .ParagraphSeparator
+        25 => .Control
+        26 => .Format
+        27 => .Surrogate
+        28 => .PrivateUse
+        _ => .Unassigned
+    }
+}
+
+fn in_flat_ranges(ranges: [u32], count: u64, v: u32) -> bool {
+    if count == 0 { return false }
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let start = ranges[mid * 2]
+        let end = ranges[mid * 2 + 1]
+        if v < start {
+            hi = mid
+        } else if v > end {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+@inline
+fn lookup_case_map(from: [u32], to: [u32], count: u64, v: u32) -> Option<u32> {
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let key = from[mid]
+        if v < key {
+            hi = mid
+        } else if v > key {
+            lo = mid + 1
+        } else {
+            return .Some(to[mid])
+        }
+    }
+    .None
+}
+
+fn is_alphabetic(v: u32) -> bool {
+    if v < 128 { return is_ascii_alpha_value(v) }
+    in_flat_ranges(ALPHA_RANGES, ALPHA_COUNT, v)
+}
+
+fn is_digit_scalar(v: u32) -> bool {
+    if v < 128 { return is_ascii_digit_value(v) }
+    general_category(v) == GenCat.DecimalNumber
+}
+
+fn is_word_scalar(v: u32) -> bool {
+    if v < 128 {
+        return is_ascii_alnum_value(v) || v == 95
+    }
+    if is_alphabetic(v) { return true }
+    match general_category(v) {
+        .NonspacingMark | .SpacingMark | .EnclosingMark
+            | .DecimalNumber | .ConnectorPunctuation => true,
+        _ => v == 0x200C || v == 0x200D
+    }
+}
+
+fn is_whitespace_scalar(v: u32) -> bool {
+    if v < 128 {
+        return v == 32 || (v >= 9 && v <= 13)
+    }
+    in_flat_ranges(SPACE_RANGES, SPACE_COUNT, v)
+}
+
+fn fold_scalar(v: u32) -> u32 {
+    if v < 128 { return ascii_lower_value(v) }
+    match lookup_case_map(FOLD_FROM, FOLD_TO, FOLD_COUNT, v) {
+        .Some(mapped) => mapped,
+        .None => v
+    }
+}
+
+fn single_lowercase(v: u32) -> Option<u32> {
+    if v < 128 { return .Some(ascii_lower_value(v)) }
+    lookup_case_map(LOWER_FROM, LOWER_TO, LOWER_COUNT, v)
+}
+
+fn single_uppercase(v: u32) -> Option<u32> {
+    if v < 128 {
+        if v >= 97 && v <= 122 { return .Some(v - 32) }
+        return .Some(v)
+    }
+    lookup_case_map(UPPER_FROM, UPPER_TO, UPPER_COUNT, v)
+}
+
+@inline
+fn literal_matches(scalar: u32, target: u32, case_insensitive: bool) -> bool {
+    if scalar == target { return true }
+    if !case_insensitive { return false }
+    if scalar < 128 && target < 128 {
+        return ascii_lower_value(scalar) == ascii_lower_value(target)
+    }
+    fold_scalar(scalar) == fold_scalar(target)
+}
+
+fn is_high_surrogate(v: u32) -> bool { v >= 0xD800 && v <= 0xDFFF }
+fn is_valid_scalar(v: u32) -> bool { v <= 0x10FFFF && !is_high_surrogate(v) }
+
+fn major_category_of(v: u32) -> u8 {
+    match general_category(v) {
+        .UppercaseLetter | .LowercaseLetter | .TitlecaseLetter
+            | .ModifierLetter | .OtherLetter => 0x4C,
+        .NonspacingMark | .SpacingMark | .EnclosingMark => 0x4D,
+        .DecimalNumber | .LetterNumber | .OtherNumber => 0x4E,
+        .ConnectorPunctuation | .DashPunctuation | .OpenPunctuation
+            | .ClosePunctuation | .InitialPunctuation | .FinalPunctuation
+            | .OtherPunctuation => 0x50,
+        .MathSymbol | .CurrencySymbol | .ModifierSymbol | .OtherSymbol => 0x53,
+        .SpaceSeparator | .LineSeparator | .ParagraphSeparator => 0x5A,
+        _ => 0x43
+    }
+}
+
+// MARK: - Scripts
+
+@derive(Copy, Eq)
+enum ScriptId {
+    Latin
+    Greek
+    Cyrillic
+    Arabic
+    Hebrew
+    Han
+    Hiragana
+    Katakana
+    Hangul
+    Devanagari
+    Thai
+}
+
+fn script_matches(script: ScriptId, v: u32) -> bool {
+    match script {
+        .Latin => in_flat_ranges(SCRIPT_LATIN_RANGES, SCRIPT_LATIN_RANGES_COUNT, v),
+        .Greek => in_flat_ranges(SCRIPT_GREEK_RANGES, SCRIPT_GREEK_RANGES_COUNT, v),
+        .Cyrillic => in_flat_ranges(SCRIPT_CYRILLIC_RANGES, SCRIPT_CYRILLIC_RANGES_COUNT, v),
+        .Arabic => in_flat_ranges(SCRIPT_ARABIC_RANGES, SCRIPT_ARABIC_RANGES_COUNT, v),
+        .Hebrew => in_flat_ranges(SCRIPT_HEBREW_RANGES, SCRIPT_HEBREW_RANGES_COUNT, v),
+        .Han => in_flat_ranges(SCRIPT_HAN_RANGES, SCRIPT_HAN_RANGES_COUNT, v),
+        .Hiragana => in_flat_ranges(SCRIPT_HIRAGANA_RANGES, SCRIPT_HIRAGANA_RANGES_COUNT, v),
+        .Katakana => in_flat_ranges(SCRIPT_KATAKANA_RANGES, SCRIPT_KATAKANA_RANGES_COUNT, v),
+        .Hangul => in_flat_ranges(SCRIPT_HANGUL_RANGES, SCRIPT_HANGUL_RANGES_COUNT, v),
+        .Devanagari => in_flat_ranges(SCRIPT_DEVANAGARI_RANGES, SCRIPT_DEVANAGARI_RANGES_COUNT, v),
+        .Thai => in_flat_ranges(SCRIPT_THAI_RANGES, SCRIPT_THAI_RANGES_COUNT, v)
+    }
+}
+
+// MARK: - Property predicates
+
+@derive(Eq)
+enum PropertyPredicate {
+    Category(GenCat)
+    MajorCategory(u8)
+    Script(ScriptId)
+    Word
+    Digit
+    Whitespace
+    Alphabetic
+    Ascii
+    Any
+    Assigned
+}
+
+fn predicate_raw_matches(pred: PropertyPredicate, v: u32) -> bool {
+    match pred {
+        .Category(cat) => general_category(v) == cat,
+        .MajorCategory(major) => major_category_of(v) == major,
+        .Script(script) => script_matches(script, v),
+        .Word => is_word_scalar(v),
+        .Digit => is_digit_scalar(v),
+        .Whitespace => is_whitespace_scalar(v),
+        .Alphabetic => is_alphabetic(v),
+        .Ascii => v <= 0x7F,
+        .Any => true,
+        .Assigned => general_category(v) != GenCat.Unassigned
+    }
+}
+
+enum ClassAtom {
+    Range { lo: u32, hi: u32 }
+    Predicate { pred: PropertyPredicate, negated: bool }
+}
+
+pub struct CharClass {
+    negated: bool
+    case_insensitive: bool
+    atoms: Vec<ClassAtom>
+    ascii_bits_lo: u64
+    ascii_bits_hi: u64
+}
+
+fn class_atoms_positive(atoms: [ClassAtom], v: u32) -> bool {
+    for atom in atoms {
+        match atom {
+            ClassAtom.Range { lo, hi } => {
+                if v >= lo && v <= hi { return true }
+            }
+            ClassAtom.Predicate { pred, negated } => {
+                let matched = predicate_raw_matches(pred, v)
+                if if negated { !matched } else { matched } { return true }
+            }
+        }
+    }
+    false
+}
+
+fn class_matches_slow(negated: bool, case_insensitive: bool, atoms: [ClassAtom], v: u32) -> bool {
+    let positive = class_atoms_positive(atoms, v)
+    if !positive && case_insensitive {
+        let folded = fold_scalar(v)
+        if folded != v && class_atoms_positive(atoms, folded) {
+            positive = true
+        } else {
+            let matched_alt = false
+            match single_lowercase(v) {
+                .Some(lower) => {
+                    if lower != v && lower != folded && class_atoms_positive(atoms, lower) {
+                        matched_alt = true
+                    }
+                }
+                .None => {}
+            }
+            if !matched_alt {
+                match single_uppercase(v) {
+                    .Some(upper) => {
+                        if upper != v && upper != folded && class_atoms_positive(atoms, upper) {
+                            matched_alt = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if matched_alt { positive = true }
+        }
+    }
+    if negated { !positive } else { positive }
+}
+
+fn char_class_build(move atoms: Vec<ClassAtom>, negated: bool, case_insensitive: bool) -> CharClass {
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let v: u32 = 0
+    while v < 128 {
+        if class_matches_slow(negated, case_insensitive, atoms.view_of(), v) {
+            if v < 64 {
+                lo |= 1u64 << v.to_u64()
+            } else {
+                hi |= 1u64 << (v - 64).to_u64()
+            }
+        }
+        v += 1
+    }
+    CharClass {
+        negated,
+        case_insensitive,
+        atoms,
+        ascii_bits_lo: lo,
+        ascii_bits_hi: hi
+    }
+}
+
+@inline
+fn char_class_matches(cc: CharClass, v: u32) -> bool {
+    if v < 128 {
+        if v < 64 { return ((cc.ascii_bits_lo >> v.to_u64()) & 1u64) != 0 }
+        return ((cc.ascii_bits_hi >> (v - 64).to_u64()) & 1u64) != 0
+    }
+    class_matches_slow(cc.negated, cc.case_insensitive, cc.atoms.view_of(), v)
+}
+
+
+// MARK: - Flat bytecode class representation
+
+fn script_matches_id(id: u32, v: u32) -> bool {
+    match id {
+        0 => in_flat_ranges(SCRIPT_LATIN_RANGES, SCRIPT_LATIN_RANGES_COUNT, v),
+        1 => in_flat_ranges(SCRIPT_GREEK_RANGES, SCRIPT_GREEK_RANGES_COUNT, v),
+        2 => in_flat_ranges(SCRIPT_CYRILLIC_RANGES, SCRIPT_CYRILLIC_RANGES_COUNT, v),
+        3 => in_flat_ranges(SCRIPT_ARABIC_RANGES, SCRIPT_ARABIC_RANGES_COUNT, v),
+        4 => in_flat_ranges(SCRIPT_HEBREW_RANGES, SCRIPT_HEBREW_RANGES_COUNT, v),
+        5 => in_flat_ranges(SCRIPT_HAN_RANGES, SCRIPT_HAN_RANGES_COUNT, v),
+        6 => in_flat_ranges(SCRIPT_HIRAGANA_RANGES, SCRIPT_HIRAGANA_RANGES_COUNT, v),
+        7 => in_flat_ranges(SCRIPT_KATAKANA_RANGES, SCRIPT_KATAKANA_RANGES_COUNT, v),
+        8 => in_flat_ranges(SCRIPT_HANGUL_RANGES, SCRIPT_HANGUL_RANGES_COUNT, v),
+        9 => in_flat_ranges(SCRIPT_DEVANAGARI_RANGES, SCRIPT_DEVANAGARI_RANGES_COUNT, v),
+        10 => in_flat_ranges(SCRIPT_THAI_RANGES, SCRIPT_THAI_RANGES_COUNT, v),
+        _ => false
+    }
+}
+
+fn predicate_tag(pred: PropertyPredicate) -> (u32, u32) {
+    match pred {
+        .Category(cat) => (0, gen_category_id(cat)),
+        .MajorCategory(major) => (1, major.to_u32()),
+        .Script(script) => (2, script_internal_id(script)),
+        .Word => (3, 0),
+        .Digit => (4, 0),
+        .Whitespace => (5, 0),
+        .Alphabetic => (6, 0),
+        .Ascii => (7, 0),
+        .Any => (8, 0),
+        .Assigned => (9, 0)
+    }
+}
+
+fn predicate_matches_tag(tag: u32, param: u32, v: u32) -> bool {
+    if tag == 0 { return general_category_id(v) == param }
+    if tag == 1 { return major_category_of(v).to_u32() == param }
+    if tag == 2 { return script_matches_id(param, v) }
+    if tag == 3 { return is_word_scalar(v) }
+    if tag == 4 { return is_digit_scalar(v) }
+    if tag == 5 { return is_whitespace_scalar(v) }
+    if tag == 6 { return is_alphabetic(v) }
+    if tag == 7 { return v <= 127 }
+    if tag == 8 { return true }
+    if tag == 9 { return general_category_id(v) != 29 }
+    false
+}
+
+fn script_internal_id(script: ScriptId) -> u32 {
+    match script {
+        .Latin => 0, .Greek => 1, .Cyrillic => 2, .Arabic => 3,
+        .Hebrew => 4, .Han => 5, .Hiragana => 6, .Katakana => 7,
+        .Hangul => 8, .Devanagari => 9, .Thai => 10
+    }
+}
+
+fn gen_category_id(cat: GenCat) -> u32 {
+    match cat {
+        .UppercaseLetter => 0, .LowercaseLetter => 1, .TitlecaseLetter => 2,
+        .ModifierLetter => 3, .OtherLetter => 4, .NonspacingMark => 5,
+        .SpacingMark => 6, .EnclosingMark => 7, .DecimalNumber => 8,
+        .LetterNumber => 9, .OtherNumber => 10, .ConnectorPunctuation => 11,
+        .DashPunctuation => 12, .OpenPunctuation => 13, .ClosePunctuation => 14,
+        .InitialPunctuation => 15, .FinalPunctuation => 16, .OtherPunctuation => 17,
+        .MathSymbol => 18, .CurrencySymbol => 19, .ModifierSymbol => 20,
+        .OtherSymbol => 21, .SpaceSeparator => 22, .LineSeparator => 23,
+        .ParagraphSeparator => 24, .Control => 25, .Format => 26,
+        .Surrogate => 27, .PrivateUse => 28, .Unassigned => 29
+    }
+}
+
+fn class_atoms_positive_blob(words: [u64], atoms_off: u64, start: u32, count: u32, v: u32) -> bool {
+    let base = atoms_off + start.to_u64() * 2
+    let i: u64 = 0
+    while i < count.to_u64() {
+        let w0 = words[base + i * 2]
+        let w1 = words[base + i * 2 + 1]
+        if (w0 >> 63) == 0 {
+            let lo = w0.to_u32()
+            let hi = w1.to_u32()
+            if v >= lo && v <= hi { return true }
+        } else {
+            let negated = ((w0 >> 62) & 1) != 0
+            let tag = ((w0 >> 32) & 0x3FFF_FFFF).to_u32()
+            let param = (w0 & 0xFFFF_FFFF).to_u32()
+            let matched = predicate_matches_tag(tag, param, v)
+            if if negated { !matched } else { matched } { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn class_matches_words(
+    words: [u64],
+    classes_off: u64,
+    atoms_off: u64,
+    class_index: u32,
+    v: u32
+) -> bool {
+    let off = classes_off + class_index.to_u64() * 4
+    if v < 128 {
+        if v < 64 {
+            return ((words[off + 1] >> v.to_u64()) & 1) != 0
+        }
+        return ((words[off + 2] >> (v - 64).to_u64()) & 1) != 0
+    }
+    let flags = words[off]
+    let negated = (flags & 1) != 0
+    let ci = (flags & 2) != 0
+    let packed = words[off + 3]
+    let start = (packed & 0xFFFF_FFFF).to_u32()
+    let count = (packed >> 32).to_u32()
+    let positive = class_atoms_positive_blob(words, atoms_off, start, count, v)
+    if !positive && ci {
+        let folded = fold_scalar(v)
+        if folded != v && class_atoms_positive_blob(words, atoms_off, start, count, folded) {
+            positive = true
+        } else {
+            let matched_alt = false
+            match single_lowercase(v) {
+                .Some(lower) => {
+                    if lower != v && lower != folded
+                        && class_atoms_positive_blob(words, atoms_off, start, count, lower) {
+                        matched_alt = true
+                    }
+                }
+                .None => {}
+            }
+            if !matched_alt {
+                match single_uppercase(v) {
+                    .Some(upper) => {
+                        if upper != v && upper != folded
+                            && class_atoms_positive_blob(words, atoms_off, start, count, upper) {
+                            matched_alt = true
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            if matched_alt { positive = true }
+        }
+    }
+    if negated { !positive } else { positive }
+}
+
+// MARK: - Property name resolution
+
+fn normalize_property(scalars: [u32]) -> str {
+    let out = std.text.with_capacity(32)
+    for v in scalars {
+        if v == 95 || v == 45 || v == 32 { continue }
+        let c = if v >= 65 && v <= 90 { v + 32 } else { v }
+        if c < 128 {
+            std.text.push_byte(mut out, c.to_u8())
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+fn category_predicate(name: str) -> Option<PropertyPredicate> {
+    if name == "l" || name == "letter" { return .Some(.MajorCategory(0x4C)) }
+    if name == "lu" || name == "uppercaseletter" { return .Some(.Category(.UppercaseLetter)) }
+    if name == "ll" || name == "lowercaseletter" { return .Some(.Category(.LowercaseLetter)) }
+    if name == "lt" || name == "titlecaseletter" { return .Some(.Category(.TitlecaseLetter)) }
+    if name == "lm" || name == "modifierletter" { return .Some(.Category(.ModifierLetter)) }
+    if name == "lo" || name == "otherletter" { return .Some(.Category(.OtherLetter)) }
+    if name == "m" || name == "mark" || name == "combiningmark" { return .Some(.MajorCategory(0x4D)) }
+    if name == "mn" || name == "nonspacingmark" { return .Some(.Category(.NonspacingMark)) }
+    if name == "mc" || name == "spacingmark" { return .Some(.Category(.SpacingMark)) }
+    if name == "me" || name == "enclosingmark" { return .Some(.Category(.EnclosingMark)) }
+    if name == "n" || name == "number" { return .Some(.MajorCategory(0x4E)) }
+    if name == "nd" || name == "decimalnumber" { return .Some(.Category(.DecimalNumber)) }
+    if name == "nl" || name == "letternumber" { return .Some(.Category(.LetterNumber)) }
+    if name == "no" || name == "othernumber" { return .Some(.Category(.OtherNumber)) }
+    if name == "p" || name == "punctuation" { return .Some(.MajorCategory(0x50)) }
+    if name == "pc" || name == "connectorpunctuation" { return .Some(.Category(.ConnectorPunctuation)) }
+    if name == "pd" || name == "dashpunctuation" { return .Some(.Category(.DashPunctuation)) }
+    if name == "ps" || name == "openpunctuation" { return .Some(.Category(.OpenPunctuation)) }
+    if name == "pe" || name == "closepunctuation" { return .Some(.Category(.ClosePunctuation)) }
+    if name == "pi" || name == "initialpunctuation" { return .Some(.Category(.InitialPunctuation)) }
+    if name == "pf" || name == "finalpunctuation" { return .Some(.Category(.FinalPunctuation)) }
+    if name == "po" || name == "otherpunctuation" { return .Some(.Category(.OtherPunctuation)) }
+    if name == "s" || name == "symbol" { return .Some(.MajorCategory(0x53)) }
+    if name == "sm" || name == "mathsymbol" { return .Some(.Category(.MathSymbol)) }
+    if name == "sc" || name == "currencysymbol" { return .Some(.Category(.CurrencySymbol)) }
+    if name == "sk" || name == "modifiersymbol" { return .Some(.Category(.ModifierSymbol)) }
+    if name == "so" || name == "othersymbol" { return .Some(.Category(.OtherSymbol)) }
+    if name == "z" || name == "separator" { return .Some(.MajorCategory(0x5A)) }
+    if name == "zs" || name == "spaceseparator" { return .Some(.Category(.SpaceSeparator)) }
+    if name == "zl" || name == "lineseparator" { return .Some(.Category(.LineSeparator)) }
+    if name == "zp" || name == "paragraphseparator" { return .Some(.Category(.ParagraphSeparator)) }
+    if name == "c" || name == "other" { return .Some(.MajorCategory(0x43)) }
+    if name == "cc" || name == "control" { return .Some(.Category(.Control)) }
+    if name == "cf" || name == "format" { return .Some(.Category(.Format)) }
+    if name == "cs" || name == "surrogate" { return .Some(.Category(.Surrogate)) }
+    if name == "co" || name == "privateuse" { return .Some(.Category(.PrivateUse)) }
+    if name == "cn" || name == "unassigned" { return .Some(.Category(.Unassigned)) }
+    .None
+}
+
+fn script_id(name: str) -> Option<ScriptId> {
+    if name == "latin" || name == "latn" { return .Some(.Latin) }
+    if name == "greek" || name == "grek" { return .Some(.Greek) }
+    if name == "cyrillic" || name == "cyrl" { return .Some(.Cyrillic) }
+    if name == "arabic" || name == "arab" { return .Some(.Arabic) }
+    if name == "hebrew" || name == "hebr" { return .Some(.Hebrew) }
+    if name == "han" || name == "hani" { return .Some(.Han) }
+    if name == "hiragana" || name == "hira" { return .Some(.Hiragana) }
+    if name == "katakana" || name == "kana" { return .Some(.Katakana) }
+    if name == "hangul" || name == "hang" { return .Some(.Hangul) }
+    if name == "devanagari" || name == "deva" { return .Some(.Devanagari) }
+    if name == "thai" { return .Some(.Thai) }
+    .None
+}
+
+fn binary_predicate(name: str) -> Option<PropertyPredicate> {
+    if name == "alphabetic" || name == "alpha" { return .Some(.Alphabetic) }
+    if name == "whitespace" || name == "whitespaceproperty" || name == "wspace" {
+        return .Some(.Whitespace)
+    }
+    if name == "ascii" { return .Some(.Ascii) }
+    if name == "any" { return .Some(.Any) }
+    if name == "assigned" { return .Some(.Assigned) }
+    .None
+}
+
+fn resolve_unicode_property(scalars: [u32]) -> Option<PropertyPredicate> {
+    let separator: i64 = -1
+    let i: u64 = 0
+    while i < scalars.len() {
+        if scalars[i] == 61 || scalars[i] == 58 {
+            separator = i.to_i64()
+            break
+        }
+        i += 1
+    }
+    if separator >= 0 {
+        let sep = separator.to_u64()
+        let prefix = normalize_property(scalars[0..sep])
+        let value = normalize_property(scalars[sep + 1..])
+        if prefix == "gc" || prefix == "generalcategory" || prefix == "category" {
+            return category_predicate(value)
+        }
+        if prefix == "sc" || prefix == "script" || prefix == "scx" || prefix == "scriptextensions" {
+            match script_id(value) {
+                .Some(script) => return .Some(.Script(script)),
+                .None => return .None
+            }
+        }
+        return .None
+    }
+    let normalized = normalize_property(scalars)
+    match category_predicate(normalized) {
+        .Some(pred) => return .Some(pred),
+        .None => {}
+    }
+    match script_id(normalized) {
+        .Some(script) => return .Some(.Script(script)),
+        .None => {}
+    }
+    binary_predicate(normalized)
+}

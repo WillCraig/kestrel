@@ -1,0 +1,669 @@
+namespace kestrel.regex
+
+// Linear-time Thompson NFA simulation (PikeVM) over the flat bytecode
+// program, with a SIMD literal-prefix prefilter and an anchored fast path.
+
+const SLOT_UNSET: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@inline
+fn pack_slot(scalar: u64, byte: u64) -> u64 {
+    (scalar << 32) | (byte & 0xFFFF_FFFF)
+}
+
+@inline
+fn slot_scalar(slot: u64) -> u64 { slot >> 32 }
+
+@inline
+fn slot_byte(slot: u64) -> u64 { slot & 0xFFFF_FFFF }
+
+@derive(Copy)
+struct DecodedScalar {
+    value: u32
+    len: u64
+}
+
+@inline
+fn decode_utf8_at(bytes: [u8], at: u64) -> DecodedScalar {
+    let n = bytes.len()
+    if at >= n { return DecodedScalar { value: 0, len: 0 } }
+    let b0 = bytes[at]
+    if b0 < 0x80 { return DecodedScalar { value: b0.to_u32(), len: 1 } }
+    if (b0 & 0xE0) == 0xC0 && at + 1 < n {
+        let b1 = bytes[at + 1]
+        let value = ((b0 & 0x1F).to_u32() << 6) | (b1 & 0x3F).to_u32()
+        return DecodedScalar { value, len: 2 }
+    }
+    if (b0 & 0xF0) == 0xE0 && at + 2 < n {
+        let b1 = bytes[at + 1]
+        let b2 = bytes[at + 2]
+        let value = ((b0 & 0x0F).to_u32() << 12)
+            | ((b1 & 0x3F).to_u32() << 6)
+            | (b2 & 0x3F).to_u32()
+        return DecodedScalar { value, len: 3 }
+    }
+    if (b0 & 0xF8) == 0xF0 && at + 3 < n {
+        let b1 = bytes[at + 1]
+        let b2 = bytes[at + 2]
+        let b3 = bytes[at + 3]
+        let value = ((b0 & 0x07).to_u32() << 18)
+            | ((b1 & 0x3F).to_u32() << 12)
+            | ((b2 & 0x3F).to_u32() << 6)
+            | (b3 & 0x3F).to_u32()
+        return DecodedScalar { value, len: 4 }
+    }
+    DecodedScalar { value: 0xFFFD, len: 1 }
+}
+
+fn decode_prev_scalar(bytes: [u8], at: u64) -> i64 {
+    if at == 0 { return -1 }
+    let i = at - 1
+    let j = i
+    while j > 0 && (bytes[j] & 0xC0) == 0x80 {
+        j -= 1
+    }
+    decode_utf8_at(bytes, j).value.to_i64()
+}
+
+@inline
+fn inst_accepts_flat(
+    words: [u64],
+    classes_off: u64,
+    atoms_off: u64,
+    op: u64,
+    operand: u64,
+    scalar: u32
+) -> bool {
+    if op == 1 {
+        let target = (operand >> 1).to_u32()
+        let ci = (operand & 1) != 0
+        return literal_matches(scalar, target, ci)
+    }
+    if op == 2 {
+        return operand != 0 || scalar != 10
+    }
+    if op == 3 {
+        return class_matches_words(words, classes_off, atoms_off, operand.to_u32(), scalar)
+    }
+    false
+}
+
+fn assertion_holds_code(
+    code: u32,
+    multi_line: bool,
+    prev: i64,
+    next: i64,
+    at_start: bool,
+    at_end: bool
+) -> bool {
+    let prev_word = if prev >= 0 { is_word_scalar(prev.to_u32()) } else { false }
+    let next_word = if next >= 0 { is_word_scalar(next.to_u32()) } else { false }
+    if code == 0 { return at_start || (multi_line && prev == 10) }
+    if code == 1 { return at_end || (multi_line && next == 10) }
+    if code == 2 { return at_start }
+    if code == 3 { return at_end }
+    if code == 4 { return prev_word != next_word }
+    if code == 5 { return prev_word == next_word }
+    if code == 6 { return !prev_word && next_word }
+    if code == 7 { return prev_word && !next_word }
+    if code == 8 { return !prev_word }
+    if code == 9 { return !next_word }
+    false
+}
+
+struct ThreadList {
+    pcs: Vec<u32>
+    slots: Vec<u64>
+}
+
+fn ThreadList.new(capacity: u64) -> ThreadList {
+    ThreadList {
+        pcs: Vec.with_capacity<u32>(capacity),
+        slots: Vec.new<u64>()
+    }
+}
+
+fn ThreadList.clear(mut list: ThreadList) {
+    list.pcs.clear()
+    list.slots.clear()
+}
+
+@derive(Copy)
+enum Frame {
+    Visit(u32)
+    Restore { slot: u32, old: u64 }
+}
+
+struct Vm {
+    stamps: Vec<u32>
+    stack: Vec<Frame>
+    saw_assert: bool
+}
+
+fn Vm.new(inst_count: u64) -> Vm {
+    let stamps = Vec.with_capacity<u32>(inst_count)
+    let i: u64 = 0
+    while i < inst_count {
+        stamps.push(0)
+        i += 1
+    }
+    Vm {
+        stamps,
+        stack: Vec.with_capacity<Frame>(inst_count),
+        saw_assert: false
+    }
+}
+
+struct Workspace {
+    vm: Vm
+    scratch: Vec<u64>
+    cur: ThreadList
+    next: ThreadList
+    best_slots: Vec<u64>
+    template_pcs: Vec<u32>
+    template_slots: Vec<u64>
+    template_valid: bool
+    gen: u32
+    slot_count: u64
+    inst_count: u64
+}
+
+fn Workspace.new(inst_count: u64, slot_count: u64) -> Workspace {
+    let scratch = Vec.with_capacity<u64>(slot_count)
+    let s: u64 = 0
+    while s < slot_count {
+        scratch.push(SLOT_UNSET)
+        s += 1
+    }
+    let best = Vec.with_capacity<u64>(slot_count)
+    s = 0
+    while s < slot_count {
+        best.push(SLOT_UNSET)
+        s += 1
+    }
+    Workspace {
+        vm: Vm.new(inst_count),
+        scratch,
+        cur: ThreadList.new(inst_count),
+        next: ThreadList.new(inst_count),
+        best_slots: best,
+        template_pcs: Vec.new<u32>(),
+        template_slots: Vec.new<u64>(),
+        template_valid: false,
+        gen: 0,
+        slot_count,
+        inst_count
+    }
+}
+
+fn Workspace.new_gen(mut ws: Workspace) -> u32 {
+    if ws.gen >= 0xFFFF_FFF0 {
+        let k: u64 = 0
+        while k < ws.inst_count {
+            ws.vm.stamps[k] = 0
+            k += 1
+        }
+        ws.gen = 1
+    } else {
+        ws.gen += 1
+    }
+    ws.gen
+}
+
+@inline
+fn Vm.append_thread(mut vm: Vm, mut list: ThreadList, pc: u32, scratch: [u64]) {
+    list.pcs.push(pc)
+    for s in scratch {
+        list.slots.push(s)
+    }
+}
+
+fn add_thread(
+    words: [u64],
+    mut vm: Vm,
+    mut list: ThreadList,
+    mut scratch: Vec<u64>,
+    gen: u32,
+    start_pc: u32,
+    at_scalar: u64,
+    at_byte: u64,
+    prev: i64,
+    next: i64,
+    at_start: bool,
+    at_end: bool
+) {
+    vm.stack.clear()
+    vm.stack.push(Frame.Visit(start_pc))
+    while true {
+        if vm.stack.len() == 0 { break }
+        let last = vm.stack.len() - 1
+        let frame = vm.stack[last]
+        vm.stack.truncate(last)
+        match frame {
+            Frame.Restore { slot, old } => {
+                scratch[slot.to_u64()] = old
+            }
+            Frame.Visit(pc) => {
+                let pc_index = pc.to_u64()
+                if vm.stamps[pc_index] == gen { continue }
+                vm.stamps[pc_index] = gen
+                let off = HEADER_WORDS + pc_index * INST_WORDS
+                let op = words[off]
+                let operand = words[off + 1]
+                if op == 5 {
+                    vm.stack.push(Frame.Visit(operand.to_u32()))
+                } else if op == 4 {
+                    let first = (operand >> 32).to_u32()
+                    let second = (operand & 0xFFFF_FFFF).to_u32()
+                    vm.stack.push(Frame.Visit(second))
+                    vm.stack.push(Frame.Visit(first))
+                } else if op == 6 {
+                    let slot = operand.to_u32()
+                    let slot_index = slot.to_u64()
+                    vm.stack.push(Frame.Restore { slot, old: scratch[slot_index] })
+                    scratch[slot_index] = pack_slot(at_scalar, at_byte)
+                    vm.stack.push(Frame.Visit(pc + 1))
+                } else if op == 7 {
+                    vm.saw_assert = true
+                    let code = (operand & 0xFF).to_u32()
+                    let multi_line = ((operand >> 8) & 1) != 0
+                    if assertion_holds_code(code, multi_line, prev, next, at_start, at_end) {
+                        vm.stack.push(Frame.Visit(pc + 1))
+                    }
+                } else {
+                    vm.append_thread(mut list, pc, scratch.view_of())
+                }
+            }
+        }
+    }
+}
+
+// Runs the PikeVM from (from_byte, from_scalar). When `anchored` is true, a
+// start thread is seeded only at the starting position; otherwise a new
+// start thread is added at every position until a match is found.
+fn run_vm(
+    words: [u64],
+    bytes: [u8],
+    from_byte: u64,
+    from_scalar: u64,
+    anchored: bool,
+    mut ws: Workspace,
+    mut out: [u64],
+    limit_byte: u64
+) -> i32 {
+    let inst_count = words[2]
+    let slot_count = ws.slot_count
+    let classes_off = HEADER_WORDS + inst_count * INST_WORDS
+    let atoms_off = classes_off + words[3] * CLASS_WORDS
+    let len = bytes.len()
+    let skip_active = !anchored && (words[14] & 1) != 0
+    let skip_bitmap: [u64; 4] = [
+        words[12], words[13], 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF
+    ]
+    let skip_set: Option<std.bytes.ByteSet> = .None
+
+    ws.cur.clear()
+    ws.next.clear()
+    let s: u64 = 0
+    while s < slot_count {
+        ws.scratch[s] = SLOT_UNSET
+        ws.best_slots[s] = SLOT_UNSET
+        s += 1
+    }
+    let has_best = false
+    if !anchored {
+        let template_gen = ws.new_gen()
+        ws.vm.saw_assert = false
+        let temp = ThreadList.new(inst_count)
+        add_thread(
+            words, mut ws.vm, mut temp, mut ws.scratch, template_gen, 0,
+            0xDEADBEEF, 0xCAFEBABE, -1, -1, false, false
+        )
+        if !ws.vm.saw_assert {
+            ws.template_valid = true
+            ws.template_pcs = temp.pcs
+            ws.template_slots = temp.slots
+        }
+    }
+    let cur_gen = ws.new_gen()
+    let first_iteration = true
+
+    let byte_pos: u64 = from_byte
+    let scalar_pos: u64 = from_scalar
+    let prev_scalar: i64 = decode_prev_scalar(bytes, byte_pos)
+    let next_decoded = decode_utf8_at(bytes, byte_pos)
+    let has_next = byte_pos < len
+    let next_scalar: i64 = if has_next { next_decoded.value.to_i64() } else { -1 }
+
+    while true {
+        if skip_active && !has_best && ws.cur.pcs.len() == 0 && byte_pos < len {
+            let current = bytes[byte_pos]
+            let allowed = if current < 64 {
+                ((words[12] >> current.to_u64()) & 1) != 0
+            } else if current < 128 {
+                ((words[13] >> (current - 64).to_u64()) & 1) != 0
+            } else {
+                true
+            }
+            if !allowed {
+                let set = match skip_set {
+                    .Some(existing) => existing,
+                    .None => {
+                        let created = std.bytes.ByteSet.from_bitmap(skip_bitmap)
+                        skip_set = .Some(created)
+                        created
+                    }
+                }
+                let candidate = match set.find_first(bytes, byte_pos) {
+                    .Some(c) => c,
+                    .None => len
+                }
+                if candidate > byte_pos {
+                    scalar_pos += count_scalars(bytes, byte_pos, candidate)
+                    byte_pos = candidate
+                    prev_scalar = decode_prev_scalar(bytes, byte_pos)
+                    next_decoded = decode_utf8_at(bytes, byte_pos)
+                    has_next = byte_pos < len
+                    next_scalar = if has_next { next_decoded.value.to_i64() } else { -1 }
+                }
+            }
+        }
+        let at_end = byte_pos >= len
+        let at_start = scalar_pos == 0
+        let should_start = if anchored { first_iteration } else { !has_best }
+        first_iteration = false
+        if should_start {
+            if ws.template_valid {
+                let tcount = ws.template_pcs.len()
+                let ti: u64 = 0
+                while ti < tcount {
+                    ws.cur.pcs.push(ws.template_pcs[ti])
+                    let base = ti * slot_count
+                    s = 0
+                    while s < slot_count {
+                        let value = ws.template_slots[base + s]
+                        ws.cur.slots.push(if value == 0xDEADBEEF_CAFEBABE {
+                            pack_slot(scalar_pos, byte_pos)
+                        } else {
+                            value
+                        })
+                        s += 1
+                    }
+                    ti += 1
+                }
+            } else {
+                s = 0
+                while s < slot_count {
+                    ws.scratch[s] = SLOT_UNSET
+                    s += 1
+                }
+                add_thread(
+                    words, mut ws.vm, mut ws.cur, mut ws.scratch, cur_gen, 0,
+                    scalar_pos, byte_pos, prev_scalar, next_scalar, at_start, at_end
+                )
+            }
+        }
+
+        ws.next.clear()
+        let next_gen = ws.new_gen()
+
+        let next_byte: u64 = byte_pos
+        let next_after_scalar: i64 = -1
+        if !at_end {
+            next_byte = byte_pos + next_decoded.len
+            let after = decode_utf8_at(bytes, next_byte)
+            if next_byte < len { next_after_scalar = after.value.to_i64() }
+        }
+
+        let count = ws.cur.pcs.len()
+        let i: u64 = 0
+        while i < count {
+            let pc = ws.cur.pcs[i]
+            let off = HEADER_WORDS + pc.to_u64() * INST_WORDS
+            let op = words[off]
+            let operand = words[off + 1]
+            if op == 0 {
+                let base = i * slot_count
+                s = 0
+                while s < slot_count {
+                    ws.best_slots[s] = ws.cur.slots[base + s]
+                    s += 1
+                }
+                has_best = true
+                break
+            }
+            if !at_end && op >= 1 && op <= 3
+                && inst_accepts_flat(words, classes_off, atoms_off, op, operand, next_scalar.to_u32()) {
+                let base = i * slot_count
+                s = 0
+                while s < slot_count {
+                    ws.scratch[s] = ws.cur.slots[base + s]
+                    s += 1
+                }
+                add_thread(
+                    words, mut ws.vm, mut ws.next, mut ws.scratch, next_gen, pc + 1,
+                    scalar_pos + 1, next_byte, next_scalar, next_after_scalar,
+                    false, next_byte >= len
+                )
+            }
+            i += 1
+        }
+
+        if at_end { break }
+        if has_best && ws.next.pcs.len() == 0 { break }
+        if anchored && !has_best && ws.next.pcs.len() == 0 { break }
+        if limit_byte != 0 && next_byte > limit_byte { return -1 }
+        std.mem.swap(mut ws.cur, mut ws.next)
+        cur_gen = next_gen
+        prev_scalar = next_scalar
+        byte_pos = next_byte
+        scalar_pos += 1
+        next_decoded = decode_utf8_at(bytes, byte_pos)
+        has_next = byte_pos < len
+        next_scalar = if has_next { next_decoded.value.to_i64() } else { -1 }
+    }
+
+    if !has_best { return 0 }
+    s = 0
+    while s < slot_count && s < out.len() {
+        out[s] = ws.best_slots[s]
+        s += 1
+    }
+    1
+}
+
+// MARK: - Prefix prefilter helpers
+
+@inline
+fn blob_byte(words: [u64], off: u64, i: u64) -> u8 {
+    let word = words[off + i / 8]
+    ((word >> ((i % 8) * 8)) & 0xFF).to_u8()
+}
+
+@inline
+fn find_byte_simd(bytes: [u8], start: u64, needle: u8) -> Option<u64> {
+    let n = bytes.len()
+    let pos = std.bytes.find_byte(bytes, start, n, needle)
+    if pos >= n { return .None }
+    .Some(pos)
+}
+
+fn count_scalars(bytes: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    let count: u64 = 0
+    if end >= 32 {
+        let v80: simd<u8, 32> = std.simd.u8x32.splat(0x80)
+        let vc0: simd<u8, 32> = std.simd.u8x32.splat(0xC0)
+        while i + 32 <= end {
+            let v: simd<u8, 32> = std.simd.u8x32.load(bytes, i)
+            let cont: u32 = ((v >= v80) & (v < vc0)).bitmask()
+            count += 32 - cont.popcount().to_u64()
+            i += 32
+        }
+    }
+    while i < end {
+        if (bytes[i] & 0xC0) != 0x80 { count += 1 }
+        i += 1
+    }
+    count
+}
+
+fn verify_prefix(
+    words: [u64],
+    bytes: [u8],
+    prefix_off: u64,
+    prefix_len: u64,
+    at: u64
+) -> bool {
+    if at + prefix_len > bytes.len() { return false }
+    let i: u64 = 0
+    while i < prefix_len {
+        if bytes[at + i] != blob_byte(words, prefix_off, i) { return false }
+        i += 1
+    }
+    true
+}
+
+fn search_prefiltered(
+    words: [u64],
+    bytes: [u8],
+    from_byte: u64,
+    from_scalar: u64,
+    mut out: [u64]
+) -> bool {
+    let prefix_len = words[7]
+    let prefix_scalar_len = words[8]
+    let prefix_off = words[9]
+    let full_literal = (words[10] & 1) != 0
+    let len = bytes.len()
+    if prefix_len == 0 || from_byte >= len { return false }
+    let first_byte = blob_byte(words, prefix_off, 0)
+    let inst_count = words[2]
+    let slot_count = 2 * (words[1].to_u32().to_u64() + 1)
+    let ws = Workspace.new(inst_count, slot_count)
+
+    let cur_byte = from_byte
+    let cur_scalar = from_scalar
+    while cur_byte < len {
+        let candidate = match find_byte_simd(bytes, cur_byte, first_byte) {
+            .Some(c) => c,
+            .None => return false
+        }
+        if candidate + prefix_len > len { return false }
+        let cand_scalar = cur_scalar + count_scalars(bytes, cur_byte, candidate)
+        if verify_prefix(words, bytes, prefix_off, prefix_len, candidate) {
+            if full_literal {
+                if out.len() >= 2 {
+                    out[0] = pack_slot(cand_scalar, candidate)
+                    out[1] = pack_slot(cand_scalar + prefix_scalar_len, candidate + prefix_len)
+                }
+                return true
+            }
+            let started_byte = candidate
+            let status = run_vm(
+                words, bytes, candidate, cand_scalar, true, mut ws, mut out, started_byte + 256
+            )
+            if status == 1 { return true }
+            if status < 0 {
+                return run_vm(
+                    words, bytes, from_byte, from_scalar, false, mut ws, mut out, 0
+                ) == 1
+            }
+        }
+        let decoded = decode_utf8_at(bytes, candidate)
+        cur_byte = candidate + decoded.len
+        cur_scalar = cand_scalar + 1
+    }
+    false
+}
+
+fn search_probed(
+    words: [u64],
+    bytes: [u8],
+    from_byte: u64,
+    from_scalar: u64,
+    mut out: [u64]
+) -> bool {
+    let len = bytes.len()
+    let probe_flags = words[16]
+    let probe_offset = words[17]
+    let hi_allowed = (probe_flags & 2) != 0
+    let bitmap: [u64; 4] = [
+        words[18], words[19], 0,
+        if hi_allowed { 0xFFFF_FFFF_FFFF_FFFF } else { 0 }
+    ]
+    let set = std.bytes.ByteSet.from_bitmap(bitmap)
+    if probe_offset >= len { return false }
+    if from_byte + probe_offset >= len { return false }
+    let inst_count = words[2]
+    let slot_count = 2 * (words[1].to_u32().to_u64() + 1)
+    let ws = Workspace.new(inst_count, slot_count)
+    let cur_byte = from_byte
+    let cur_scalar = from_scalar
+    let scan_byte = from_byte + probe_offset
+    while scan_byte < len {
+        let probe_byte = match set.find_first(bytes, scan_byte) {
+            .Some(c) => c,
+            .None => return false
+        }
+        let candidate = probe_byte - probe_offset
+        let cand_scalar = cur_scalar + count_scalars(bytes, cur_byte, candidate)
+        let ch = bytes[candidate]
+        let prefix_ok = true
+        if (ch & 0xC0) == 0x80 {
+            prefix_ok = false
+        } else {
+            let pi: u64 = 0
+            while pi < probe_offset {
+                let b = bytes[candidate + pi]
+                let lo = words[20 + pi * 2]
+                let hi = words[21 + pi * 2]
+                if b < 64 {
+                    if ((lo >> b.to_u64()) & 1) == 0 { prefix_ok = false }
+                } else if b < 128 {
+                    if ((hi >> (b - 64).to_u64()) & 1) == 0 { prefix_ok = false }
+                } else {
+                    prefix_ok = false
+                }
+                if !prefix_ok { break }
+                pi += 1
+            }
+        }
+        if prefix_ok {
+            let status = run_vm(
+                words, bytes, candidate, cand_scalar, true, mut ws, mut out, candidate + 256
+            )
+            if status == 1 { return true }
+            if status < 0 {
+                return run_vm(
+                    words, bytes, from_byte, from_scalar, false, mut ws, mut out, 0
+                ) == 1
+            }
+        }
+        cur_byte = candidate
+        cur_scalar = cand_scalar
+        scan_byte = probe_byte + 1
+    }
+    false
+}
+
+pub fn search_into(
+    words: [u64],
+    bytes: [u8],
+    from_byte_raw: u64,
+    from_scalar_raw: u64,
+    mut out: [u64]
+) -> bool {
+    let inst_count = words[2]
+    if inst_count == 0 { return false }
+    let len = bytes.len()
+    let from_byte = if from_byte_raw > len { len } else { from_byte_raw }
+    if words[7] > 0 {
+        return search_prefiltered(words, bytes, from_byte, from_scalar_raw, mut out)
+    }
+    if (words[16] & 1) != 0 {
+        return search_probed(words, bytes, from_byte, from_scalar_raw, mut out)
+    }
+    let slot_count = 2 * (words[1].to_u32().to_u64() + 1)
+    let ws = Workspace.new(inst_count, slot_count)
+    run_vm(words, bytes, from_byte, from_scalar_raw, false, mut ws, mut out, 0) == 1
+}

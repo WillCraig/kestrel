@@ -446,4 +446,32 @@ final class RegexFeatureTests: XCTestCase {
         XCTAssertEqual(Rx.escape(""), "")
         XCTAssertEqual(try Rx(Rx.escape("$1 (test)")).find(in: "$1 (test)")?.range, 0..<9)
     }
+
+    func testProbePrefiltersAndFallback() throws {
+        // Fixed-offset class probe with prefix-mask verification.
+        let probe = try Rx("[a-z][0-9]+")
+        XCTAssertEqual(probe.find(in: "x 42 abc123")?.range, 7..<11)
+        XCTAssertEqual(probe.find(in: "compute_0 e9")?.range, 10..<12)
+        XCTAssertNil(probe.find(in: "compute_0 e_9"))
+        // Non-ASCII literal, Unicode case folding and probe high bytes.
+        XCTAssertEqual(try Rx("é").find(in: "ascii é")?.range, 6..<7)
+        XCTAssertEqual(try Rx("(?i)é").find(in: "xxÉyy")?.range, 2..<3)
+        XCTAssertEqual(try Rx("(?i)k").find(in: "xx\u{212A}yy")?.range, 2..<3)
+        XCTAssertEqual(try Rx("(?i)needle").find(in: "some NEEDLE here")?.range, 5..<11)
+        XCTAssertEqual(try Rx("é").find(in: "😀é")?.range, 1..<2)
+        XCTAssertEqual(try Rx("\\p{Greek}+").find(in: "abc αβγ")?.range, 4..<7)
+        // Alternation, nullable and anchored probe paths.
+        XCTAssertEqual(try Rx("foo|bar").find(in: "xxbar")?.range, 2..<5)
+        XCTAssertEqual(try Rx("a?b").find(in: "xxab")?.range, 2..<4)
+        XCTAssertEqual(try Rx("a?b").find(in: "xxb")?.range, 2..<3)
+        XCTAssertEqual(try Rx("(?:ab)+").find(in: "xababY")?.range, 1..<5)
+        XCTAssertEqual(try Rx("(?m)^[a-z][0-9]+").find(in: "x\nb12")?.range, 2..<5)
+        XCTAssertNil(try Rx("(?m)^[a-z][0-9]+").find(in: "a\n b12"))
+        // Long partial match past the anchored-scan cap falls back to the
+        // unanchored NFA without losing the match.
+        let run = String(repeating: "a", count: 400)
+        XCTAssertEqual(try Rx("a+b").find(in: run + "b")?.range, 0..<401)
+        XCTAssertNil(try Rx("a+b").find(in: run + "c"))
+        XCTAssertNil(try Rx("(a+)+b").find(in: run + "c"))
+    }
 }

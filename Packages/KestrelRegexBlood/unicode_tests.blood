@@ -1,0 +1,32 @@
+namespace kestrel.regex
+
+test "test_ascii_predicates" {
+    assert(is_ascii_alpha_value(65))
+    assert(!is_ascii_alpha_value(48))
+    assert(is_digit_scalar(51))
+    assert(!is_digit_scalar(65))
+    assert(is_word_scalar(95))
+    assert(general_category(65) == GenCat.UppercaseLetter)
+    assert(is_alphabetic(97))
+    assert(is_whitespace_scalar(10))
+    assert(fold_scalar(65) == 97)
+}
+
+test "test_unicode_predicates" {
+    // é = 0xE9, α = 0x3B1, ٣ = 0x663, ς = 0x3C2, Σ = 0x3A3
+    assert(is_word_scalar(0xE9))
+    assert(is_whitespace_scalar(0x20))
+    assert(is_digit_scalar(0x663))
+    assert(!is_digit_scalar(0x41))
+    assert(general_category(0x3B1) == GenCat.LowercaseLetter)
+    assert(fold_scalar(0x3C2) == 0x3C3)
+    assert(fold_scalar(0x3A3) == 0x3C3)
+    assert(fold_scalar(0x212A) == 107)
+    assert(literal_matches(0xC9, 0xE9, true))
+    assert(!literal_matches(0xC9, 0xE9, false))
+    assert(script_matches(.Greek, 0x3B1))
+    assert(!script_matches(.Greek, 122))
+    let prop = resolve_unicode_property([103, 99, 61, 76, 117])
+    let .Some(p) = prop else { assert(false); return }
+    assert(p == PropertyPredicate.Category(.UppercaseLetter))
+}

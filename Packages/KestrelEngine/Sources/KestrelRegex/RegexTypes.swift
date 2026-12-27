@@ -1,4 +1,4 @@
-// KestrelRegex — linear-time bytecode regex engine (Thompson NFA / PikeVM).
+// KestrelRegex — Swift API over the Blood linear-time regex engine.
 //
 // Public value types: RegexOptions, RegexError, Regex, RegexMatch,
 // RegexCapture. Matching is over Unicode scalar offsets and never
@@ -102,17 +102,21 @@ public struct RegexMatch: Sendable, Equatable {
 /// ending at the same offset is suppressed.
 public struct RegexMatchIterator: IteratorProtocol, Sequence, Sendable {
     private let regex: Regex
-    private let scalars: [Unicode.Scalar]
-    private var at: Int
+    let bytes: [UInt8]
+    private var atScalar: Int
+    private var atByte: Int
     private var lastMatchEnd: Int?
     private var finished: Bool
+    private var slots: [UInt64]
 
-    init(regex: Regex, scalars: [Unicode.Scalar], from: Int) {
+    init(regex: Regex, bytes: [UInt8], atScalar: Int, atByte: Int) {
         self.regex = regex
-        self.scalars = scalars
-        self.at = Swift.min(Swift.max(from, 0), scalars.count)
+        self.bytes = bytes
+        self.atScalar = atScalar
+        self.atByte = atByte
         self.lastMatchEnd = nil
         self.finished = false
+        self.slots = [UInt64](repeating: 0, count: 2 * (regex.captureCount + 1))
     }
 
     public func makeIterator() -> RegexMatchIterator {
@@ -120,34 +124,64 @@ public struct RegexMatchIterator: IteratorProtocol, Sequence, Sendable {
     }
 
     public mutating func next() -> RegexMatch? {
+        guard let (match, _, _) = nextWithBytes() else { return nil }
+        return match
+    }
+
+    /// Internal raw step returning the match and its UTF-8 byte span.
+    mutating func nextWithBytes() -> (RegexMatch, Int, Int)? {
         if finished { return nil }
-        let n = scalars.count
-        while at <= n {
-            guard let slots = regex.rawSearch(scalars: scalars, from: at) else {
+        while true {
+            guard regex.rawSearch(bytes: bytes, fromByte: atByte, fromScalar: atScalar, slots: &slots) else {
                 finished = true
                 return nil
             }
-            let start = slots[0]
-            let end = slots[1]
-            if start == end, let last = lastMatchEnd, last == end {
-                if end >= n {
+            let startScalar = Int(slots[0] >> 32)
+            let endScalar = Int(slots[1] >> 32)
+            let startByte = Int(slots[0] & 0xFFFF_FFFF)
+            let endByte = Int(slots[1] & 0xFFFF_FFFF)
+            if startScalar == endScalar, let last = lastMatchEnd, last == endScalar {
+                if endByte >= bytes.count {
                     finished = true
                     return nil
                 }
-                at = end + 1
+                atByte = endByte + utf8ScalarLength(bytes[endByte])
+                atScalar = endScalar + 1
                 continue
             }
-            lastMatchEnd = end
-            if end >= n {
+            lastMatchEnd = endScalar
+            if endByte >= bytes.count {
                 finished = true
-            } else if start == end {
-                at = end + 1
+            } else if startScalar == endScalar {
+                atByte = endByte + utf8ScalarLength(bytes[endByte])
+                atScalar = endScalar + 1
             } else {
-                at = end
+                atByte = endByte
+                atScalar = endScalar
             }
-            return regex.makeMatch(slots: slots, scalars: scalars)
+            return (regex.makeMatch(bytes: bytes, slots: slots), startByte, endByte)
         }
-        finished = true
-        return nil
     }
+}
+
+@inline(__always)
+func utf8ScalarLength(_ first: UInt8) -> Int {
+    if first < 0x80 { return 1 }
+    if (first & 0xE0) == 0xC0 { return 2 }
+    if (first & 0xF0) == 0xE0 { return 3 }
+    if (first & 0xF8) == 0xF0 { return 4 }
+    return 1
+}
+
+/// Byte offset and clamped scalar offset for a scalar offset into `bytes`.
+func byteOffsetForScalar<C: RandomAccessCollection>(bytes: C, target: Int) -> (byte: Int, scalar: Int) where C.Element == UInt8, C.Index == Int {
+    if target <= 0 { return (0, 0) }
+    let count = bytes.count
+    var byte = 0
+    var scalar = 0
+    while byte < count && scalar < target {
+        byte += utf8ScalarLength(bytes[byte])
+        scalar += 1
+    }
+    return (byte, scalar)
 }
