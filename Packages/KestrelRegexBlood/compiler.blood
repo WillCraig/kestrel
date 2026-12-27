@@ -1,0 +1,542 @@
+namespace kestrel.regex
+
+// Flat bytecode program layout (all u64 words):
+//   header: [magic, capture_count, inst_count, class_count, atom_count,
+//            names_count, names_offset, prefix_byte_len, prefix_scalar_len,
+//            prefix_offset, flags, reserved, first_lo, first_hi, first_flags, 0]
+//   insts:  inst_count * 2 words [opcode, operand]
+//   classes: class_count * 4 words [flags, ascii_lo, ascii_hi, start | count<<32]
+//   atoms:  atom_count * 2 words (range: [lo, hi]; predicate: packed word, 0)
+//   prefix: prefix_byte_len packed UTF-8 bytes, 8 per word
+//   names:  names_count entries [index, byte_len, packed UTF-8 bytes...]
+
+pub const PROGRAM_MAGIC: u64 = 0x4B52_5832
+pub const HEADER_WORDS: u64 = 16
+pub const INST_WORDS: u64 = 2
+pub const CLASS_WORDS: u64 = 4
+pub const ATOM_WORDS: u64 = 2
+
+const OP_MATCH: u64 = 0
+const OP_CHAR: u64 = 1
+const OP_ANY: u64 = 2
+const OP_CLASS: u64 = 3
+const OP_SPLIT: u64 = 4
+const OP_JMP: u64 = 5
+const OP_SAVE: u64 = 6
+const OP_ASSERT: u64 = 7
+
+const MAX_PROGRAM_SIZE: u64 = 250_000
+
+pub struct CompiledProgram {
+    pub words: Vec<u64>
+}
+
+struct PatternInfo {
+    prefix_scalars: Vec<u32>
+    prefix_bytes: Vec<u8>
+    full_literal: bool
+    first_lo: u64
+    first_hi: u64
+    can_skip: bool
+}
+
+struct Compiler {
+    inst_words: Vec<u64>
+    classes: Vec<CharClass>
+    capture_count: u32
+}
+
+fn Compiler.new(capture_count: u32) -> Compiler {
+    Compiler {
+        inst_words: Vec.with_capacity<u64>(128),
+        classes: Vec.new<CharClass>(),
+        capture_count
+    }
+}
+
+fn Compiler.emit(mut c: Compiler, opcode: u64, operand: u64) -> u32 fails { RegexError } {
+    if c.inst_words.len() / 2 >= MAX_PROGRAM_SIZE {
+        fail RegexError.InvalidPattern("compiled pattern exceeds size limit")
+    }
+    let index = (c.inst_words.len() / 2).to_u32()
+    c.inst_words.push(opcode)
+    c.inst_words.push(operand)
+    index
+}
+
+fn Compiler.patch(mut c: Compiler, index: u32, operand: u64) {
+    c.inst_words[index.to_u64() * 2 + 1] = operand
+}
+
+fn Compiler.compile(
+    mut c: Compiler,
+    ast: Expr,
+    names: Vec<NameEntry>,
+    info: PatternInfo
+) -> CompiledProgram fails { RegexError } {
+    let _ = c.emit(OP_SAVE, 0)?
+    c.compile_expr(ast)?
+    let _ = c.emit(OP_SAVE, 1)?
+    let _ = c.emit(OP_MATCH, 0)?
+    c.finish(names, info)
+}
+
+fn Compiler.compile_expr(mut c: Compiler, expr: Expr) -> () fails { RegexError } {
+    match expr {
+        Expr.Empty => {}
+        Expr.Literal { scalar, case_insensitive } => {
+            let ci: u64 = if case_insensitive { 1 } else { 0 }
+            let operand = (scalar.to_u64() << 1) | ci
+            let _ = c.emit(OP_CHAR, operand)?
+        }
+        Expr.Any { dot_all } => {
+            let operand: u64 = if dot_all { 1 } else { 0 }
+            let _ = c.emit(OP_ANY, operand)?
+        }
+        Expr.Class { class } => {
+            let index = c.classes.len().to_u32()
+            c.classes.push(class.clone())
+            let _ = c.emit(OP_CLASS, index.to_u64())?
+        }
+        Expr.Anchor { kind, multi_line } => {
+            let operand = anchor_code(kind) | (if multi_line { 1u64 << 8 } else { 0 })
+            let _ = c.emit(OP_ASSERT, operand)?
+        }
+        Expr.Concat { items } => {
+            for item in items {
+                c.compile_expr(item)?
+            }
+        }
+        Expr.Alt { branches } => c.compile_alternation(branches)?,
+        Expr.Group { index, inner } => {
+            let _ = c.emit(OP_SAVE, (2 * index).to_u64())?
+            c.compile_expr(inner)?
+            let _ = c.emit(OP_SAVE, (2 * index + 1).to_u64())?
+        }
+        Expr.Repeat { inner, min, max, greedy } => {
+            c.compile_repetition(inner, min, max, greedy)?
+        }
+    }
+}
+
+fn anchor_code(kind: AnchorKind) -> u64 {
+    match kind {
+        .StartLine => 0,
+        .EndLine => 1,
+        .StartText => 2,
+        .EndText => 3,
+        .WordBoundary => 4,
+        .NonWordBoundary => 5,
+        .WordStart => 6,
+        .WordEnd => 7,
+        .WordStartHalf => 8,
+        .WordEndHalf => 9
+    }
+}
+
+fn Compiler.compile_alternation(mut c: Compiler, branches: Vec<Expr>) -> () fails { RegexError } {
+    let count = branches.len()
+    if count == 0 { return }
+    if count == 1 {
+        c.compile_expr(branches[0])?
+        return
+    }
+    let end_jumps = Vec.new<u32>()
+    let index: u64 = 0
+    while index < count {
+        let branch = branches[index]
+        if index < count - 1 {
+            let split_index = c.emit(OP_SPLIT, 0)?
+            let branch_start = (c.inst_words.len() / 2).to_u32()
+            c.compile_expr(branch)?
+            let jump_index = c.emit(OP_JMP, 0)?
+            end_jumps.push(jump_index)
+            let next_start = (c.inst_words.len() / 2).to_u32()
+            let operand = (branch_start.to_u64() << 32) | next_start.to_u64()
+            c.patch(split_index, operand)
+        } else {
+            c.compile_expr(branch)?
+        }
+        index += 1
+    }
+    let end = (c.inst_words.len() / 2).to_u32()
+    for jump_index in end_jumps {
+        c.patch(jump_index, end.to_u64())
+    }
+}
+
+fn Compiler.patch_split(mut c: Compiler, split_index: u32, first: u32, second: u32, greedy: bool) {
+    let operand = if greedy {
+        (first.to_u64() << 32) | second.to_u64()
+    } else {
+        (second.to_u64() << 32) | first.to_u64()
+    }
+    c.patch(split_index, operand)
+}
+
+fn Compiler.compile_repetition(
+    mut c: Compiler,
+    inner: Expr,
+    min: u64,
+    max: i64,
+    greedy: bool
+) -> () fails { RegexError } {
+    let i: u64 = 0
+    while i < min {
+        c.compile_expr(inner)?
+        i += 1
+    }
+    if max >= 0 {
+        let max_u = max.to_u64()
+        if max_u < min { return }
+        let j = min
+        while j < max_u {
+            let split_index = c.emit(OP_SPLIT, 0)?
+            let body_start = (c.inst_words.len() / 2).to_u32()
+            c.compile_expr(inner)?
+            let after = (c.inst_words.len() / 2).to_u32()
+            c.patch_split(split_index, body_start, after, greedy)
+            j += 1
+        }
+    } else {
+        let split_index = c.emit(OP_SPLIT, 0)?
+        let body_start = (c.inst_words.len() / 2).to_u32()
+        c.compile_expr(inner)?
+        let _ = c.emit(OP_JMP, split_index.to_u64())?
+        let after = (c.inst_words.len() / 2).to_u32()
+        c.patch_split(split_index, body_start, after, greedy)
+    }
+}
+
+fn append_scalar_utf8(mut bytes: Vec<u8>, v: u32) {
+    if v < 0x80 {
+        bytes.push(v.to_u8())
+    } else if v < 0x800 {
+        bytes.push((0xC0 | (v >> 6)).to_u8())
+        bytes.push((0x80 | (v & 0x3F)).to_u8())
+    } else if v < 0x10000 {
+        bytes.push((0xE0 | (v >> 12)).to_u8())
+        bytes.push((0x80 | ((v >> 6) & 0x3F)).to_u8())
+        bytes.push((0x80 | (v & 0x3F)).to_u8())
+    } else {
+        bytes.push((0xF0 | (v >> 18)).to_u8())
+        bytes.push((0x80 | ((v >> 12) & 0x3F)).to_u8())
+        bytes.push((0x80 | ((v >> 6) & 0x3F)).to_u8())
+        bytes.push((0x80 | (v & 0x3F)).to_u8())
+    }
+}
+
+fn expr_nullable(expr: Expr) -> bool {
+    match expr {
+        Expr.Empty => true,
+        Expr.Literal { .. } => false,
+        Expr.Any { .. } => false,
+        Expr.Class { .. } => false,
+        Expr.Anchor { .. } => true,
+        Expr.Group { inner, .. } => expr_nullable(inner),
+        Expr.Repeat { inner, min, .. } => min == 0 || expr_nullable(inner),
+        Expr.Alt { branches } => {
+            for branch in branches {
+                if expr_nullable(branch) { return true }
+            }
+            false
+        }
+        Expr.Concat { items } => {
+            for item in items {
+                if !expr_nullable(item) { return false }
+            }
+            true
+        }
+    }
+}
+
+fn collect_prefix(expr: Expr) -> (Vec<u32>, bool) {
+    match expr {
+        Expr.Empty => (Vec.new<u32>(), true),
+        Expr.Anchor { .. } => (Vec.new<u32>(), true),
+        Expr.Literal { scalar, case_insensitive } => {
+            if case_insensitive {
+                (Vec.new<u32>(), false)
+            } else {
+                let out = Vec.with_capacity<u32>(1)
+                out.push(scalar)
+                (out, true)
+            }
+        }
+        Expr.Any { .. } => (Vec.new<u32>(), false),
+        Expr.Class { .. } => (Vec.new<u32>(), false),
+        Expr.Group { inner, .. } => collect_prefix(inner),
+        Expr.Repeat { inner, min, .. } => {
+            if min >= 1 && !expr_nullable(inner) {
+                let inner_prefix = collect_prefix(inner)
+                (inner_prefix.0, false)
+            } else {
+                (Vec.new<u32>(), false)
+            }
+        }
+        Expr.Alt { branches } => {
+            if branches.len() == 0 { return (Vec.new<u32>(), false) }
+            let first_result = collect_prefix(branches[0])
+            let common = first_result.0
+            let complete = first_result.1
+            let bi: u64 = 1
+            while bi < branches.len() {
+                let result = collect_prefix(branches[bi])
+                let other = result.0
+                if !result.1 || other.len() != common.len() { complete = false }
+                let n: u64 = 0
+                while n < common.len() && n < other.len() && common[n] == other[n] {
+                    n += 1
+                }
+                common.truncate(n)
+                bi += 1
+            }
+            (common, complete)
+        }
+        Expr.Concat { items } => {
+            let out = Vec.new<u32>()
+            let complete = true
+            for item in items {
+                if !complete { break }
+                let result = collect_prefix(item)
+                for scalar in result.0 {
+                    out.push(scalar)
+                }
+                if !result.1 { complete = false }
+            }
+            (out, complete)
+        }
+    }
+}
+
+fn pure_literal(expr: Expr) -> Option<Vec<u32>> {
+    match expr {
+        Expr.Empty => .Some(Vec.new<u32>()),
+        Expr.Literal { scalar, case_insensitive } => {
+            if case_insensitive {
+                .None
+            } else {
+                let out = Vec.with_capacity<u32>(1)
+                out.push(scalar)
+                .Some(out)
+            }
+        }
+        Expr.Concat { items } => {
+            let out = Vec.new<u32>()
+            for item in items {
+                match pure_literal(item) {
+                    .Some(part) => {
+                        for scalar in part { out.push(scalar) }
+                    }
+                    .None => return .None
+                }
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+fn literal_ascii_mask(scalar: u32, ci: bool) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let c: u32 = 0
+    while c < 128 {
+        if literal_matches(c, scalar, ci) {
+            if c < 64 { lo |= 1u64 << c.to_u64() }
+            else { hi |= 1u64 << (c - 64).to_u64() }
+        }
+        c += 1
+    }
+    (lo, hi)
+}
+
+fn first_set(expr: Expr) -> (u64, u64, bool) {
+    match expr {
+        Expr.Empty => (0, 0, true),
+        Expr.Anchor { .. } => (0, 0, true),
+        Expr.Literal { scalar, case_insensitive } => {
+            let mask = literal_ascii_mask(scalar, case_insensitive)
+            (mask.0, mask.1, false)
+        }
+        Expr.Any { dot_all } => {
+            if dot_all {
+                (0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF, false)
+            } else {
+                (0xFFFF_FFFF_FFFF_FFFF ^ (1u64 << 10), 0xFFFF_FFFF_FFFF_FFFF, false)
+            }
+        }
+        Expr.Class { class } => (class.ascii_bits_lo, class.ascii_bits_hi, false),
+        Expr.Group { inner, .. } => first_set(inner),
+        Expr.Concat { items } => {
+            let lo: u64 = 0
+            let hi: u64 = 0
+            let nullable = true
+            for item in items {
+                let part = first_set(item)
+                lo |= part.0
+                hi |= part.1
+                if !part.2 {
+                    nullable = false
+                    break
+                }
+            }
+            (lo, hi, nullable)
+        }
+        Expr.Alt { branches } => {
+            let lo: u64 = 0
+            let hi: u64 = 0
+            let nullable = false
+            for branch in branches {
+                let part = first_set(branch)
+                lo |= part.0
+                hi |= part.1
+                if part.2 { nullable = true }
+            }
+            (lo, hi, nullable)
+        }
+        Expr.Repeat { inner, min, max, .. } => {
+            if max == 0 { return (0, 0, true) }
+            let part = first_set(inner)
+            if min == 0 { (part.0, part.1, true) } else { part }
+        }
+    }
+}
+
+fn analyze_pattern(ast: Expr) -> PatternInfo {
+    let literal = pure_literal(ast)
+    let is_pure = literal is .Some(_)
+    let scalars = if is_pure {
+        match literal {
+            .Some(v) => v,
+            .None => Vec.new<u32>()
+        }
+    } else {
+        collect_prefix(ast).0
+    }
+    let bytes = Vec.with_capacity<u8>(scalars.len())
+    for scalar in scalars {
+        append_scalar_utf8(mut bytes, scalar)
+    }
+    let first = first_set(ast)
+    PatternInfo {
+        prefix_scalars: scalars,
+        prefix_bytes: bytes,
+        full_literal: is_pure,
+        first_lo: first.0,
+        first_hi: first.1,
+        can_skip: !first.2
+    }
+}
+
+fn Compiler.finish(mut c: Compiler, names: Vec<NameEntry>, info: PatternInfo) -> CompiledProgram {
+    let inst_count = c.inst_words.len() / 2
+    let class_count = c.classes.len()
+    let atom_count: u64 = 0
+    for class in c.classes {
+        atom_count += class.atoms.len()
+    }
+    let prefix_bytes = info.prefix_bytes
+    let prefix_len = prefix_bytes.len()
+    let prefix_words = (prefix_len + 7) / 8
+    let inst_off = HEADER_WORDS
+    let class_off = inst_off + inst_count * INST_WORDS
+    let atom_off = class_off + class_count * CLASS_WORDS
+    let prefix_off = atom_off + atom_count * ATOM_WORDS
+    let names_off = prefix_off + prefix_words
+    let total = names_off + 256
+
+    let words = Vec.with_capacity<u64>(total)
+    words.push(PROGRAM_MAGIC)
+    words.push(c.capture_count.to_u64())
+    words.push(inst_count)
+    words.push(class_count)
+    words.push(atom_count)
+    words.push(names.len())
+    words.push(names_off)
+    words.push(prefix_len)
+    words.push(info.prefix_scalars.len())
+    words.push(prefix_off)
+    words.push(if info.full_literal { 1 } else { 0 })
+    words.push(0)
+    words.push(info.first_lo)
+    words.push(info.first_hi)
+    words.push(if info.can_skip { 1 } else { 0 })
+    words.push(0)
+    for word in c.inst_words {
+        words.push(word)
+    }
+    let atom_start: u64 = 0
+    for class in c.classes {
+        let flags: u64 = (if class.negated { 1 } else { 0 })
+            | (if class.case_insensitive { 2 } else { 0 })
+        words.push(flags)
+        words.push(class.ascii_bits_lo)
+        words.push(class.ascii_bits_hi)
+        let count = class.atoms.len()
+        words.push(atom_start | (count << 32))
+        atom_start += count
+    }
+    for class in c.classes {
+        for atom in class.atoms {
+            match atom {
+                ClassAtom.Range { lo, hi } => {
+                    words.push(lo.to_u64())
+                    words.push(hi.to_u64())
+                }
+                ClassAtom.Predicate { pred, negated } => {
+                    let tagged = predicate_tag(pred)
+                    let neg_bit: u64 = if negated { 1u64 << 62 } else { 0 }
+                    let packed = (1u64 << 63) | neg_bit
+                        | (tagged.0.to_u64() << 32) | tagged.1.to_u64()
+                    words.push(packed)
+                    words.push(0)
+                }
+            }
+        }
+    }
+    let pw: u64 = 0
+    while pw < prefix_words {
+        let packed: u64 = 0
+        let j: u64 = 0
+        while j < 8 {
+            let idx = pw * 8 + j
+            if idx < prefix_len {
+                packed |= prefix_bytes[idx].to_u64() << (j * 8)
+            }
+            j += 1
+        }
+        words.push(packed)
+        pw += 1
+    }
+    for entry in names {
+        words.push(entry.index.to_u64())
+        let name_bytes: [u8] = entry.name
+        let byte_len = name_bytes.len()
+        words.push(byte_len)
+        let word_count = (byte_len + 7) / 8
+        let w: u64 = 0
+        while w < word_count {
+            let packed: u64 = 0
+            let j: u64 = 0
+            while j < 8 {
+                let idx = w * 8 + j
+                if idx < byte_len {
+                    packed |= name_bytes[idx].to_u64() << (j * 8)
+                }
+                j += 1
+            }
+            words.push(packed)
+            w += 1
+        }
+    }
+    CompiledProgram { words }
+}
+
+pub fn compile_pattern(pattern: str, options: RegexOptions) -> CompiledProgram fails { RegexError } {
+    let parser = Parser.new(pattern, options)
+    let parsed = parser.parse()?
+    let info = analyze_pattern(parsed.ast)
+    let compiler = Compiler.new(parsed.capture_count)
+    compiler.compile(parsed.ast, parsed.names, info)?
+}

@@ -1,0 +1,879 @@
+namespace kestrel.regex
+
+pub enum Expr {
+    Empty
+    Literal { scalar: u32, case_insensitive: bool }
+    Any { dot_all: bool }
+    Class { class: CharClass }
+    Concat { items: Vec<Expr> }
+    Alt { branches: Vec<Expr> }
+    Repeat { inner: Expr, min: u64, max: i64, greedy: bool }
+    Group { index: u32, inner: Expr }
+    Anchor { kind: AnchorKind, multi_line: bool }
+}
+
+struct NameEntry {
+    name: str
+    index: u32
+}
+
+struct ParsedPattern {
+    ast: Expr
+    capture_count: u32
+    names: Vec<NameEntry>
+}
+
+enum AtomResult {
+    Expr(Expr)
+    FlagsOnly
+}
+
+enum ClassAtomResult {
+    Scalar(u32)
+    Item(ClassAtom)
+}
+
+fn parse_error(msg: str, pos: u64) -> RegexError {
+    let out = msg.clone()
+    out.push(" at index ")
+    std.text.push_u64(mut out, pos)
+    RegexError.InvalidPattern(out)
+}
+
+struct Parser {
+    scalars: Vec<u32>
+    pos: u64
+    flags: ParseFlags
+    group_count: u32
+    names: Vec<NameEntry>
+    depth: u64
+}
+
+const MAX_REPETITION: u64 = 10_000
+const NEST_LIMIT: u64 = 250
+
+fn Parser.new(pattern: str, options: RegexOptions) -> Parser {
+    let scalars = Vec.new<u32>()
+    let at: u64 = 0
+    while at < pattern.len() {
+        let decoded = std.text.decode_char(pattern, at)
+        let scalar_value: u32 = decoded.c
+        scalars.push(scalar_value)
+        at += decoded.len
+    }
+    let flags = ParseFlags {
+        case_insensitive: options.case_insensitive(),
+        multi_line: options.multi_line(),
+        dot_matches_newline: options.dot_matches_newline(),
+        ignore_whitespace: options.ignore_whitespace(),
+        swap_greed: false
+    }
+    Parser {
+        scalars,
+        pos: 0,
+        flags,
+        group_count: 0,
+        names: Vec.new<NameEntry>(),
+        depth: 0
+    }
+}
+
+fn Parser.count(p: Parser) -> u64 { p.scalars.len() }
+
+fn Parser.skip_ignored(mut p: Parser) {
+    if !p.flags.ignore_whitespace { return }
+    let n = p.count()
+    while p.pos < n {
+        let v = p.scalars[p.pos]
+        if is_whitespace_scalar(v) {
+            p.pos += 1
+            continue
+        }
+        if v == 35 {
+            p.pos += 1
+            while p.pos < n && p.scalars[p.pos] != 10 {
+                p.pos += 1
+            }
+            continue
+        }
+        break
+    }
+}
+
+fn Parser.parse(mut p: Parser) -> ParsedPattern fails { RegexError } {
+    p.skip_ignored()
+    let ast = p.parse_alternation()?
+    p.skip_ignored()
+    let n = p.count()
+    if p.pos < n {
+        let scalar = p.scalars[p.pos]
+        if scalar == 41 {
+            fail parse_error("unopened group", p.pos)
+        }
+        let msg = "unexpected character '"
+        std.text.push_scalar(mut msg, scalar)
+        msg.push("'")
+        fail parse_error(msg, p.pos)
+    }
+    ParsedPattern { ast, capture_count: p.group_count, names: p.names.clone() }
+}
+
+fn Parser.parse_alternation(mut p: Parser) -> Expr fails { RegexError } {
+    let branches = Vec.new<Expr>()
+    let first = p.parse_concat()?
+    branches.push(first)
+    while true {
+        p.skip_ignored()
+        let n = p.count()
+        if !(p.pos < n && p.scalars[p.pos] == 124) { break }
+        p.pos += 1
+        branches.push(p.parse_concat()?)
+    }
+    Expr.Alt { branches }
+}
+
+fn Parser.parse_concat(mut p: Parser) -> Expr fails { RegexError } {
+    let items = Vec.new<Expr>()
+    while true {
+        p.skip_ignored()
+        let n = p.count()
+        if !(p.pos < n) { break }
+        let value = p.scalars[p.pos]
+        if value == 124 || value == 41 { break }
+        let atom = p.parse_atom()?
+        p.skip_ignored()
+        match atom {
+            AtomResult.FlagsOnly => { continue }
+            AtomResult.Expr(expression) => {
+                let quantified = p.parse_quantifier_if_present(move expression)?
+                items.push(quantified)
+            }
+        }
+    }
+    Expr.Concat { items }
+}
+
+fn Parser.parse_atom(mut p: Parser) -> AtomResult fails { RegexError } {
+    let n = p.count()
+    if !(p.pos < n) { fail parse_error("unexpected end of pattern", p.pos) }
+    let scalar = p.scalars[p.pos]
+    let value = scalar
+    if value == 40 { return p.parse_group()? }
+    if value == 91 {
+        p.pos += 1
+        let class = p.parse_char_class()?
+        return .Expr(Expr.Class { class })
+    }
+    if value == 46 {
+        p.pos += 1
+        return .Expr(Expr.Any { dot_all: p.flags.dot_matches_newline })
+    }
+    if value == 94 {
+        p.pos += 1
+        return .Expr(Expr.Anchor { kind: .StartLine, multi_line: p.flags.multi_line })
+    }
+    if value == 36 {
+        p.pos += 1
+        return .Expr(Expr.Anchor { kind: .EndLine, multi_line: p.flags.multi_line })
+    }
+    if value == 92 {
+        return .Expr(p.parse_escape()?)
+    }
+    if value == 42 || value == 43 || value == 63 || value == 123 {
+        fail parse_error("repetition operator missing expression", p.pos)
+    }
+    p.pos += 1
+    .Expr(Expr.Literal { scalar, case_insensitive: p.flags.case_insensitive })
+}
+
+fn Parser.parse_quantifier_if_present(mut p: Parser, move expression: Expr) -> Expr fails { RegexError } {
+    let n = p.count()
+    if !(p.pos < n) { return expression }
+    let value = p.scalars[p.pos]
+    let min: u64 = 0
+    let max: i64 = 1
+    if value == 42 {
+        p.pos += 1
+        min = 0
+        max = -1
+    } else if value == 43 {
+        p.pos += 1
+        min = 1
+        max = -1
+    } else if value == 63 {
+        p.pos += 1
+        min = 0
+        max = 1
+    } else if value == 123 {
+        let bounds = p.parse_braced_quantifier()?
+        min = bounds.0
+        max = bounds.1
+    } else {
+        return expression
+    }
+    let lazy = false
+    if p.pos < n && p.scalars[p.pos] == 63 {
+        p.pos += 1
+        lazy = true
+    }
+    if p.pos < n {
+        let next = p.scalars[p.pos]
+        if next == 42 || next == 43 || next == 63 || next == 123 {
+            fail parse_error("multiple or unsupported repetition operator", p.pos)
+        }
+    }
+    let base_greedy = !lazy
+    let greedy = if p.flags.swap_greed { !base_greedy } else { base_greedy }
+    Expr.Repeat { inner: expression, min, max, greedy }
+}
+
+fn Parser.parse_braced_quantifier(mut p: Parser) -> (u64, i64) fails { RegexError } {
+    p.pos += 1
+    p.skip_ignored()
+    let min = p.parse_repetition_count()?
+    p.skip_ignored()
+    let n = p.count()
+    if !(p.pos < n) { fail parse_error("unclosed counted repetition", p.pos) }
+    if p.scalars[p.pos] == 125 {
+        p.pos += 1
+        return (min, min.to_i64())
+    }
+    if p.scalars[p.pos] != 44 {
+        fail parse_error("invalid counted repetition", p.pos)
+    }
+    p.pos += 1
+    p.skip_ignored()
+    if !(p.pos < n) { fail parse_error("unclosed counted repetition", p.pos) }
+    if p.scalars[p.pos] == 125 {
+        p.pos += 1
+        return (min, -1)
+    }
+    let max = p.parse_repetition_count()?
+    p.skip_ignored()
+    if !(p.pos < n && p.scalars[p.pos] == 125) {
+        fail parse_error("unclosed counted repetition", p.pos)
+    }
+    p.pos += 1
+    if max < min {
+        fail parse_error("invalid repetition range: max is less than min", p.pos)
+    }
+    (min, max.to_i64())
+}
+
+fn Parser.parse_repetition_count(mut p: Parser) -> u64 fails { RegexError } {
+    let digits: u64 = 0
+    let digit_count: u64 = 0
+    let n = p.count()
+    while p.pos < n {
+        let value = p.scalars[p.pos]
+        if !(value >= 48 && value <= 57) { break }
+        digits = digits * 10 + (value - 48).to_u64()
+        if digits > MAX_REPETITION {
+            fail parse_error("repetition count exceeds maximum 10000", p.pos)
+        }
+        digit_count += 1
+        p.pos += 1
+    }
+    if digit_count == 0 {
+        fail parse_error("empty counted repetition", p.pos)
+    }
+    digits
+}
+
+fn Parser.parse_group(mut p: Parser) -> AtomResult fails { RegexError } {
+    p.pos += 1
+    p.depth += 1
+    defer { p.depth -= 1 }
+    if p.depth > NEST_LIMIT {
+        fail parse_error("nest limit of 250 exceeded", p.pos)
+    }
+    let saved_flags = p.flags
+    let n = p.count()
+    if !(p.pos < n) { fail parse_error("unclosed group", p.pos) }
+    if p.scalars[p.pos] == 63 {
+        p.pos += 1
+        if !(p.pos < n) { fail parse_error("unclosed group", p.pos) }
+        let kind = p.scalars[p.pos]
+        if kind == 61 || kind == 33 {
+            fail parse_error("look-around is not supported", p.pos)
+        }
+        if kind == 62 || kind == 40 || kind == 35 || kind == 124 {
+            fail parse_error("unsupported group syntax", p.pos)
+        }
+        if kind == 58 {
+            p.pos += 1
+            let inner = p.parse_alternation()?
+            let m = p.count()
+            if !(p.pos < m && p.scalars[p.pos] == 41) {
+                fail parse_error("unclosed group", p.pos)
+            }
+            p.pos += 1
+            p.flags = saved_flags
+            return .Expr(inner)
+        }
+        if kind == 60 {
+            if p.pos + 1 < n {
+                let next = p.scalars[p.pos + 1]
+                if next == 61 || next == 33 {
+                    fail parse_error("look-behind is not supported", p.pos)
+                }
+            }
+            p.pos += 1
+            let named = p.parse_named_group(saved_flags)?
+            return .Expr(named)
+        }
+        if kind == 80 {
+            if p.pos + 1 < n {
+                let next = p.scalars[p.pos + 1]
+                if next == 60 {
+                    p.pos += 2
+                    let named = p.parse_named_group(saved_flags)?
+                    return .Expr(named)
+                }
+                if next == 61 || next == 62 {
+                    fail parse_error("backreferences are not supported", p.pos)
+                }
+            }
+            fail parse_error("invalid named group syntax", p.pos)
+        }
+        return p.parse_flags_group(saved_flags)?
+    }
+    p.group_count += 1
+    let index = p.group_count
+    let inner = p.parse_alternation()?
+    let m = p.count()
+    if !(p.pos < m && p.scalars[p.pos] == 41) {
+        fail parse_error("unclosed group", p.pos)
+    }
+    p.pos += 1
+    p.flags = saved_flags
+    .Expr(Expr.Group { index, inner })
+}
+
+fn Parser.parse_named_group(mut p: Parser, saved_flags: ParseFlags) -> Expr fails { RegexError } {
+    let name_start = p.pos
+    let n = p.count()
+    while p.pos < n && p.scalars[p.pos] != 62 {
+        let scalar = p.scalars[p.pos]
+        let v = scalar
+        let valid = false
+        if p.pos == name_start {
+            valid = v == 95 || is_alphabetic(v)
+        } else {
+            let cat = general_category(v)
+            let numeric = cat == GenCat.DecimalNumber || cat == GenCat.LetterNumber
+                || cat == GenCat.OtherNumber
+            valid = v == 95 || v == 46 || v == 91 || v == 93
+                || is_alphabetic(v) || numeric
+        }
+        if !valid {
+            fail parse_error("invalid capture group name", p.pos)
+        }
+        p.pos += 1
+    }
+    if !(p.pos < n) { fail parse_error("unclosed capture group name", p.pos) }
+    let name_end = p.pos
+    if !(name_end > name_start) { fail parse_error("empty capture group name", p.pos) }
+    p.pos += 1
+    let name = std.text.with_capacity(name_end - name_start)
+    let i = name_start
+    while i < name_end {
+        std.text.push_scalar(mut name, p.scalars[i])
+        i += 1
+    }
+    for entry in p.names {
+        if entry.name == name {
+            fail parse_error("duplicate capture group name", p.pos)
+        }
+    }
+    p.group_count += 1
+    let index = p.group_count
+    p.names.push(NameEntry { name, index })
+    let inner = p.parse_alternation()?
+    let m = p.count()
+    if !(p.pos < m && p.scalars[p.pos] == 41) {
+        fail parse_error("unclosed group", p.pos)
+    }
+    p.pos += 1
+    p.flags = saved_flags
+    Expr.Group { index, inner }
+}
+
+fn Parser.parse_flags_group(mut p: Parser, saved_flags: ParseFlags) -> AtomResult fails { RegexError } {
+    let updated = saved_flags
+    let seen_flags = std.Set.new<u32>()
+    let seen_negation = false
+    let disabling = false
+    let flag_count: u64 = 0
+    let n = p.count()
+    while true {
+        if !(p.pos < n) { fail parse_error("unclosed flags group", p.pos) }
+        let value = p.scalars[p.pos]
+        if value == 58 || value == 41 {
+            if disabling { fail parse_error("dangling '-' in flags", p.pos) }
+            if flag_count == 0 { fail parse_error("empty flags group", p.pos) }
+            p.pos += 1
+            if value == 41 {
+                p.flags = updated
+                return .FlagsOnly
+            }
+            p.flags = updated
+            let inner = p.parse_alternation()?
+            let m = p.count()
+            if !(p.pos < m && p.scalars[p.pos] == 41) {
+                fail parse_error("unclosed group", p.pos)
+            }
+            p.pos += 1
+            p.flags = saved_flags
+            return .Expr(inner)
+        }
+        if value == 45 {
+            if seen_negation { fail parse_error("duplicate '-' in flags", p.pos) }
+            seen_negation = true
+            disabling = true
+            p.pos += 1
+            continue
+        }
+        if !seen_flags.insert(value) {
+            fail parse_error("duplicate flag", p.pos)
+        }
+        let enable = !disabling
+        if value == 105 {
+            updated.case_insensitive = enable
+        } else if value == 109 {
+            updated.multi_line = enable
+        } else if value == 115 {
+            updated.dot_matches_newline = enable
+        } else if value == 120 {
+            updated.ignore_whitespace = enable
+        } else if value == 85 {
+            updated.swap_greed = enable
+        } else if value == 117 {
+            if disabling { fail parse_error("byte mode (?-u) is not supported", p.pos) }
+        } else if value == 82 {
+            fail parse_error("CRLF flag (?R) is not supported", p.pos)
+        } else {
+            fail parse_error("unrecognized flag", p.pos)
+        }
+        flag_count += 1
+        disabling = false
+        p.pos += 1
+    }
+    .FlagsOnly
+}
+
+fn Parser.parse_escape(mut p: Parser) -> Expr fails { RegexError } {
+    let escape_start = p.pos
+    p.pos += 1
+    let n = p.count()
+    if !(p.pos < n) { fail parse_error("trailing backslash", p.pos) }
+    let value = p.scalars[p.pos]
+    if value == 100 || value == 68 || value == 119 || value == 87 || value == 115 || value == 83 {
+        p.pos += 1
+        let negated = false
+        let pred: PropertyPredicate = if value == 100 {
+            PropertyPredicate.Digit
+        } else if value == 68 {
+            negated = true
+            PropertyPredicate.Digit
+        } else if value == 119 {
+            PropertyPredicate.Word
+        } else if value == 87 {
+            negated = true
+            PropertyPredicate.Word
+        } else if value == 115 {
+            PropertyPredicate.Whitespace
+        } else {
+            negated = true
+            PropertyPredicate.Whitespace
+        }
+        let atoms = Vec.new<ClassAtom>()
+        atoms.push(ClassAtom.Predicate { pred, negated: false })
+        let class = char_class_build(atoms, negated, p.flags.case_insensitive)
+        return Expr.Class { class }
+    }
+    if value == 112 || value == 80 {
+        p.pos += 1
+        let spec = p.parse_property_spec(value == 80)?
+        let atoms = Vec.new<ClassAtom>()
+        atoms.push(ClassAtom.Predicate { pred: spec.0, negated: false })
+        let class = char_class_build(atoms, spec.1, p.flags.case_insensitive)
+        return Expr.Class { class }
+    }
+    if value == 120 || value == 117 || value == 85 {
+        p.pos += 1
+        let scalar = p.parse_hex_scalar(value)?
+        return Expr.Literal { scalar, case_insensitive: p.flags.case_insensitive }
+    }
+    if value == 97 {
+        p.pos += 1
+        return Expr.Literal { scalar: 7, case_insensitive: p.flags.case_insensitive }
+    }
+    if value == 102 {
+        p.pos += 1
+        return Expr.Literal { scalar: 12, case_insensitive: p.flags.case_insensitive }
+    }
+    if value == 116 {
+        p.pos += 1
+        return Expr.Literal { scalar: 9, case_insensitive: p.flags.case_insensitive }
+    }
+    if value == 110 {
+        p.pos += 1
+        return Expr.Literal { scalar: 10, case_insensitive: p.flags.case_insensitive }
+    }
+    if value == 114 {
+        p.pos += 1
+        return Expr.Literal { scalar: 13, case_insensitive: p.flags.case_insensitive }
+    }
+    if value == 118 {
+        p.pos += 1
+        return Expr.Literal { scalar: 11, case_insensitive: p.flags.case_insensitive }
+    }
+    if value == 65 {
+        p.pos += 1
+        return Expr.Anchor { kind: .StartText, multi_line: false }
+    }
+    if value == 122 {
+        p.pos += 1
+        return Expr.Anchor { kind: .EndText, multi_line: false }
+    }
+    if value == 98 {
+        p.pos += 1
+        let m = p.count()
+        if p.pos < m && p.scalars[p.pos] == 123 {
+            match p.special_word_boundary_ahead() {
+                .Some(special) => {
+                    p.pos = special.end
+                    return Expr.Anchor { kind: special.kind, multi_line: false }
+                }
+                .None => {}
+            }
+        }
+        return Expr.Anchor { kind: .WordBoundary, multi_line: false }
+    }
+    if value == 66 {
+        p.pos += 1
+        return Expr.Anchor { kind: .NonWordBoundary, multi_line: false }
+    }
+    if value == 60 {
+        p.pos += 1
+        return Expr.Anchor { kind: .WordStart, multi_line: false }
+    }
+    if value == 62 {
+        p.pos += 1
+        return Expr.Anchor { kind: .WordEnd, multi_line: false }
+    }
+    if value >= 48 && value <= 57 {
+        p.pos = escape_start
+        fail parse_error("backreferences and octal escapes are not supported", p.pos)
+    }
+    if value == 107 || value == 103 {
+        p.pos = escape_start
+        fail parse_error("backreferences are not supported", p.pos)
+    }
+    if !is_escapable_ascii(value) {
+        fail parse_error("unrecognized escape sequence", p.pos)
+    }
+    p.pos += 1
+    Expr.Literal { scalar: value, case_insensitive: p.flags.case_insensitive }
+}
+
+struct SpecialBoundary {
+    kind: AnchorKind
+    end: u64
+}
+
+fn Parser.special_word_boundary_ahead(p: Parser) -> Option<SpecialBoundary> {
+    let n = p.count()
+    let i = p.pos + 1
+    let content = std.text.with_capacity(16)
+    while i < n {
+        let v = p.scalars[i]
+        if v == 125 {
+            if content == "start" {
+                return .Some(SpecialBoundary { kind: .WordStart, end: i + 1 })
+            }
+            if content == "end" {
+                return .Some(SpecialBoundary { kind: .WordEnd, end: i + 1 })
+            }
+            if content == "start-half" {
+                return .Some(SpecialBoundary { kind: .WordStartHalf, end: i + 1 })
+            }
+            if content == "end-half" {
+                return .Some(SpecialBoundary { kind: .WordEndHalf, end: i + 1 })
+            }
+            return .None
+        }
+        if (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || v == 45 {
+            std.text.push_scalar(mut content, v)
+            i += 1
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+fn is_escapable_ascii(v: u32) -> bool {
+    if v >= 128 { return false }
+    if (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122) {
+        return false
+    }
+    true
+}
+
+fn Parser.parse_hex_scalar(mut p: Parser, prefix: u32) -> u32 fails { RegexError } {
+    let n = p.count()
+    if p.pos < n && p.scalars[p.pos] == 123 {
+        p.pos += 1
+        let value: u32 = 0
+        let digits: u64 = 0
+        while p.pos < n && p.scalars[p.pos] != 125 {
+            match hex_digit(p.scalars[p.pos]) {
+                .Some(digit) => {
+                    if digits >= 8 || value > 0x10FFFF {
+                        fail parse_error("hexadecimal escape out of range", p.pos)
+                    }
+                    value = value * 16 + digit
+                    digits += 1
+                    p.pos += 1
+                }
+                .None => fail parse_error("invalid hexadecimal escape", p.pos)
+            }
+        }
+        if !(p.pos < n && p.scalars[p.pos] == 125) {
+            fail parse_error("unclosed hexadecimal escape", p.pos)
+        }
+        p.pos += 1
+        if !(digits > 0 && is_valid_scalar(value)) {
+            fail parse_error("invalid Unicode scalar escape", p.pos)
+        }
+        return value
+    }
+    let needed: u64 = if prefix == 120 { 2 } else if prefix == 117 { 4 } else { 8 }
+    let value: u32 = 0
+    let i: u64 = 0
+    while i < needed {
+        if !(p.pos < n) {
+            fail parse_error("invalid hexadecimal escape", p.pos)
+        }
+        match hex_digit(p.scalars[p.pos]) {
+            .Some(digit) => {
+                if value > 0x10FFFF {
+                    fail parse_error("hexadecimal escape out of range", p.pos)
+                }
+                value = value * 16 + digit
+                p.pos += 1
+            }
+            .None => fail parse_error("invalid hexadecimal escape", p.pos)
+        }
+        i += 1
+    }
+    if !is_valid_scalar(value) {
+        fail parse_error("invalid Unicode scalar escape", p.pos)
+    }
+    value
+}
+
+fn Parser.parse_property_spec(mut p: Parser, letter_negated: bool) -> (PropertyPredicate, bool) fails { RegexError } {
+    let n = p.count()
+    if !(p.pos < n) { fail parse_error("incomplete Unicode property escape", p.pos) }
+    let raw = Vec.new<u32>()
+    if p.scalars[p.pos] == 123 {
+        p.pos += 1
+        let start = p.pos
+        while p.pos < n && p.scalars[p.pos] != 125 {
+            raw.push(p.scalars[p.pos])
+            p.pos += 1
+        }
+        if !(p.pos < n) { fail parse_error("unclosed Unicode property escape", p.pos) }
+        if !(p.pos > start) { fail parse_error("empty Unicode property escape", p.pos) }
+        p.pos += 1
+    } else {
+        let scalar = p.scalars[p.pos]
+        if !is_ascii_alpha_value(scalar) {
+            fail parse_error("invalid Unicode property escape", p.pos)
+        }
+        raw.push(scalar)
+        p.pos += 1
+    }
+    let negated = letter_negated
+    let start: u64 = 0
+    if raw.len() > 0 && raw[0] == 94 {
+        negated = !negated
+        start = 1
+    }
+    if !(raw.len() > start) {
+        fail parse_error("empty Unicode property escape", p.pos)
+    }
+    match resolve_unicode_property(raw.view_of()[start..raw.len()]) {
+        .Some(pred) => (pred, negated),
+        .None => fail parse_error("unknown Unicode property", p.pos)
+    }
+}
+
+fn Parser.parse_char_class(mut p: Parser) -> CharClass fails { RegexError } {
+    let n = p.count()
+    let negated = false
+    if p.pos < n && p.scalars[p.pos] == 94 {
+        negated = true
+        p.pos += 1
+    }
+    let atoms = Vec.new<ClassAtom>()
+    let first = true
+    let closed = false
+    while true {
+        p.skip_ignored()
+        let m = p.count()
+        if !(p.pos < m) { break }
+        let value = p.scalars[p.pos]
+        if value == 93 && !first {
+            p.pos += 1
+            closed = true
+            break
+        }
+        if value == 91 {
+            fail parse_error("nested character classes are not supported", p.pos)
+        }
+        if value == 38 && p.pos + 1 < m && p.scalars[p.pos + 1] == 38 {
+            fail parse_error("character class intersection (&&) is not supported", p.pos)
+        }
+        if value == 45 && p.pos + 1 < m && p.scalars[p.pos + 1] == 45 {
+            fail parse_error("character class difference (--) is not supported", p.pos)
+        }
+        if value == 126 && p.pos + 1 < m && p.scalars[p.pos + 1] == 126 {
+            fail parse_error("character class symmetric difference (~~) is not supported", p.pos)
+        }
+        let atom = p.parse_class_atom()?
+        first = false
+        p.skip_ignored()
+        let k = p.count()
+        let is_range_start = false
+        let low: u32 = 0
+        match atom {
+            ClassAtomResult.Scalar(s) => {
+                if p.pos < k && p.scalars[p.pos] == 45 {
+                    is_range_start = true
+                    low = s
+                }
+            }
+            ClassAtomResult.Item(_) => {}
+        }
+        if is_range_start {
+            let dash_position = p.pos
+            p.pos += 1
+            p.skip_ignored()
+            if p.pos < k && p.scalars[p.pos] == 93 {
+                atoms.push(ClassAtom.Range { lo: low, hi: low })
+                atoms.push(ClassAtom.Range { lo: 45, hi: 45 })
+            } else {
+                if p.pos < k && p.scalars[p.pos] == 45 {
+                    p.pos = dash_position
+                    fail parse_error("character class difference (--) is not supported", p.pos)
+                }
+                let high_atom = p.parse_class_atom()?
+                match high_atom {
+                    ClassAtomResult.Scalar(high) => {
+                        if !(low <= high) {
+                            fail parse_error("invalid character class range", p.pos)
+                        }
+                        atoms.push(ClassAtom.Range { lo: low, hi: high })
+                    }
+                    ClassAtomResult.Item(_) => {
+                        fail parse_error("invalid character class range endpoint", p.pos)
+                    }
+                }
+            }
+        } else {
+            match atom {
+                ClassAtomResult.Scalar(s) => {
+                    atoms.push(ClassAtom.Range { lo: s, hi: s })
+                }
+                ClassAtomResult.Item(item) => atoms.push(item)
+            }
+        }
+    }
+    if !closed {
+        fail parse_error("unclosed character class", p.pos)
+    }
+    char_class_build(atoms, negated, p.flags.case_insensitive)
+}
+
+fn Parser.parse_class_atom(mut p: Parser) -> ClassAtomResult fails { RegexError } {
+    let n = p.count()
+    if !(p.pos < n) { fail parse_error("unclosed character class", p.pos) }
+    let scalar = p.scalars[p.pos]
+    if scalar != 92 {
+        p.pos += 1
+        return .Scalar(scalar)
+    }
+    p.pos += 1
+    if !(p.pos < n) { fail parse_error("unclosed character class", p.pos) }
+    let escaped = p.scalars[p.pos]
+    let value = escaped
+    if value == 100 || value == 68 || value == 119 || value == 87 || value == 115 || value == 83 {
+        p.pos += 1
+        let negated = false
+        let pred: PropertyPredicate = if value == 100 {
+            PropertyPredicate.Digit
+        } else if value == 68 {
+            negated = true
+            PropertyPredicate.Digit
+        } else if value == 119 {
+            PropertyPredicate.Word
+        } else if value == 87 {
+            negated = true
+            PropertyPredicate.Word
+        } else if value == 115 {
+            PropertyPredicate.Whitespace
+        } else {
+            negated = true
+            PropertyPredicate.Whitespace
+        }
+        return .Item(ClassAtom.Predicate { pred, negated })
+    }
+    if value == 112 || value == 80 {
+        p.pos += 1
+        let spec = p.parse_property_spec(value == 80)?
+        return .Item(ClassAtom.Predicate { pred: spec.0, negated: spec.1 })
+    }
+    if value == 120 || value == 117 || value == 85 {
+        p.pos += 1
+        return .Scalar(p.parse_hex_scalar(value)?)
+    }
+    if value == 97 {
+        p.pos += 1
+        return .Scalar(7)
+    }
+    if value == 102 {
+        p.pos += 1
+        return .Scalar(12)
+    }
+    if value == 116 {
+        p.pos += 1
+        return .Scalar(9)
+    }
+    if value == 110 {
+        p.pos += 1
+        return .Scalar(10)
+    }
+    if value == 114 {
+        p.pos += 1
+        return .Scalar(13)
+    }
+    if value == 118 {
+        p.pos += 1
+        return .Scalar(11)
+    }
+    if value >= 48 && value <= 57 {
+        fail parse_error("backreferences and octal escapes are not supported in character classes", p.pos)
+    }
+    if value == 98 || value == 66 || value == 65 || value == 122 || value == 60 || value == 62 {
+        fail parse_error("assertions are not allowed in character classes", p.pos)
+    }
+    if !is_escapable_ascii(value) {
+        fail parse_error("unrecognized escape sequence in character class", p.pos)
+    }
+    p.pos += 1
+    .Scalar(value)
+}
