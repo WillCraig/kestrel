@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import KestrelSearch
 import UIKit
 
 /// The user-selectable editor theme (issue #32, palette extended
@@ -218,6 +219,9 @@ public struct EditorSettings: Codable, Equatable {
     /// Normal documents wrap by default; large-file degradation
     /// keeps soft wrap paused regardless of this preference.
     public var softWrapEnabled: Bool = true
+    /// Use the Blood-backed fuzzy matcher for the command palette and
+    /// quick open. Off selects the original Swift fuzzy implementation.
+    public var bloodFuzzyEnabled: Bool = true
 
     public static let defaultFontSize: Double = 17
     public static let minimumFontSize: Double = 11
@@ -229,7 +233,8 @@ public struct EditorSettings: Codable, Equatable {
         theme: EditorThemeKind = .draculaColorful,
         vimEnabled: Bool = false,
         smoothScrollingEnabled: Bool = true,
-        softWrapEnabled: Bool = true
+        softWrapEnabled: Bool = true,
+        bloodFuzzyEnabled: Bool = true
     ) {
         self.fontSize = fontSize.map(Self.clampedFontSize)
         self.fontFamily = fontFamily
@@ -237,6 +242,7 @@ public struct EditorSettings: Codable, Equatable {
         self.vimEnabled = vimEnabled
         self.smoothScrollingEnabled = smoothScrollingEnabled
         self.softWrapEnabled = softWrapEnabled
+        self.bloodFuzzyEnabled = bloodFuzzyEnabled
     }
 
     /// Clamps a font size into the supported range; non-finite
@@ -254,6 +260,7 @@ public struct EditorSettings: Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case fontSize, fontFamily, theme, vimEnabled, smoothScrollingEnabled, softWrapEnabled
+        case bloodFuzzyEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -272,6 +279,8 @@ public struct EditorSettings: Codable, Equatable {
             try container.decodeIfPresent(Bool.self, forKey: .smoothScrollingEnabled) ?? true
         softWrapEnabled =
             try container.decodeIfPresent(Bool.self, forKey: .softWrapEnabled) ?? true
+        bloodFuzzyEnabled =
+            try container.decodeIfPresent(Bool.self, forKey: .bloodFuzzyEnabled) ?? true
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -282,6 +291,7 @@ public struct EditorSettings: Codable, Equatable {
         try container.encode(vimEnabled, forKey: .vimEnabled)
         try container.encode(smoothScrollingEnabled, forKey: .smoothScrollingEnabled)
         try container.encode(softWrapEnabled, forKey: .softWrapEnabled)
+        try container.encode(bloodFuzzyEnabled, forKey: .bloodFuzzyEnabled)
     }
 }
 
@@ -319,6 +329,13 @@ public final class EditorSettingsStore: ObservableObject {
         didSet { persist() }
     }
 
+    @Published public var bloodFuzzyEnabled: Bool {
+        didSet {
+            persist()
+            applyFuzzyEngine()
+        }
+    }
+
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         let loaded = Self.load(from: defaults)
@@ -328,6 +345,8 @@ public final class EditorSettingsStore: ObservableObject {
         vimEnabled = loaded.vimEnabled
         smoothScrollingEnabled = loaded.smoothScrollingEnabled
         softWrapEnabled = loaded.softWrapEnabled
+        bloodFuzzyEnabled = loaded.bloodFuzzyEnabled
+        applyFuzzyEngine()
     }
 
     /// The current settings as one value (for passing into views
@@ -339,7 +358,8 @@ public final class EditorSettingsStore: ObservableObject {
             theme: theme,
             vimEnabled: vimEnabled,
             smoothScrollingEnabled: smoothScrollingEnabled,
-            softWrapEnabled: softWrapEnabled)
+            softWrapEnabled: softWrapEnabled,
+            bloodFuzzyEnabled: bloodFuzzyEnabled)
     }
 
     /// Sets an explicit font size (clamped). Used by the stepper,
@@ -364,6 +384,10 @@ public final class EditorSettingsStore: ObservableObject {
 
     public func toggleVim() {
         vimEnabled.toggle()
+    }
+
+    private func applyFuzzyEngine() {
+        FuzzyEngineSelection.current = bloodFuzzyEnabled ? .blood : .swift
     }
 
     private func persist() {

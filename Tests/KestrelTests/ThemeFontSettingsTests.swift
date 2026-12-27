@@ -1,4 +1,5 @@
 import CoreText
+import KestrelSearch
 import UIKit
 import XCTest
 
@@ -100,6 +101,33 @@ final class ThemeFontSettingsTests: XCTestCase {
         let encoded = try JSONEncoder().encode(EditorSettings(softWrapEnabled: false))
         let decoded = try JSONDecoder().decode(EditorSettings.self, from: encoded)
         XCTAssertFalse(decoded.softWrapEnabled)
+    }
+
+    func testBloodFuzzySettingDefaultsOnPersistsAndDecodesLegacyBlobs() throws {
+        let previous = FuzzyEngineSelection.current
+        defer {
+            FuzzyEngineSelection.current = previous
+            EditorSettingsStore(defaults: defaults).bloodFuzzyEnabled = true
+        }
+        XCTAssertTrue(EditorSettings().bloodFuzzyEnabled,
+            "the Blood fuzzy matcher is the default")
+        let store = EditorSettingsStore(defaults: defaults)
+        XCTAssertTrue(store.bloodFuzzyEnabled)
+        XCTAssertEqual(FuzzyEngineSelection.current, .blood)
+        store.bloodFuzzyEnabled = false
+        XCTAssertEqual(FuzzyEngineSelection.current, .swift)
+        let reloaded = EditorSettingsStore(defaults: defaults)
+        XCTAssertFalse(reloaded.bloodFuzzyEnabled)
+        XCTAssertFalse(reloaded.settings.bloodFuzzyEnabled)
+        XCTAssertEqual(FuzzyEngineSelection.current, .swift)
+        let legacy = try JSONDecoder().decode(
+            EditorSettings.self, from: Data(#"{"theme":"light","fontSize":19}"#.utf8))
+        XCTAssertTrue(legacy.bloodFuzzyEnabled)
+        let encoded = try JSONEncoder().encode(EditorSettings(bloodFuzzyEnabled: false))
+        let decoded = try JSONDecoder().decode(EditorSettings.self, from: encoded)
+        XCTAssertFalse(decoded.bloodFuzzyEnabled)
+        reloaded.bloodFuzzyEnabled = true
+        XCTAssertEqual(FuzzyEngineSelection.current, .blood)
     }
 
     // MARK: - Theme resolution and palette coherence
