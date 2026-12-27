@@ -3,23 +3,15 @@ import Foundation
 import KestrelTheme
 
 final class BuiltinsTests: XCTestCase {
-    private func repoRoot() -> URL {
-        var url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        for _ in 0..<10 {
-            if FileManager.default.fileExists(atPath: url.appendingPathComponent("core/assets/themes").path) {
-                return url
-            }
-            url = url.deletingLastPathComponent()
-        }
-        XCTFail("could not locate repository root from \(#filePath)")
-        return url
-    }
-
+    // Theme JSON assets are canonical on the Swift side since S11 removed
+    // the Rust core; load them from this package's KestrelTheme resources.
     private func asset(_ name: String) throws -> String {
-        let url = repoRoot()
-            .appendingPathComponent("core")
-            .appendingPathComponent("assets")
-            .appendingPathComponent("themes")
+        let packageRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // KestrelThemeTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // Packages/KestrelEngine
+        let url = packageRoot
+            .appendingPathComponent("Sources/KestrelTheme/Resources")
             .appendingPathComponent(name)
         let data = try Data(contentsOf: url)
         return String(decoding: data, as: UTF8.self)
