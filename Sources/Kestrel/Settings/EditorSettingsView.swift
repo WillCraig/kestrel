@@ -88,6 +88,16 @@ public struct EditorSettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            Section("Search") {
+                Toggle(isOn: $store.bloodFuzzyEnabled) {
+                    Label("Blood Fuzzy Matcher", systemImage: "bolt")
+                }
+                .accessibilityLabel("Blood fuzzy matcher")
+                .accessibilityHint(
+                    "Use the Blood fuzzy matcher for the command palette and quick open. "
+                    + "Turn off to use the original Swift matcher.")
+            }
+
             Section("Keyboard & Motion") {
                 Toggle(isOn: $vimUI.isEnabled) {
                     Label("Vim Mode", systemImage: "keyboard")

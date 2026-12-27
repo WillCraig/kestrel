@@ -4,7 +4,7 @@ import KestrelFuzzyBlood
 
 private let MIN_PARALLEL_CANDIDATES = 8192
 private let MIN_CANDIDATES_PER_WORKER = 4096
-private let NEG_INF: Int32 = Int32.min / 4
+let NEG_INF: Int32 = Int32.min / 4
 
 let SCORE_MATCH: Int32 = 16
 let BONUS_EXACT_CASE: Int32 = 1
@@ -90,7 +90,7 @@ func isCaseSensitive(_ query: String) -> Bool {
     return false
 }
 
-private func filenameStart<U: FuzzyUnit>(_ candidate: [U]) -> Int {
+func filenameStart<U: FuzzyUnit>(_ candidate: [U]) -> Int {
     var i = candidate.count - 1
     while i >= 0 {
         if candidate[i].isPathSeparator { return i + 1 }
@@ -99,7 +99,7 @@ private func filenameStart<U: FuzzyUnit>(_ candidate: [U]) -> Int {
     return 0
 }
 
-private func isSubsequence<U: FuzzyUnit>(_ query: [U], _ candidate: [U], _ cs: Bool) -> Bool {
+func isSubsequence<U: FuzzyUnit>(_ query: [U], _ candidate: [U], _ cs: Bool) -> Bool {
     var ci = 0
     var qi = 0
     while qi < query.count {
@@ -161,7 +161,7 @@ private func withUTF8<R>(_ s: String, _ body: (UnsafeBufferPointer<UInt8>) -> R)
     return Array(s.utf8).withUnsafeBufferPointer(body)
 }
 
-public func fuzzyMatch(_ query: String, _ candidate: String) -> FuzzyMatch? {
+func bloodFuzzyMatch(_ query: String, _ candidate: String) -> FuzzyMatch? {
     let capacity = max(1, query.utf8.count)
     var indices = [UInt32](repeating: 0, count: capacity)
     var count: UInt32 = 0
@@ -178,7 +178,7 @@ public func fuzzyMatch(_ query: String, _ candidate: String) -> FuzzyMatch? {
     return FuzzyMatch(score: Int32(score), indices: Array(indices[0..<Int(count)]))
 }
 
-public func fuzzyScore(_ query: String, _ candidate: String) -> UInt32? {
+func bloodFuzzyScore(_ query: String, _ candidate: String) -> UInt32? {
     let score: Int64 = withUTF8(query) { qb in
         withUTF8(candidate) { cb in
             kestrel_fuzzy_score(qb.baseAddress, qb.count, cb.baseAddress, cb.count)
@@ -200,7 +200,7 @@ private func flattenCandidates(_ candidates: [String]) -> ([UInt8], [UInt32]) {
     return (flat, offsets)
 }
 
-public func fuzzyBatchScores(_ query: String, _ candidates: [String]) -> [Int32?] {
+func bloodFuzzyBatchScores(_ query: String, _ candidates: [String]) -> [Int32?] {
     let n = candidates.count
     if n == 0 { return [] }
     let (flat, offsets) = flattenCandidates(candidates)
@@ -223,7 +223,7 @@ public func fuzzyBatchScores(_ query: String, _ candidates: [String]) -> [Int32?
     return result
 }
 
-public func fuzzyTopK(_ query: String, _ candidates: [String], _ k: Int) -> [ScoredCandidate] {
+func bloodFuzzyTopK(_ query: String, _ candidates: [String], _ k: Int) -> [ScoredCandidate] {
     if k <= 0 || candidates.isEmpty { return [] }
     let capacity = min(k, candidates.count)
     let (flat, offsets) = flattenCandidates(candidates)
@@ -251,10 +251,77 @@ public func fuzzyTopK(_ query: String, _ candidates: [String], _ k: Int) -> [Sco
     for i in 0..<n {
         let idx = Int(outIndices[i])
         let score = outScores[i]
-        let matched = fuzzyMatch(query, candidates[idx])
+        let matched = bloodFuzzyMatch(query, candidates[idx])
         result.append(ScoredCandidate(
             candidate: candidates[idx], index: idx, score: score,
             indices: matched?.indices ?? []))
     }
     return result
+}
+
+
+/// Which fuzzy matcher implementation the public APIs dispatch to.
+public enum FuzzyEngine: String, Sendable {
+    /// The Blood-backed matcher (default).
+    case blood
+    /// The original Swift matcher kept for the settings switch.
+    case swift
+}
+
+private final class FuzzyEngineBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var engine: FuzzyEngine = .blood
+
+    func get() -> FuzzyEngine {
+        lock.lock()
+        defer { lock.unlock() }
+        return engine
+    }
+
+    func set(_ value: FuzzyEngine) {
+        lock.lock()
+        engine = value
+        lock.unlock()
+    }
+}
+
+/// Runtime selector for the fuzzy matcher engine.
+public enum FuzzyEngineSelection {
+    private static let box = FuzzyEngineBox()
+
+    /// The active engine. Defaults to `.blood`.
+    public static var current: FuzzyEngine {
+        get { box.get() }
+        set { box.set(newValue) }
+    }
+}
+
+public func fuzzyMatch(_ query: String, _ candidate: String) -> FuzzyMatch? {
+    if FuzzyEngineSelection.current == .swift {
+        return legacyFuzzyMatch(query, candidate)
+    }
+    return bloodFuzzyMatch(query, candidate)
+}
+
+public func fuzzyScore(_ query: String, _ candidate: String) -> UInt32? {
+    if FuzzyEngineSelection.current == .swift {
+        return legacyFuzzyScore(query, candidate)
+    }
+    return bloodFuzzyScore(query, candidate)
+}
+
+public func fuzzyBatchScores(_ query: String, _ candidates: [String]) -> [Int32?] {
+    let engine = FuzzyEngineSelection.current
+    if engine == .swift {
+        return legacyFuzzyBatchScores(query, candidates)
+    }
+    return bloodFuzzyBatchScores(query, candidates)
+}
+
+public func fuzzyTopK(_ query: String, _ candidates: [String], _ k: Int) -> [ScoredCandidate] {
+    let engine = FuzzyEngineSelection.current
+    if engine == .swift {
+        return legacyFuzzyTopK(query, candidates, k)
+    }
+    return bloodFuzzyTopK(query, candidates, k)
 }
