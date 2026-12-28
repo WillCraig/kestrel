@@ -6,7 +6,11 @@ anchor transforms, encoding/BOM detection, UTF-8/UTF-16/UTF-32 decoding,
 line-ending counting, chunk boundary selection, and UTF-16/32 write-back
 encoding. Package name `kestrel.buffer`, FFI prefix `kestrel_buffer_*`,
 xcframework `KestrelBufferBlood.xcframework` (build with
-`Packages/KestrelBufferBlood/build-xcframework.sh`).
+`Packages/KestrelBufferBlood/build-xcframework.sh`). The modulemap and
+generated header ship under a `KestrelBufferBlood/` subdirectory of each
+slice's Headers: a flat `module.modulemap` collides with the one in
+`KestrelEngineBlood.xcframework` in SwiftPM's shared include directory
+("Multiple commands produce .../include/module.modulemap").
 
 ## Ownership / FFI contract (explicit)
 
