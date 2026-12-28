@@ -45,6 +45,132 @@ test "typescript templates and regexes" {
     }
 }
 
+fn indent_eq(v: Vec<u8>, s: str) -> bool {
+    let sb: [u8] = s
+    if v.len() != sb.len() { return false }
+    let i: u64 = 0
+    while i < sb.len() {
+        if v[i] != sb[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn suggest_eq(src: str, off: i64, lang: i64, unit: str, expect: str) -> bool {
+    let b: [u8] = src
+    let u: [u8] = unit
+    let got = suggest_indent_blood(b, off, lang, u)
+    indent_eq(got, expect)
+}
+
+fn suggest_end_eq(src: str, lang: i64, unit: str, expect: str) -> bool {
+    let b: [u8] = src
+    suggest_eq(src, b.len().to_i64(), lang, unit, expect)
+}
+
+fn line_eq(src: str, off: i64, lang: i64, unit: str, expect: str) -> bool {
+    let b: [u8] = src
+    let u: [u8] = unit
+    let got = line_indent_blood(b, off, lang, u)
+    indent_eq(got, expect)
+}
+
+fn find_off(src: str, needle: str) -> i64 {
+    let b: [u8] = src
+    let nd: [u8] = needle
+    let i: u64 = 0
+    while i + nd.len() <= b.len() {
+        let hit: bool = true
+        let j: u64 = 0
+        while j < nd.len() {
+            if b[i + j] != nd[j] { hit = false }
+            j += 1
+        }
+        if hit { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+test "indent rust basics" {
+    assert(suggest_end_eq("fn main() {", LANG_RUST, "    ", "    "))
+    assert(suggest_end_eq("fn main() {\n    let x = 1;", LANG_RUST, "    ", "    "))
+    assert(suggest_end_eq("fn main() {\n    if x {\n        y();", LANG_RUST, "    ", "        "))
+    assert(suggest_end_eq("fn main() {\n    if x {", LANG_RUST, "    ", "        "))
+    assert(suggest_end_eq("", LANG_RUST, "    ", ""))
+    assert(suggest_end_eq("let x = 1;", LANG_RUST, "    ", ""))
+    assert(suggest_end_eq("let xs = vec![", LANG_RUST, "    ", "    "))
+    assert(suggest_end_eq("foo(", LANG_RUST, "    ", "    "))
+    assert(suggest_end_eq("fn main() { // start", LANG_RUST, "    ", "    "))
+    assert(suggest_end_eq("let s = \"{\";", LANG_RUST, "    ", ""))
+}
+
+test "indent before closer dedents" {
+    let s1 = "fn main() {}"
+    assert(suggest_eq(s1, find_off(s1, "{") + 1, LANG_RUST, "    ", ""))
+    let s2 = "fn main() {\n}"
+    assert(suggest_eq(s2, find_off(s2, "}"), LANG_RUST, "    ", ""))
+}
+
+test "indent python" {
+    assert(suggest_end_eq("def f():", LANG_PYTHON, "    ", "    "))
+    assert(suggest_end_eq("def f():\n    if x:", LANG_PYTHON, "    ", "        "))
+    assert(suggest_end_eq("def f():\n    pass", LANG_PYTHON, "    ", "    "))
+    assert(suggest_end_eq("if x:\n    y()\nelif z:", LANG_PYTHON, "    ", "    "))
+    assert(suggest_end_eq("x = xs[1:", LANG_PYTHON, "    ", ""))
+    assert(suggest_end_eq("def f():\n    x = xs[1:", LANG_PYTHON, "    ", "    "))
+    assert(suggest_end_eq("x = 1 + \\\n", LANG_PYTHON, "    ", "    "))
+    assert(suggest_end_eq("def f():\n    x = 1 + \\", LANG_PYTHON, "    ", "        "))
+    assert(suggest_end_eq("def f(): # go", LANG_PYTHON, "    ", "    "))
+}
+
+test "indent typescript and custom units" {
+    assert(suggest_eq("function f() {", 14, LANG_TS, "  ", "  "))
+    assert(suggest_eq("function f() {\n  if (x) {", 26, LANG_TS, "  ", "    "))
+    assert(suggest_eq("fn main() {", 11, LANG_RUST, "\t", "\t"))
+    assert(suggest_eq("fn main() {", 11, LANG_RUST, "  ", "  "))
+    let tab_src = "fn main() {\n\tlet x = 1;"
+    assert(suggest_end_eq(tab_src, LANG_RUST, "\t", "\t"))
+}
+
+test "indent line rust and python" {
+    let rust = "fn main() {\n    if x {\n        y();\n    }\n}"
+    assert(line_eq(rust, find_off(rust, "y();"), LANG_RUST, "    ", "        "))
+    assert(line_eq(rust, rust.len().to_i64() - 1, LANG_RUST, "    ", ""))
+    let python = "if x:\n    y()\nelse:\n    z()\n"
+    assert(line_eq(python, find_off(python, "else"), LANG_PYTHON, "    ", ""))
+    assert(line_eq(python, find_off(python, "z()"), LANG_PYTHON, "    ", "    "))
+}
+
+test "indent java arrows and text blocks" {
+    let src = "class A {\n    int f(int x) {\n        switch (x) {\n            case 1 ->\n"
+    assert(suggest_end_eq(src, LANG_JAVA, "    ", "                "))
+    let body = "class A {\n    int f(int x) {\n        switch (x) {\n            case 1 ->\n                return 1;\n            default -> 0;\n        }\n    }\n}"
+    assert(line_eq(body, find_off(body, "return"), LANG_JAVA, "    ", "                "))
+    let src1 = "class A {\n    String s = \"\"\"\n        abc{\n"
+    assert(suggest_end_eq(src1, LANG_JAVA, "    ", "        "))
+    let src5 = "class A {\n    String s = \"\"\"\n        x\n        \"\"\";\n    int y;\n}"
+    assert(line_eq(src5, find_off(src5, "int y"), LANG_JAVA, "    ", "    "))
+}
+
+test "indent tab and space files" {
+    let src = "\tclass Day01 {\n\t\tint solve() {"
+    assert(suggest_end_eq(src, LANG_JAVA, "    ", "\t\t\t"))
+    let src1 = "\tclass Day01 {\n\t\tint x = 1;"
+    assert(suggest_end_eq(src1, LANG_JAVA, "    ", "\t\t"))
+    assert(suggest_end_eq("def f():\n\tif x:", LANG_PYTHON, "    ", "\t\t"))
+    let ssrc = "    class Day01 {\n        int solve() {"
+    assert(suggest_eq(ssrc, ssrc.len().to_i64(), LANG_JAVA, "\t", "            "))
+    assert(suggest_eq("    if (x) {", 14, LANG_TS, "\t", "      "))
+}
+
+test "indent never panics on bad offsets" {
+    assert(suggest_eq("héllo {", 9223372036854775807, LANG_RUST, "    ", "    "))
+    assert(suggest_eq("héllo {", 3, LANG_RUST, "    ", ""))
+    assert(line_eq("héllo {", 9223372036854775807, LANG_RUST, "    ", ""))
+    assert(suggest_eq("", 10, LANG_PYTHON, "    ", ""))
+}
+
 test "prefix truncation" {
     let src = "fn f() { let x = (1;"
     let b: [u8] = src
