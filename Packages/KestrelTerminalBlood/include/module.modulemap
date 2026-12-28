@@ -1,0 +1,4 @@
+module KestrelTerminalBlood {
+    header "kestrel_terminal.h"
+    export *
+}

@@ -38,6 +38,7 @@ let package = Package(
         .target(name: "KestrelText", dependencies: ["KestrelBuffer"], path: "Sources/KestrelText", swiftSettings: swiftSettings),
         .target(name: "KestrelRender", dependencies: ["KestrelText", "KestrelTheme"], path: "Sources/KestrelRender", swiftSettings: swiftSettings),
         .binaryTarget(name: "KestrelEngineBlood", path: "BinaryTargets/KestrelEngineBlood.xcframework"),
+        .binaryTarget(name: "KestrelTerminalBlood", path: "BinaryTargets/KestrelTerminalBlood.xcframework"),
         .target(name: "KestrelRegex", dependencies: ["KestrelEngineBlood"], path: "Sources/KestrelRegex", swiftSettings: swiftSettings),
         .target(
             name: "CTreeSitter",
@@ -71,7 +72,7 @@ let package = Package(
         .target(name: "KestrelRemote", dependencies: ["KestrelRemoteProto", "KestrelSSH", "KestrelProject", "KestrelSearch"], path: "Sources/KestrelRemote", swiftSettings: swiftSettings),
         .target(name: "KestrelTasks", dependencies: ["KestrelRemoteProto", "KestrelRegex", "KestrelProject"], path: "Sources/KestrelTasks", swiftSettings: swiftSettings),
         .target(name: "KestrelGit", dependencies: ["KestrelProject", "KestrelRegex", "KestrelSSH"], path: "Sources/KestrelGit", swiftSettings: swiftSettings),
-        .target(name: "KestrelTerminal", path: "Sources/KestrelTerminal", swiftSettings: swiftSettings),
+        .target(name: "KestrelTerminal", dependencies: ["KestrelTerminalBlood"], path: "Sources/KestrelTerminal", swiftSettings: swiftSettings),
         .target(name: "KestrelTestSupport", path: "Sources/KestrelTestSupport", swiftSettings: swiftSettings),
         .executableTarget(name: "KestrelEngineBench", dependencies: ["KestrelBuffer", "KestrelText", "KestrelEditor", "KestrelSearch"], path: "Sources/KestrelEngineBench", swiftSettings: swiftSettings),
         .testTarget(name: "KestrelBufferTests", dependencies: ["KestrelBuffer", "KestrelTestSupport"], path: "Tests/KestrelBufferTests"),
