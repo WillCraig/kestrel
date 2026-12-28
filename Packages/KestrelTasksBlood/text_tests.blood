@@ -1,0 +1,16 @@
+namespace kestrel.tasks
+
+test "smokeStripAnsi" {
+    assert(strip_ansi_str("a[31mred[0mb") == "aredb")
+}
+
+test "smokeWidth" {
+    assert(unicode_display_width(97) == 1)
+    assert(unicode_display_width(20013) == 2)
+}
+
+test "smokeTrim" {
+    let sc = scalars_of("  hi  ")
+    let r = trim_range(sc.view_of())
+    assert(slice_to_str(sc.view_of(), r.0, r.1) == "hi")
+}

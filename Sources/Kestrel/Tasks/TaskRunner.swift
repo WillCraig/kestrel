@@ -15,7 +15,7 @@ import Foundation
 /// it never fakes a run.
 /// `ScriptedExecTransport` remains the test/preview double. For
 /// scripted/replayed runs the view model falls back to the Swift
-/// `ProblemParser` mirror (`ProblemMatcher.swift`); runs whose
+/// `ProblemParser` (KestrelTasksBlood via TaskProblem.swift); runs whose
 /// transport reports core problems use those verbatim.
 ///
 /// Multi-step plans (compile → run, issue #31) sequence here in
