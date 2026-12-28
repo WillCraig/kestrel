@@ -1,0 +1,207 @@
+namespace kestrel.tasks
+
+// C ABI for the Swift KestrelTasks wrapper. Stateless two-pass protocol:
+// every call writes its payload length to `needed` and copies as much as
+// fits into `out`, returning 0 on success (or a parse error for JUnit),
+// 2 when `out` is too small. No shared state: safe to call from any
+// thread; the caller owns all buffers and holds no lock across the call.
+
+fn put_u32le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255).to_u8())
+    out.push(((v / 256) & 255).to_u8())
+    out.push(((v / 65536) & 255).to_u8())
+    out.push(((v / 16777216) & 255).to_u8())
+}
+
+fn put_field(mut out: Vec<u8>, s: str) {
+    let bytes: [u8] = s
+    put_u32le(mut out, bytes.len().to_u32())
+    let i: u64 = 0
+    while i < bytes.len() {
+        out.push(bytes[i])
+        i += 1
+    }
+}
+
+fn put_opt_field(mut out: Vec<u8>, value: Option<str>) {
+    match value {
+        .Some(s) => {
+            out.push(1)
+            put_field(mut out, s)
+        }
+        .None => out.push(0),
+    }
+}
+
+fn put_opt_num(mut out: Vec<u8>, value: Option<u32>) {
+    out.push(if value.is_some() { 1 } else { 0 })
+    match value {
+        .Some(v) => put_u32le(mut out, v),
+        .None => {}
+    }
+}
+
+fn put_opt_duration(mut out: Vec<u8>, value: Option<f64>) {
+    match value {
+        .Some(d) => {
+            out.push(1)
+            put_field(mut out, "$d")
+        }
+        .None => out.push(0),
+    }
+}
+
+fn encode_problems(problems: [Problem]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_u32le(mut out, problems.len().to_u32())
+    let i: u64 = 0
+    while i < problems.len() {
+        let p = problems[i]
+        out.push(match p.severity {
+            Severity.Error => 0,
+            Severity.Warning => 1,
+            Severity.Note => 2,
+        })
+        out.push(kind_index(p.kind).to_u8())
+        put_opt_field(mut out, p.file.clone())
+        put_opt_num(mut out, p.line)
+        put_opt_num(mut out, p.col)
+        put_opt_field(mut out, p.code.clone())
+        put_field(mut out, p.message.clone())
+        put_u32le(mut out, p.context.len().to_u32())
+        let c: u64 = 0
+        while c < p.context.len() {
+            put_field(mut out, p.context[c].clone())
+            c += 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn encode_failure(mut out: Vec<u8>, failure: Option<TestFailure>) {
+    match failure {
+        .Some(f) => {
+            out.push(1)
+            put_field(mut out, f.message)
+            put_opt_field(mut out, f.type_name)
+            put_opt_field(mut out, f.stack_trace)
+            put_opt_field(mut out, f.file)
+            put_opt_num(mut out, f.line)
+        }
+        .None => out.push(0),
+    }
+}
+
+fn encode_result(mut out: Vec<u8>, result: TestResult) {
+    put_opt_field(mut out, result.class_name)
+    put_field(mut out, result.name)
+    out.push(outcome_index(result.outcome).to_u8())
+    put_opt_duration(mut out, result.duration_secs)
+    encode_failure(mut out, result.failure)
+}
+
+fn encode_suites(suites: [TestSuiteResult]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_u32le(mut out, suites.len().to_u32())
+    let i: u64 = 0
+    while i < suites.len() {
+        let s = suites[i]
+        put_opt_field(mut out, s.suite_name.clone())
+        put_opt_duration(mut out, s.duration_secs)
+        put_u32le(mut out, s.results.len().to_u32())
+        let r: u64 = 0
+        while r < s.results.len() {
+            encode_result(mut out, s.results[r].clone())
+            r += 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn encode_results(results: [TestResult]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_u32le(mut out, results.len().to_u32())
+    let i: u64 = 0
+    while i < results.len() {
+        encode_result(mut out, results[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn deliver(payload: [u8], mut out: [u8], mut needed: [u32], status: i32) -> i32 {
+    if needed.len() > 0 {
+        needed[0] = payload.len().to_u32()
+    }
+    if out.len() < payload.len() {
+        return 2
+    }
+    let i: u64 = 0
+    while i < payload.len() {
+        out[i] = payload[i]
+        i += 1
+    }
+    status
+}
+
+@export("kestrel_tasks_strip_ansi")
+pub fn kestrel_tasks_strip_ansi(
+    input: [u8],
+    arg1: u64,
+    arg2: u64,
+    mut out: [u8],
+    mut needed: [u32]
+) -> i32 {
+    let _a = arg1 + arg2
+    deliver(strip_ansi_bytes(input).view_of(), mut out, mut needed, 0)
+}
+
+@export("kestrel_tasks_parse_problems")
+pub fn kestrel_tasks_parse_problems(
+    input: [u8],
+    arg1: u64,
+    arg2: u64,
+    mut out: [u8],
+    mut needed: [u32]
+) -> i32 {
+    let text = bytes_to_str(input)
+    let problems = parse_problems_text(text, arg1, arg2 != 0)
+    deliver(encode_problems(problems.view_of()).view_of(), mut out, mut needed, 0)
+}
+
+@export("kestrel_tasks_parse_junit")
+pub fn kestrel_tasks_parse_junit(
+    input: [u8],
+    arg1: u64,
+    arg2: u64,
+    mut out: [u8],
+    mut needed: [u32]
+) -> i32 {
+    let _a = arg1 + arg2
+    let text = bytes_to_str(input)
+    match parse_junit_xml(text) {
+        .Ok(suites) => deliver(encode_suites(suites.view_of()).view_of(), mut out, mut needed, 0),
+        .Err(e) => {
+            let payload = Vec.new<u8>()
+            put_u32le(mut payload, e.offset.to_u32())
+            put_field(mut payload, e.message)
+            deliver(payload.view_of(), mut out, mut needed, 1)
+        }
+    }
+}
+
+@export("kestrel_tasks_parse_gradle_console")
+pub fn kestrel_tasks_parse_gradle_console(
+    input: [u8],
+    arg1: u64,
+    arg2: u64,
+    mut out: [u8],
+    mut needed: [u32]
+) -> i32 {
+    let _a = arg1 + arg2
+    let text = bytes_to_str(input)
+    let results = parse_gradle_console_tests(text)
+    deliver(encode_results(results.view_of()).view_of(), mut out, mut needed, 0)
+}

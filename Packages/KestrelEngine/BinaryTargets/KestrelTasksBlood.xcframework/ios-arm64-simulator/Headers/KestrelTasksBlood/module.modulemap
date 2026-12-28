@@ -1,0 +1,4 @@
+module KestrelTasksBlood {
+    header "kestrel_tasks.h"
+    export *
+}
