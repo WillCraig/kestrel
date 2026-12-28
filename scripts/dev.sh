@@ -162,12 +162,12 @@ if [ "$DRY_RUN" = "1" ]; then
       if [ "$CMD" != "build" ]; then
         echo "# test-without-building reuses the build above while the tree is unchanged"
         if [ "$CMD" = "ui" ]; then
-          print_cmd xcodebuild test-without-building -xctestrun "<derivedData>/Build/Products/Debug-iphonesimulator/Kestrel.xctestrun" \
+          print_cmd xcodebuild test-without-building -xctestrun "<derivedData>/Build/Products/Kestrel_Kestrel-UI_*.xctestrun" \
             -destination "platform=iOS Simulator,id=<gate-sim-udid>" -configuration Debug \
             -resultBundlePath "$ART/$CMD.xcresult" -only-testing:"$FILTER" \
             -parallel-testing-enabled NO
         else
-          print_cmd xcodebuild test-without-building -xctestrun "<derivedData>/Build/Products/Debug-iphonesimulator/Kestrel.xctestrun" \
+          print_cmd xcodebuild test-without-building -xctestrun "<derivedData>/Build/Products/Kestrel_Kestrel-Unit_*.xctestrun" \
             -destination "platform=iOS Simulator,id=<gate-sim-udid>" -configuration Debug \
             -resultBundlePath "$ART/$CMD.xcresult" -only-testing:"$FILTER"
         fi
@@ -247,15 +247,23 @@ ensure_xcodegen() {
   fi
 }
 
-find_xctestrun() { find "$DD/Build/Products" -name '*.xctestrun' -print 2>/dev/null | head -1; }
+find_xctestrun() { # $1=unit|ui|build — build-for-testing emits one
+  # .xctestrun per test plan (Kestrel-Unit / Kestrel-UI); picking the wrong
+  # plan fails with "isn't a member of the specified test plan".
+  case "$1" in
+    unit) find "$DD/Build/Products" -name '*Kestrel-Unit*.xctestrun' -print 2>/dev/null | head -1 ;;
+    ui) find "$DD/Build/Products" -name '*Kestrel-UI*.xctestrun' -print 2>/dev/null | head -1 ;;
+    *) find "$DD/Build/Products" -name '*.xctestrun' -print 2>/dev/null | head -1 ;;
+  esac
+}
 
 BUILD_SECONDS=0
 BUILD_REUSED=0
 XCTESTRUN=""
-ensure_build() { # $1=udid; sets BUILD_SECONDS/BUILD_REUSED/XCTESTRUN; exits on failure
-  local udid="$1" fingerprint run_file rc t0
+ensure_build() { # $1=udid $2=unit|ui|build; sets BUILD_SECONDS/BUILD_REUSED/XCTESTRUN; exits on failure
+  local udid="$1" kind="${2:-build}" fingerprint run_file rc t0
   fingerprint=$(python3 "$DEVLIB" fingerprint "$REPO") || die "could not fingerprint the working tree"
-  run_file=$(find_xctestrun)
+  run_file=$(find_xctestrun "$kind")
   if [ -f "$ART/build-fingerprint" ] && [ "$(cat "$ART/build-fingerprint")" = "$fingerprint" ] \
      && [ -n "$run_file" ] && [ -f "$run_file" ]; then
     BUILD_SECONDS=0; BUILD_REUSED=1; XCTESTRUN="$run_file"
@@ -273,9 +281,9 @@ ensure_build() { # $1=udid; sets BUILD_SECONDS/BUILD_REUSED/XCTESTRUN; exits on 
       --phase "queue=$(queue_seconds)" --phase "build=$BUILD_SECONDS" --exit-code "$rc" || true
     exit "$rc"
   fi
-  run_file=$(find_xctestrun)
+  run_file=$(find_xctestrun "$kind")
   if [ -z "$run_file" ] || [ ! -f "$run_file" ]; then
-    die "build-for-testing succeeded but no .xctestrun found under $DD (log: $ART/build.log)"
+    die "build-for-testing succeeded but no $kind .xctestrun found under $DD (log: $ART/build.log)"
   fi
   XCTESTRUN="$run_file"
   # Only mark fresh if the tree did not change under the build.
@@ -304,7 +312,7 @@ run_build() {
   ensure_xcodegen
   udid=$(ensure_gate_sim) || exit 1
   prepare_gate_sim "$udid"
-  ensure_build "$udid"
+  ensure_build "$udid" build
   if [ "$BUILD_REUSED" = "1" ]; then
     echo "build: products current (working tree unchanged) — no compile needed"
     echo "build: test products at $XCTESTRUN"
@@ -325,7 +333,7 @@ run_xcode_test() { # $1=kind(unit|ui)
   udid=$(ensure_gate_sim) || exit 1
   prepare_gate_sim "$udid"
   sim_seconds=$(elapsed_since "$t0")
-  ensure_build "$udid"
+  ensure_build "$udid" "$kind"
   rm -rf "$ART/$kind.xcresult" "$ART/$kind-attachments"
   test_args=(test-without-building -xctestrun "$XCTESTRUN"
     -destination "platform=iOS Simulator,id=$udid" -configuration Debug

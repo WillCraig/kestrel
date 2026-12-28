@@ -218,6 +218,18 @@ class ReportTestCase(unittest.TestCase):
         self.assertIn(str(out_dir / "shot-fail.png"), result.stdout)
         self.assertIn("[contrast] Contrast failed", result.stdout)
 
+    def test_zero_test_bundle_shows_log_errors(self):
+        # Parseable bundle, zero tests (xcodebuild rejected the run):
+        # the log's error lines are the failure and must be printed.
+        env = self.serve(summary(0, 0, 0), tree([]))
+        log = self.root / "zero.log"
+        log.write_text("xcodebuild: error: not a member of the test plan\n")
+        result = self.run_report(
+            ["xcresult", str(self.bundle), "--log", str(log), "--exit-code", "70"], env)
+        self.assertEqual(result.returncode, 70, result.stdout)
+        self.assertIn("log errors (1):", result.stdout)
+        self.assertIn("not a member of the test plan", result.stdout)
+
     def test_exit_code_is_preserved_never_turns_failure_into_success(self):
         env = self.serve(summary(1, 0, 1, failures=[("t", "boom")]), tree([]))
         result = self.run_report(

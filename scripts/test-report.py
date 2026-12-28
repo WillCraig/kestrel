@@ -482,6 +482,15 @@ def report_xcresult(args):
             print(line)
     if export_error:
         print(f"attachments export failed: {export_error}")
+    if (total or 0) == 0 and args.get("log"):
+        # Parseable bundle but no tests ran (e.g. xcodebuild rejected the
+        # invocation): the log's error lines are the actual failure.
+        log_lines = read_lines(args["log"]) or []
+        errors = build_error_lines(log_lines)
+        if errors:
+            print(f"log errors ({len(errors)}):")
+            for error in errors:
+                print(f"  {error}")
     if args.get("log"):
         print(f"log: {args['log']}")
     print(f"result bundle: {bundle}")

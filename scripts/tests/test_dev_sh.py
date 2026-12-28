@@ -52,10 +52,14 @@ def value_after(flag):
     return args[args.index(flag) + 1] if flag in args else ""
 if "build-for-testing" in args:
     dd = value_after("-derivedDataPath")
-    products = os.path.join(dd, "Build/Products/Debug-iphonesimulator")
+    products = os.path.join(dd, "Build/Products")
     os.makedirs(products, exist_ok=True)
-    with open(os.path.join(products, "Kestrel.xctestrun"), "w") as f:
-        f.write("fake xctestrun")
+    # Real xcodebuild emits one .xctestrun per test plan; dev.sh must
+    # pick Kestrel-Unit for unit runs and Kestrel-UI for ui runs.
+    for plan in ("Unit", "UI"):
+        name = f"Kestrel_Kestrel-{plan}_fake.xctestrun"
+        with open(os.path.join(products, name), "w") as f:
+            f.write("fake xctestrun")
     sys.exit(0)
 if "test-without-building" in args:
     bundle = value_after("-resultBundlePath")
