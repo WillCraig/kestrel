@@ -140,11 +140,11 @@ except Exception:
 swift_test_logged() { # $1=log-name $2=xunit-path; rest: swift test args.
   # Full log kept on disk; test-report.py prints *every* failure merged
   # by test (the old tail-30 grep once hid a failing test's name).
-  local log_name="$1" xunit="$2" log rc t0
+  local log_name="$1" xunit="$2" log rc=0 t0
   shift 2
   log="$ART/$log_name"
   t0=$(now_s)
-  swift test "$@" > "$log" 2>&1; rc=$?
+  swift test "$@" > "$log" 2>&1 || rc=$?
   if [ -f "$xunit" ]; then
     python3 "$REPORT_SCRIPT" swiftpm "$log" --xunit "$xunit" \
       --phase "queue=$(queue_seconds)" --phase "tests=$(elapsed_since "$t0")" \
@@ -211,13 +211,13 @@ xcode_test() { # $1=plan $2=result-name $3=erase $4..=extra args
   rm -rf "$ART/$name.xcresult" "$ART/$name-attachments"
   say "xcodebuild test -testPlan $plan on $SIM_NAME ($udid) (full log: $ART/$name.log)"
   t0=$(now_s)
+  rc=0
   xcodebuild test -project Kestrel.xcodeproj -scheme Kestrel \
     -testPlan "$plan" \
     -destination "platform=iOS Simulator,id=$udid" -configuration Debug \
     -resultBundlePath "$ART/$name.xcresult" \
     ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO "$@" \
-    >"$ART/$name.log" 2>&1
-  rc=$?
+    >"$ART/$name.log" 2>&1 || rc=$?
   test_seconds=$(elapsed_since "$t0")
   attach_args=()
   if [ -d "$ART/$name.xcresult" ] && \

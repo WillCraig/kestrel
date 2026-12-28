@@ -109,7 +109,8 @@ TESTS_OK = {"testPlanConfigurations": [], "devices": [], "testNodes": []}
 def make_skeleton(root):
     scripts = root / "scripts"
     scripts.mkdir(parents=True)
-    for name in ("dev.sh", "devlib.py", "test-report.py", "with-apple-job-lock.py"):
+    for name in ("dev.sh", "devlib.py", "test-report.py", "with-apple-job-lock.py",
+                 "test-gate.sh"):
         shutil.copy(SCRIPTS / name, scripts / name)
     (scripts / "dev.sh").chmod(0o755)
     (root / "project.yml").write_text("name: Kestrel\n")
@@ -284,6 +285,25 @@ class DevShTestCase(unittest.TestCase):
         self.assertEqual(len(builds), 2)  # neither reused the other's products
         self.assertNotEqual(builds[0].split("-derivedDataPath ")[1].split(" ")[0],
                             builds[1].split("-derivedDataPath ")[1].split(" ")[0])
+
+    def test_test_gate_engine_reports_and_preserves_failure_code(self):
+        # Regression guard: under test-gate's `set -e`, the swift rc must be
+        # captured with `|| rc=$?` so the report runs before the gate exits.
+        env = dict(self.base_env, FAKE_SWIFT_EXIT="7",
+                   KESTREL_GATE_ARTIFACTS=str(self.root / "gate-artifacts"))
+        result = subprocess.run(
+            ["bash", str(self.repo / "scripts" / "test-gate.sh"), "engine"],
+            capture_output=True, text=True, timeout=60, env=env, cwd=self.repo)
+        self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
+        self.assertIn("FAIL", result.stdout)
+        self.assertIn("testOne", result.stdout)
+
+        env["FAKE_SWIFT_EXIT"] = "0"
+        result = subprocess.run(
+            ["bash", str(self.repo / "scripts" / "test-gate.sh"), "engine"],
+            capture_output=True, text=True, timeout=60, env=env, cwd=self.repo)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("PASS — swift test", result.stdout)
 
     def test_unit_failure_preserves_exit_code(self):
         env = {"FAKE_XCODEBUILD_TEST_EXIT": "65",
