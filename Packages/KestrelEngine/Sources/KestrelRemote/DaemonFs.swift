@@ -3,6 +3,7 @@
 // translation, and host-side Search delegated to KestrelSearch.
 // Ported from core/crates/remote/src/fs.rs.
 import Foundation
+import KestrelSupport
 
 #if os(macOS)
     import Darwin

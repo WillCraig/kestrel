@@ -1,6 +1,7 @@
 // Ported from core/crates/git/src/lib.rs, repo.rs, status.rs, branch.rs,
 // commit.rs, log.rs, gutter.rs and transport.rs (pure Swift, no processes).
 import Foundation
+import KestrelSupport
 
 // MARK: - Errors
 
@@ -170,26 +171,12 @@ public func bytesToPath(_ bytes: [UInt8]) -> GitBytePath {
 
 // MARK: - Cancel token
 
-/// Cooperative cancellation token shared across clones/references.
-public final class CancelToken: @unchecked Sendable {
-    private let lock = NSLock()
-    private var flag: Int32 = 0
+/// Shared token (see `KestrelSupport.CancellationToken`); aliased here
+/// so existing `KestrelGit.CancelToken` references keep working.
+public typealias CancelToken = KestrelSupport.CancellationToken
 
-    public init() {}
-
-    public func cancel() {
-        lock.lock()
-        flag = 1
-        lock.unlock()
-    }
-
-    public var isCancelled: Bool {
-        lock.lock()
-        let value = flag != 0
-        lock.unlock()
-        return value
-    }
-
+extension CancellationToken {
+    /// Throws `GitError.cancelled` if this token has been cancelled.
     public func check() throws {
         if isCancelled { throw GitError.cancelled }
     }
