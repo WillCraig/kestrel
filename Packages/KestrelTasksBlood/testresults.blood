@@ -1013,7 +1013,7 @@ pub fn result_to_problem(result: TestResult) -> Option<Problem> {
         .Some(f) => f,
         .None => return .None,
     }
-    let display = result_display_name(result.clone())
+    let display = result_display_name(result)
     let message: str = match failure.type_name.clone() {
         .Some(tn) => {
             if tn == failure.message {

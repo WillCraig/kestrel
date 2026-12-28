@@ -177,6 +177,59 @@ func rustLines(_ s: String) -> [String] {
     return out
 }
 
+/// Decodes the five predefined XML entities plus numeric character
+/// references (Swift helper kept for API/test parity; JUnit parsing itself
+/// runs in Blood).
+func decodeEntities(_ text: String) -> String {
+    if !text.contains("&") { return text }
+    let bytes = Array(text.utf8)
+    var out: [UInt8] = []
+    out.reserveCapacity(bytes.count)
+    var i = 0
+    while i < bytes.count {
+        if bytes[i] != 0x26 {
+            out.append(bytes[i])
+            i += 1
+            continue
+        }
+        guard let semi = bytes[(i + 1)...].firstIndex(of: 0x3B) else {
+            out.append(0x26)
+            i += 1
+            continue
+        }
+        let entityBytes = bytes[(i + 1)..<semi]
+        let entity = String(decoding: entityBytes, as: UTF8.self)
+        var decoded: Unicode.Scalar? = nil
+        switch entity {
+        case "amp": decoded = "&"
+        case "lt": decoded = "<"
+        case "gt": decoded = ">"
+        case "quot": decoded = "\""
+        case "apos": decoded = "'"
+        default:
+            if entity.hasPrefix("#x") || entity.hasPrefix("#X") {
+                let hex = String(entity.dropFirst(2))
+                if !hex.isEmpty, let v = UInt32(hex, radix: 16), let s = Unicode.Scalar(v) {
+                    decoded = s
+                }
+            } else if entity.hasPrefix("#") {
+                let dec = String(entity.dropFirst())
+                if !dec.isEmpty, let v = UInt32(dec), let s = Unicode.Scalar(v) {
+                    decoded = s
+                }
+            }
+        }
+        if let scalar = decoded {
+            for b in String(scalar).utf8 { out.append(b) }
+            i = semi + 1
+        } else {
+            out.append(0x26)
+            i += 1
+        }
+    }
+    return String(decoding: out, as: UTF8.self)
+}
+
 // MARK: - Blood decoding
 
 private func decodeDuration(_ reader: inout PayloadReader) -> Double? {
@@ -197,7 +250,7 @@ private func decodeResult(_ reader: inout PayloadReader) -> TestResult {
         let stackTrace = reader.optField()
         let file = reader.optField()
         let hasLine = reader.u8() != 0
-        let lineRaw = reader.u32()
+        let lineRaw = hasLine ? reader.u32() : 0
         failure = TestFailure(
             message: message, typeName: typeName, stackTrace: stackTrace,
             file: file, line: hasLine ? lineRaw : nil)

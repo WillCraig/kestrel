@@ -283,6 +283,7 @@ pub fn strip_ansi_bytes(bytes: [u8]) -> Vec<u8> {
     let i: u64 = 0
     while i < bytes.len() {
         if bytes[i] != 27 {
+            while i < bytes.len() && (bytes[i] & 192) == 128 { i += 1 }
             let start = i
             while i < bytes.len() && bytes[i] != 27 { i += 1 }
             let j = start

@@ -214,6 +214,115 @@ func trimBothWS(_ s: String) -> String {
     dropTrailingWS(dropLeadingWS(s))
 }
 
+// MARK: - Display width for column conversion
+// Kept in Swift for parity tests; the streaming matcher itself runs in Blood.
+
+func unicodeDisplayWidth(_ scalar: Unicode.Scalar) -> Int {
+    let cp = scalar.value
+    if cp < 0x20 || (cp >= 0x7F && cp < 0xA0) {
+        return 0
+    }
+    if (0x0300...0x036F).contains(cp) || (0x0483...0x0489).contains(cp)
+        || (0x0591...0x05BD).contains(cp) || cp == 0x05BF
+        || (0x05C1...0x05C2).contains(cp) || (0x05C4...0x05C7).contains(cp)
+        || (0x0610...0x061A).contains(cp) || (0x064B...0x065F).contains(cp)
+        || cp == 0x0670 || (0x06D6...0x06DC).contains(cp) || cp == 0x0E31
+        || (0x0E34...0x0E3A).contains(cp) || (0x0E47...0x0E4E).contains(cp)
+        || (0x1AB0...0x1AFF).contains(cp) || (0x1DC0...0x1DFF).contains(cp)
+        || (0x20D0...0x20F0).contains(cp) || (0xFE00...0xFE0F).contains(cp)
+        || (0xFE20...0xFE2F).contains(cp) || (0x200C...0x200D).contains(cp)
+        || (0xE0100...0xE01EF).contains(cp)
+    {
+        return 0
+    }
+    if (0x1100...0x115F).contains(cp) || (0x2329...0x232A).contains(cp)
+        || (0x2E80...0x303E).contains(cp) || (0x3040...0xA4CF).contains(cp)
+        || (0xAC00...0xD7A3).contains(cp) || (0xF900...0xFAFF).contains(cp)
+        || (0xFE10...0xFE19).contains(cp) || (0xFE30...0xFE6F).contains(cp)
+        || (0xFF00...0xFF60).contains(cp) || (0xFFE0...0xFFE6).contains(cp)
+        || (0x1F300...0x1F64F).contains(cp) || (0x1F680...0x1F6FF).contains(cp)
+        || (0x1F900...0x1F9FF).contains(cp) || (0x1FA70...0x1FAFF).contains(cp)
+        || (0x20000...0x2FFFD).contains(cp) || (0x30000...0x3FFFD).contains(cp)
+    {
+        return 2
+    }
+    return 1
+}
+
+func displayCharWidth(_ c: Unicode.Scalar, before: Int) -> Int {
+    if c == "\t" {
+        return 8 - (before % 8)
+    }
+    return unicodeDisplayWidth(c)
+}
+
+private func scalarUtf8Width(_ c: Unicode.Scalar) -> Int {
+    let v = c.value
+    if v < 0x80 { return 1 }
+    if v < 0x800 { return 2 }
+    if v < 0x10000 { return 3 }
+    return 4
+}
+
+private func scalarUtf16Width(_ c: Unicode.Scalar) -> Int {
+    c.value > 0xFFFF ? 2 : 1
+}
+
+/// The unit a toolchain printed its column in.
+enum PrintedColUnit: Equatable {
+    case display
+    case byte
+    case utf16
+}
+
+func printedColToCharCol(source: String, printed: UInt32, unit: PrintedColUnit) -> UInt32 {
+    let target = Int(printed == 0 ? 0 : printed - 1)
+    var acc = 0
+    var index: UInt32 = 0
+    for c in source.unicodeScalars {
+        if acc >= target {
+            return index + 1
+        }
+        switch unit {
+        case .display:
+            acc += displayCharWidth(c, before: acc)
+        case .byte:
+            acc += scalarUtf8Width(c)
+        case .utf16:
+            acc += scalarUtf16Width(c)
+        }
+        if acc > target {
+            return index + 1
+        }
+        index += 1
+    }
+    return index + 1
+}
+
+func javacCaretCharCol(snippet: String, caretLine: String) -> UInt32? {
+    guard let at = caretLine.firstIndex(of: "^") else { return nil }
+    let prefix = caretLine[..<at]
+    let caretUtf16 = prefix.utf16.count
+    let charLen = snippet.unicodeScalars.count
+    let totalUtf16 = snippet.utf16.count
+    if caretUtf16 >= totalUtf16 {
+        return UInt32(charLen + 1)
+    }
+    var offset = 0
+    var index = 0
+    for c in snippet.unicodeScalars {
+        if offset >= caretUtf16 {
+            return UInt32(index + 1)
+        }
+        offset += scalarUtf16Width(c)
+        if caretUtf16 < offset {
+            return UInt32(index + 1)
+        }
+        index += 1
+    }
+    return UInt32(charLen + 1)
+}
+
 // MARK: - Blood FFI bridge
 
 enum TasksBlood {
@@ -226,24 +335,27 @@ enum TasksBlood {
     /// Returns the callee status (0 ok, 1 parse error, 2 retry) and payload.
     static func call(_ fn: Fn, input: [UInt8], arg1: UInt64 = 0, arg2: UInt64 = 0) -> (Int32, [UInt8]) {
         var needed: UInt32 = 0
-        var dummy: UInt8 = 0
+        let emptyIn = UnsafePointer<UInt8>(bitPattern: 1)!
+        let emptyOut = UnsafeMutablePointer<UInt8>(bitPattern: 1)!
         func invoke(_ out: UnsafeMutablePointer<UInt8>, _ outLen: Int) -> Int32 {
             input.withUnsafeBufferPointer { inp in
-                let ptr = inp.baseAddress ?? &dummy
+                let ptr = inp.baseAddress ?? emptyIn
                 return withUnsafeMutablePointer(to: &needed) { np in
                     fn(ptr, inp.count, arg1, arg2, out, outLen, np, 1)
                 }
             }
         }
-        var status = invoke(&dummy, 0)
+        var status = invoke(emptyOut, 0)
         var buffer = [UInt8](repeating: 0, count: Int(needed))
-        status = buffer.withUnsafeMutableBufferPointer { out in
-            invoke(out.baseAddress ?? &dummy, out.count)
-        }
-        if status == 2 {
-            buffer = [UInt8](repeating: 0, count: Int(needed))
+        if needed > 0 {
             status = buffer.withUnsafeMutableBufferPointer { out in
-                invoke(out.baseAddress ?? &dummy, out.count)
+                invoke(out.baseAddress ?? emptyOut, out.count)
+            }
+            if status == 2 {
+                buffer = [UInt8](repeating: 0, count: Int(needed))
+                status = buffer.withUnsafeMutableBufferPointer { out in
+                    invoke(out.baseAddress ?? emptyOut, out.count)
+                }
             }
         }
         return (status, buffer)
@@ -270,9 +382,9 @@ enum TasksBlood {
             let kind = MatcherKind.allCases[Int(reader.u8())]
             let file = reader.optField()
             let hasLine = reader.u8() != 0
-            let lineRaw = reader.u32()
+            let lineRaw = hasLine ? reader.u32() : 0
             let hasCol = reader.u8() != 0
-            let colRaw = reader.u32()
+            let colRaw = hasCol ? reader.u32() : 0
             let code = reader.optField()
             let message = reader.field()
             let ctxCount = reader.u32()
@@ -405,7 +517,7 @@ public struct ProblemParser {
         let prefixLen = buffer.utf8.distance(from: buffer.utf8.startIndex, to: lastNewline) + 1
         if prefixLen == lastPrefixLen { return [] }
         lastPrefixLen = prefixLen
-        let prefix = String(buffer.utf8.prefix(prefixLen))
+        let prefix = String(decoding: Array(buffer.utf8.prefix(prefixLen)), as: UTF8.self)
         let parsed = TasksBlood.parseProblems(text: prefix, mask: mask, finish: false)
         if parsed.count < emittedCount {
             // Only reachable when feeding again after finish(); keep the

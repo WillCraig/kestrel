@@ -2528,9 +2528,9 @@ fn process_line(mut p: Parser, raw: [u32]) {
             if allowed {
                 let prob = match colon.file {
                     .Some(f) => located_problem(
-                        colon.severity, colon.message.clone(), kind, f,
+                        colon.severity, colon.message, kind, f,
                         colon.line, colon.col),
-                    .None => make_problem(colon.severity, colon.message.clone(), kind),
+                    .None => make_problem(colon.severity, colon.message, kind),
                 }
                 prob.code = colon.code
                 if !is_summary_range(lv, 0, 0) && !is_summary_str(prob.message) {
