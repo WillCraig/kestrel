@@ -1,4 +1,5 @@
 import CoreText
+import KestrelEditor
 import KestrelSearch
 import UIKit
 import XCTest
@@ -128,6 +129,33 @@ final class ThemeFontSettingsTests: XCTestCase {
         XCTAssertFalse(decoded.bloodFuzzyEnabled)
         reloaded.bloodFuzzyEnabled = true
         XCTAssertEqual(FuzzyEngineSelection.current, .blood)
+    }
+
+    func testBloodFindSettingDefaultsOnPersistsAndDecodesLegacyBlobs() throws {
+        let previous = FindEngineSelection.current
+        defer {
+            FindEngineSelection.current = previous
+            EditorSettingsStore(defaults: defaults).bloodFindEnabled = true
+        }
+        XCTAssertTrue(EditorSettings().bloodFindEnabled,
+            "the Blood find matcher is the default")
+        let store = EditorSettingsStore(defaults: defaults)
+        XCTAssertTrue(store.bloodFindEnabled)
+        XCTAssertEqual(FindEngineSelection.current, .blood)
+        store.bloodFindEnabled = false
+        XCTAssertEqual(FindEngineSelection.current, .swift)
+        let reloaded = EditorSettingsStore(defaults: defaults)
+        XCTAssertFalse(reloaded.bloodFindEnabled)
+        XCTAssertFalse(reloaded.settings.bloodFindEnabled)
+        XCTAssertEqual(FindEngineSelection.current, .swift)
+        let legacy = try JSONDecoder().decode(
+            EditorSettings.self, from: Data(#"{"theme":"light","fontSize":19}"#.utf8))
+        XCTAssertTrue(legacy.bloodFindEnabled)
+        let encoded = try JSONEncoder().encode(EditorSettings(bloodFindEnabled: false))
+        let decoded = try JSONDecoder().decode(EditorSettings.self, from: encoded)
+        XCTAssertFalse(decoded.bloodFindEnabled)
+        reloaded.bloodFindEnabled = true
+        XCTAssertEqual(FindEngineSelection.current, .blood)
     }
 
     // MARK: - Theme resolution and palette coherence

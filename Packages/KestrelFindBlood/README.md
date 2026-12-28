@@ -31,10 +31,15 @@ Swift standard library by `tools/gen_find_tables.swift` — do not edit.
 
 ## Build
 
-`./build-xcframework.sh` builds `KestrelFindBlood.xcframework` into
-`Packages/KestrelEngine/BinaryTargets/` for macOS arm64, iOS arm64 and
-iOS simulator arm64. It is standalone (does not touch the combined
-`KestrelEngineBlood.xcframework`).
+`./build-xcframework.sh` builds the three slices and merges them into
+the combined `KestrelEngineBlood.xcframework` (one modulemap declaring
+the regex, fuzzy and find modules), since SwiftPM cannot host two
+xcframework binary targets in one build graph: both modulemaps flatten
+to the same `include/module.modulemap` output. Run
+`scripts/build-kestrel-engine-blood.sh` first for a clean combined
+binary, then this script. `KestrelEditor` depends on the
+`KestrelEngineBlood` binary target and imports the `KestrelFindBlood`
+module from it.
 
 Tests: `blood test` (hard-coded parity cases plus a randomized comparison
 against a naive reference implementation of the legacy algorithm).
