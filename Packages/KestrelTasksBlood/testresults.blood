@@ -507,9 +507,9 @@ fn capture_finish(move cap: FailureCapture) -> TestFailure {
     let exc = parse_junit_exception_scalars(first_line.view_of(), ft.0, ft.1)
     let type_name: Option<str> = match cap.type_attr {
         .Some(t) => {
-            if t.is_empty() { exc_code(exc.clone()) } else { .Some(t) }
+            if t.is_empty() { exc_code(exc) } else { .Some(t) }
         }
-        .None => exc_code(exc.clone()),
+        .None => exc_code(exc),
     }
     let first_exc_message: Option<str> = match exc {
         .Some(_) => .Some(first_trimmed),
@@ -621,7 +621,7 @@ pub fn parse_junit_xml(xml: str) -> Result<Vec<TestSuiteResult>, JunitError> {
                 match last {
                     .Some(top) => {
                         if top == name {
-                            let _popped = try { stack.pop()? } catch { std.NotFound { .. } => "" }
+                            stack = stack.slice(0, stack.len() - 1)
                         } else {
                             return .Err(scanner_err(sc.pos, "unexpected closing tag </$name>"))
                         }

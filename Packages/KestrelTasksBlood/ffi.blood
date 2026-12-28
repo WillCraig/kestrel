@@ -63,11 +63,11 @@ fn encode_problems(problems: [Problem]) -> Vec<u8> {
             Severity.Note => 2,
         })
         out.push(kind_index(p.kind).to_u8())
-        put_opt_field(mut out, p.file.clone())
+        put_opt_field(mut out, p.file)
         put_opt_num(mut out, p.line)
         put_opt_num(mut out, p.col)
-        put_opt_field(mut out, p.code.clone())
-        put_field(mut out, p.message.clone())
+        put_opt_field(mut out, p.code)
+        put_field(mut out, p.message)
         put_u32le(mut out, p.context.len().to_u32())
         let c: u64 = 0
         while c < p.context.len() {
@@ -107,7 +107,7 @@ fn encode_suites(suites: [TestSuiteResult]) -> Vec<u8> {
     let i: u64 = 0
     while i < suites.len() {
         let s = suites[i]
-        put_opt_field(mut out, s.suite_name.clone())
+        put_opt_field(mut out, s.suite_name)
         put_opt_duration(mut out, s.duration_secs)
         put_u32le(mut out, s.results.len().to_u32())
         let r: u64 = 0
