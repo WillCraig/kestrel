@@ -1260,6 +1260,142 @@ final class MetalEditorLiveFrameTests: XCTestCase {
                       "editing inside a closed fold changes fold structure")
     }
 
+    // MARK: - Vim caret/current-line/selection damage
+
+    private func damageCoversRow(
+        _ view: MetalEditorView, y: CGFloat, height: CGFloat
+    ) -> Bool {
+        let center = CGPoint(
+            x: view.bounds.width / 2,
+            y: y + height / 2)
+        return view.pendingDamage.contains { rect in
+            let box = CGRect(
+                x: CGFloat(rect.x), y: CGFloat(rect.y),
+                width: CGFloat(rect.w), height: CGFloat(rect.h))
+            return box.contains(center)
+        }
+    }
+
+    // Moving in Vim mutates the shared Editor selection before the view
+    // applies the snapshot. Both the old and new caret rows (current-line
+    // background + active gutter line number) must be damaged, otherwise
+    // every visited row keeps a stale highlight band.
+    func testVimMotionDamagesOldAndNewCaretRows() throws {
+        let document = NativeEditorDocument(
+            path: "", text: "alpha\nbeta\ngamma", baseline: .currentText)
+        let view = MetalEditorView(document: document)
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 240)
+        view.vimEnabled = true
+        let renderer = try XCTUnwrap(view.directRenderer)
+        let scale = max(1, view.displayScale)
+        let drawable = try makeLiveDrawable(
+            device: renderer.device,
+            width: max(1, Int(400 * scale)),
+            height: max(1, Int(240 * scale)))
+        XCTAssertTrue(view.renderNextFrameForTesting(drawable: drawable))
+        XCTAssertTrue(view.pendingDamage.isEmpty)
+
+        let geometry = view.geometry
+        let oldRow = geometry.contentInsetTop
+        _ = view.feedVimKey(.char("j"))
+        XCTAssertEqual(view.caretCharIndex, 6)
+        XCTAssertFalse(view.fullRedrawPending,
+                       "Vim motion should use partial damage")
+        XCTAssertTrue(
+            damageCoversRow(view, y: oldRow, height: geometry.lineHeight),
+            "previous caret row must be damaged so its current-line/gutter highlight clears")
+        XCTAssertTrue(
+            damageCoversRow(
+                view, y: geometry.contentInsetTop + geometry.lineHeight,
+                height: geometry.lineHeight),
+            "new caret row must be damaged so its current-line/gutter highlight paints")
+        XCTAssertTrue(view.renderNextFrameForTesting(drawable: drawable))
+        XCTAssertTrue(view.pendingDamage.isEmpty)
+    }
+
+    // A direct caret move clears Vim-owned overlay ranges (visual/block
+    // selections, yank flash); the cleared rows must be damaged too.
+    func testCaretMoveDamagesClearedVimOverlayRows() throws {
+        let view = MetalEditorView(text: "alpha\nbeta\ngamma")
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 240)
+        let renderer = try XCTUnwrap(view.directRenderer)
+        let scale = max(1, view.displayScale)
+        let drawable = try makeLiveDrawable(
+            device: renderer.device,
+            width: max(1, Int(400 * scale)),
+            height: max(1, Int(240 * scale)))
+        XCTAssertTrue(view.renderNextFrameForTesting(drawable: drawable))
+        XCTAssertTrue(view.pendingDamage.isEmpty)
+
+        let geometry = view.geometry
+        view.vimAdditionalSelectionRanges = [6..<10]
+        view.vimYankFlashRanges = [11..<16]
+        view.applyCaretSelection(index: 0, anchor: nil)
+        XCTAssertNil(view.vimAdditionalSelectionRanges)
+        XCTAssertNil(view.vimYankFlashRanges)
+        XCTAssertFalse(view.fullRedrawPending)
+        XCTAssertTrue(
+            damageCoversRow(
+                view, y: geometry.contentInsetTop + geometry.lineHeight,
+                height: geometry.lineHeight),
+            "old visual/block selection row must be repainted")
+        XCTAssertTrue(
+            damageCoversRow(
+                view, y: geometry.contentInsetTop + 2 * geometry.lineHeight,
+                height: geometry.lineHeight),
+            "old yank-flash row must be repainted")
+    }
+
+    // A Vim motion after a yank clears the flash without a full redraw, so
+    // the flashed row must be part of the partial damage.
+    func testVimMotionAfterYankDamagesFlashRow() throws {
+        let document = NativeEditorDocument(
+            path: "", text: "hello world", baseline: .currentText)
+        let view = MetalEditorView(document: document)
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 240)
+        view.vimEnabled = true
+        let renderer = try XCTUnwrap(view.directRenderer)
+        let scale = max(1, view.displayScale)
+        let drawable = try makeLiveDrawable(
+            device: renderer.device,
+            width: max(1, Int(400 * scale)),
+            height: max(1, Int(240 * scale)))
+        XCTAssertTrue(view.renderNextFrameForTesting(drawable: drawable))
+        for key in ["y", "i", "w"] {
+            _ = view.feedVimKey(.char(Character(key)))
+        }
+        XCTAssertEqual(view.vimYankFlashRanges, [0..<5])
+        XCTAssertTrue(view.renderNextFrameForTesting(drawable: drawable))
+
+        let geometry = view.geometry
+        _ = view.feedVimKey(.char("l"))
+        XCTAssertNil(view.vimYankFlashRanges)
+        XCTAssertFalse(view.fullRedrawPending)
+        XCTAssertTrue(
+            damageCoversRow(
+                view, y: geometry.contentInsetTop, height: geometry.lineHeight),
+            "cleared yank-flash row must be repainted by the motion")
+    }
+
+    // Disabling Vim must clear transient Vim painting (block/hollow caret,
+    // flash, labels) with a full repaint instead of leaving stale pixels.
+    func testDisablingVimClearsTransientPaintState() {
+        let view = MetalEditorView(text: "alpha\nbeta")
+        view.frame = CGRect(x: 0, y: 0, width: 400, height: 240)
+        view.vimEnabled = true
+        view.vimAdditionalSelectionRanges = [0..<5]
+        view.vimYankFlashRanges = [6..<10]
+        view.vimEasymotionLabels = [
+            EasymotionLabelOverlay(characterOffset: 0, label: "z")
+        ]
+        view.vimEnabled = false
+        XCTAssertNil(view.vimAdditionalSelectionRanges)
+        XCTAssertNil(view.vimYankFlashRanges)
+        XCTAssertNil(view.vimEasymotionLabels)
+        XCTAssertEqual(view.vimCaretShape, .bar)
+        XCTAssertTrue(view.fullRedrawPending)
+    }
+
     // Theme, font size, wrap toggle, resize and composition force full redraw
     // even when only partial damage was requested.
     func testStructuralChangesForceFullRedraw() {
