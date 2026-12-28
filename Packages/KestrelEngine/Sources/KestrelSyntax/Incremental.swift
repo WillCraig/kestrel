@@ -3,31 +3,11 @@ import Foundation
 #if canImport(Dispatch)
 import Dispatch
 #endif
+import KestrelSupport
 
-/// A cloneable cancellation flag shared between foreground and background.
-public final class CancellationToken: @unchecked Sendable {
-    private let lock = NSLock()
-    private var cancelled = false
-
-    public init() {}
-
-    /// A fresh handle sharing this flag (same as assigning `self`).
-    public func clone() -> CancellationToken { self }
-
-    /// Cancels all work sharing this token. Idempotent.
-    public func cancel() {
-        lock.lock()
-        cancelled = true
-        lock.unlock()
-    }
-
-    /// Whether `cancel()` has been called on this token or a clone of it.
-    public var isCancelled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return cancelled
-    }
-}
+/// Shared token (see `KestrelSupport.CancellationToken`); aliased here
+/// so existing `KestrelSyntax.CancellationToken` references keep working.
+public typealias CancellationToken = KestrelSupport.CancellationToken
 
 /// One buffer edit in byte coordinates: `range` of the old source was
 /// replaced by `inserted` bytes.

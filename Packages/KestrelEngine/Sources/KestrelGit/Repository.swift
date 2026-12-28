@@ -4,6 +4,7 @@ import Darwin
 // Ported from core/crates/git/src/repo.rs (and shared helpers used by
 // the other modules).
 import Foundation
+import KestrelSupport
 
 public final class Repository: @unchecked Sendable {
     public let gitDir: URL

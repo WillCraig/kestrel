@@ -5,6 +5,7 @@ import Darwin
 // non-UTF-8 file names round-trip losslessly (the `path` String field on
 // FileStatusEntry is a lossy display view).
 import Foundation
+import KestrelSupport
 
 struct TreeEntryInfo: Equatable {
     var oid: String

@@ -1,6 +1,7 @@
 // Paged commit log and per-file history. Ported from
 // core/crates/git/src/log.rs.
 import Foundation
+import KestrelSupport
 
 public func firstSeven(_ id: String) -> String {
     String(id.prefix(7))

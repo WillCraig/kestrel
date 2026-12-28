@@ -2,22 +2,11 @@
 import Foundation
 import KestrelProject
 import KestrelRegex
+import KestrelSupport
 
-public final class CancellationToken: @unchecked Sendable {
-    private let lock = NSLock()
-    private var flag = false
-    public init() {}
-    public func cancel() {
-        lock.lock()
-        flag = true
-        lock.unlock()
-    }
-    public var isCancelled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return flag
-    }
-}
+/// Shared token (see `KestrelSupport.CancellationToken`); aliased here
+/// so existing `KestrelSearch.CancellationToken` references keep working.
+public typealias CancellationToken = KestrelSupport.CancellationToken
 
 public enum PatternKind: Equatable, Sendable { case literal, regex }
 
