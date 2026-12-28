@@ -17,11 +17,17 @@ struct RemoteTreeSection: View {
     var body: some View {
         if let workspace = session.openWorkspace {
             Section {
+                // Same header shape as the local tree
+                // (desktop-chrome pass): micro-label section
+                // header row, not a native section header.
+                SidebarSectionHeaderRow(title: workspace.displayName)
                 Label("\(workspace.host.displayName) · \(workspace.rootPath)",
                       systemImage: "server.rack")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .listRowInsets(EdgeInsets(top: 1, leading: 12, bottom: 3, trailing: 8))
+                    .listRowSeparator(.hidden)
 
                 ForEach(session.entries(for: workspace.rootPath)) { entry in
                     RemoteDirectoryRow(
@@ -34,33 +40,42 @@ struct RemoteTreeSection: View {
                 }
 
                 // Issues #86/#84: match the local tree — each
-                // action its own row, Dynamic Type font on the
-                // Label, never a row wider than the sidebar.
+                // action its own dense row, Dynamic Type font on
+                // the Label, never a row wider than the sidebar.
                 Button(action: onOpenOther) {
-                    Label("Open Other…", systemImage: "folder.badge.plus")
-                        .font(.body)
+                    // Text-only: icon-in-label sidebar Button
+                    // rows fail the Dynamic Type audit (#84).
+                    Text("Open Other…")
+                        .font(.subheadline)
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .accessibilityLabel("Open another remote folder")
+                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
+                .listRowSeparator(.hidden)
                 Button(action: onSearch) {
-                    Label("Search Host…", systemImage: "magnifyingglass")
-                        .font(.body)
+                    Text("Search Host…")
+                        .font(.subheadline)
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .accessibilityLabel("Search files on the host")
                 .disabled(!session.isConnected)
-                Button(role: .destructive) {
+                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
+                .listRowSeparator(.hidden)
+                // No destructive role: see Close Workspace in
+                // FileBrowserSidebar (audit font-scaling trap).
+                Button {
                     session.disconnect()
                 } label: {
-                    Label("Disconnect", systemImage: "xmark.circle")
-                        .font(.body)
+                    Text("Disconnect")
+                        .font(.subheadline)
+                        .foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .accessibilityLabel("Disconnect from \(workspace.host.displayName)")
-            } header: {
-                Text(workspace.displayName)
+                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
+                .listRowSeparator(.hidden)
             }
         }
     }
@@ -78,13 +93,34 @@ private struct RemoteDirectoryRow: View {
 
     @State private var isHovered = false
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    private var rowBackground: Color {
+        SidebarChrome.panelBackground(
+            isLightTheme: SidebarChrome.isLightTheme,
+            increasedContrast: colorSchemeContrast == .increased)
+    }
+
+    private var rowForeground: Color {
+        SidebarChrome.foreground(
+            isLightTheme: SidebarChrome.isLightTheme,
+            increasedContrast: colorSchemeContrast == .increased)
+    }
+
+    /// Mirrors the local tree's scaled row height (28pt
+    /// standard, 44pt at accessibility sizes).
+    private var rowHeight: CGFloat {
+        dynamicTypeSize.isAccessibilitySize ? 44 : 28
+    }
+
     private var isExpanded: Bool { expandedPaths.contains(entry.path) }
 
     var body: some View {
         Group {
             HStack(spacing: 6) {
                 Color.clear
-                    .frame(width: CGFloat(depth) * 18, height: 1)
+                    .frame(width: CGFloat(depth) * 14, height: 1)
                     .accessibilityHidden(true)
 
                 if entry.isDirectory {
@@ -92,9 +128,10 @@ private struct RemoteDirectoryRow: View {
                         toggleExpanded()
                     } label: {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.caption.weight(.semibold))
+                            .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 20, height: 20)
+                            .frame(minWidth: rowHeight, minHeight: rowHeight)
+                            .contentShape(Rectangle())
                             .accessibilityHidden(true)
                     }
                     .buttonStyle(.plain)
@@ -102,7 +139,7 @@ private struct RemoteDirectoryRow: View {
                     .accessibilityAddTraits(.isButton)
                 } else {
                     Color.clear
-                        .frame(width: 20, height: 20)
+                        .frame(width: rowHeight, height: 1)
                         .accessibilityHidden(true)
                 }
 
@@ -110,10 +147,20 @@ private struct RemoteDirectoryRow: View {
                     Button {
                         toggleExpanded()
                     } label: {
-                        Label(entry.name, systemImage: isExpanded ? "folder.fill" : "folder")
-                            .font(.body)
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        // Hidden icon + direct Text (issue #98
+                        // shape, mirroring the local tree).
+                        HStack(spacing: 6) {
+                            Image(systemName: isExpanded ? "folder.fill" : "folder")
+                                .font(.subheadline)
+                                .foregroundStyle(rowForeground)
+                                .accessibilityHidden(true)
+                            Text(entry.name)
+                                .font(.subheadline)
+                                .foregroundStyle(rowForeground)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(minHeight: rowHeight, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("\(isExpanded ? "Collapse" : "Expand") folder \(entry.name)")
@@ -121,10 +168,18 @@ private struct RemoteDirectoryRow: View {
                     Button {
                         onSelectFile(entry.path)
                     } label: {
-                        Label(entry.name, systemImage: Self.fileIconName(for: entry.path))
-                            .font(.body)
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 6) {
+                            Image(systemName: Self.fileIconName(for: entry.path))
+                                .font(.subheadline)
+                                .foregroundStyle(rowForeground)
+                                .accessibilityHidden(true)
+                            Text(entry.name)
+                                .font(.subheadline)
+                                .foregroundStyle(rowForeground)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(minHeight: rowHeight, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Open file \(entry.name) on the host")
@@ -149,10 +204,12 @@ private struct RemoteDirectoryRow: View {
             }
         }
         .onHover { hovering in isHovered = hovering }
+        .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 8))
+        .listRowSeparator(.hidden)
         .listRowBackground(
             selectedPath == entry.path && !entry.isDirectory
-                ? Color.accentColor.opacity(0.15)
-                : isHovered ? Color.white.opacity(0.08) : Color.clear)
+                ? Color.primary.opacity(0.12)
+                : isHovered ? Color.primary.opacity(0.06) : rowBackground)
     }
 
     private func toggleExpanded() {

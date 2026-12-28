@@ -125,9 +125,11 @@ final class KestrelSmokeTests: XCTestCase {
             "⌘1 should select the first tab even though its button is hidden")
 
         // Command palette (⌘⇧P): opens over the editor, dismisses
-        // with Cancel without changing the document. The shortcut
-        // is the driver; the (directly visible, issue #96)
-        // toolbar button is the fallback.
+        // with its close button (desktop-chrome pass: floating
+        // palette, no Cancel chrome; Esc also closes) without
+        // changing the document. The shortcut is the driver; the
+        // (directly visible, issue #96) title-bar button is the
+        // fallback.
         app.typeKey("p", modifierFlags: [.command, .shift])
         let palette = app.descendants(matching: .any)
             .matching(identifier: "commandPalette").firstMatch
@@ -138,10 +140,10 @@ final class KestrelSmokeTests: XCTestCase {
         XCTAssertTrue(wait(palette, timeout: 10), "command palette should open")
         attach("04-command-palette")
         app.descendants(matching: .any)
-            .matching(NSPredicate(format: "label == %@", "Cancel")).firstMatch.tap()
+            .matching(NSPredicate(format: "label == %@", "Close command palette")).firstMatch.tap()
         XCTAssertTrue(
             waitForNonExistence(palette, timeout: 10),
-            "command palette should dismiss with Cancel")
+            "command palette should dismiss with its close button")
 
         // Run panel via ⌘J (issue #85): the shortcut lives in
         // the editor keymap (plus a hidden toolbar button for

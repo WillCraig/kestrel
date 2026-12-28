@@ -13,6 +13,7 @@ public struct QuickOpenView: View {
     public var onDismiss: () -> Void
 
     @State private var query = ""
+    @State private var selectedIndex = 0
     @FocusState private var searchFocused: Bool
 
     public init(
@@ -37,26 +38,58 @@ public struct QuickOpenView: View {
             workspaceFiles: workspaceFiles)
     }
 
+    /// Floating palette (desktop-chrome pass): a borderless
+    /// input row over a dense list — no navigation title, no
+    /// Cancel button. ↑/↓ (and pointer hover) move the
+    /// selection, Return opens the selected row, Esc or the
+    /// × closes. Presented at a fixed sheet height by the
+    /// window (440pt, no grabber).
     public var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
                 TextField("Go to File…", text: $query)
-                    .textFieldStyle(.roundedBorder)
-                    .padding()
+                    .textFieldStyle(.plain)
+                    .font(.body)
                     .autocorrectionDisabled()
                     .focused($searchFocused)
-                    .onSubmit { openFirst() }
-                    .accessibilityLabel("File search")
+                    .onSubmit { openSelected() }
+                    .accessibilityLabel("Go to file")
                     .accessibilityIdentifier("quickOpen.search")
-                if results.isEmpty {
-                    ContentUnavailableView(
-                        "No Matching Files",
-                        systemImage: "doc.magnifyingglass",
-                        description: Text(
-                            "Open a folder from the sidebar, or type part of a file name."))
-                        .frame(maxHeight: .infinity)
-                } else {
-                    List(results) { item in
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear search")
+                }
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.callout.weight(.semibold))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("Close quick open")
+                .accessibilityIdentifier("quickOpen.close")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            Divider()
+            if results.isEmpty {
+                ContentUnavailableView(
+                    "No Matching Files",
+                    systemImage: "doc.magnifyingglass",
+                    description: Text(
+                        "Open a folder from the sidebar, or type part of a file name."))
+                    .frame(maxWidth: .infinity, minHeight: 180)
+            } else {
+                List {
+                    ForEach(Array(results.enumerated()), id: \.element.id) { index, item in
                         Button {
                             onPick(item)
                             onDismiss()
@@ -76,23 +109,44 @@ public struct QuickOpenView: View {
                             }
                         }
                         .accessibilityLabel("\(item.displayName), \(item.path)")
+                        .accessibilityAddTraits(index == selectedIndex ? [.isSelected] : [])
+                        .listRowBackground(
+                            Color.primary.opacity(index == selectedIndex ? 0.10 : 0))
+                        .onHover { hovering in
+                            if hovering { selectedIndex = index }
+                        }
                     }
                 }
-            }
-            .navigationTitle("Go to File")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", action: onDismiss)
-                }
+                .listStyle(.plain)
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("quickOpen")
         .onAppear { searchFocused = true }
+        .onChange(of: query) { _, _ in selectedIndex = 0 }
+        .onKeyPress(.upArrow) {
+            moveSelection(by: -1)
+            return .handled
+        }
+        .onKeyPress(.downArrow) {
+            moveSelection(by: 1)
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            onDismiss()
+            return .handled
+        }
     }
 
-    private func openFirst() {
-        guard let first = results.first else { return }
-        onPick(first)
+    private func moveSelection(by delta: Int) {
+        guard !results.isEmpty else { return }
+        let clamped = min(max(selectedIndex + delta, 0), results.count - 1)
+        selectedIndex = clamped
+    }
+
+    private func openSelected() {
+        guard results.indices.contains(selectedIndex) else { return }
+        onPick(results[selectedIndex])
         onDismiss()
     }
 

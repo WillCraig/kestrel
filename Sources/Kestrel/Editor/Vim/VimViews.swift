@@ -211,9 +211,19 @@ public struct VimModeIndicatorView: View {
     public var body: some View {
         HStack(spacing: 10) {
             if !indicatorText.isEmpty {
+                // Mode pill (desktop-chrome pass): the lualine/
+                // Zed-style filled chip — theme mode colour as
+                // the fill, dark text on top. Without a colour
+                // (callers that pass none) it degrades to a
+                // neutral translucent chip with primary text.
                 Text(indicatorText)
-                    .fontWeight(.bold)
-                    .foregroundStyle(modeColor ?? .primary)
+                    .font(.caption2.weight(.bold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(modeColor ?? Color.secondary.opacity(0.35)))
+                    .foregroundStyle(modeColor == nil ? Color.primary : Color.black.opacity(0.75))
                     .accessibilityLabel(indicatorText)
             }
             if !showcmdText.isEmpty {
