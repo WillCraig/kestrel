@@ -96,6 +96,13 @@ public struct EditorSettingsView: View {
                 .accessibilityHint(
                     "Use the Blood fuzzy matcher for the command palette and quick open. "
                     + "Turn off to use the original Swift matcher.")
+                Toggle(isOn: $store.bloodFindEnabled) {
+                    Label("Blood Find Matcher", systemImage: "bolt")
+                }
+                .accessibilityLabel("Blood find matcher")
+                .accessibilityHint(
+                    "Use the Blood find matcher for in-file literal search. "
+                    + "Turn off to use the original Swift matcher.")
             }
 
             Section("Keyboard & Motion") {

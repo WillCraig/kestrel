@@ -1,0 +1,30 @@
+namespace kestrel.find
+
+// C ABI for the Swift KestrelEditor.Find wrapper. Stateless: caller-owned
+// UTF-8 haystack/needle buffers in, flat scalar-offset range pairs
+// (start, end) into a caller-owned out buffer out. Returns the needed
+// match count (fill what fits when out_ranges is short, like
+// kestrel_regex_compile), or -1 to request the legacy Swift fallback
+// (invalid UTF-8; unreachable from Swift strings).
+
+@export("kestrel_find_literal")
+pub fn kestrel_find_literal(
+    haystack: [u8],
+    needle: [u8],
+    options: u32,
+    start_scalar: u64,
+    prev_scalar: u32,
+    mut out_ranges: [u64]
+) -> i64 {
+    let pair = find_literal_ranges(haystack, needle, options, start_scalar, prev_scalar)
+    let needed = pair.0
+    if needed < 0 { return needed }
+    let values = pair.1
+    let limit = if values.len() < out_ranges.len() { values.len() } else { out_ranges.len() }
+    let i: u64 = 0
+    while i < limit {
+        out_ranges[i] = values[i]
+        i += 1
+    }
+    needed
+}

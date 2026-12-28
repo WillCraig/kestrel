@@ -178,6 +178,16 @@ public struct FindIterator {
         var out: [FindMatch] = []
         switch query.kind {
         case .literal(let caseSensitive, let needleChars, let folded, let prefix):
+            // Blood kernel by default; the legacy Swift scan below stays
+            // behind FindEngineSelection (and runs whenever the kernel
+            // returns its fallback marker).
+            if FindEngineSelection.current == .blood,
+               let bloodMatches = bloodFindLiteralMatches(
+                   buffer: buffer, from: from, pattern: query.pattern,
+                   caseSensitive: caseSensitive, wholeWord: query.wholeWord)
+            {
+                return bloodMatches
+            }
             let hay = scalarArray(buffer.slice(from..<len))
             var pos = 0
             if caseSensitive {

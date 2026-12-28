@@ -1,0 +1,9 @@
+/// KestrelEditor literal find rewritten in Blood: stateless C-ABI literal
+/// search (case-sensitive / case-insensitive, whole-word) returning scalar
+/// match ranges to caller-owned buffers.
+Package {
+    name: "kestrel.find"
+    toolchain: "0.0.24"
+    caps: []
+    ffi: Ffi { symbols: ["kestrel_find_*"] }
+}
