@@ -1,0 +1,201 @@
+namespace kestrel.git
+
+fn hunks_of(old_tokens: [i64], new_tokens: [i64], indent_levels: [u8]) -> Vec<GitHunk> {
+    diff_hunks_tokens(old_tokens, new_tokens, indent_levels)
+}
+
+fn check_hunk(
+    hunks: Vec<GitHunk>,
+    index: i64,
+    old_start: i64,
+    old_end: i64,
+    new_start: i64,
+    new_end: i64
+) -> bool {
+    if index >= hunks.len().to_i64() { return false }
+    let hunk = hunks[(index).to_u64()]
+    hunk.old_start == old_start && hunk.old_end == old_end
+        && hunk.new_start == new_start && hunk.new_end == new_end
+}
+
+fn reconstructs(old_tokens: [i64], new_tokens: [i64], hunks: Vec<GitHunk>) -> bool {
+    let out: Vec<i64> = []
+    let oi: i64 = 0
+    let nj: i64 = 0
+    let h: i64 = 0
+    while h < hunks.len().to_i64() {
+        let hunk = hunks[(h).to_u64()]
+        while oi < hunk.old_start { out.push(old_tokens[(oi).to_u64()]); oi += 1; nj += 1 }
+        if hunk.new_start != nj { return false }
+        let k: i64 = hunk.new_start
+        while k < hunk.new_end { out.push(new_tokens[(k).to_u64()]); k += 1 }
+        nj = hunk.new_end
+        oi = hunk.old_end
+        h += 1
+    }
+    while oi < old_tokens.len().to_i64() { out.push(old_tokens[(oi).to_u64()]); oi += 1; nj += 1 }
+    if nj != new_tokens.len().to_i64() { return false }
+    if out.len() != new_tokens.len() { return false }
+    let i: i64 = 0
+    while i < out.len().to_i64() {
+        if out[(i).to_u64()] != new_tokens[(i).to_u64()] { return false }
+        i += 1
+    }
+    true
+}
+
+fn distinct_tokens(start: i64, count: i64) -> Vec<i64> {
+    let v: Vec<i64> = Vec.with_capacity(count.to_u64())
+    let levels: Vec<u8> = Vec.with_capacity(count.to_u64())
+    let _unused = levels
+    let i: i64 = 0
+    while i < count {
+        v.push(start + i)
+        i += 1
+    }
+    v
+}
+
+fn zero_levels(count: i64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(count.to_u64())
+    let i: i64 = 0
+    while i < count {
+        v.push(0)
+        i += 1
+    }
+    v
+}
+
+test "diffEmptyAndIdentical" {
+    let empty: Vec<i64> = []
+    let levels = zero_levels(4)
+    assert(hunks_of(empty.view_of(), empty.view_of(), levels.view_of()).len() == 0)
+    let same: Vec<i64> = [0, 1, 2]
+    assert(hunks_of(same.view_of(), same.view_of(), levels.view_of()).len() == 0)
+    let two: Vec<i64> = [0, 1]
+    let added = hunks_of(empty.view_of(), two.view_of(), levels.view_of())
+    assert(added.len() == 1)
+    assert(check_hunk(added, 0, 0, 0, 0, 2))
+    let removed = hunks_of(two.view_of(), empty.view_of(), levels.view_of())
+    assert(removed.len() == 1)
+    assert(check_hunk(removed, 0, 0, 2, 0, 0))
+}
+
+test "diffAddModifyDeletePositions" {
+    let levels = zero_levels(8)
+    let old1: Vec<i64> = [1, 2]
+    let new1: Vec<i64> = [0, 1, 2]
+    let h1 = hunks_of(old1.view_of(), new1.view_of(), levels.view_of())
+    assert(h1.len() == 1 && check_hunk(h1, 0, 0, 0, 0, 1))
+    let old2: Vec<i64> = [0, 2]
+    let new2: Vec<i64> = [0, 1, 2]
+    let h2 = hunks_of(old2.view_of(), new2.view_of(), levels.view_of())
+    assert(h2.len() == 1 && check_hunk(h2, 0, 1, 1, 1, 2))
+    let old3: Vec<i64> = [0, 1]
+    let new3: Vec<i64> = [0, 1, 2]
+    let h3 = hunks_of(old3.view_of(), new3.view_of(), levels.view_of())
+    assert(h3.len() == 1 && check_hunk(h3, 0, 2, 2, 2, 3))
+    let old4: Vec<i64> = [0, 1, 2]
+    let new4: Vec<i64> = [0, 3, 2]
+    let h4 = hunks_of(old4.view_of(), new4.view_of(), levels.view_of())
+    assert(h4.len() == 1 && check_hunk(h4, 0, 1, 2, 1, 2))
+    let old5: Vec<i64> = [0, 1, 2]
+    let new5: Vec<i64> = [0, 2]
+    let h5 = hunks_of(old5.view_of(), new5.view_of(), levels.view_of())
+    assert(h5.len() == 1 && check_hunk(h5, 0, 1, 2, 1, 1))
+}
+
+test "diffRepeatedBracesResync" {
+    let levels = zero_levels(8)
+    let old_tokens: Vec<i64> = [0, 0, 0]
+    let new_tokens: Vec<i64> = [0, 1, 0, 0]
+    let hunks = hunks_of(old_tokens.view_of(), new_tokens.view_of(), levels.view_of())
+    assert(hunks.len() == 1 && check_hunk(hunks, 0, 1, 1, 1, 2))
+    assert(reconstructs(old_tokens.view_of(), new_tokens.view_of(), hunks))
+}
+
+test "diffResyncTableBlankLines" {
+    let levels = zero_levels(8)
+    // "\n\n\na\n\n\n" -> "\n\na\n\n\n\n": ids blank=0, a=1
+    let old_tokens: Vec<i64> = [0, 0, 0, 1, 0, 0]
+    let new_tokens: Vec<i64> = [0, 0, 1, 0, 0, 0]
+    let hunks = hunks_of(old_tokens.view_of(), new_tokens.view_of(), levels.view_of())
+    assert(hunks.len() == 2)
+    assert(check_hunk(hunks, 0, 2, 3, 2, 2))
+    assert(check_hunk(hunks, 1, 6, 6, 5, 6))
+    assert(reconstructs(old_tokens.view_of(), new_tokens.view_of(), hunks))
+}
+
+test "diffLargeReplacement" {
+    let old_tokens = distinct_tokens(0, 500)
+    let new_tokens = distinct_tokens(1000, 500)
+    let levels = zero_levels(2000)
+    let hunks = hunks_of(old_tokens.view_of(), new_tokens.view_of(), levels.view_of())
+    assert(hunks.len() == 1 && check_hunk(hunks, 0, 0, 500, 0, 500))
+    assert(reconstructs(old_tokens.view_of(), new_tokens.view_of(), hunks))
+    let inserted = distinct_tokens(2000, 300)
+    let with_ins: Vec<i64> = Vec.with_capacity(800)
+    let i: i64 = 0
+    while i < inserted.len().to_i64() { with_ins.push(inserted[(i).to_u64()]); i += 1 }
+    let j: i64 = 0
+    while j < old_tokens.len().to_i64() { with_ins.push(old_tokens[(j).to_u64()]); j += 1 }
+    let levels2 = zero_levels(3000)
+    let hunks2 = hunks_of(old_tokens.view_of(), with_ins.view_of(), levels2.view_of())
+    assert(hunks2.len() == 1 && check_hunk(hunks2, 0, 0, 0, 0, 300))
+}
+
+test "diffHistogramMyersFallback" {
+    // 65 a's + 65 b's -> 65 b's + 65 a's: every shared token occurs
+    // >= 64 times, forcing the Myers fallback in histogramHunks.
+    let old_tokens: Vec<i64> = Vec.with_capacity(130)
+    let new_tokens: Vec<i64> = Vec.with_capacity(130)
+    let i: i64 = 0
+    while i < 65 { old_tokens.push(0); new_tokens.push(1); i += 1 }
+    let j: i64 = 0
+    while j < 65 { old_tokens.push(1); new_tokens.push(0); j += 1 }
+    let levels = zero_levels(2)
+    let hunks = histogram_hunks_tokens(old_tokens.view_of(), new_tokens.view_of(), levels.view_of())
+    assert(hunks.len() == 2)
+    assert(check_hunk(hunks, 0, 0, 65, 0, 0))
+    assert(check_hunk(hunks, 1, 130, 130, 65, 130))
+    assert(reconstructs(old_tokens.view_of(), new_tokens.view_of(), hunks))
+}
+
+test "diffFlagsIdentical" {
+    let levels = zero_levels(4)
+    let old_tokens: Vec<i64> = [0, 1, 2]
+    let flags = imara_flags(old_tokens.view_of(), old_tokens.view_of(), levels.view_of())
+    assert(flags.0.len() == 3 && flags.1.len() == 3)
+    assert(flags.0[0] == 0 && flags.0[1] == 0 && flags.0[2] == 0)
+    assert(flags.1[0] == 0 && flags.1[1] == 0 && flags.1[2] == 0)
+}
+
+test "diffRandomReconstructs" {
+    // Deterministic LCG (mod 2^31, no overflow) over a 5-token pool.
+    let levels = zero_levels(5)
+    let state: i64 = 999331
+    let case: i64 = 0
+    while case < 60 {
+        state = (state * 1103515245 + 12345) % 2147483648
+        let count1: i64 = (state / 65536) % 25
+        state = (state * 1103515245 + 12345) % 2147483648
+        let count2: i64 = (state / 65536) % 25
+        let old_tokens: Vec<i64> = Vec.with_capacity(count1.to_u64())
+        let new_tokens: Vec<i64> = Vec.with_capacity(count2.to_u64())
+        let k: i64 = 0
+        while k < count1 {
+            state = (state * 1103515245 + 12345) % 2147483648
+            old_tokens.push((state / 65536) % 5)
+            k += 1
+        }
+        let m: i64 = 0
+        while m < count2 {
+            state = (state * 1103515245 + 12345) % 2147483648
+            new_tokens.push((state / 65536) % 5)
+            m += 1
+        }
+        let hunks = hunks_of(old_tokens.view_of(), new_tokens.view_of(), levels.view_of())
+        assert(reconstructs(old_tokens.view_of(), new_tokens.view_of(), hunks))
+        case += 1
+    }
+}
