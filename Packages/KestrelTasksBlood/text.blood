@@ -49,7 +49,8 @@ pub fn decode_utf8_scalars(bytes: [u8]) -> Vec<u32> {
     out
 }
 
-fn push_utf8(mut b: std.bytes.Bytes, v: u32) {
+fn push_utf8(mut b: std.bytes.Bytes, v_in: u32) {
+    let v: u32 = if v_in > 1114111 || (v_in >= 55296 && v_in <= 57343) { 65533 } else { v_in }
     if v < 128 {
         b.push_byte(v.to_u8())
     } else if v < 2048 {
@@ -74,7 +75,7 @@ pub fn encode_scalars(scalars: [u32]) -> str {
         push_utf8(mut b, scalars[i])
         i += 1
     }
-    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+    try { b.to_str()? } catch { std.Malformed { .. } => "�" }
 }
 
 pub fn slice_to_str(scalars: [u32], lo: u64, hi: u64) -> str {
@@ -316,7 +317,7 @@ pub fn strip_ansi_bytes(bytes: [u8]) -> Vec<u8> {
 }
 
 pub fn bytes_to_str(bytes: [u8]) -> str {
-    try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => "" }
+    encode_scalars(decode_utf8_scalars(bytes).view_of())
 }
 
 pub fn strip_ansi_str(s: str) -> str {

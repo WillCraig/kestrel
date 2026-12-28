@@ -241,6 +241,7 @@ pub fn kind_from_extension(path: str) -> Option<MatcherKind> {
 
 // MARK: - location suffix / message helpers
 
+@derive(Copy)
 pub struct LocSuffix {
     pub file_lo: u64
     pub file_hi: u64
@@ -1712,10 +1713,10 @@ fn emit_python(mut p: Parser, move trace: PythonTrace, exception: Option<str>) {
 fn emit_java(mut p: Parser, trace: JavaTrace) {
     if !kind_enabled(p, MatcherKind.Java) { return }
     let prob = if trace.frames_file.is_empty() {
-        make_problem(Severity.Error, trace.header.clone(), MatcherKind.Java)
+        make_problem(Severity.Error, trace.header, MatcherKind.Java)
     } else {
         located_problem(
-            Severity.Error, trace.header.clone(), MatcherKind.Java,
+            Severity.Error, trace.header, MatcherKind.Java,
             trace.frames_file[0].clone(), .Some(trace.frames_line[0]), .None)
     }
     emit(mut p, move prob)
@@ -1945,7 +1946,7 @@ fn process_line(mut p: Parser, raw: [u32]) {
                                 }
                                 let prob = located_problem(
                                     Severity.Error, final_msg, MatcherKind.Java,
-                                    full.file.clone(), .Some(full.line), .None)
+                                    full.file, .Some(full.line), .None)
                                 prob.code = j.code
                                 emit(mut p, move prob)
                                 return
@@ -1973,7 +1974,7 @@ fn process_line(mut p: Parser, raw: [u32]) {
                                 }
                                 let prob = located_problem(
                                     Severity.Error, message, MatcherKind.Java,
-                                    parsed.2.clone(), .Some(parsed.3), .None)
+                                    parsed.2, .Some(parsed.3), .None)
                                 prob.code = .Some(parsed.0)
                                 emit(mut p, move prob)
                                 return
@@ -2292,12 +2293,12 @@ fn process_line(mut p: Parser, raw: [u32]) {
                     }
                     prob.col = .Some(printed_col_to_char_col(
                         snippet.view_of(), held.printed_col, 2))
-                    let raw = match held.snippet_raw {
+                    let raw_snip = match held.snippet_raw {
                         .Some(r) => r,
                         .None => "",
                     }
                     let end = drop_trailing_range_in(lv, 0, lhi)
-                    prob.context = [raw, line_str(lv, 0, end)]
+                    prob.context = [raw_snip, line_str(lv, 0, end)]
                     emit(mut p, move prob)
                     return
                 }
