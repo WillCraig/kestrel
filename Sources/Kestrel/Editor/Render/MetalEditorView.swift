@@ -834,7 +834,7 @@ public final class MetalEditorView: UIView {
         scrollOffset = .zero
     }
 
-    private func clearVimTransientState() {
+    func clearVimTransientState() {
         vimYankFlashWorkItem?.cancel()
         vimYankFlashWorkItem = nil
         vimYankFlashRanges = nil
@@ -2117,38 +2117,89 @@ public final class MetalEditorView: UIView {
                                      w: Float(padded.width), h: Float(padded.height))
     }
 
-    private func selectionDamageRects() -> [DisplayListDamageRect] {
-        let range = selectedRange
-        guard range.lowerBound < range.upperBound else { return [] }
+    /// Full-width damage for every visual row occupied by the logical line
+    /// containing `charIndex`. The current-line background and the active
+    /// gutter line-number colour span the whole row (and all wrapped rows
+    /// of the logical line), so a caret move that changes lines must repaint
+    /// both the old and new rows completely, not just the caret cell.
+    func logicalLineDamageRects(forCharacterIndex charIndex: Int) -> [DisplayListDamageRect] {
         let geometry = self.geometry
+        let height = geometry.lineHeight
+        guard height > 0 else { return [caretDamageRect()] }
+        let count = geometry.characterCount
+        let clamped = max(0, min(charIndex, count))
+        let line = geometry.logicalLine(forCharacterIndex: clamped)
+        guard let range = geometry.lineCharacterRange(at: line) else {
+            return [caretDamageRect()]
+        }
+        let firstRow = geometry.displayRow(forCharacterIndex: range.lowerBound)
+        let lastRow = geometry.displayRow(forCharacterIndex: range.upperBound)
+        let startRow = min(firstRow, lastRow)
+        let rowCount = max(firstRow, lastRow) - startRow + 1
+        let top = geometry.contentInsetTop
+            + CGFloat(startRow) * height - scrollOffset.y
+        return [DisplayListDamageRect(
+            x: 0, y: Float(top), w: Float(max(0, bounds.width)),
+            h: Float(CGFloat(rowCount) * height))]
+    }
+
+    /// Full-width row damage for each Character range painted with the
+    /// selection colour (primary selection, Vim visual/block ranges, yank
+    /// flash, column selection). Rows are deduplicated by their top edge.
+    func damageRects(forCharacterRanges ranges: [Range<Int>]) -> [DisplayListDamageRect] {
+        guard !ranges.isEmpty else { return [] }
+        let geometry = self.geometry
+        let count = geometry.characterCount
         var rects: [DisplayListDamageRect] = []
         var seenY = Set<Int>()
-        for selection in geometry.selectionRects(
-            forCharacterRange: range, scrollOffset: scrollOffset)
-        {
-            let yKey = Int((selection.rect.minY * 100).rounded())
-            guard seenY.insert(yKey).inserted else { continue }
+        func appendRow(y: CGFloat, height: CGFloat) {
+            let key = Int((y * 100).rounded())
+            guard seenY.insert(key).inserted else { return }
             rects.append(DisplayListDamageRect(
-                x: 0, y: Float(selection.rect.minY),
-                w: Float(bounds.width), h: Float(selection.rect.height)))
+                x: 0, y: Float(y), w: Float(max(0, bounds.width)), h: Float(height)))
         }
-        if rects.isEmpty {
-            let row = geometry.displayRow(forCharacterIndex: range.lowerBound)
-            let top = Int((geometry.contentInsetTop
-                + CGFloat(row) * geometry.lineHeight - scrollOffset.y) * 100)
-            if seenY.insert(top).inserted {
-                rects.append(DisplayListDamageRect(
-                    x: 0, y: Float(CGFloat(top) / 100), w: Float(bounds.width),
-                    h: Float(geometry.lineHeight)))
+        for range in ranges {
+            let lower = max(0, min(min(range.lowerBound, range.upperBound), count))
+            let upper = max(lower, min(max(range.lowerBound, range.upperBound), count))
+            guard lower < upper else { continue }
+            let rowRects = geometry.selectionRects(
+                forCharacterRange: lower..<upper, scrollOffset: scrollOffset)
+            if rowRects.isEmpty {
+                let row = geometry.displayRow(forCharacterIndex: lower)
+                let y = geometry.contentInsetTop
+                    + CGFloat(row) * geometry.lineHeight - scrollOffset.y
+                appendRow(y: y, height: geometry.lineHeight)
+                continue
+            }
+            for selection in rowRects {
+                appendRow(y: selection.rect.minY, height: selection.rect.height)
             }
         }
         return rects
     }
 
+    private func selectionDamageRects() -> [DisplayListDamageRect] {
+        damageRects(forCharacterRanges: [selectedRange])
+    }
+
+    /// Damage for the caret's row and the primary selection currently on
+    /// screen. Captured before a Vim feed/poll mutates the shared Editor
+    /// selection directly, because the post-feed `setCaret` can only see
+    /// the new selection.
+    func presentationDamageRectsForVimTransition() -> [DisplayListDamageRect] {
+        logicalLineDamageRects(forCharacterIndex: caretCharIndex)
+            + selectionDamageRects()
+    }
+
     private func setCaret(_ index: Int, anchor: Int?, alreadyReported: Bool = false) {
         guard let document else { return }
-        let oldCaretDamage = caretDamageRect()
+        let oldCaretDamage = logicalLineDamageRects(forCharacterIndex: caretCharIndex)
         let oldSelectionDamage = selectionDamageRects()
+        let oldOverlayDamage = damageRects(forCharacterRanges:
+            (columnSelectionRanges ?? [])
+                + (vimAdditionalSelectionRanges ?? [])
+                + (vimYankFlashRanges ?? []))
+        let hadEasymotionLabels = vimEasymotionLabels != nil
         notifyTextInputDelegateSelectionWillChange()
         let count = geometry.characterCount
         let targetIndex = max(0, min(index, count))
@@ -2176,7 +2227,16 @@ public final class MetalEditorView: UIView {
         // easymotion labels; the snapshot applier re-publishes
         // them after its own `setCaret` while a session pends.
         vimEasymotionLabels = nil
-        requestRedraw(.damage([oldCaretDamage, caretDamageRect()] + oldSelectionDamage + selectionDamageRects()))
+        let newCaretDamage = logicalLineDamageRects(forCharacterIndex: targetIndex)
+        requestRedraw(.damage(
+            oldCaretDamage + newCaretDamage
+                + oldSelectionDamage + selectionDamageRects()
+                + oldOverlayDamage))
+        if hadEasymotionLabels {
+            // Labels substitute glyphs, so clearing them needs a full
+            // repaint rather than selection-row damage.
+            requestRedraw(.full)
+        }
         updateAccessibility()
         refreshTouchOverlays()
         // Issue #16 (additive): shell caret moves (taps, routed
@@ -2200,6 +2260,7 @@ public final class MetalEditorView: UIView {
         guard let document, !document.isPreviewOnly else { return }
         let oldText = text
         let oldDamage = engineDamageSnapshot(for: document)
+        let oldColumnDamage = damageRects(forCharacterRanges: columnSelectionRanges ?? [])
         let lower = max(0, min(range.lowerBound, oldText.count))
         let upper = max(lower, min(range.upperBound, oldText.count))
         let scalarRange = scalarRange(forCharRange: lower..<upper)
@@ -2223,6 +2284,12 @@ public final class MetalEditorView: UIView {
         // legacy builder's full-redraw fallback.
         requestEngineDamage(
             old: oldDamage, new: engineDamageSnapshot(for: document))
+        if !oldColumnDamage.isEmpty {
+            // The edit cleared the column-selection overlay; repaint its
+            // rows so no stale selection highlight remains outside the
+            // engine's text/selection damage.
+            requestRedraw(.damage(oldColumnDamage))
+        }
         updateAccessibility()
         refreshTouchOverlays()
         onTextChange?(newText, newCaret)

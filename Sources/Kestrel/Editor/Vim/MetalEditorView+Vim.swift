@@ -59,6 +59,8 @@ extension MetalEditorView {
             emitHostDocumentChange()
         } else {
             stopVimPollTimer()
+            clearVimTransientState()
+            requestRedraw(.full)
         }
         // `keyCommands` gains/loses the Vim letter commands with the
         // toggle; UIKit re-queries on the next press, but ask for a
@@ -327,8 +329,9 @@ extension MetalEditorView {
             performVimSwiftEdit(edit)
             return true
         case .completeCmdline:
+            let previousDamage = presentationDamageRectsForVimTransition()
             if let snapshot = vimController?.completeCmdline() {
-                applyVimSnapshot(snapshot)
+                applyVimSnapshot(snapshot, previousDamage: previousDamage)
             }
             return true
         case .ignore(let message):
@@ -368,6 +371,9 @@ extension MetalEditorView {
         // vertical-step correction below.
         let previousCaret = geometry.lineAndDisplayColumn(
             forCharacterIndex: caretCharIndex)
+        // The engine mutates the shared Editor selection directly while
+        // feeding, so capture what is on screen before it moves.
+        let previousDamage = presentationDamageRectsForVimTransition()
         var effects: [VimEffect] = []
         var last: VimSnapshot?
         for key in keys {
@@ -388,7 +394,8 @@ extension MetalEditorView {
         }
         if let last {
             applyVimSnapshot(
-                last, accumulatedEffects: effects, previousCaret: previousCaret)
+                last, accumulatedEffects: effects, previousCaret: previousCaret,
+                previousDamage: previousDamage)
         }
     }
 
@@ -452,7 +459,8 @@ extension MetalEditorView {
     func applyVimSnapshot(
         _ snapshot: VimSnapshot,
         accumulatedEffects: [VimEffect] = [],
-        previousCaret: (line: Int, column: Int)? = nil
+        previousCaret: (line: Int, column: Int)? = nil,
+        previousDamage: [DisplayListDamageRect] = []
     ) {
         // Never apply a Vim snapshot while IME marked text is active:
         // the mirror is deliberately stale during composition, and
@@ -470,6 +478,7 @@ extension MetalEditorView {
             ? Self.verticalStepDirection(for: fedKeys) : nil
         let revealLanding = revealNextLanding
         revealNextLanding = false
+        let previousEasymotionLabels = vimEasymotionLabels
 
         // The session already applied text changes directly to the
         // document's Editor. Notify document observers here (fold sync,
@@ -580,6 +589,18 @@ extension MetalEditorView {
         vimAdditionalSelectionRanges = additional.isEmpty ? nil : additional
         vimCaretShape = snapshot.mode.caretShape
         vimCurrentMode = snapshot.mode
+        // The old caret/selection rows were captured before the feed
+        // mutated the shared Editor; include them so partial redraws
+        // erase the previous caret cell/current-line band/selection.
+        if !previousDamage.isEmpty {
+            requestRedraw(.damage(previousDamage))
+        }
+        // Newly published visual/incsearch ranges may cover rows outside
+        // the caret's line; damage them so the selection actually paints.
+        let newRangeDamage = damageRects(forCharacterRanges: additional)
+        if !newRangeDamage.isEmpty {
+            requestRedraw(.damage(newRangeDamage))
+        }
 
         // Issue #54: publish the pending easymotion labels
         // (core #550 status field) in view offsets — after the
@@ -590,7 +611,7 @@ extension MetalEditorView {
             for: snapshot.easymotionLabels, in: snapshot.text)
         let newLabels: [EasymotionLabelOverlay]? =
             labelOverlays.isEmpty ? nil : labelOverlays
-        if newLabels != vimEasymotionLabels {
+        if newLabels != previousEasymotionLabels {
             vimEasymotionLabels = newLabels
             requestRedraw(.full)
         }
@@ -691,8 +712,11 @@ extension MetalEditorView {
             }
             let previousCaret = geometry.lineAndDisplayColumn(
                 forCharacterIndex: caretCharIndex)
+            let previousDamage = self.presentationDamageRectsForVimTransition()
             if let polled = controller.poll() {
-                applyVimSnapshot(polled, previousCaret: previousCaret)
+                applyVimSnapshot(
+                    polled, previousCaret: previousCaret,
+                    previousDamage: previousDamage)
             }
             if controller.hasPendingMapping == false {
                 stopVimPollTimer()
