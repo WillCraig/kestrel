@@ -1,0 +1,192 @@
+namespace kestrel.git
+
+// C ABI for the Swift KestrelGit wrapper. All calls are stateless and
+// operate on caller-owned buffers.
+//
+// Token-id inputs are interned line ids: every id must satisfy
+// 0 <= id < line_offsets.len() - 1. `line_offsets` has one more entry
+// than the number of interned lines; line i occupies
+// line_bytes[line_offsets[i]..line_offsets[i+1]]. Indent levels are
+// derived from those bytes inside Blood.
+//
+// Hunk outputs are flat quadruples of u64 in caller-owned buffers:
+// (old_start, old_end, new_start, new_end) per hunk, half-open ranges.
+// Both hunk functions return the needed hunk count (>= 0) so callers
+// can size with a first call passing a zero-length output buffer;
+// they write min(needed, out_hunks.len() / 4) hunks and store that
+// written count in out_count[0] when present. -1 means invalid input.
+
+priv fn offsets_valid(byte_len: u64, offsets: [u32]) -> bool {
+    if offsets.len() == 0 { return false }
+    let i: u64 = 1
+    while i < offsets.len() {
+        if offsets[i] < offsets[i - 1] { return false }
+        i += 1
+    }
+    offsets[offsets.len() - 1].to_u64() <= byte_len
+}
+
+priv fn tokens_valid(tokens: [i64], num_lines: i64) -> bool {
+    let i: i64 = 0
+    while i < tokens.len().to_i64() {
+        let token: i64 = tokens[i.to_u64()]
+        if token < 0 || token >= num_lines { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn diff_inputs_valid(
+    old_tokens: [i64],
+    new_tokens: [i64],
+    line_bytes: [u8],
+    line_offsets: [u32]
+) -> bool {
+    if !offsets_valid(line_bytes.len(), line_offsets) { return false }
+    let num_lines: i64 = line_offsets.len().to_i64() - 1
+    tokens_valid(old_tokens, num_lines) && tokens_valid(new_tokens, num_lines)
+}
+
+priv fn write_hunks(
+    hunks: Vec<GitHunk>,
+    mut out_hunks: [u64],
+    mut out_count: [u32]
+) -> i64 {
+    let needed: i64 = hunks.len().to_i64()
+    let capacity: i64 = (out_hunks.len() / 4).to_i64()
+    let written: i64 = if needed < capacity { needed } else { capacity }
+    let i: i64 = 0
+    while i < written {
+        let hunk = hunks[i.to_u64()]
+        out_hunks[(i * 4).to_u64()] = hunk.old_start.to_u64()
+        out_hunks[(i * 4 + 1).to_u64()] = hunk.old_end.to_u64()
+        out_hunks[(i * 4 + 2).to_u64()] = hunk.new_start.to_u64()
+        out_hunks[(i * 4 + 3).to_u64()] = hunk.new_end.to_u64()
+        i += 1
+    }
+    if out_count.len() > 0 { out_count[0] = written.to_u32() }
+    needed
+}
+
+@export("kestrel_git_diff_hunks")
+pub fn kestrel_git_diff_hunks(
+    old_tokens: [i64],
+    new_tokens: [i64],
+    line_bytes: [u8],
+    line_offsets: [u32],
+    mut out_hunks: [u64],
+    mut out_count: [u32]
+) -> i64 {
+    if !diff_inputs_valid(old_tokens, new_tokens, line_bytes, line_offsets) {
+        return -1
+    }
+    let indent_levels = indent_levels_from_lines(line_bytes, line_offsets)
+    let hunks = diff_hunks_tokens(
+        old_tokens, new_tokens, indent_levels.view_of())
+    write_hunks(hunks, mut out_hunks, mut out_count)
+}
+
+@export("kestrel_git_histogram_hunks")
+pub fn kestrel_git_histogram_hunks(
+    old_tokens: [i64],
+    new_tokens: [i64],
+    line_bytes: [u8],
+    line_offsets: [u32],
+    mut out_hunks: [u64],
+    mut out_count: [u32]
+) -> i64 {
+    if !diff_inputs_valid(old_tokens, new_tokens, line_bytes, line_offsets) {
+        return -1
+    }
+    let indent_levels = indent_levels_from_lines(line_bytes, line_offsets)
+    let hunks = histogram_hunks_tokens(
+        old_tokens, new_tokens, indent_levels.view_of())
+    write_hunks(hunks, mut out_hunks, mut out_count)
+}
+
+@export("kestrel_git_imara_flags")
+pub fn kestrel_git_imara_flags(
+    old_tokens: [i64],
+    new_tokens: [i64],
+    line_bytes: [u8],
+    line_offsets: [u32],
+    mut removed: [u8],
+    mut added: [u8]
+) -> i32 {
+    if !diff_inputs_valid(old_tokens, new_tokens, line_bytes, line_offsets) {
+        return -1
+    }
+    if removed.len() != old_tokens.len() || added.len() != new_tokens.len() {
+        return -1
+    }
+    let indent_levels = indent_levels_from_lines(line_bytes, line_offsets)
+    let flags = imara_flags(old_tokens, new_tokens, indent_levels.view_of())
+    let flags_removed = flags.0
+    let flags_added = flags.1
+    let i: u64 = 0
+    while i < flags_removed.len() {
+        removed[i] = flags_removed[i]
+        i += 1
+    }
+    let j: u64 = 0
+    while j < flags_added.len() {
+        added[j] = flags_added[j]
+        j += 1
+    }
+    0
+}
+
+@export("kestrel_git_ignore_matches")
+pub fn kestrel_git_ignore_matches(
+    pattern: [u8],
+    path: [u8],
+    is_directory: u32,
+    mut out_flags: [u32]
+) -> i32 {
+    let query = ignore_query(pattern, path, is_directory == 1)
+    if out_flags.len() > 0 { out_flags[0] = if query.matched { 1 } else { 0 } }
+    if out_flags.len() > 1 { out_flags[1] = if query.negated { 1 } else { 0 } }
+    if out_flags.len() > 2 { out_flags[2] = if query.dir_only { 1 } else { 0 } }
+    if out_flags.len() > 3 { out_flags[3] = if query.anchored { 1 } else { 0 } }
+    if query.parsed { 1 } else { 0 }
+}
+
+priv fn segments_from_flat(flat: [u8], offsets: [u32]) -> Option<Vec<Vec<u8>>> {
+    if !offsets_valid(flat.len(), offsets) { return .None }
+    let segments: Vec<Vec<u8>> = Vec.with_capacity(offsets.len())
+    let i: u64 = 0
+    let count: u64 = offsets.len() - 1
+    while i < count {
+        let lo: u64 = offsets[i].to_u64()
+        let hi: u64 = offsets[i + 1].to_u64()
+        segments.push(copy_range(flat, lo, hi))
+        i += 1
+    }
+    .Some(segments)
+}
+
+@export("kestrel_git_ignore_match_segments")
+pub fn kestrel_git_ignore_match_segments(
+    pattern_flat: [u8],
+    pattern_offsets: [u32],
+    path_flat: [u8],
+    path_offsets: [u32]
+) -> i32 {
+    let pattern_opt = segments_from_flat(pattern_flat, pattern_offsets)
+    let path_opt = segments_from_flat(path_flat, path_offsets)
+    match pattern_opt {
+        .Some(pattern) => {
+            match path_opt {
+                .Some(path) => {
+                    if match_segments_from(pattern.view_of(), path.view_of(), 0, 0) {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                .None => -1
+            }
+        }
+        .None => -1
+    }
+}

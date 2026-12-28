@@ -40,6 +40,7 @@ let package = Package(
         .target(name: "KestrelRender", dependencies: ["KestrelText", "KestrelTheme"], path: "Sources/KestrelRender", swiftSettings: swiftSettings),
         .binaryTarget(name: "KestrelEngineBlood", path: "BinaryTargets/KestrelEngineBlood.xcframework"),
         .binaryTarget(name: "KestrelSyntaxBlood", path: "BinaryTargets/KestrelSyntaxBlood.xcframework"),
+        .binaryTarget(name: "KestrelGitBlood", path: "BinaryTargets/KestrelGitBlood.xcframework"),
         .target(name: "KestrelRegex", dependencies: ["KestrelEngineBlood"], path: "Sources/KestrelRegex", swiftSettings: swiftSettings),
         .target(
             name: "CTreeSitter",
@@ -72,7 +73,8 @@ let package = Package(
         .target(name: "KestrelSSH", dependencies: ["KestrelRemoteProto"], path: "Sources/KestrelSSH", swiftSettings: swiftSettings),
         .target(name: "KestrelRemote", dependencies: ["KestrelRemoteProto", "KestrelSSH", "KestrelProject", "KestrelSearch"], path: "Sources/KestrelRemote", swiftSettings: swiftSettings),
         .target(name: "KestrelTasks", dependencies: ["KestrelRemoteProto", "KestrelRegex", "KestrelProject"], path: "Sources/KestrelTasks", swiftSettings: swiftSettings),
-        .target(name: "KestrelGit", dependencies: ["KestrelProject", "KestrelRegex", "KestrelSSH", "KestrelSupport"], path: "Sources/KestrelGit", swiftSettings: swiftSettings),
+        .target(name: "CKestrelGitBlood", dependencies: ["KestrelGitBlood"], path: "Sources/CKestrelGitBlood", publicHeadersPath: "include"),
+        .target(name: "KestrelGit", dependencies: ["KestrelProject", "KestrelRegex", "KestrelSSH", "KestrelSupport", "KestrelGitBlood", "CKestrelGitBlood"], path: "Sources/KestrelGit", swiftSettings: swiftSettings),
         .target(name: "KestrelTerminal", path: "Sources/KestrelTerminal", swiftSettings: swiftSettings),
         .target(name: "KestrelTestSupport", path: "Sources/KestrelTestSupport", swiftSettings: swiftSettings),
         .executableTarget(name: "KestrelEngineBench", dependencies: ["KestrelBuffer", "KestrelText", "KestrelEditor", "KestrelSearch"], path: "Sources/KestrelEngineBench", swiftSettings: swiftSettings),

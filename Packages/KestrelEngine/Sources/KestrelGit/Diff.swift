@@ -1,6 +1,7 @@
 // Fast line diff engine (resync scan + imara-diff Histogram/postprocess
 // fallback). Ported from core/crates/git/src/diff.rs.
 import Foundation
+import CKestrelGitBlood
 
 private let confirmRun = 3
 private let maxResyncSkip = 64
@@ -88,10 +89,7 @@ public func diffTexts(_ old: String, _ new: String) -> [Hunk] {
 }
 
 public func diffLines(_ old: [String], _ new: [String]) -> [Hunk] {
-    var hunks: [Hunk] = []
-    scanDiff(old, new, oldOffset: 0, newOffset: 0, hunks: &hunks)
-    mergeAdjacent(&hunks)
-    return hunks
+    bloodDiffHunks(old, new, histogramOnly: false)
 }
 
 public func diffWindow(_ old: [String], _ new: [String], window: EditWindow) -> [Hunk] {
@@ -150,145 +148,109 @@ private func mergeAdjacent(_ hunks: inout [Hunk]) {
     hunks = merged
 }
 
-private func scanDiff(
-    _ old: [String],
-    _ new: [String],
-    oldOffset: Int,
-    newOffset: Int,
-    hunks: inout [Hunk]
-) {
-    var i = 0
-    var j = 0
-    while true {
-        while i < old.count && j < new.count && old[i] == new[j] {
-            i += 1
-            j += 1
-        }
-        if i == old.count && j == new.count { break }
-        if i == old.count {
-            hunks.append(
-                Hunk(
-                    oldRange: (oldOffset + i)..<(oldOffset + i),
-                    newRange: (newOffset + j)..<(newOffset + new.count)))
-            break
-        }
-        if j == new.count {
-            hunks.append(
-                Hunk(
-                    oldRange: (oldOffset + i)..<(oldOffset + old.count),
-                    newRange: (newOffset + j)..<(newOffset + j)))
-            break
-        }
-        if let (di, dj) = findResync(old, new, i, j) {
-            hunks.append(
-                Hunk(
-                    oldRange: (oldOffset + i)..<(oldOffset + i + di),
-                    newRange: (newOffset + j)..<(newOffset + j + dj)))
-            i += di
-            j += dj
-        } else {
-            var rest = histogramHunks(Array(old[i...]), Array(new[j...]))
-            for index in rest.indices {
-                let oldStart = rest[index].oldRange.lowerBound + oldOffset + i
-                let oldEnd = rest[index].oldRange.upperBound + oldOffset + i
-                rest[index].oldRange = oldStart..<oldEnd
-                let newStart = rest[index].newRange.lowerBound + newOffset + j
-                let newEnd = rest[index].newRange.upperBound + newOffset + j
-                rest[index].newRange = newStart..<newEnd
-            }
-            hunks.append(contentsOf: rest)
-            break
-        }
-    }
+// MARK: - Blood diff core (KestrelGitBlood)
+//
+// The resync scan, histogram fallback (imara-diff Histogram + Myers +
+// postprocess_lines) and hunk generation live in Blood
+// (Packages/KestrelGitBlood, `kestrel_git_diff_hunks`). Swift only
+// interns lines to token ids and marshals caller-owned buffers:
+// hunk outputs are flat (oldStart, oldEnd, newStart, newEnd) u64
+// quadruples, sized with a two-call needed-count query.
+
+struct InternedLineIDs {
+    var oldIDs: [Int64]
+    var newIDs: [Int64]
+    var lineBytes: [UInt8]
+    var lineOffsets: [UInt32]
 }
 
-private func findResync(_ old: [String], _ new: [String], _ i: Int, _ j: Int) -> (Int, Int)? {
-    let maxTotal = 2 * maxResyncSkip
-    var total = 1
-    while total <= maxTotal {
-        let diLo = max(0, total - maxResyncSkip)
-        let diHi = min(total, maxResyncSkip)
-        var di = diLo
-        while di <= diHi {
-            let dj = total - di
-            if i + di <= old.count && j + dj <= new.count {
-                if confirmsResync(old, new, i + di, j + dj) {
-                    return (di, dj)
+func internLineIDs(old: [String], new: [String]) -> InternedLineIDs {
+    var ids: [String: Int] = [:]
+    var lines: [String] = []
+    func intern(_ line: String) -> Int64 {
+        if let existing = ids[line] { return Int64(existing) }
+        let id = lines.count
+        ids[line] = id
+        lines.append(line)
+        return Int64(id)
+    }
+    let oldIDs = old.map(intern)
+    let newIDs = new.map(intern)
+    var lineBytes: [UInt8] = []
+    var lineOffsets: [UInt32] = [0]
+    lineBytes.reserveCapacity(old.count + new.count)
+    for line in lines {
+        lineBytes.append(contentsOf: line.utf8)
+        lineOffsets.append(UInt32(lineBytes.count))
+    }
+    return InternedLineIDs(
+        oldIDs: oldIDs, newIDs: newIDs, lineBytes: lineBytes, lineOffsets: lineOffsets)
+}
+
+private func callBloodHunks(
+    _ interned: InternedLineIDs,
+    histogramOnly: Bool,
+    outHunks: UnsafeMutableBufferPointer<UInt64>
+) -> Int64 {
+    var writtenCount: UInt32 = 0
+    return interned.oldIDs.withUnsafeBufferPointer { oldBuffer in
+        interned.newIDs.withUnsafeBufferPointer { newBuffer in
+            interned.lineBytes.withUnsafeBufferPointer { bytesBuffer in
+                interned.lineOffsets.withUnsafeBufferPointer { offsetsBuffer in
+                    if histogramOnly {
+                        return kestrel_git_histogram_hunks(
+                            oldBuffer.baseAddress, oldBuffer.count,
+                            newBuffer.baseAddress, newBuffer.count,
+                            bytesBuffer.baseAddress, bytesBuffer.count,
+                            offsetsBuffer.baseAddress, offsetsBuffer.count,
+                            outHunks.baseAddress, outHunks.count,
+                            &writtenCount, 1)
+                    }
+                    return kestrel_git_diff_hunks(
+                        oldBuffer.baseAddress, oldBuffer.count,
+                        newBuffer.baseAddress, newBuffer.count,
+                        bytesBuffer.baseAddress, bytesBuffer.count,
+                        offsetsBuffer.baseAddress, offsetsBuffer.count,
+                        outHunks.baseAddress, outHunks.count,
+                        &writtenCount, 1)
                 }
             }
-            di += 1
         }
-        total += 1
     }
-    return nil
 }
 
-private func confirmsResync(_ old: [String], _ new: [String], _ a: Int, _ b: Int) -> Bool {
-    var x = a
-    var y = b
-    var matched = 0
-    while x < old.count && y < new.count && old[x] == new[y] {
-        x += 1
-        y += 1
-        matched += 1
-        if matched >= confirmRun { return true }
+func bloodDiffHunks(_ old: [String], _ new: [String], histogramOnly: Bool) -> [Hunk] {
+    let interned = internLineIDs(old: old, new: new)
+    var emptyOut: [UInt64] = []
+    let needed = emptyOut.withUnsafeMutableBufferPointer {
+        callBloodHunks(interned, histogramOnly: histogramOnly, outHunks: $0)
     }
-    return (x == old.count && y == new.count)
-        || (matched >= 1 && (x == old.count || y == new.count))
-}
-
-/// Hard-region fallback: imara-diff's Histogram algorithm with line\
-/// post-processing (the same engine kestrel-core's `diff.rs` calls),
-/// so hunk attribution matches Rust for ambiguous repeated-line regions.
-func histogramHunks(_ old: [String], _ new: [String]) -> [Hunk] {
-    var prefix = 0
-    while prefix < old.count && prefix < new.count && old[prefix] == new[prefix] { prefix += 1 }
-    let maxSuffix = min(old.count - prefix, new.count - prefix)
-    var suffix = 0
-    while suffix < maxSuffix && old[old.count - 1 - suffix] == new[new.count - 1 - suffix] {
-        suffix += 1
+    precondition(needed >= 0, "KestrelGitBlood rejected diff input")
+    if needed == 0 { return [] }
+    var out = [UInt64](repeating: 0, count: Int(needed) * 4)
+    let written = out.withUnsafeMutableBufferPointer {
+        callBloodHunks(interned, histogramOnly: histogramOnly, outHunks: $0)
     }
-    let oldMid = Array(old[prefix..<(old.count - suffix)])
-    let newMid = Array(new[prefix..<(new.count - suffix)])
-    if oldMid.isEmpty && newMid.isEmpty { return [] }
-    if oldMid.isEmpty || newMid.isEmpty {
-        return [
-            Hunk(
-                oldRange: prefix..<(prefix + oldMid.count),
-                newRange: prefix..<(prefix + newMid.count))
-        ]
-    }
-
-    let flags = imaraDiffLines(oldLines: oldMid, newLines: newMid)
+    precondition(written == needed, "KestrelGitBlood hunk count changed between calls")
     var hunks: [Hunk] = []
-    var i = 0
-    var j = 0
-    while i < oldMid.count || j < newMid.count {
-        if i < oldMid.count && j < newMid.count
-            && !flags.removed[i] && !flags.added[j]
-        {
-            i += 1
-            j += 1
-            continue
-        }
-        let startOld = i + prefix
-        let startNew = j + prefix
-        while (i < oldMid.count && flags.removed[i])
-            || (j < newMid.count && flags.added[j])
-        {
-            if i < oldMid.count && flags.removed[i] { i += 1 }
-            if j < newMid.count && flags.added[j] { j += 1 }
-        }
-        if i + prefix == startOld && j + prefix == startNew {
-            // Unreachable for a valid edit script; bail rather than spin.
-            break
-        }
-        hunks.append(
-            Hunk(
-                oldRange: startOld..<(i + prefix),
-                newRange: startNew..<(j + prefix)))
+    hunks.reserveCapacity(Int(needed))
+    var index = 0
+    while index < Int(needed) {
+        let base = index * 4
+        hunks.append(Hunk(
+            oldRange: Int(out[base])..<Int(out[base + 1]),
+            newRange: Int(out[base + 2])..<Int(out[base + 3])))
+        index += 1
     }
     return hunks
+}
+
+/// Hard-region fallback: imara-diff's Histogram algorithm with line
+/// post-processing (the same engine kestrel-core's `diff.rs` calls),
+/// so hunk attribution matches Rust for ambiguous repeated-line regions.
+/// Implemented in Blood; see `kestrel_git_histogram_hunks`.
+func histogramHunks(_ old: [String], _ new: [String]) -> [Hunk] {
+    bloodDiffHunks(old, new, histogramOnly: true)
 }
 
 /// Stateful differ for one file, caching the base text and latest hunks
