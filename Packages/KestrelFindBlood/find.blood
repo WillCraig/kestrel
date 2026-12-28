@@ -1,0 +1,408 @@
+namespace kestrel.find
+
+// Literal find kernel ported from KestrelEditor.Find (FindIterator.compute):
+// non-overlapping left-to-right matches, scalar (char) offset ranges,
+// case-insensitive folding by per-scalar lowercasing with multi-scalar
+// expansion mapping, and whole-word boundaries (_ / alphabetic / numeric).
+//
+// Options bits: 1 = case-insensitive, 2 = whole-word, 4 = prev_scalar valid
+// (the scalar just before haystack[0], for whole-word checks at offset 0
+// when the caller sliced the haystack from a larger buffer).
+
+const OPT_CASE_INSENSITIVE: u32 = 1
+const OPT_WHOLE_WORD: u32 = 2
+const OPT_HAS_PREV: u32 = 4
+const FALLBACK: i64 = -1
+
+@inline
+fn ascii_lower_unit(v: u32) -> u32 {
+    if v >= 65 && v <= 90 { v + 32 } else { v }
+}
+
+@inline
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn in_ranges(ranges: [u32], count: u64, v: u32) -> bool {
+    if count == 0 { return false }
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let start = ranges[mid * 2]
+        let end = ranges[mid * 2 + 1]
+        if v < start {
+            hi = mid
+        } else if v > end {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+@inline
+fn is_word_scalar(v: u32) -> bool {
+    v == 95 || in_ranges(WORD_RANGES, WORD_COUNT, v)
+}
+
+fn binary_search(values: [u32], count: u64, v: u32) -> i64 {
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let key = values[mid]
+        if v < key {
+            hi = mid
+        } else if v > key {
+            lo = mid + 1
+        } else {
+            return mid.to_i64()
+        }
+    }
+    -1
+}
+
+// Appends the per-scalar lowercased() expansion of v, exactly matching
+// Swift String(scalar).lowercased() (empty expansions fold to v itself,
+// mirroring the legacy fallback in Find.swift).
+fn lower_scalar_into(v: u32, mut out: Vec<u32>) {
+    if v < 128 {
+        out.push(ascii_lower_unit(v))
+        return
+    }
+    let multi = binary_search(MULTI_FROM, MULTI_COUNT, v)
+    if multi >= 0 {
+        let idx = multi.to_u64()
+        let begin = MULTI_OFFSETS[idx].to_u64()
+        let end = MULTI_OFFSETS[idx + 1].to_u64()
+        if end == begin {
+            out.push(v)
+            return
+        }
+        let k: u64 = begin
+        while k < end {
+            out.push(MULTI_DATA[k])
+            k += 1
+        }
+        return
+    }
+    let single = binary_search(LOWER1_FROM, LOWER1_COUNT, v)
+    if single >= 0 {
+        out.push(LOWER1_TO[single.to_u64()])
+        return
+    }
+    out.push(v)
+}
+
+@derive(Copy)
+struct DecodedScalar {
+    value: u32
+    len: u64
+    valid: bool
+}
+
+@inline
+fn decoded_bad() -> DecodedScalar {
+    DecodedScalar { value: 0, len: 0, valid: false }
+}
+
+fn decode_utf8_strict(bytes: [u8], at: u64) -> DecodedScalar {
+    let n = bytes.len()
+    if at >= n { return decoded_bad() }
+    let b0 = bytes[at]
+    if b0 < 0x80 { return DecodedScalar { value: b0.to_u32(), len: 1, valid: true } }
+    if (b0 & 0xE0) == 0xC0 {
+        if b0 < 0xC2 || at + 1 >= n { return decoded_bad() }
+        let b1 = bytes[at + 1]
+        if (b1 & 0xC0) != 0x80 { return decoded_bad() }
+        let value = ((b0 & 0x1F).to_u32() << 6) | (b1 & 0x3F).to_u32()
+        return DecodedScalar { value, len: 2, valid: true }
+    }
+    if (b0 & 0xF0) == 0xE0 {
+        if at + 2 >= n { return decoded_bad() }
+        let b1 = bytes[at + 1]
+        let b2 = bytes[at + 2]
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 { return decoded_bad() }
+        let value = ((b0 & 0x0F).to_u32() << 12) | ((b1 & 0x3F).to_u32() << 6) | (b2 & 0x3F).to_u32()
+        if value < 0x800 || (value >= 0xD800 && value <= 0xDFFF) { return decoded_bad() }
+        return DecodedScalar { value, len: 3, valid: true }
+    }
+    if (b0 & 0xF8) == 0xF0 {
+        if b0 > 0xF4 || at + 3 >= n { return decoded_bad() }
+        let b1 = bytes[at + 1]
+        let b2 = bytes[at + 2]
+        let b3 = bytes[at + 3]
+        if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 { return decoded_bad() }
+        let value = ((b0 & 0x07).to_u32() << 18) | ((b1 & 0x3F).to_u32() << 6) | (b2 & 0x3F).to_u32()
+        if value < 0x10000 || value > 0x10FFFF { return decoded_bad() }
+        return DecodedScalar { value, len: 4, valid: true }
+    }
+    decoded_bad()
+}
+
+fn decode_all(bytes: [u8], mut out: Vec<u32>) -> bool {
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let d = decode_utf8_strict(bytes, i)
+        if !d.valid { return false }
+        out.push(d.value)
+        i += d.len
+    }
+    true
+}
+
+fn is_ascii_slice(bytes: [u8]) -> bool {
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] >= 0x80 { return false }
+        i += 1
+    }
+    true
+}
+
+fn kmp_prefix(pattern: [u32]) -> Vec<u32> {
+    let prefix = Vec.with_capacity<u32>(pattern.len())
+    let count = pattern.len()
+    if count == 0 { return prefix }
+    let j: u64 = 0
+    while j < count {
+        prefix.push(0)
+        j += 1
+    }
+    let len: u64 = 0
+    if count > 1 {
+        let i: u64 = 1
+        while i < count {
+            while len > 0 && pattern[i] != pattern[len] {
+                len = prefix[len - 1].to_u64()
+            }
+            if pattern[i] == pattern[len] { len += 1 }
+            prefix[i] = len.to_u32()
+            i += 1
+        }
+    }
+    prefix
+}
+
+@derive(Copy)
+struct KmpHit {
+    found: bool
+    start: u64
+    end: u64
+}
+
+fn kmp_find_from(text: [u32], pattern: [u32], prefix: [u32], from: u64) -> KmpHit {
+    let none = KmpHit { found: false, start: 0, end: 0 }
+    if pattern.is_empty() { return none }
+    let plen = pattern.len()
+    let state: u64 = 0
+    let i: u64 = from
+    while i < text.len() {
+        if text[i] == pattern[state] {
+            state += 1
+            i += 1
+            if state == plen { return KmpHit { found: true, start: i - state, end: i } }
+        } else if state > 0 {
+            state = prefix[state - 1].to_u64()
+        } else {
+            i += 1
+        }
+    }
+    none
+}
+
+fn word_boundaries(orig: [u32], start: u64, end: u64, has_prev: bool, prev_scalar: u32) -> bool {
+    let before = if start == 0 {
+        if has_prev { !is_word_scalar(prev_scalar) } else { true }
+    } else {
+        !is_word_scalar(orig[start - 1])
+    }
+    let after = if end >= orig.len() { true } else { !is_word_scalar(orig[end]) }
+    before && after
+}
+
+priv fn find_ascii(
+    haystack: [u8],
+    needle: [u8],
+    case_insensitive: bool,
+    whole_word: bool,
+    has_prev: bool,
+    start_scalar: u64,
+    prev_scalar: u32
+) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let pat = Vec.with_capacity<u8>(needle.len())
+    let j: u64 = 0
+    while j < needle.len() {
+        let b = needle[j]
+        pat.push(if case_insensitive { ascii_lower_byte(b) } else { b })
+        j += 1
+    }
+    let plen = pat.len()
+    let hlen = haystack.len()
+    if plen == 0 || plen > hlen { return out }
+    let first = pat[0]
+    let pos: u64 = if start_scalar > hlen { hlen } else { start_scalar }
+    while pos + plen <= hlen {
+        let first_hit = std.bytes.find_byte(haystack, pos, hlen, first)
+        let cand = if case_insensitive && first >= 97 && first <= 122 {
+            let upper_hit = std.bytes.find_byte(haystack, pos, hlen, first - 32)
+            if upper_hit < first_hit { upper_hit } else { first_hit }
+        } else {
+            first_hit
+        }
+        if cand + plen > hlen { break }
+        let k: u64 = 0
+        let matched: bool = true
+        while k < plen {
+            let hb = haystack[cand + k]
+            let eq = if case_insensitive { ascii_lower_byte(hb) == pat[k] } else { hb == pat[k] }
+            if !eq {
+                matched = false
+                break
+            }
+            k += 1
+        }
+        if !matched {
+            pos = cand + 1
+            continue
+        }
+        let end = cand + plen
+        pos = end
+        if whole_word {
+            let before = if cand == 0 {
+                if has_prev { !is_word_scalar(prev_scalar) } else { true }
+            } else {
+                !is_word_scalar(haystack[cand - 1].to_u32())
+            }
+            let after = if end >= hlen { true } else { !is_word_scalar(haystack[end].to_u32()) }
+            if !(before && after) { continue }
+        }
+        out.push(cand)
+        out.push(end)
+    }
+    out
+}
+
+priv fn find_scalars_case_sensitive(
+    orig: [u32],
+    pattern: [u32],
+    whole_word: bool,
+    has_prev: bool,
+    start_scalar: u64,
+    prev_scalar: u32
+) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if pattern.is_empty() || pattern.len() > orig.len() { return out }
+    let prefix = kmp_prefix(pattern)
+    let pos: u64 = if start_scalar > orig.len() { orig.len() } else { start_scalar }
+    while pos < orig.len() {
+        let hit = kmp_find_from(orig, pattern, prefix.view_of(), pos)
+        if !hit.found { break }
+        pos = hit.end
+        if whole_word && !word_boundaries(orig, hit.start, hit.end, has_prev, prev_scalar) {
+            continue
+        }
+        out.push(hit.start)
+        out.push(hit.end)
+    }
+    out
+}
+
+priv fn find_scalars_case_insensitive(
+    orig: [u32],
+    needle_scalars: [u32],
+    whole_word: bool,
+    has_prev: bool,
+    start_scalar: u64,
+    prev_scalar: u32
+) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let folded = Vec.new<u32>()
+    let n: u64 = 0
+    while n < needle_scalars.len() {
+        lower_scalar_into(needle_scalars[n], mut folded)
+        n += 1
+    }
+    if folded.is_empty() { return out }
+    let norm = Vec.new<u32>()
+    let map = Vec.new<u64>()
+    let i: u64 = 0
+    while i < orig.len() {
+        let before = norm.len()
+        lower_scalar_into(orig[i], mut norm)
+        if norm.len() == before {
+            norm.push(orig[i])
+        }
+        let k: u64 = before
+        while k < norm.len() {
+            map.push(i)
+            k += 1
+        }
+        i += 1
+    }
+    if folded.len() > norm.len() { return out }
+    let prefix = kmp_prefix(folded.view_of())
+    let norm_from_state: u64 = 0
+    while norm_from_state < map.len() && map[norm_from_state] < start_scalar {
+        norm_from_state += 1
+    }
+    let pos: u64 = norm_from_state
+    while pos < norm.len() {
+        let hit = kmp_find_from(norm.view_of(), folded.view_of(), prefix.view_of(), pos)
+        if !hit.found { break }
+        pos = hit.end
+        let start = map[hit.start]
+        let end = map[hit.end - 1] + 1
+        if whole_word && !word_boundaries(orig, start, end, has_prev, prev_scalar) {
+            continue
+        }
+        out.push(start)
+        out.push(end)
+    }
+    out
+}
+
+// Returns (match_count, flat [start, end, ...] scalar ranges relative to
+// haystack), or (-1, empty) when the caller should fall back to the legacy
+// Swift matcher (invalid UTF-8). Empty needle yields zero matches.
+pub fn find_literal_ranges(
+    haystack: [u8],
+    needle: [u8],
+    options: u32,
+    start_scalar: u64,
+    prev_scalar: u32
+) -> (i64, Vec<u64>) {
+    let case_insensitive = (options & OPT_CASE_INSENSITIVE) != 0
+    let whole_word = (options & OPT_WHOLE_WORD) != 0
+    let has_prev = (options & OPT_HAS_PREV) != 0
+    if needle.is_empty() { return (0, Vec.new<u64>()) }
+    if is_ascii_slice(haystack) && is_ascii_slice(needle) {
+        let ranges = find_ascii(
+            haystack, needle, case_insensitive, whole_word, has_prev, start_scalar, prev_scalar
+        )
+        return (ranges.len().to_i64() / 2, ranges)
+    }
+    let needle_scalars = Vec.new<u32>()
+    if !decode_all(needle, mut needle_scalars) {
+        return (FALLBACK, Vec.new<u64>())
+    }
+    let orig = Vec.new<u32>()
+    if !decode_all(haystack, mut orig) {
+        return (FALLBACK, Vec.new<u64>())
+    }
+    let ranges = if case_insensitive {
+        find_scalars_case_insensitive(
+            orig.view_of(), needle_scalars.view_of(), whole_word, has_prev, start_scalar, prev_scalar
+        )
+    } else {
+        find_scalars_case_sensitive(
+            orig.view_of(), needle_scalars.view_of(), whole_word, has_prev, start_scalar, prev_scalar
+        )
+    }
+    (ranges.len().to_i64() / 2, ranges)
+}

@@ -1,0 +1,305 @@
+namespace kestrel.find
+
+fn encode_utf8(scalars: [u32], mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i < scalars.len() {
+        let v = scalars[i]
+        if v < 0x80 {
+            out.push(v.to_u8())
+        } else if v < 0x800 {
+            out.push((0xC0 | (v >> 6)).to_u8())
+            out.push((0x80 | (v & 0x3F)).to_u8())
+        } else if v < 0x10000 {
+            out.push((0xE0 | (v >> 12)).to_u8())
+            out.push((0x80 | ((v >> 6) & 0x3F)).to_u8())
+            out.push((0x80 | (v & 0x3F)).to_u8())
+        } else {
+            out.push((0xF0 | (v >> 18)).to_u8())
+            out.push((0x80 | ((v >> 12) & 0x3F)).to_u8())
+            out.push((0x80 | ((v >> 6) & 0x3F)).to_u8())
+            out.push((0x80 | (v & 0x3F)).to_u8())
+        }
+        i += 1
+    }
+}
+
+fn ranges_of_scalars(
+    hay: [u32],
+    needle: [u32],
+    options: u32,
+    start: u64,
+    prev: u32
+) -> (i64, Vec<u64>) {
+    let hb = Vec.new<u8>()
+    encode_utf8(hay, mut hb)
+    let nb = Vec.new<u8>()
+    encode_utf8(needle, mut nb)
+    find_literal_ranges(hb.view_of(), nb.view_of(), options, start, prev)
+}
+
+fn ranges_of(
+    hay: str,
+    needle: str,
+    options: u32,
+    start: u64,
+    prev: u32
+) -> (i64, Vec<u64>) {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    find_literal_ranges(hb, nb, options, start, prev)
+}
+
+fn expect(pair: (i64, Vec<u64>), expected: [u64], label: str) {
+    assert(pair.0 == (expected.len() / 2).to_i64())
+    assert(pair.1.len() == expected.len())
+    let i: u64 = 0
+    while i < expected.len() {
+        assert(pair.1[i] == expected[i])
+        i += 1
+    }
+    let _keep = label
+}
+
+priv fn opts(ci: bool, ww: bool, has_prev: bool) -> u32 {
+    let v: u32 = 0
+    if ci { v += OPT_CASE_INSENSITIVE }
+    if ww { v += OPT_WHOLE_WORD }
+    if has_prev { v += OPT_HAS_PREV }
+    v
+}
+
+test "testAsciiLiteralBasic" {
+    expect(
+        ranges_of("xxfindxxfindxx", "find", opts(false, false, false), 0, 0),
+        [2, 6, 8, 12],
+        "basic"
+    )
+    expect(ranges_of("hello", "z", opts(false, false, false), 0, 0), [], "nomatch")
+    expect(ranges_of("", "a", opts(false, false, false), 0, 0), [], "emptyhay")
+    expect(ranges_of("ab", "abc", opts(false, false, false), 0, 0), [], "longneedle")
+    expect(ranges_of("abc", "", opts(false, false, false), 0, 0), [], "emptyneedle")
+}
+
+test "testNonOverlapping" {
+    expect(ranges_of("aaaaa", "aa", opts(false, false, false), 0, 0), [0, 2, 2, 4], "aaaaa")
+    expect(ranges_of("aaa", "aaa", opts(false, false, false), 0, 0), [0, 3], "exact")
+    expect(
+        ranges_of("aAaaAA", "aa", opts(true, false, false), 0, 0),
+        [0, 2, 2, 4, 4, 6],
+        "ci-fold-advance"
+    )
+}
+
+test "testStartOffset" {
+    expect(ranges_of("findfind", "find", opts(false, false, false), 3, 0), [4, 8], "start3")
+    expect(ranges_of("aaa", "aa", opts(false, false, false), 1, 0), [1, 3], "startinside")
+    expect(
+        ranges_of("findfind", "find", opts(false, false, false), 99, 0),
+        [],
+        "startpastend"
+    )
+}
+
+test "testCaseInsensitiveUnicode" {
+    expect(
+        ranges_of("ÉéÉ", "é", opts(true, false, false), 0, 0),
+        [0, 1, 1, 2, 2, 3],
+        "e-acute-ci"
+    )
+    expect(ranges_of("ÉéÉ", "é", opts(false, false, false), 0, 0), [1, 2], "e-acute-cs")
+    expect(ranges_of("ßSSß", "ss", opts(true, false, false), 0, 0), [1, 3], "sharp-s")
+    expect(ranges_of("ßSSß", "ß", opts(true, false, false), 0, 0), [0, 1, 3, 4], "sharp-s-needle")
+    expect(ranges_of("Σςσ", "σ", opts(true, false, false), 0, 0), [0, 1, 2, 3], "sigma")
+    expect(ranges_of("Σςσ", "ς", opts(true, false, false), 0, 0), [1, 2], "final-sigma")
+}
+
+test "testExpansionMapping" {
+    // U+0130 lowercases to "i" + U+0307 in Swift per-scalar lowercased().
+    let ci = opts(true, false, false)
+    let cs = opts(false, false, false)
+    // hay = İ, i, combining-dot: needle "i" hits folded 0 (-> scalar 0)
+    // and folded 2 (-> scalar 1).
+    expect(ranges_of_scalars([304, 105, 775], [105], ci, 0, 0), [0, 1, 1, 2], "i-in-expansion")
+    // CS: only the real "i" scalar matches.
+    expect(ranges_of_scalars([304, 105, 775], [105], cs, 0, 0), [1, 2], "i-in-expansion-cs")
+    // Needle İ (folds to i + combining) matches hay i + combining-dot.
+    expect(ranges_of_scalars([105, 775], [304], ci, 0, 0), [0, 2], "capital-i-needle")
+    // Needle i + combining matches hay İ, ending at scalar 0 + 1.
+    expect(ranges_of_scalars([304], [105, 775], ci, 0, 0), [0, 1], "combining-needle")
+    expect(ranges_of_scalars([304], [304], ci, 0, 0), [0, 1], "capital-i-exact")
+}
+
+test "testWholeWord" {
+    let ww = opts(false, true, false)
+    expect(ranges_of("cat scatter cat", "cat", ww, 0, 0), [0, 3, 12, 15], "cat")
+    expect(ranges_of("_cat cat cat_", "cat", ww, 0, 0), [5, 8], "underscore")
+    expect(ranges_of("cat1", "cat", ww, 0, 0), [], "digit-after")
+    expect(ranges_of("cat.cat", "cat", ww, 0, 0), [0, 3, 4, 7], "dots")
+    expect(ranges_of("écat caté cat", "cat", ww, 0, 0), [10, 13], "unicode-letter")
+    // A whole-word-rejected match still consumes its span (legacy advance).
+    expect(ranges_of("aaa", "aa", ww, 0, 0), [], "rejected-advance")
+    expect(
+        ranges_of("Cat scatter CAT", "cat", opts(true, true, false), 0, 0),
+        [0, 3, 12, 15],
+        "ci-whole-word"
+    )
+    expect(
+        ranges_of("xcat cat", "cat", ww, 5, 0),
+        [5, 8],
+        "start-whole-word"
+    )
+}
+
+test "testWholeWordPrevScalar" {
+    expect(ranges_of("cat", "cat", opts(false, true, true), 0, 120), [], "prev-word")
+    expect(ranges_of("cat", "cat", opts(false, true, true), 0, 32), [0, 3], "prev-space")
+    expect(ranges_of("cat", "cat", opts(false, true, true), 0, 233), [], "prev-e-acute")
+    expect(ranges_of("cat", "cat", opts(false, true, true), 0, 95), [], "prev-underscore")
+    expect(ranges_of("cat", "cat", opts(false, true, false), 0, 0), [0, 3], "no-prev")
+}
+
+test "testInvalidUtf8Fallback" {
+    let good = Vec.with_capacity<u8>(1)
+    good.push(97)
+    let bad = Vec.with_capacity<u8>(1)
+    bad.push(0xFF)
+    let pair1 = find_literal_ranges(bad.view_of(), good.view_of(), 0, 0, 0)
+    assert(pair1.0 == -1)
+    let pair2 = find_literal_ranges(good.view_of(), bad.view_of(), 0, 0, 0)
+    assert(pair2.0 == -1)
+    let overlong = Vec.with_capacity<u8>(2)
+    overlong.push(0xC0)
+    overlong.push(0x80)
+    let pair3 = find_literal_ranges(overlong.view_of(), good.view_of(), 0, 0, 0)
+    assert(pair3.0 == -1)
+}
+
+// Naive reference implementing the legacy Find.swift scalar algorithm
+// directly (no KMP): used to parity-check the kernel on random inputs.
+priv fn reference_ranges(hay: [u32], needle: [u32], ci: bool, ww: bool) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if needle.is_empty() { return out }
+    if !ci {
+        let m = needle.len()
+        let i: u64 = 0
+        while i + m <= hay.len() {
+            let k: u64 = 0
+            let matched: bool = true
+            while k < m {
+                if hay[i + k] != needle[k] {
+                    matched = false
+                    break
+                }
+                k += 1
+            }
+            if matched {
+                let end = i + m
+                if !ww || word_boundaries(hay, i, end, false, 0) {
+                    out.push(i)
+                    out.push(end)
+                }
+                i = end
+            } else {
+                i += 1
+            }
+        }
+        return out
+    }
+    let folded = Vec.new<u32>()
+    let n: u64 = 0
+    while n < needle.len() {
+        lower_scalar_into(needle[n], mut folded)
+        n += 1
+    }
+    let norm = Vec.new<u32>()
+    let map = Vec.new<u64>()
+    let i: u64 = 0
+    while i < hay.len() {
+        let before = norm.len()
+        lower_scalar_into(hay[i], mut norm)
+        if norm.len() == before { norm.push(hay[i]) }
+        let k: u64 = before
+        while k < norm.len() {
+            map.push(i)
+            k += 1
+        }
+        i += 1
+    }
+    let m = folded.len()
+    let j: u64 = 0
+    while j + m <= norm.len() {
+        let k: u64 = 0
+        let matched: bool = true
+        while k < m {
+            if norm[j + k] != folded[k] {
+                matched = false
+                break
+            }
+            k += 1
+        }
+        if matched {
+            let start = map[j]
+            let end = map[j + m - 1] + 1
+            if !ww || word_boundaries(hay, start, end, false, 0) {
+                out.push(start)
+                out.push(end)
+            }
+            j += m
+        } else {
+            j += 1
+        }
+    }
+    out
+}
+
+fn xorshift(state: u64) -> u64 {
+    let x: u64 = state
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    x
+}
+
+test "testRandomParityVsReference" {
+    let pieces: [u32; 16] = [
+        97, 65, 98, 223, 201, 233, 931, 962, 963, 304, 105, 775, 95, 49, 32, 374
+    ]
+    let state: u64 = 0x9E3779B97F4A7C15
+    let case_index: u64 = 0
+    while case_index < 400 {
+        state = xorshift(state)
+        let hay_len = state % 25
+        let hay = Vec.with_capacity<u32>(hay_len)
+        let h: u64 = 0
+        while h < hay_len {
+            state = xorshift(state)
+            hay.push(pieces[state % 16])
+            h += 1
+        }
+        state = xorshift(state)
+        let needle_len = 1 + state % 3
+        let needle = Vec.with_capacity<u32>(needle_len)
+        let n: u64 = 0
+        while n < needle_len {
+            state = xorshift(state)
+            needle.push(pieces[state % 16])
+            n += 1
+        }
+        state = xorshift(state)
+        let ci = (state % 2) == 1
+        state = xorshift(state)
+        let ww = (state % 2) == 1
+        let expected = reference_ranges(hay.view_of(), needle.view_of(), ci, ww)
+        let pair = ranges_of_scalars(
+            hay.view_of(), needle.view_of(), opts(ci, ww, false), 0, 0
+        )
+        assert(pair.0 == (expected.len() / 2).to_i64())
+        assert(pair.1.len() == expected.len())
+        let k: u64 = 0
+        while k < expected.len() {
+            assert(pair.1[k] == expected[k])
+            k += 1
+        }
+        case_index += 1
+    }
+}
