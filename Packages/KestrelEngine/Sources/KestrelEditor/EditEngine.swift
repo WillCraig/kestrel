@@ -300,8 +300,10 @@ public enum EditEngine {
         before: [Selection]
     ) throws -> EditOutcome {
         let len = buffer.lenChars
-        for r in ranges where r.upperBound > len {
-            throw EditError.selectionOutOfBounds(offset: r.upperBound, lenChars: len)
+        for r in ranges where r.lowerBound < 0 || r.upperBound > len {
+            throw EditError.selectionOutOfBounds(
+                offset: r.lowerBound < 0 ? r.lowerBound : r.upperBound,
+                lenChars: len)
         }
         if ranges.count != texts.count {
             throw EditError.selectionOutOfBounds(

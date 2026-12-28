@@ -255,6 +255,29 @@ final class EditParityTests: XCTestCase {
         XCTAssertEqual(buffer.version, version)
     }
 
+    func testNegativeReplaceRangeFailsWithoutTrappingOrMutatingBuffer() {
+        var buffer = Buffer.fromText("abc")
+        let version = buffer.version
+        let before = SelectionSet([.cursor(0)])
+        let after = SelectionSet([.cursor(1)])
+        XCTAssertThrowsError(
+            try EditEngine.replaceRange(
+                &buffer, range: -1..<1, text: "x", before: before, after: after)
+        ) { error in
+            XCTAssertEqual(error as? EditError, .selectionOutOfBounds(offset: -1, lenChars: 3))
+        }
+        XCTAssertEqual(buffer.text, "abc")
+        XCTAssertEqual(buffer.version, version)
+        let editor = Editor(buffer: Buffer.fromText("abc"))
+        XCTAssertThrowsError(
+            try editor.applyReplaceRange(
+                -1..<1, "x", selectionsAfter: after, groupableTyping: false)
+        ) { error in
+            XCTAssertEqual(error as? EditError, .selectionOutOfBounds(offset: -1, lenChars: 3))
+        }
+        XCTAssertEqual(editor.buffer.text, "abc")
+    }
+
     // core/crates/editor/src/edit.rs::empty_selection_set_is_empty_transaction
     func testEmptySelectionSetIsEmptyTransaction() throws {
         var buffer = Buffer.fromText("abc")

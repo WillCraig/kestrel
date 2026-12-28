@@ -2260,6 +2260,7 @@ public final class MetalEditorView: UIView {
         guard let document, !document.isPreviewOnly else { return }
         let oldText = text
         let oldDamage = engineDamageSnapshot(for: document)
+        let oldColumnDamage = damageRects(forCharacterRanges: columnSelectionRanges ?? [])
         let lower = max(0, min(range.lowerBound, oldText.count))
         let upper = max(lower, min(range.upperBound, oldText.count))
         let scalarRange = scalarRange(forCharRange: lower..<upper)
@@ -2283,6 +2284,12 @@ public final class MetalEditorView: UIView {
         // legacy builder's full-redraw fallback.
         requestEngineDamage(
             old: oldDamage, new: engineDamageSnapshot(for: document))
+        if !oldColumnDamage.isEmpty {
+            // The edit cleared the column-selection overlay; repaint its
+            // rows so no stale selection highlight remains outside the
+            // engine's text/selection damage.
+            requestRedraw(.damage(oldColumnDamage))
+        }
         updateAccessibility()
         refreshTouchOverlays()
         onTextChange?(newText, newCaret)
