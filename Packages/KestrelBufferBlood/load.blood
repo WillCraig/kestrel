@@ -1,0 +1,478 @@
+namespace kestrel.buffer
+
+// Port of KestrelBuffer's Load.swift logic: BOM/encoding detection with the
+// UTF-16 zero-byte heuristic, Rust-semantics UTF-8 validation, incremental
+// UTF-8/UTF-16/UTF-32 decoders emitting UTF-8 bytes (invalid input becomes
+// U+FFFD with the same replacement counting), line-ending counting, and
+// UTF-16/UTF-32 encoding for write-back. Stateful decoder carries (partial
+// UTF-8 sequence, odd UTF-16 byte, pending high surrogate, partial UTF-32
+// unit) are explicit values threaded by the caller, mirroring the Swift
+// decoder structs field for field.
+
+pub const ENC_UTF8: u32 = 0
+pub const ENC_UTF16_LE: u32 = 1
+pub const ENC_UTF16_BE: u32 = 2
+pub const ENC_UTF32_LE: u32 = 3
+pub const ENC_UTF32_BE: u32 = 4
+
+pub fn encoding_bom(enc: u32) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if enc == ENC_UTF16_LE {
+        out.push(0xFF)
+        out.push(0xFE)
+    } else if enc == ENC_UTF16_BE {
+        out.push(0xFE)
+        out.push(0xFF)
+    } else if enc == ENC_UTF32_LE {
+        out.push(0xFF)
+        out.push(0xFE)
+        out.push(0)
+        out.push(0)
+    } else if enc == ENC_UTF32_BE {
+        out.push(0)
+        out.push(0)
+        out.push(0xFE)
+        out.push(0xFF)
+    } else {
+        out.push(0xEF)
+        out.push(0xBB)
+        out.push(0xBF)
+    }
+    out
+}
+
+fn starts_with(sample: [u8], prefix: [u8]) -> bool {
+    if sample.len() < prefix.len() { return false }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if sample[i] != prefix[i] { return false }
+        i += 1
+    }
+    true
+}
+
+// (found, lowConfidence) for one candidate direction of the UTF-16 heuristic.
+fn heuristic_direction(pairs: u64, zeros: u64, opposite_zeros: u64, hits: u64) -> (bool, bool) {
+    let perfect = hits == pairs
+    if perfect { return (true, pairs < 16) }
+    if pairs >= 4 && zeros * 2 >= pairs && zeros > opposite_zeros && hits > 0 {
+        return (true, false)
+    }
+    (false, false)
+}
+
+// (found, encoding, lowConfidence)
+fn heuristic_utf16(sample: [u8]) -> (bool, u32, bool) {
+    let half_pairs = sample.len() / 2
+    let pairs = if half_pairs < 1024 { half_pairs } else { 1024 }
+    if pairs < 2 { return (false, ENC_UTF8, false) }
+    let le_zeros: u64 = 0
+    let be_zeros: u64 = 0
+    let le_hits: u64 = 0
+    let be_hits: u64 = 0
+    let i: u64 = 0
+    while i < pairs {
+        let even = sample[i * 2]
+        let odd = sample[i * 2 + 1]
+        if odd == 0 {
+            le_zeros += 1
+            if even != 0 { le_hits += 1 }
+        }
+        if even == 0 {
+            be_zeros += 1
+            if odd != 0 { be_hits += 1 }
+        }
+        i += 1
+    }
+    let le = heuristic_direction(pairs, le_zeros, be_zeros, le_hits)
+    if le.0 { return (true, ENC_UTF16_LE, le.1) }
+    let be = heuristic_direction(pairs, be_zeros, le_zeros, be_hits)
+    if be.0 { return (true, ENC_UTF16_BE, be.1) }
+    (false, ENC_UTF8, false)
+}
+
+// (encoding, bomLen, lowConfidence): BOM checks first (UTF-32 LE before
+// UTF-16 LE since FF FE 00 00 prefixes FF FE), then the heuristic.
+pub fn detect_encoding(sample: [u8]) -> (u32, u64, bool) {
+    if starts_with(sample, [0xFF, 0xFE, 0x00, 0x00]) { return (ENC_UTF32_LE, 4, false) }
+    if starts_with(sample, [0x00, 0x00, 0xFE, 0xFF]) { return (ENC_UTF32_BE, 4, false) }
+    if starts_with(sample, [0xFF, 0xFE]) { return (ENC_UTF16_LE, 2, false) }
+    if starts_with(sample, [0xFE, 0xFF]) { return (ENC_UTF16_BE, 2, false) }
+    if starts_with(sample, [0xEF, 0xBB, 0xBF]) { return (ENC_UTF8, 3, false) }
+    let h = heuristic_utf16(sample)
+    if h.0 { return (h.1, 0, h.2) }
+    (ENC_UTF8, 0, false)
+}
+
+// Streaming line-ending count over one chunk. counts is (lf, crlf, cr);
+// pending CR state carries across chunks. Returns (counts, pendingCR).
+pub fn count_line_endings_chunk(
+    bytes: [u8],
+    counts: (u64, u64, u64),
+    pending_cr: bool
+) -> ((u64, u64, u64), bool) {
+    let lf: u64 = counts.0
+    let crlf: u64 = counts.1
+    let cr: u64 = counts.2
+    let pending: bool = pending_cr
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 0x0D {
+            if pending { cr += 1 }
+            pending = true
+        } else if b == 0x0A {
+            if pending {
+                crlf += 1
+                pending = false
+            } else {
+                lf += 1
+            }
+        } else {
+            if pending {
+                cr += 1
+                pending = false
+            }
+        }
+        i += 1
+    }
+    ((lf, crlf, cr), pending)
+}
+
+// Classifies counts: 0 = none, 1 = lf, 2 = crlf, 3 = cr, 4 = mixed.
+pub fn classify_line_endings(counts: (u64, u64, u64)) -> u32 {
+    let styles: u64 = (if counts.0 > 0 { 1 } else { 0 }) + (if counts.1 > 0 { 1 } else { 0 }) + (if counts.2 > 0 { 1 } else { 0 })
+    if styles == 0 { return 0 }
+    if styles == 1 {
+        if counts.1 > 0 { return 2 }
+        if counts.2 > 0 { return 3 }
+        return 1
+    }
+    4
+}
+
+fn in_range(b: u8, lo: u8, hi: u8) -> bool {
+    b >= lo && b <= hi
+}
+
+// Rust `std::str::from_utf8` validation from `start`: returns
+// (validUpTo, errorLen) with errorLen -1 meaning "no error" (either fully
+// valid through the end, or an incomplete sequence at the end).
+pub fn utf8_validate(bytes: [u8], start: u64) -> (u64, i64) {
+    let n = bytes.len()
+    let i: u64 = start
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80 {
+            i += 1
+            continue
+        }
+        if b0 < 0xC2 { return (i, 1) }
+        if b0 <= 0xDF {
+            if i + 1 >= n { return (i, -1) }
+            let b1 = bytes[i + 1]
+            if (b1 & 0xC0) != 0x80 { return (i, 1) }
+            i += 2
+            continue
+        }
+        if b0 <= 0xEF {
+            if i + 1 >= n { return (i, -1) }
+            let b1 = bytes[i + 1]
+            let b2 = if i + 2 < n { bytes[i + 2] } else { 0 }
+            if b0 == 0xE0 {
+                if !in_range(b1, 0xA0, 0xBF) { return (i, 1) }
+            } else if b0 == 0xED {
+                if !in_range(b1, 0x80, 0x9F) { return (i, 1) }
+            } else if (b1 & 0xC0) != 0x80 {
+                return (i, 1)
+            }
+            if i + 2 >= n { return (i, -1) }
+            if (b2 & 0xC0) != 0x80 { return (i, 2) }
+            i += 3
+            continue
+        }
+        if b0 <= 0xF4 {
+            if i + 1 >= n { return (i, -1) }
+            let b1 = bytes[i + 1]
+            if b0 == 0xF0 {
+                if !in_range(b1, 0x90, 0xBF) { return (i, 1) }
+            } else if b0 == 0xF4 {
+                if !in_range(b1, 0x80, 0x8F) { return (i, 1) }
+            } else if (b1 & 0xC0) != 0x80 {
+                return (i, 1)
+            }
+            if i + 2 >= n { return (i, -1) }
+            if (bytes[i + 2] & 0xC0) != 0x80 { return (i, 2) }
+            if i + 3 >= n { return (i, -1) }
+            if (bytes[i + 3] & 0xC0) != 0x80 { return (i, 3) }
+            i += 4
+            continue
+        }
+        return (i, 1)
+    }
+    (n, -1)
+}
+
+fn push_replacement(mut out: Vec<u8>) {
+    out.push(0xEF)
+    out.push(0xBF)
+    out.push(0xBD)
+}
+
+// (decoded UTF-8 bytes, consumed input bytes, replacement count). Consumed
+// excludes an incomplete trailing sequence unless `eof` (which replaces it).
+pub fn decode_utf8_bytes(input: [u8], eof: bool) -> (Vec<u8>, u64, u64) {
+    let out = Vec.new<u8>()
+    let repl: u64 = 0
+    let start: u64 = 0
+    while start < input.len() {
+        let checked = utf8_validate(input, start)
+        let valid_up_to = checked.0
+        let error_len = checked.1
+        if valid_up_to > start {
+            let j: u64 = start
+            while j < valid_up_to {
+                out.push(input[j])
+                j += 1
+            }
+        }
+        if error_len >= 0 {
+            push_replacement(mut out)
+            repl += 1
+            let step = if error_len > 1 { error_len.to_u64() } else { 1 }
+            start = valid_up_to + step
+            if start >= input.len() { return (out, input.len(), repl) }
+        } else {
+            if valid_up_to < input.len() {
+                if eof {
+                    push_replacement(mut out)
+                    repl += 1
+                    return (out, input.len(), repl)
+                }
+                return (out, valid_up_to, repl)
+            }
+            return (out, input.len(), repl)
+        }
+    }
+    (out, input.len(), repl)
+}
+
+fn is_high_surrogate(u: u16) -> bool {
+    u >= 0xD800 && u < 0xDC00
+}
+
+fn is_low_surrogate(u: u16) -> bool {
+    u >= 0xDC00 && u < 0xE000
+}
+
+// Decodes UTF-16 bytes `input` (any pending carry byte already prepended by
+// the caller when carry_byte_in >= 0 is encoded as state instead: pass the
+// raw new bytes and the previous odd byte as `carry_byte`; the returned
+// carry_byte is the new odd trailing byte or -1). `pending_high` is a high
+// surrogate held from the previous chunk (-1 for none).
+// Returns (UTF-8 bytes, pending_high, carry_byte, replacements).
+priv fn decode_utf16_bytes(
+    input: [u8],
+    big_endian: bool,
+    pending_high: i64,
+    carry_byte: i64,
+    eof: bool
+) -> (Vec<u8>, i64, i64, u64) {
+    let out = Vec.new<u8>()
+    let repl: u64 = 0
+    let wbuf = Vec.new<u8>()
+    if carry_byte >= 0 { wbuf.push(carry_byte.to_u8()) }
+    let p: u64 = 0
+    while p < input.len() {
+        wbuf.push(input[p])
+        p += 1
+    }
+    let trailing_invalid = false
+    let new_carry: i64 = -1
+    let even_len = if wbuf.len() % 2 == 1 {
+        if eof {
+            trailing_invalid = true
+        } else {
+            new_carry = wbuf[wbuf.len() - 1].to_i64()
+        }
+        wbuf.len() - 1
+    } else {
+        wbuf.len()
+    }
+    // Unit stream: held high surrogate first (stream slot 0 when present),
+    // then the new full units, holding back a trailing high surrogate
+    // until the next chunk. Stream slot s maps to new unit s - pending_span.
+    let new_pending: i64 = pending_high
+    let unit_total = even_len / 2
+    let pending_span: u64 = if pending_high >= 0 { 1 } else { 0 }
+    let stream_len = unit_total + pending_span
+    let slot: u64 = 0
+    while slot < stream_len {
+        let is_pending_slot = pending_span == 1 && slot == 0
+        let new_idx = if is_pending_slot { 0 } else { slot - pending_span }
+        let u: u16 = if is_pending_slot {
+            pending_high.to_u16()
+        } else {
+            let at = new_idx * 2
+            let a = wbuf[at].to_u16()
+            let b = wbuf[at + 1].to_u16()
+            if big_endian { (a << 8) | b } else { a | (b << 8) }
+        }
+        let is_last_stream_unit = slot == stream_len - 1
+        if is_last_stream_unit && !eof && is_high_surrogate(u) {
+            new_pending = u.to_i64()
+            slot += 1
+            continue
+        }
+        if is_pending_slot { new_pending = -1 }
+        if is_high_surrogate(u) {
+            // Pair with the next stream unit when present.
+            let has_next = slot + 1 < stream_len
+            let next_at = (if is_pending_slot { 0 } else { new_idx + 1 }) * 2
+            let paired = false
+            if has_next {
+                let a = wbuf[next_at].to_u16()
+                let b = wbuf[next_at + 1].to_u16()
+                let low = if big_endian { (a << 8) | b } else { a | (b << 8) }
+                if is_low_surrogate(low) {
+                    let scalar = 0x10000 + ((u.to_u32() - 0xD800) << 10) + (low.to_u32() - 0xDC00)
+                    out.push_scalar(scalar)
+                    paired = true
+                }
+            }
+            if paired {
+                slot += 2
+                continue
+            }
+            push_replacement(mut out)
+            repl += 1
+        } else if is_low_surrogate(u) {
+            push_replacement(mut out)
+            repl += 1
+        } else {
+            out.push_scalar(u.to_u32())
+        }
+        slot += 1
+    }
+    if trailing_invalid {
+        push_replacement(mut out)
+        repl += 1
+    }
+    (out, new_pending, new_carry, repl)
+}
+
+fn is_valid_scalar(cp: u32) -> bool {
+    cp <= 0x10FFFF && !(cp >= 0xD800 && cp < 0xE000)
+}
+
+// Decodes UTF-32 bytes. `input` includes any carried partial unit prefix;
+// consumed excludes the trailing partial unit unless `eof` (which replaces
+// it). Returns (UTF-8 bytes, consumed, replacements).
+priv fn decode_utf32_bytes(input: [u8], big_endian: bool, eof: bool) -> (Vec<u8>, u64, u64) {
+    let out = Vec.new<u8>()
+    let repl: u64 = 0
+    let i: u64 = 0
+    while i + 4 <= input.len() {
+        let b0 = input[i].to_u32()
+        let b1 = input[i + 1].to_u32()
+        let b2 = input[i + 2].to_u32()
+        let b3 = input[i + 3].to_u32()
+        let cp = if big_endian {
+            (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+        } else {
+            b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        }
+        if is_valid_scalar(cp) {
+            out.push_scalar(cp)
+        } else {
+            push_replacement(mut out)
+            repl += 1
+        }
+        i += 4
+    }
+    let consumed = i
+    if consumed < input.len() {
+        if eof {
+            push_replacement(mut out)
+            repl += 1
+            return (out, input.len(), repl)
+        }
+        return (out, consumed, repl)
+    }
+    (out, consumed, repl)
+}
+
+// Scalar value of the valid UTF-8 scalar at byte `i` with byte length `len`.
+pub fn decode_scalar(bytes: [u8], i: u64, len: u64) -> u32 {
+    if len == 1 { return bytes[i].to_u32() }
+    if len == 2 {
+        return ((bytes[i].to_u32() & 0x1F) << 6) | (bytes[i + 1].to_u32() & 0x3F)
+    }
+    if len == 3 {
+        return ((bytes[i].to_u32() & 0x0F) << 12) | ((bytes[i + 1].to_u32() & 0x3F) << 6) | (bytes[i + 2].to_u32() & 0x3F)
+    }
+    ((bytes[i].to_u32() & 0x07) << 18) | ((bytes[i + 1].to_u32() & 0x3F) << 12) | ((bytes[i + 2].to_u32() & 0x3F) << 6) | (bytes[i + 3].to_u32() & 0x3F)
+}
+
+// Encodes a prefix of valid UTF-8 `bytes` as UTF-16, writing at most
+// `budget` bytes and never splitting a scalar (surrogate pairs stay whole).
+// Returns (encoded bytes, consumed input bytes).
+pub fn encode_utf16_prefix(bytes: [u8], big_endian: bool, budget: u64) -> (Vec<u8>, u64) {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let len = scalar_len(bytes[i])
+        let cp = decode_scalar(bytes, i, len)
+        if is_valid_scalar(cp) {
+            let cost = if cp >= 0x10000 { 4 } else { 2 }
+            if out.len() + cost > budget { break }
+            if cp >= 0x10000 {
+                let v = cp - 0x10000
+                let hi = (0xD800 + (v >> 10)).to_u16()
+                let lo = (0xDC00 + (v & 0x3FF)).to_u16()
+                push_utf16_unit(mut out, hi, big_endian)
+                push_utf16_unit(mut out, lo, big_endian)
+            } else {
+                push_utf16_unit(mut out, cp.to_u16(), big_endian)
+            }
+        }
+        i += len
+    }
+    (out, i)
+}
+
+fn push_utf16_unit(mut out: Vec<u8>, u: u16, big_endian: bool) {
+    if big_endian {
+        out.push((u >> 8).to_u8())
+        out.push(u.to_u8())
+    } else {
+        out.push(u.to_u8())
+        out.push((u >> 8).to_u8())
+    }
+}
+
+// Encodes a prefix of valid UTF-8 `bytes` as UTF-32 within `budget` bytes.
+pub fn encode_utf32_prefix(bytes: [u8], big_endian: bool, budget: u64) -> (Vec<u8>, u64) {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let len = scalar_len(bytes[i])
+        let cp = decode_scalar(bytes, i, len)
+        if is_valid_scalar(cp) {
+            if out.len() + 4 > budget { break }
+            if big_endian {
+                out.push(((cp >> 24) & 0xFF).to_u8())
+                out.push(((cp >> 16) & 0xFF).to_u8())
+                out.push(((cp >> 8) & 0xFF).to_u8())
+                out.push((cp & 0xFF).to_u8())
+            } else {
+                out.push((cp & 0xFF).to_u8())
+                out.push(((cp >> 8) & 0xFF).to_u8())
+                out.push(((cp >> 16) & 0xFF).to_u8())
+                out.push(((cp >> 24) & 0xFF).to_u8())
+            }
+        }
+        i += len
+    }
+    (out, i)
+}

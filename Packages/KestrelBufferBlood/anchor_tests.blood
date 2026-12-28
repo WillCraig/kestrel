@@ -1,0 +1,66 @@
+namespace kestrel.buffer
+
+test "insert transform bias" {
+    assert(edit_transform(EDIT_INSERT, 3, 5, 2, false) == 2)
+    assert(edit_transform(EDIT_INSERT, 3, 5, 4, false) == 9)
+    assert(edit_transform(EDIT_INSERT, 3, 5, 3, false) == 3)
+    assert(edit_transform(EDIT_INSERT, 3, 5, 3, true) == 8)
+}
+
+test "delete transform" {
+    assert(edit_transform(EDIT_DELETE, 2, 6, 1, false) == 1)
+    assert(edit_transform(EDIT_DELETE, 2, 6, 2, false) == 2)
+    assert(edit_transform(EDIT_DELETE, 2, 6, 4, false) == 2)
+    assert(edit_transform(EDIT_DELETE, 2, 6, 6, false) == 2)
+    assert(edit_transform(EDIT_DELETE, 2, 6, 9, false) == 5)
+}
+
+test "insert transform saturates" {
+    assert(edit_transform(EDIT_INSERT, 3, std.i64.MAX, 3, true) == std.i64.MAX)
+    assert(edit_transform(EDIT_INSERT, 3, std.i64.MAX, 10, false) == std.i64.MAX)
+    assert(edit_transform(EDIT_INSERT, 3, std.i64.MAX, 2, true) == 2)
+}
+
+test "resolve offsets hand cases" {
+    let kinds = [0u8, 1]
+    let starts = [2i64, 5]
+    let ends = [3i64, 8]
+    let offsets = [1i64, 2, 2, 9, 9, 25]
+    let versions = [10u64, 10, 10, 11, 13, 13]
+    let biases = [0u8, 1, 0, 0, 0, 0]
+    let out = resolve_offsets(kinds, starts, ends, 10, offsets, versions, biases, 12, 20)
+    assert(out.len() == 6)
+    assert(out[0] == 1)
+    assert(out[1] == 5)
+    assert(out[2] == 2)
+    assert(out[3] == 6)
+    assert(out[4] == 9)
+    assert(out[5] == 20)
+}
+
+test "resolve offsets pruned base" {
+    // Edits before baseVersion are already folded into the offsets.
+    let kinds = [1u8]
+    let starts = [5i64]
+    let ends = [8i64]
+    let offsets = [9i64, 6]
+    let versions = [11u64, 10]
+    let biases = [0u8, 0]
+    let out = resolve_offsets(kinds, starts, ends, 11, offsets, versions, biases, 12, 20)
+    assert(out[0] == 6)
+    // Version below base: saturating since-index clamps to full log, and
+    // version 10 <= cur 12 so the (already folded) edit applies again —
+    // matching EditLog.editsSince saturating behavior in Swift.
+    assert(out[1] == 5)
+}
+
+test "resolve offsets empty log clamps only" {
+    let kinds = Vec.new<u8>().view_of()
+    let starts = Vec.new<i64>().view_of()
+    let offsets = [30i64, 4]
+    let versions = [0u64, 0]
+    let biases = [1u8, 0]
+    let out = resolve_offsets(kinds, starts, starts, 0, offsets, versions, biases, 5, 25)
+    assert(out[0] == 25)
+    assert(out[1] == 4)
+}

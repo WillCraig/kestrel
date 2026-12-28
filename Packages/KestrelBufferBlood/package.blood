@@ -1,0 +1,12 @@
+/// KestrelBuffer rope/index/load core rewritten in Blood: UTF-8 chunk scalar
+/// info, char/byte/UTF-16 index conversions, line-start index, anchor
+/// transforms, and encoding detection/decoding for file load.
+/// All exports are stateless pure functions over caller-owned byte slices
+/// (zero-copy (ptr, len) FFI slices); Swift owns chunk storage lifetime and
+/// copy-on-write snapshot semantics. See README.md for the contract.
+Package {
+    name: "kestrel.buffer"
+    toolchain: "0.0.24"
+    caps: []
+    ffi: Ffi { symbols: ["kestrel_buffer_*"] }
+}

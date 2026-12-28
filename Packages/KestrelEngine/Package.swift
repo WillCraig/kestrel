@@ -32,12 +32,13 @@ let package = Package(
         .executable(name: "KestrelEngineBench", targets: ["KestrelEngineBench"]),
     ],
     targets: [
-        .target(name: "KestrelBuffer", path: "Sources/KestrelBuffer", swiftSettings: swiftSettings),
+        .target(name: "KestrelBuffer", dependencies: ["KestrelBufferBlood"], path: "Sources/KestrelBuffer", swiftSettings: swiftSettings),
         .target(name: "KestrelTheme", path: "Sources/KestrelTheme", resources: [.copy("Resources")], swiftSettings: swiftSettings),
         .target(name: "KestrelSettings", path: "Sources/KestrelSettings", swiftSettings: swiftSettings),
         .target(name: "KestrelText", dependencies: ["KestrelBuffer"], path: "Sources/KestrelText", swiftSettings: swiftSettings),
         .target(name: "KestrelRender", dependencies: ["KestrelText", "KestrelTheme"], path: "Sources/KestrelRender", swiftSettings: swiftSettings),
         .binaryTarget(name: "KestrelEngineBlood", path: "BinaryTargets/KestrelEngineBlood.xcframework"),
+        .binaryTarget(name: "KestrelBufferBlood", path: "BinaryTargets/KestrelBufferBlood.xcframework"),
         .target(name: "KestrelRegex", dependencies: ["KestrelEngineBlood"], path: "Sources/KestrelRegex", swiftSettings: swiftSettings),
         .target(
             name: "CTreeSitter",
