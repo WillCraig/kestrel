@@ -358,6 +358,27 @@ class ReportTestCase(unittest.TestCase):
         self.assertIn("testTwo", result.stdout)
         self.assertIn(f"xunit: {sibling}", result.stdout)
 
+    def test_swiftpm_partial_xunit_does_not_override_log_counts(self):
+        # Regression (live gate run): sibling xUnit with 2 cases vs 2603
+        # log passes, plus a per-suite "Executed 91" line, must not
+        # produce "2603 passed, 91 total".
+        log = self.root / "mixed.log"
+        log.write_text(
+            "Test Case '-[S testOne]' passed (0.01 seconds).\n"
+            '✔ Test "testTwo" passed after 0.001 seconds.\n'
+            '✔ Test run with 1 test in 1 suite passed after 0.001 seconds.\n'
+            "Executed 91 tests, with 0 failures (0 unexpected) in 0.5 seconds\n")
+        base = self.root / "engine-xunit.xml"
+        sibling = self.root / "engine-xunit-swift-testing.xml"
+        sibling.write_text(
+            '<testsuites><testsuite name="s" tests="2" failures="0">'
+            '<testcase classname="S" name="a"/><testcase classname="S" name="b"/>'
+            '</testsuite></testsuites>')
+        result = self.run_report(["swiftpm", str(log), "--xunit", str(base)])
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("(2 passed)", result.stdout)
+        self.assertNotIn("91 total", result.stdout)
+
     def test_swiftpm_success_and_empty_log(self):
         log = self.root / "ok.log"
         log.write_text(

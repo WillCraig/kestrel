@@ -548,13 +548,22 @@ def report_swiftpm(args):
                 if key not in known and leaf not in {k.split("/")[-1] for k in known}:
                     merged.append((key, messages))
             failures = merged
-    passed = counts["passed"] if counts else swiftpm_passed_count(lines)
-    executed = counts["total"] if counts else None
-    if executed is None:
-        matches = EXECUTED_RE.findall("\n".join(lines))
-        if matches:
-            executed = int(matches[-1][0])
-    has_evidence = bool(passed or executed or counts)
+    # Display counts: trust xUnit only when it covers at least the passes
+    # visible in the log. Xcode 27's SwiftPM xUnit sibling is partial
+    # shells (2 cases for a 2603-pass run), and a mixed log's last
+    # "Executed N tests" is a per-suite XCTest count, not a grand total —
+    # both otherwise produce nonsense like "2603 passed, 91 total".
+    log_passed = swiftpm_passed_count(lines)
+    swift_testing_ran = any("Test run with" in line for line in lines)
+    if counts and counts["total"] >= log_passed:
+        passed, executed = counts["passed"], counts["total"]
+    else:
+        passed, executed = log_passed, None
+        if not swift_testing_ran:
+            matches = EXECUTED_RE.findall("\n".join(lines))
+            if matches:
+                executed = int(matches[-1][0])
+    has_evidence = bool(passed or executed or (counts and counts["total"]))
     verdict = "FAIL" if failures or not has_evidence or (counts and counts["failed"]) else "PASS"
     if counts and counts["failed"] and not failures:
         verdict = "FAIL"
