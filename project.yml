@@ -191,3 +191,9 @@ schemes:
       targets:
         - KestrelTests
         - KestrelUITests
+      # Headless gate plans (docs/testing.md): unit plan carries code
+      # coverage; UI plan is serial. scripts/test-gate.sh selects them.
+      testPlans:
+        - path: TestPlans/Kestrel-Unit.xctestplan
+          defaultPlan: true
+        - path: TestPlans/Kestrel-UI.xctestplan

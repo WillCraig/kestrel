@@ -1,0 +1,208 @@
+#!/bin/bash
+# Kestrel headless test gate — the single local gate while CI is paused.
+# See docs/testing.md for the design and tool evaluations.
+#
+# Usage: scripts/test-gate.sh <step> [options]
+#   doctor      Check tools, versions, simulators and disk; run nothing.
+#   engine      swift test for Packages/KestrelEngine (xUnit report written).
+#   engine-cov  engine tests + line coverage + baseline ratchet.
+#   daemon      swift test for Packages/KestrelRemoteDaemon.
+#   blood       blood test for both Blood packages.
+#   licenses    vendored-source license/provenance check.
+#   app         KestrelTests on the gate iPad simulator (test plan, coverage).
+#   ui          KestrelUITests, serial, on a freshly erased gate simulator.
+#   fast        engine + daemon + blood + licenses (no simulator).
+#   all         fast (with engine coverage) + app + ui. Serialized by lock.
+#
+# Env: KESTREL_GATE_ARTIFACTS  artifact dir (default $TMPDIR/kestrel-gate)
+#      KESTREL_GATE_SIM_NAME   dedicated simulator (never a personal one)
+#      UPDATE_BASELINE=1       rewrite scripts/coverage-baseline.json
+set -euo pipefail
+
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+cd "$REPO"
+ART="${KESTREL_GATE_ARTIFACTS:-${TMPDIR:-/tmp}/kestrel-gate}"
+SIM_NAME="${KESTREL_GATE_SIM_NAME:-Kestrel Gate iPad Air 4}"
+LOCK=/tmp/kestrel-shell-gate.lock
+mkdir -p "$ART"
+
+say() { printf "\n=== %s ===\n" "$*"; }
+die() { echo "test-gate: $*" >&2; exit 1; }
+
+LOCKED=0
+run_locked() {
+  [ "$LOCKED" = "1" ] && return 0  # `all` locks once, steps reuse it
+  if ! /usr/bin/shlock -f "$LOCK" -p $$; then
+    die "another heavy gate holds $LOCK; retry later"
+  fi
+  LOCKED=1
+  trap 'rm -f "$LOCK"' EXIT
+}
+
+check_disk() {
+  free_kb=$(df -Pk . | awk 'NR==2 {print $4}')
+  free_gb=$((free_kb / 1048576))
+  if [ "$free_gb" -lt 8 ]; then
+    die "only ${free_gb} GiB free; simulator builds need headroom (see AGENTS.md)"
+  fi
+  echo "disk: ${free_gb} GiB free"
+}
+
+# --- dedicated deterministic simulator --------------------------------------
+gate_sim_udid() {
+  xcrun simctl list devices available -j | python3 -c "
+import json,sys
+want=sys.argv[1]
+data=json.load(sys.stdin)
+for runtime, devices in data.get('devices',{}).items():
+    for d in devices:
+        if d.get('name')==want and d.get('isAvailable',True):
+            print(d['udid']); raise SystemExit
+" "$SIM_NAME" || true
+}
+
+ensure_gate_sim() {
+  udid=$(gate_sim_udid)
+  if [ -z "$udid" ]; then
+    device_type=$(xcrun simctl list devicetypes | grep -E '^iPad Air \(4th generation\) ' | head -1 | sed -E 's/.*\(([^)]+)\).*/\1/')
+    runtime=$(xcrun simctl list runtimes available | grep -E '^iOS ' | tail -1 | sed -E 's/.*- (com\.apple\.CoreSimulator\.SimRuntime\.[^ ]+).*/\1/')
+    [ -n "$device_type" ] && [ -n "$runtime" ] || die "no iPad Air 4 device type / iOS runtime; run: xcodebuild -downloadPlatform iOS"
+    udid=$(xcrun simctl create "$SIM_NAME" "$device_type" "$runtime")
+    echo "created gate simulator $SIM_NAME ($udid)" >&2
+  fi
+  echo "$udid"
+}
+
+prepare_gate_sim() { # $1=udid $2=erase(0|1)
+  udid="$1"
+  if [ "${2:-0}" = "1" ]; then
+    xcrun simctl shutdown "$udid" 2>/dev/null || true
+    xcrun simctl erase "$udid"
+    echo "erased gate simulator for a deterministic UI run"
+  fi
+  xcrun simctl boot "$udid" 2>/dev/null || true
+  xcrun simctl bootstatus "$udid" -b >/dev/null
+  # Determinism: fixed appearance and status bar in every screenshot.
+  xcrun simctl ui "$udid" appearance light || true
+  xcrun simctl status_bar "$udid" override --time "9:41" --wifiBars 3 \
+    --batteryState charged --batteryLevel 100 || true
+}
+
+beautify() { if command -v xcbeautify >/dev/null; then xcbeautify "$@"; else cat; fi; }
+
+# --- steps -------------------------------------------------------------------
+doctor() {
+  say "doctor"
+  xcodebuild -version
+  swift --version | head -1
+  for t in xcodegen xcbeautify mobilebuildmcp opencode blood idb maestro tear; do
+    printf "%-16s %s\n" "$t" "$(command -v "$t" || echo 'MISSING (see docs/testing.md)')"
+  done
+  xcrun mcp-server status 2>&1 | head -2 || true
+  existing=$(gate_sim_udid)
+  echo "gate simulator: $SIM_NAME -> ${existing:-not created yet (app/ui steps create it)}"
+  xcrun simctl list devices available | grep -E 'iPad' || die "no iPad simulator; run: xcodebuild -downloadPlatform iOS"
+  check_disk
+  echo "artifacts: $ART"
+}
+
+swift_test_logged() { # $1=log-name; rest: swift test args. Full log kept:
+  log="$ART/$1"; shift  # tail-only output once hid a failing test's name.
+  if swift test "$@" > "$log" 2>&1; then
+    tail -5 "$log"
+  else
+    status=$?
+    echo "--- failures (full log: $log) ---" >&2
+    grep -E "error:|failed|✘" "$log" | tail -30 >&2 || tail -30 "$log" >&2
+    return $status
+  fi
+}
+
+engine() {
+  say "engine: swift test (KestrelEngine)"
+  swift_test_logged engine.log --package-path Packages/KestrelEngine \
+    --xunit-output "$ART/engine-xunit.xml"
+}
+
+engine_cov() {
+  say "engine: swift test with coverage (KestrelEngine)"
+  swift_test_logged engine.log --package-path Packages/KestrelEngine \
+    --enable-code-coverage --xunit-output "$ART/engine-xunit.xml"
+  cov_path=$(swift test --package-path Packages/KestrelEngine --show-code-coverage-path)
+  say "engine coverage vs baseline"
+  if [ "${UPDATE_BASELINE:-0}" = "1" ]; then
+    python3 scripts/coverage-summary.py swiftpm "$cov_path" --write-baseline scripts/coverage-baseline.json
+  else
+    python3 scripts/coverage-summary.py swiftpm "$cov_path" --baseline scripts/coverage-baseline.json
+  fi
+}
+
+daemon() {
+  say "daemon: swift test (KestrelRemoteDaemon)"
+  swift_test_logged daemon.log --package-path Packages/KestrelRemoteDaemon \
+    --xunit-output "$ART/daemon-xunit.xml"
+}
+
+blood_tests() {
+  say "blood: package tests"
+  command -v blood >/dev/null || die "blood toolchain not on PATH"
+  (cd Packages/KestrelRegexBlood && blood test)
+  (cd Packages/KestrelFuzzyBlood && blood test)
+}
+
+licenses() { say "licenses"; scripts/check-vendored-licenses.sh; }
+
+xcode_test() { # $1=plan $2=result-name $3=erase $4..=extra args
+  plan="$1"; name="$2"; erase="$3"; shift 3
+  check_disk
+  xcodegen generate
+  udid=$(ensure_gate_sim)
+  prepare_gate_sim "$udid" "$erase"
+  rm -rf "$ART/$name.xcresult"
+  say "xcodebuild test -testPlan $plan on $SIM_NAME ($udid)"
+  xcodebuild test -project Kestrel.xcodeproj -scheme Kestrel \
+    -testPlan "$plan" \
+    -destination "platform=iOS Simulator,id=$udid" -configuration Debug \
+    -resultBundlePath "$ART/$name.xcresult" \
+    ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO "$@" 2>&1 | beautify
+}
+
+app() {
+  run_locked
+  xcode_test Kestrel-Unit app-unit 0
+  say "app coverage vs baseline (Kestrel.app)"
+  xcrun xccov view --report --json "$ART/app-unit.xcresult" > "$ART/app-xccov.json"
+  if [ "${UPDATE_BASELINE:-0}" = "1" ]; then
+    python3 scripts/coverage-summary.py xccov "$ART/app-xccov.json" --write-baseline scripts/coverage-baseline.json
+  else
+    python3 scripts/coverage-summary.py xccov "$ART/app-xccov.json" --baseline scripts/coverage-baseline.json
+  fi
+}
+
+ui() {
+  run_locked
+  # UI smoke only: retry a failed test once. XCUITest on a loaded Mac
+  # intermittently stalls a launch (observed Dec 2026: different test
+  # each time, always green alone). Retries are recorded as flaky in
+  # the .xcresult — inspect them; a test that flakes twice is a bug.
+  # Unit/engine steps never retry.
+  xcode_test Kestrel-UI app-ui 1 -parallel-testing-enabled NO \
+    -retry-tests-on-failure -test-iterations 2 \
+    -test-repetition-relaunch-enabled YES
+}
+
+step="${1:-all}"
+case "$step" in
+  doctor) doctor ;;
+  engine) engine ;;
+  engine-cov) engine_cov ;;
+  daemon) daemon ;;
+  blood) blood_tests ;;
+  licenses) licenses ;;
+  app) app ;;
+  ui) ui ;;
+  fast) engine; daemon; blood_tests; licenses ;;
+  all) run_locked; engine_cov; daemon; blood_tests; licenses; app; ui ;;
+  *) echo "usage: $0 [doctor|engine|engine-cov|daemon|blood|licenses|app|ui|fast|all]" >&2; exit 2 ;;
+esac
+say "PASS: $step (artifacts in $ART)"

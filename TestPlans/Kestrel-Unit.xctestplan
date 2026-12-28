@@ -1,0 +1,39 @@
+{
+  "configurations" : [
+    {
+      "id" : "11111111-1111-1111-1111-111111111111",
+      "name" : "Configuration 1",
+      "options" : {
+
+      }
+    }
+  ],
+  "defaultOptions" : {
+    "codeCoverage" : true,
+    "environmentVariableEntries" : [
+      {
+        "key" : "KESTREL_HEADLESS_TEST",
+        "value" : "1"
+      }
+    ],
+    "language" : "en",
+    "region" : "US",
+    "targetForVariableExpansion" : {
+      "containerPath" : "container:Kestrel.xcodeproj",
+      "identifier" : "Kestrel",
+      "name" : "Kestrel"
+    },
+    "testTimeoutsEnabled" : true
+  },
+  "testTargets" : [
+    {
+      "parallelizable" : true,
+      "target" : {
+        "containerPath" : "container:Kestrel.xcodeproj",
+        "identifier" : "KestrelTests",
+        "name" : "KestrelTests"
+      }
+    }
+  ],
+  "version" : 1
+}
