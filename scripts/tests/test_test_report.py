@@ -366,7 +366,8 @@ class ReportTestCase(unittest.TestCase):
         log.write_text(
             "Test Case '-[S testOne]' passed (0.01 seconds).\n"
             '✔ Test "testTwo" passed after 0.001 seconds.\n'
-            '✔ Test run with 1 test in 1 suite passed after 0.001 seconds.\n'
+            '✔ Test "testThree" passed after 0.001 seconds.\n'
+            '✔ Test run with 2 tests in 1 suite passed after 0.001 seconds.\n'
             "Executed 91 tests, with 0 failures (0 unexpected) in 0.5 seconds\n")
         base = self.root / "engine-xunit.xml"
         sibling = self.root / "engine-xunit-swift-testing.xml"
@@ -376,7 +377,7 @@ class ReportTestCase(unittest.TestCase):
             '</testsuite></testsuites>')
         result = self.run_report(["swiftpm", str(log), "--xunit", str(base)])
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("(2 passed)", result.stdout)
+        self.assertIn("(3 passed)", result.stdout)
         self.assertNotIn("91 total", result.stdout)
 
     def test_swiftpm_success_and_empty_log(self):

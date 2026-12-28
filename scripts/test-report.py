@@ -143,7 +143,10 @@ def parse_swiftpm_log(lines):
 
 def swiftpm_passed_count(lines):
     passed = sum(1 for line in lines if XCT_PASSED_RE.search(line))
-    passed += sum(1 for line in lines if SWIFT_TESTING_PASSED_RE.search(line))
+    # Exclude per-target summaries ("✔ Test run with N tests in M suites
+    # passed"): they recount every test above them.
+    passed += sum(1 for line in lines
+                  if SWIFT_TESTING_PASSED_RE.search(line) and "Test run with" not in line)
     return passed
 
 
