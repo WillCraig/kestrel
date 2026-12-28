@@ -32,6 +32,21 @@ final class EditorWindowModelDocumentTests: XCTestCase {
         EditorRecoveryStore(directory: tempRoot.appendingPathComponent("Recovery"))
     }
 
+    /// Polls for recovery entries instead of sleeping a fixed interval:
+    /// fixed sleeps flake when the debounce task is starved under
+    /// parallel simulator load (seen in the headless gate, Dec 2026).
+    private func waitForRecoveryEntries(
+        _ store: EditorRecoveryStore, count: Int, timeout: TimeInterval = 10
+    ) async throws -> [RecoveryEntry] {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let entries = store.entries()
+            if entries.count == count { return entries }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return store.entries()
+    }
+
     private final class MemoryBox {
         var available: UInt64
         init(_ available: UInt64) { self.available = available }
@@ -502,8 +517,7 @@ final class EditorWindowModelDocumentTests: XCTestCase {
         XCTAssertTrue(native.isDirty)
         XCTAssertTrue(model.document(forPath: SampleProject.solutionPath)?.isDirty ?? false)
 
-        try await Task.sleep(nanoseconds: 300_000_000)
-        let entries = store.entries()
+        let entries = try await waitForRecoveryEntries(store, count: 1)
         XCTAssertEqual(entries.count, 1, "equal-text carried reseed must schedule recovery")
         let entry = try XCTUnwrap(entries.first)
         XCTAssertEqual(entry.key, SampleProject.solutionPath)
@@ -528,8 +542,7 @@ final class EditorWindowModelDocumentTests: XCTestCase {
 
         model.updateText("v3\n", forPath: file.path)
         model.updateText("v4\n", forPath: file.path)
-        try await Task.sleep(nanoseconds: 400_000_000)
-        let entries = store.entries()
+        let entries = try await waitForRecoveryEntries(store, count: 1)
         XCTAssertEqual(entries.count, 1)
         let entry = try XCTUnwrap(entries.first)
         XCTAssertEqual(store.restore(id: entry.id), Data("v4\n".utf8),

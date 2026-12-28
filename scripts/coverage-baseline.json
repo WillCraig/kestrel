@@ -1,0 +1,29 @@
+{
+  "app": {
+    "Kestrel.app": 51.6,
+    "__overall__": 59.91
+  },
+  "engine": {
+    "CTreeSitter": 52.47,
+    "KestrelBuffer": 93.77,
+    "KestrelCommands": 92.3,
+    "KestrelEditor": 94.57,
+    "KestrelGit": 84.7,
+    "KestrelLsp": 82.11,
+    "KestrelProject": 86.29,
+    "KestrelRegex": 96.22,
+    "KestrelRemote": 78.44,
+    "KestrelRemoteProto": 90.83,
+    "KestrelRender": 97.28,
+    "KestrelSSH": 84.15,
+    "KestrelSearch": 89.89,
+    "KestrelSettings": 87.48,
+    "KestrelSyntax": 89.23,
+    "KestrelTasks": 90.66,
+    "KestrelTerminal": 89.14,
+    "KestrelTestSupport": 70.97,
+    "KestrelText": 91.17,
+    "KestrelTheme": 88.13,
+    "KestrelVim": 78.56
+  }
+}

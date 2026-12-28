@@ -330,12 +330,19 @@ final class UnsavedChangesTests: XCTestCase {
         model.updateText("unsaved edit\n", forPath: file.path)
         // Debounced: nothing synchronously…
         XCTAssertTrue(store.entries().isEmpty)
-        try await Task.sleep(nanoseconds: 300_000_000)
-        // …then the swap entry lands with the dirty text.
-        let entries = store.entries()
+        // …then the swap entry lands with the dirty text. Poll instead
+        // of a fixed sleep: fixed sleeps flake when the debounce task is
+        // starved under parallel simulator load (headless gate, Dec 2026).
+        var entries = store.entries()
+        let deadline = Date().addingTimeInterval(10)
+        while entries.count != 1, Date() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+            entries = store.entries()
+        }
         XCTAssertEqual(entries.count, 1)
+        let entry = try XCTUnwrap(entries.first)
         XCTAssertEqual(
-            store.restore(id: entries[0].id), Data("unsaved edit\n".utf8))
+            store.restore(id: entry.id), Data("unsaved edit\n".utf8))
 
         // Saving discards the entry (core's flow).
         XCTAssertTrue(model.saveDocument(forPath: file.path))

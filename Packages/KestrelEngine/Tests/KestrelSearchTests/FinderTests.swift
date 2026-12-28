@@ -40,6 +40,19 @@ final class FinderTests: XCTestCase {
         XCTAssertTrue(index.contains("/abs/../abs/file.rs"))
     }
 
+    // ".." in an absolute path clamps at the root instead of escaping it;
+    // a relative ".." past the first component still escapes and is nil.
+    // (Regression: `absolute` used to be computed after the loop that
+    // read it, which the coverage build flagged as unreachable code.)
+    func testNormalizeAbsoluteDotDotClampsAtRoot() {
+        XCTAssertEqual(FinderIndex.normalize("/../b.rs"), "/b.rs")
+        XCTAssertEqual(FinderIndex.normalize("/a/../../b.rs"), "/b.rs")
+        XCTAssertEqual(FinderIndex.normalize("/a/b/../../c.rs"), "/c.rs")
+        XCTAssertNil(FinderIndex.normalize("/.."))
+        XCTAssertNil(FinderIndex.normalize("../b.rs"))
+        XCTAssertNil(FinderIndex.normalize("a/../../b.rs"))
+    }
+
     // finder.rs::rename_moves_entry_and_keeps_touch_state
     func testRenameMovesEntryAndKeepsTouchState() {
         var index = FinderIndex(paths: ["src/old.rs", "src/keep.rs"])

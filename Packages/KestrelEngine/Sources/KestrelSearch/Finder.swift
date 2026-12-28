@@ -334,7 +334,7 @@ public struct FinderIndex {
     /// Lexically normalized path, or nil for root/escaping paths.
     static func normalize(_ path: String) -> String? {
         if path.isEmpty { return nil }
-        var absolute = false
+        let absolute = path.hasPrefix("/")
         var parts: [String] = []
         for raw in path.split(separator: "/", omittingEmptySubsequences: true) {
             let comp = String(raw)
@@ -351,7 +351,6 @@ public struct FinderIndex {
                 parts.append(comp)
             }
         }
-        if path.hasPrefix("/") { absolute = true }
         if absolute {
             if parts.isEmpty { return nil }
             return "/" + parts.joined(separator: "/")

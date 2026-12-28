@@ -48,7 +48,17 @@ tests required, no Zed code (ideas yes, source no — see
 ## Local gates and paused CI (Dec 17 2026)
 
 GitHub Actions CI is paused (manual `workflow_dispatch` only) while the
-GitHub-hosted runners are unreliable. **Local gates are the gate:**
+GitHub-hosted runners are unreliable. **Local gates are the gate.** The
+canonical gate is `scripts/test-gate.sh` (see [docs/testing.md](docs/testing.md)
+for the design, coverage ratchet and tool evaluations):
+
+```sh
+scripts/test-gate.sh doctor   # verify tools/simulators/disk
+scripts/test-gate.sh fast     # engine + daemon + Blood + licenses
+scripts/test-gate.sh all      # everything, incl. app + UI on the gate sim
+```
+
+The individual commands it wraps, for reference:
 
 - Serialize heavy local gates (builds/tests) under
   `/tmp/kestrel-shell-gate.lock` (macOS `shlock`; see the `gate.sh` pattern

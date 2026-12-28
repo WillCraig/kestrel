@@ -11,6 +11,24 @@
         ],
         "disabled": false,
         "codemode": false
+      },
+      "mobilebuild": {
+        "type": "local",
+        "command": [
+          "mobilebuildmcp",
+          "mcp"
+        ],
+        "disabled": false,
+        "codemode": false
+      },
+      "xcode": {
+        "type": "local",
+        "command": [
+          "xcrun",
+          "mcpbridge"
+        ],
+        "disabled": false,
+        "codemode": false
       }
     }
   }
