@@ -2101,7 +2101,9 @@ fn process_line(mut p: Parser, raw: [u32]) {
             return
         }
         let strong_header = is_java_exception_header(lv, 0, lhi)
-        let restarting = strong_header || is_bare_java_exception_header(lv, 0, lhi)
+        let txt = trim_range_in(lv, 0, lhi)
+        let bare_header = is_bare_java_exception_header(lv, txt.0, txt.1)
+        let restarting = strong_header || bare_header
         match p.java.clone() {
             .Some(trace) => {
                 p.java = .None
@@ -2318,11 +2320,12 @@ fn process_line(mut p: Parser, raw: [u32]) {
         return
     }
     let strong_header = is_java_exception_header(lv, 0, lhi)
-    if (strong_header || is_bare_java_exception_header(lv, 0, lhi))
-        && kind_enabled(p, MatcherKind.Java)
-    {
+    let head_txt = trim_range_in(lv, 0, lhi)
+    let bare_head = is_bare_java_exception_header(lv, head_txt.0, head_txt.1)
+    if (strong_header || bare_head) && kind_enabled(p, MatcherKind.Java) {
+        let hlo = if strong_header { 0 } else { head_txt.0 }
         p.java = .Some(JavaTrace {
-            header: java_header_message(lv, 0, lhi),
+            header: java_header_message(lv, hlo, lhi),
             frames_file: Vec.new<str>(),
             frames_line: Vec.new<u32>(),
             encl_file: Vec.new<str>(),
@@ -2512,6 +2515,16 @@ fn process_line(mut p: Parser, raw: [u32]) {
             }
             .None => {}
         }
+    }
+
+    // --- Gradle task-failure wrapper (`Execution failed for task ':test'.`) ---
+    if kind_enabled(p, MatcherKind.Java)
+        && starts_with_at(lv, tlo, scalars_of("Execution failed for task").view_of())
+    {
+        let end = drop_trailing_range_in(lv, tlo, thi)
+        let prob = make_problem(Severity.Error, line_str(lv, tlo, end), MatcherKind.Java)
+        emit(mut p, move prob)
+        return
     }
 
     // --- shared `path:line:col: severity:` shape ---

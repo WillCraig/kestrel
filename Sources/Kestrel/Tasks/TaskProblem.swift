@@ -395,12 +395,18 @@ private func attachTraceFrames(to problems: [TaskProblem], output: String) -> [T
         case .python: batches = pythonBatches
         default: return problem
         }
-        let match = batches.first { batch in
+        guard let frames = batches.first(where: { batch in
             batch.contains { $0.file == problem.file && $0.line == problem.line }
-        } ?? (batches.count == 1 ? batches[0] : nil)
-        guard let frames = match else { return problem }
+        }) else { return problem }
         var enriched = problem
         enriched.stackFrames = Array(frames.prefix(maxStackFrames))
+        // The app's Problems panel anchors Java traces at the first
+        // user-code frame rather than the library throw site.
+        if enriched.kind == .java,
+           let userFrame = enriched.stackFrames.first(where: { !$0.isFramework }) {
+            enriched.file = userFrame.file
+            enriched.line = userFrame.line
+        }
         return enriched
     }
 }
