@@ -1,0 +1,108 @@
+namespace kestrel.tasks
+
+test "kindsForProgram" {
+    assert(kinds_for_program("cargo") == 1)
+    assert(kinds_for_program("/usr/bin/python3.12") == 16)
+    assert(kinds_for_program("somethingelse") == 63)
+}
+
+fn all_mask() -> u64 { 63 }
+
+test "rustBlock" {
+    let text = "error[E0308]: mismatched types\n  --> src/main.rs:4:13\n   |\n4  |     let x: i32 = \"hi\";\n"
+    let ps = parse_problems_text(text, all_mask(), true)
+    assert(ps.len() == 1)
+    assert(ps[0].message == "mismatched types")
+    assert(ps[0].code == .Some("E0308"))
+    assert(ps[0].file == .Some("src/main.rs"))
+    assert(ps[0].line == .Some(4))
+    assert(ps[0].col == .Some(13))
+}
+
+test "swiftColon" {
+    let ps = parse_problems_text("main.swift:12:34: error: cannot find x\n", all_mask(), true)
+    assert(ps.len() == 1)
+    assert(ps[0].message == "cannot find x")
+    assert(ps[0].line == .Some(12))
+    assert(ps[0].col == .Some(34))
+}
+
+test "clangGutterCaret" {
+    let text = "main.c:3:5: error: unused variable [-Wunused]\n  | int x;\n  |     ^\n"
+    let ps = parse_problems_text(text, 4, true)
+    assert(ps.len() == 1)
+    assert(ps[0].code == .Some("-Wunused"))
+    assert(ps[0].col == .Some(5))
+    assert(ps[0].context.len() == 2)
+}
+
+test "tscParen" {
+    let ps = parse_problems_text("src/main.ts(3,5): error TS2322: Type 'string' is not assignable\n", all_mask(), true)
+    assert(ps.len() == 1)
+    assert(ps[0].code == .Some("TS2322"))
+    assert(ps[0].line == .Some(3))
+    assert(ps[0].col == .Some(5))
+}
+
+test "tscDash" {
+    let ps = parse_problems_text("src/main.ts:3:5 - error TS6133: 'x' is declared but never used\n", all_mask(), true)
+    assert(ps.len() == 1)
+    assert(ps[0].code == .Some("TS6133"))
+}
+
+test "tscPrettyTilde" {
+    let text = "src/main.ts:3:5 - error TS2322: bad\n3   const x: number = \"hi\";\n     ~~~~\n"
+    let ps = parse_problems_text(text, 8, true)
+    assert(ps.len() == 1)
+    assert(ps[0].context.len() == 2)
+}
+
+test "pythonTraceback" {
+    let text = "Traceback (most recent call last):\n  File \"app.py\", line 10, in <module>\n    main()\n  File \"app.py\", line 4, in main\n    boom()\nValueError: bad input\n"
+    let ps = parse_problems_text(text, all_mask(), true)
+    assert(ps.len() == 1)
+    assert(ps[0].message == "ValueError: bad input")
+    assert(ps[0].file == .Some("app.py"))
+    assert(ps[0].line == .Some(4))
+}
+
+test "javaTrace" {
+    let text = "Main.java:14: error: cannot find symbol\n        int x = y;\n                ^\n"
+    let ps = parse_problems_text(text, all_mask(), true)
+    assert(ps.len() == 1)
+    assert(ps[0].line == .Some(14))
+}
+
+test "javacCaret" {
+    let text = "Main.java:14: error: cannot find symbol\n        int x = y;\n                ^\n"
+    let ps = parse_problems_text(text, 32, true)
+    assert(ps.len() == 1)
+    assert(ps[0].col == .Some(17))
+    assert(ps[0].context.len() == 2)
+}
+
+test "gradleBlock" {
+    let text = "* What went wrong:\nExecution failed for task ':compileJava'.\n> Compilation failed\n"
+    let ps = parse_problems_text(text, all_mask(), true)
+    assert(ps.len() >= 1)
+    assert(ps[0].code == .Some(":compileJava"))
+}
+
+test "ansiStripped" {
+    let ps = parse_problems_text("[31merror[0m: bad thing\n", 2, true)
+    assert(ps.len() == 1)
+    assert(ps[0].message == "bad thing")
+}
+
+test "partialNoFinish" {
+    let ps = parse_problems_text("error[E0308]: mismatched types\n", all_mask(), false)
+    assert(ps.len() == 0)
+    let ps2 = parse_problems_text("error[E0308]: mismatched types\n", all_mask(), true)
+    assert(ps2.len() == 1)
+}
+
+test "summarySuppressed" {
+    let ps = parse_problems_text("error: could not compile `app` due to 1 previous error\n", all_mask(), true)
+    assert(ps.len() == 0)
+}
+

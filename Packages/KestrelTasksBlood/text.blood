@@ -130,6 +130,7 @@ pub fn find_sub(scalars: [u32], needle: [u32], from: u64) -> Option<u64> {
         if from <= scalars.len() { return .Some(from) }
         return .None
     }
+    if needle.len() > scalars.len() || from > scalars.len() { return .None }
     let i = from
     let last = scalars.len() - needle.len()
     while i <= last {
