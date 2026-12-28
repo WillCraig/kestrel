@@ -127,7 +127,12 @@ import json, sys
 try:
     data = json.load(sys.stdin)
     holder = data.get('holder')
-    who = f\"{holder.get('label')} pid {holder.get('pid')}\" if holder else 'none'
+    if holder:
+        who = f\"{holder.get('label')} pid {holder.get('pid')}\"
+    elif data.get('lock_busy'):
+        who = 'held by a non-queue-aware job (no holder record)'
+    else:
+        who = 'none'
     print(f\"job queue: holder {who}; waiting {len(data.get('queue') or [])}\")
 except Exception:
     print('job queue: status unavailable')

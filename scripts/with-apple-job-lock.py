@@ -231,9 +231,37 @@ def current_holder(path):
     return data if isinstance(data, dict) else None
 
 
+def lock_busy(path):
+    """Whether some process currently flocks the lock file. Holders that
+    do not write a holder record (e.g. Cadentri's script) show up here
+    even though current_holder() is None. status is read-only reporting:
+    a successful probe flock is released immediately, before any waiter
+    can be meaningfully delayed, and no command runs under it."""
+    if not path.exists():
+        return False
+    try:
+        descriptor = os.open(path, os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno in (errno.EACCES, errno.EAGAIN):
+                return True
+            return False
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return False
+    finally:
+        os.close(descriptor)
+
+
 def status_report(path):
     return {
         "lock": str(path),
+        "lock_busy": lock_busy(path),
         "queue_dir": str(queue_dir(path)),
         "held_by_me": is_lock_held(),
         "holder": current_holder(path),

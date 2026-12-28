@@ -180,6 +180,7 @@ class QueueTestCase(unittest.TestCase):
         time.sleep(0.4)
         status = self.run_status()
         self.assertEqual(status["lock"], str(self.lock))
+        self.assertTrue(status["lock_busy"])  # holder above really holds flock
         self.assertIsNotNone(status["holder"], status)
         self.assertEqual(status["holder"]["pid"], holder.pid)
         self.assertEqual(status["holder"]["label"], "repoX:job")
@@ -188,6 +189,7 @@ class QueueTestCase(unittest.TestCase):
                          ["repoX:job", "repoY:job"])
         self.finish(holder)
         self.finish(waiter)
+        self.assertFalse(self.run_status()["lock_busy"])
 
     def test_lock_file_is_never_unlinked(self):
         cmd = [sys.executable, str(QUEUE), "--", sys.executable, "-c", "pass"]
