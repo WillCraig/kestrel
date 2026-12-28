@@ -62,6 +62,7 @@ fn single_param(blob: [u64], slice_idx: u64) -> (bool, u64) {
     (true, slice_val(blob, slice_idx, 0))
 }
 
+@derive(Copy)
 struct ExtColor {
     ok: bool
     color: u64
