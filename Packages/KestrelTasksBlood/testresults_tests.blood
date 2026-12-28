@@ -1,0 +1,80 @@
+namespace kestrel.tasks
+
+test "junitBasic" {
+    let xml = "<?xml version=\"1.0\"?><testsuite name=\"suite\" time=\"1.5\"><testcase classname=\"Day01Test\" name=\"part1()\" time=\"0.2\"/><testcase classname=\"Day01Test\" name=\"part2()\"><failure message=\"expected 5\" type=\"org.opentest4j.AssertionFailedError\">org.opentest4j.AssertionFailedError: expected 5\n\tat Day01Test.part2(Day01Test.kt:12)</failure></testcase></testsuite>"
+    let r = parse_junit_xml(xml)
+    match r {
+        .Ok(suites) => {
+            assert(suites.len() == 1)
+            assert(suites[0].suite_name == .Some("suite"))
+            assert(suites[0].results.len() == 2)
+            assert(suites[0].results[0].outcome == TestOutcome.Passed)
+            assert(suites[0].results[1].outcome == TestOutcome.Failed)
+            let f = suites[0].results[1].failure.clone()
+            match f {
+                .Some(failure) => {
+                    assert(failure.message == "expected 5")
+                    assert(failure.file == .Some("Day01Test.kt"))
+                    assert(failure.line == .Some(12))
+                }
+                .None => assert(false),
+            }
+        }
+        .Err(e) => {
+            dbg(e.message)
+            assert(false)
+        }
+    }
+}
+
+test "junitErrorCases" {
+    match parse_junit_xml("<testsuite><testcase name=\"x\"></testsuite>") {
+        .Ok(_) => assert(false),
+        .Err(_) => {}
+    }
+    match parse_junit_xml("hello") {
+        .Ok(_) => assert(false),
+        .Err(e) => assert(e.message == "no <testsuite> found"),
+    }
+    match parse_junit_xml("<testsuite><testcase/></testsuite>") {
+        .Ok(_) => assert(false),
+        .Err(_) => {}
+    }
+}
+
+test "junitEntitiesAndCdata" {
+    let xml = "<testsuite><testcase name=\"a &amp; b\"><failure type=\"java.lang.AssertionError\"><![CDATA[java.lang.AssertionError: x < y]]></failure></testcase></testsuite>"
+    match parse_junit_xml(xml) {
+        .Ok(suites) => {
+            assert(suites[0].results[0].name == "a & b")
+            let f = suites[0].results[0].failure.clone()
+            match f {
+                .Some(failure) => assert(failure.message.contains("x < y")),
+                .None => assert(false),
+            }
+        }
+        .Err(_) => assert(false),
+    }
+}
+
+test "gradleConsole" {
+    let text = "Day01Test > part1() PASSED\nDay01Test > part2() FAILED\n    java.lang.AssertionError: nope\n        at Day01Test.part2(Day01Test.kt:12)\n\n3 tests completed, 1 failed\n"
+    let results = parse_gradle_console_tests(text)
+    assert(results.len() == 2)
+    assert(results[0].outcome == TestOutcome.Passed)
+    assert(results[0].class_name == .Some("Day01Test"))
+    assert(results[1].outcome == TestOutcome.Failed)
+    let probs = results_to_problems(results.view_of())
+    assert(probs.len() == 1)
+    assert(probs[0].file == .Some("Day01Test.kt"))
+    assert(probs[0].line == .Some(12))
+}
+
+test "consoleSkipsNonTestLines" {
+    let results = parse_gradle_console_tests("random build output\n> Task :test\n")
+    assert(results.len() == 0)
+}
+
+test "decodeEntitiesNumeric" {
+    assert(decode_entities("a &#65; &#x42; &unknown;") == "a A B &unknown;")
+}

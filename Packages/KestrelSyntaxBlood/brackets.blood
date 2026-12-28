@@ -1,0 +1,682 @@
+namespace kestrel.syntax
+
+// Port of KestrelSyntax Brackets.swift lexical Scanner: per-language
+// byte-level scan producing matched pairs plus open/close event arrays.
+// Language codes match the Swift Language registry order:
+// swift 0, blood 1, rust 2, cpp 3, c 4, python 5, typeScript 6, tsx 7, java 8.
+// Bracket kinds: paren 0, bracket 1, brace 2.
+
+pub const LANG_SWIFT: i64 = 0
+pub const LANG_BLOOD: i64 = 1
+pub const LANG_RUST: i64 = 2
+pub const LANG_CPP: i64 = 3
+pub const LANG_C: i64 = 4
+pub const LANG_PYTHON: i64 = 5
+pub const LANG_TS: i64 = 6
+pub const LANG_TSX: i64 = 7
+pub const LANG_JAVA: i64 = 8
+
+const FAM_RUST: i64 = 0
+const FAM_PYTHON: i64 = 1
+const FAM_CSTYLE: i64 = 2
+
+const FRAME_OPEN: i64 = 0
+const FRAME_TEMPLATE: i64 = 1
+const FRAME_INTERP: i64 = 2
+
+fn family_of(lang: i64) -> i64 {
+    if lang == LANG_RUST {
+        FAM_RUST
+    } else if lang == LANG_PYTHON {
+        FAM_PYTHON
+    } else {
+        FAM_CSTYLE
+    }
+}
+
+@derive(Copy)
+pub struct BracketPairBlood {
+    pub open: i64
+    pub close: i64
+    pub kind: i64
+    pub depth: i64
+}
+
+pub struct BracketScan {
+    pub pairs: Vec<BracketPairBlood>
+    pub opens: Vec<i64>
+    pub closes: Vec<i64>
+}
+
+struct Scanner {
+    lang: i64
+    family: i64
+    pos: u64
+    ftype: Vec<i64>
+    fkind: Vec<i64>
+    fbyte: Vec<i64>
+    fdepth: Vec<i64>
+    pairs: Vec<BracketPairBlood>
+    opens: Vec<i64>
+    closes: Vec<i64>
+    prev_byte: i64
+    prev_word: Vec<u8>
+}
+
+fn new_scanner(lang: i64) -> Scanner {
+    Scanner {
+        lang,
+        family: family_of(lang),
+        pos: 0,
+        ftype: [],
+        fkind: [],
+        fbyte: [],
+        fdepth: [],
+        pairs: [],
+        opens: [],
+        closes: [],
+        prev_byte: -1,
+        prev_word: [],
+    }
+}
+
+fn at(src: [u8], i: u64) -> i64 {
+    if i < src.len() { src[i].to_i64() } else { -1 }
+}
+
+fn byte_at(src: [u8], pos: u64, offset: u64) -> i64 {
+    at(src, pos + offset)
+}
+
+fn is_alnum_b(b: i64) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_alpha_b(b: i64) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_ws_b(b: i64) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 12 || b == 13
+}
+
+fn kind_from_open(b: i64) -> i64 {
+    if b == 40 {
+        0
+    } else if b == 91 {
+        1
+    } else if b == 123 {
+        2
+    } else {
+        -1
+    }
+}
+
+fn kind_from_close(b: i64) -> i64 {
+    if b == 41 {
+        0
+    } else if b == 93 {
+        1
+    } else if b == 125 {
+        2
+    } else {
+        -1
+    }
+}
+
+/// End (exclusive) of a quoted token starting at `start`, or -1 when the
+/// closing quote is not found before a newline/EOF is handled by the caller
+/// convention of the Swift original: unterminated returns src.len() unless
+/// a newline ends a non-multiline token (then the newline index).
+fn quoted_end(src: [u8], start: u64, quote: i64, multiline: bool) -> i64 {
+    let n = src.len()
+    let i: u64 = start + 1
+    while i < n {
+        let b = src[i].to_i64()
+        if b == 92 {
+            i += 2
+        } else if b == quote {
+            let end = i + 1
+            return if end < n { end.to_i64() } else { n.to_i64() }
+        } else if b == 10 && !multiline {
+            return i.to_i64()
+        } else {
+            i += 1
+        }
+    }
+    n.to_i64()
+}
+
+fn char_literal_end(src: [u8], start: u64) -> i64 {
+    let n = src.len()
+    let c1 = at(src, start + 1)
+    let c2 = at(src, start + 2)
+    let c3 = at(src, start + 3)
+    if c1 == 92 {
+        if c2 == 117 && c3 == 123 {
+            let i: u64 = start + 4
+            while i < n && src[i].to_i64() != 125 && src[i].to_i64() != 10 {
+                i += 1
+            }
+            if at(src, i) == 125 && at(src, i + 1) == 39 {
+                return (i + 2).to_i64()
+            }
+            return -1
+        }
+        if c2 >= 0 && c2 < 128 && c2 != 39 && c3 == 39 {
+            return (start + 4).to_i64()
+        }
+        return -1
+    }
+    if c1 >= 0 && c1 < 128 && c1 != 39 && c2 == 39 {
+        return (start + 3).to_i64()
+    }
+    -1
+}
+
+fn rust_string_end(src: [u8], pos: u64) -> i64 {
+    let n = src.len()
+    let byte = at(src, pos)
+    let raw_start: i64 = -1
+    if byte == 114 {
+        raw_start = (pos + 1).to_i64()
+    } else if byte == 98 && at(src, pos + 1) == 114 {
+        raw_start = (pos + 2).to_i64()
+    }
+    if raw_start >= 0 {
+        let i = raw_start.to_u64()
+        let hashes: u64 = 0
+        while i < n && src[i].to_i64() == 35 {
+            hashes += 1
+            i += 1
+        }
+        if i < n && src[i].to_i64() == 34 {
+            let j = i + 1
+            while j < n {
+                if src[j].to_i64() == 34 {
+                    let ok = j + 1 + hashes <= n
+                    if ok {
+                        let k: u64 = 0
+                        while k < hashes {
+                            if src[j + 1 + k].to_i64() != 35 { ok = false }
+                            k += 1
+                        }
+                    }
+                    if ok {
+                        let end = j + 1 + hashes
+                        return if end < n { end.to_i64() } else { n.to_i64() }
+                    }
+                }
+                j += 1
+            }
+            return n.to_i64()
+        }
+        if hashes > 0 {
+            return -1
+        }
+    }
+    if byte == 34 {
+        return quoted_end(src, pos, 34, false)
+    }
+    if byte == 39 {
+        return char_literal_end(src, pos)
+    }
+    -1
+}
+
+fn python_string_end(src: [u8], pos: u64) -> i64 {
+    let n = src.len()
+    let i: u64 = pos
+    let prefix_len: u64 = 0
+    while prefix_len < 2 {
+        if i >= n { break }
+        let c = src[i].to_i64()
+        if c == 114 || c == 82 || c == 98 || c == 66 || c == 102 || c == 70 || c == 117 || c == 85 {
+            i += 1
+            prefix_len += 1
+        } else {
+            break
+        }
+    }
+    if i >= n { return -1 }
+    let quote = src[i].to_i64()
+    if quote != 34 && quote != 39 { return -1 }
+    if at(src, i + 1) == quote && at(src, i + 2) == quote {
+        let j: u64 = i + 3
+        while j < n {
+            if src[j].to_i64() == 92 {
+                j += 2
+                continue
+            }
+            if src[j].to_i64() == quote && at(src, j + 1) == quote && at(src, j + 2) == quote {
+                let end = j + 3
+                return if end < n { end.to_i64() } else { n.to_i64() }
+            }
+            j += 1
+        }
+        return n.to_i64()
+    }
+    quoted_end(src, i, quote, false)
+}
+
+fn cstyle_string_end(src: [u8], pos: u64, chars: bool) -> i64 {
+    let n = src.len()
+    let i: u64 = pos
+    if chars {
+        if at(src, i) == 117 && at(src, i + 1) == 56 {
+            i += 2
+        } else if at(src, i) == 117 || at(src, i) == 85 || at(src, i) == 76 {
+            i += 1
+        }
+    }
+    if i >= n { return -1 }
+    if src[i].to_i64() == 34 {
+        return quoted_end(src, i, 34, false)
+    }
+    if src[i].to_i64() == 39 {
+        if chars {
+            return char_literal_end(src, i)
+        }
+        return quoted_end(src, i, 39, false)
+    }
+    -1
+}
+
+fn cpp_raw_string_end(src: [u8], pos: u64) -> i64 {
+    let n = src.len()
+    let i: u64 = pos
+    if at(src, i) == 117 && at(src, i + 1) == 56 {
+        i += 2
+    } else if at(src, i) == 117 || at(src, i) == 85 || at(src, i) == 76 {
+        i += 1
+    }
+    if !(i < n && src[i].to_i64() == 82 && at(src, i + 1) == 34) {
+        return -1
+    }
+    let j: u64 = i + 2
+    let delim_start = j
+    while j < n && src[j].to_i64() != 40 && src[j].to_i64() != 10 && src[j].to_i64() != 32 && src[j].to_i64() != 34 && j - delim_start <= 16 {
+        j += 1
+    }
+    if !(j < n && src[j].to_i64() == 40) {
+        return -1
+    }
+    let delim_len = j - delim_start
+    let k: u64 = j + 1
+    while k < n {
+        if src[k].to_i64() == 41 {
+            let end = k + 1
+            if end + delim_len < n && src[end + delim_len].to_i64() == 34 {
+                let d: u64 = 0
+                let delim_ok: bool = true
+                while d < delim_len {
+                    if src[end + d].to_i64() != src[delim_start + d].to_i64() { delim_ok = false }
+                    d += 1
+                }
+                if delim_ok {
+                    return (end + delim_len + 1).to_i64()
+                }
+            }
+        }
+        k += 1
+    }
+    n.to_i64()
+}
+
+fn swift_string_end(src: [u8], pos: u64) -> i64 {
+    let n = src.len()
+    if at(src, pos) == 34 && at(src, pos + 1) == 34 && at(src, pos + 2) == 34 {
+        let j: u64 = pos + 3
+        while j + 2 < n {
+            if src[j].to_i64() == 34 && src[j + 1].to_i64() == 34 && src[j + 2].to_i64() == 34 {
+                return (j + 3).to_i64()
+            }
+            j += 1
+        }
+        return n.to_i64()
+    }
+    if at(src, pos) == 35 {
+        let i: u64 = pos
+        let hashes: u64 = 0
+        while i < n && src[i].to_i64() == 35 {
+            hashes += 1
+            i += 1
+        }
+        if i < n && src[i].to_i64() == 34 {
+            let j: u64 = i + 1
+            while j < n {
+                if src[j].to_i64() == 34 {
+                    let ok = j + 1 + hashes <= n
+                    if ok {
+                        let k: u64 = 0
+                        while k < hashes {
+                            if src[j + 1 + k].to_i64() != 35 { ok = false }
+                            k += 1
+                        }
+                    }
+                    if ok {
+                        let end = j + 1 + hashes
+                        return if end < n { end.to_i64() } else { n.to_i64() }
+                    }
+                }
+                j += 1
+            }
+            return n.to_i64()
+        }
+        return -1
+    }
+    if at(src, pos) == 34 {
+        return quoted_end(src, pos, 34, false)
+    }
+    -1
+}
+
+fn java_string_end(src: [u8], pos: u64) -> i64 {
+    let n = src.len()
+    if at(src, pos) == 34 && at(src, pos + 1) == 34 && at(src, pos + 2) == 34 {
+        let j: u64 = pos + 3
+        while j < n {
+            if src[j].to_i64() == 92 {
+                j += 2
+            } else if src[j].to_i64() == 34 && at(src, j + 1) == 34 && at(src, j + 2) == 34 {
+                let end = j + 3
+                return if end < n { end.to_i64() } else { n.to_i64() }
+            } else {
+                j += 1
+            }
+        }
+        return n.to_i64()
+    }
+    cstyle_string_end(src, pos, true)
+}
+
+fn string_token_end(src: [u8], pos: u64, lang: i64, family: i64) -> i64 {
+    if family == FAM_PYTHON {
+        return python_string_end(src, pos)
+    }
+    if family == FAM_RUST {
+        return rust_string_end(src, pos)
+    }
+    if lang == LANG_CPP {
+        let raw = cpp_raw_string_end(src, pos)
+        if raw >= 0 { return raw }
+        return cstyle_string_end(src, pos, true)
+    }
+    if lang == LANG_SWIFT {
+        return swift_string_end(src, pos)
+    }
+    if lang == LANG_JAVA {
+        return java_string_end(src, pos)
+    }
+    if lang == LANG_C || lang == LANG_BLOOD {
+        return cstyle_string_end(src, pos, true)
+    }
+    if lang == LANG_TS || lang == LANG_TSX {
+        return cstyle_string_end(src, pos, false)
+    }
+    -1
+}
+
+fn word_eq_list(prev_word: [u8], words: [str]) -> bool {
+    for w in words {
+        let wb: [u8] = w
+        if wb.len() != prev_word.len() { continue }
+        let i: u64 = 0
+        let same: bool = true
+        while i < wb.len() {
+            if wb[i] != prev_word[i] { same = false }
+            i += 1
+        }
+        if same { return true }
+    }
+    false
+}
+
+fn regex_allowed(s: Scanner) -> bool {
+    if s.prev_byte < 0 { return true }
+    let p = s.prev_byte
+    if p == 40 || p == 44 || p == 61 || p == 58 || p == 91 || p == 33 || p == 38 || p == 124 || p == 63 || p == 59 || p == 123 || p == 125 || p == 43 || p == 45 || p == 42 || p == 37 || p == 60 || p == 62 || p == 94 || p == 126 {
+        return true
+    }
+    word_eq_list(s.prev_word.view_of(), ["return", "typeof", "case", "delete", "void", "in", "of", "yield", "await", "new"])
+}
+
+fn regex_end(src: [u8], pos: u64) -> i64 {
+    let n = src.len()
+    let i: u64 = pos + 1
+    let in_class: bool = false
+    while i < n {
+        let b = src[i].to_i64()
+        if b == 10 {
+            return -1
+        } else if b == 92 {
+            i += 2
+        } else if b == 91 {
+            in_class = true
+            i += 1
+        } else if b == 93 {
+            in_class = false
+            i += 1
+        } else if b == 47 && !in_class {
+            i += 1
+            while i < n && (is_alpha_b(src[i].to_i64()) || src[i].to_i64() == 95) {
+                i += 1
+            }
+            return if i < n { i.to_i64() } else { n.to_i64() }
+        } else {
+            i += 1
+        }
+    }
+    -1
+}
+
+fn push_frame(mut s: Scanner, t: i64, kind: i64, byte: i64, depth: i64) {
+    s.ftype.push(t)
+    s.fkind.push(kind)
+    s.fbyte.push(byte)
+    s.fdepth.push(depth)
+}
+
+fn pop_frame(mut s: Scanner) {
+    let n = s.ftype.len() - 1
+    s.ftype.truncate(n)
+    s.fkind.truncate(n)
+    s.fbyte.truncate(n)
+    s.fdepth.truncate(n)
+}
+
+fn top_type(s: Scanner) -> i64 {
+    if s.ftype.is_empty() { -1 } else { s.ftype[s.ftype.len() - 1] }
+}
+
+fn open_depth(s: Scanner) -> i64 {
+    let count: i64 = 0
+    for t in s.ftype {
+        if t == FRAME_OPEN { count += 1 }
+    }
+    count
+}
+
+fn note_significant(mut s: Scanner, b: i64) {
+    if is_alnum_b(b) || b == 95 {
+        s.prev_word.push(b.to_u8())
+    } else {
+        s.prev_word.clear()
+    }
+    s.prev_byte = b
+}
+
+fn step_template_text(src: [u8], mut s: Scanner) {
+    let n = src.len()
+    let byte = at(src, s.pos)
+    if byte < 0 {
+        s.pos = n
+        return
+    }
+    if byte == 92 {
+        let np = s.pos + 2
+        s.pos = if np < n { np } else { n }
+    } else if byte == 96 {
+        s.pos += 1
+        pop_frame(mut s)
+        note_significant(mut s, byte)
+    } else if byte == 36 && byte_at(src, s.pos, 1) == 123 {
+        s.pos += 2
+        push_frame(mut s, FRAME_INTERP, -1, -1, -1)
+        s.prev_word.clear()
+        s.prev_byte = 123
+    } else {
+        s.pos += 1
+    }
+}
+
+fn skip_line_comment(src: [u8], mut s: Scanner) {
+    while s.pos < src.len() && src[s.pos].to_i64() != 10 {
+        s.pos += 1
+    }
+}
+
+fn skip_block_comment(src: [u8], mut s: Scanner) {
+    let nested = s.family == FAM_RUST
+    s.pos += 2
+    let depth: i64 = 1
+    while s.pos < src.len() && depth > 0 {
+        let b = src[s.pos].to_i64()
+        let next = at(src, s.pos + 1)
+        if nested && b == 47 && next == 42 {
+            depth += 1
+            s.pos += 2
+        } else if b == 42 && next == 47 {
+            depth -= 1
+            s.pos += 2
+        } else {
+            s.pos += 1
+        }
+    }
+}
+
+fn handle_close(mut s: Scanner, kind: i64) {
+    if kind == 2 && top_type(s) == FRAME_INTERP {
+        pop_frame(mut s)
+        return
+    }
+    if top_type(s) == FRAME_OPEN {
+        let top = s.ftype.len() - 1
+        if s.fkind[top] == kind {
+            let ob = s.fbyte[top]
+            let d = s.fdepth[top]
+            let cb = (s.pos - 1).to_i64()
+            pop_frame(mut s)
+            s.pairs.push(BracketPairBlood { open: ob, close: cb, kind, depth: d })
+        }
+    }
+}
+
+fn step_code(src: [u8], mut s: Scanner) {
+    let byte = src[s.pos].to_i64()
+    if s.family == FAM_PYTHON {
+        if byte == 35 {
+            skip_line_comment(src, mut s)
+            return
+        }
+    } else {
+        if byte == 47 && byte_at(src, s.pos, 1) == 47 {
+            skip_line_comment(src, mut s)
+            return
+        }
+        if byte == 47 && byte_at(src, s.pos, 1) == 42 {
+            skip_block_comment(src, mut s)
+            return
+        }
+    }
+    let send = string_token_end(src, s.pos, s.lang, s.family)
+    if send >= 0 {
+        let end = send.to_u64()
+        s.pos = end
+        let last = if end > 0 { at(src, end - 1) } else { byte }
+        s.prev_word.clear()
+        s.prev_byte = last
+        return
+    }
+    let is_ts = s.lang == LANG_TS || s.lang == LANG_TSX
+    if byte == 96 && is_ts {
+        push_frame(mut s, FRAME_TEMPLATE, -1, -1, -1)
+        s.pos += 1
+        note_significant(mut s, byte)
+        return
+    }
+    if byte == 47 && is_ts && regex_allowed(s) {
+        let re = regex_end(src, s.pos)
+        if re >= 0 {
+            s.pos = re.to_u64()
+            s.prev_word.clear()
+            s.prev_byte = 47
+            return
+        }
+    }
+    let okind = kind_from_open(byte)
+    if okind >= 0 {
+        let d = open_depth(s)
+        let p = s.pos.to_i64()
+        push_frame(mut s, FRAME_OPEN, okind, p, d)
+        s.opens.push(p)
+        s.pos += 1
+        note_significant(mut s, byte)
+        return
+    }
+    let ckind = kind_from_close(byte)
+    if ckind >= 0 {
+        let closes_interp = ckind == 2 && top_type(s) == FRAME_INTERP
+        if !closes_interp {
+            s.closes.push(s.pos.to_i64())
+        }
+        s.pos += 1
+        handle_close(mut s, ckind)
+        note_significant(mut s, byte)
+        return
+    }
+    if is_ws_b(byte) {
+        s.pos += 1
+        return
+    }
+    note_significant(mut s, byte)
+    s.pos += 1
+}
+
+/// Lexical bracket scan over `src[..<end]` (clamped), pairs sorted by opener.
+pub fn bracket_scan(src: [u8], lang: i64, end: i64) -> BracketScan {
+    let n = src.len().to_i64()
+    let clamped_i = if end < 0 { 0 } else if end > n { n } else { end }
+    let clamped = clamped_i.to_u64()
+    let view: [u8] = src[0..clamped]
+    let s = new_scanner(lang)
+    while s.pos < clamped {
+        if top_type(s) == FRAME_TEMPLATE {
+            step_template_text(view, mut s)
+        } else {
+            step_code(view, mut s)
+        }
+    }
+    s.pairs.sort_by(|a: BracketPairBlood, b: BracketPairBlood| -> std.Ordering {
+        if a.open < b.open { return .Less }
+        if a.open > b.open { return .Greater }
+        .Equal
+    })
+    let pairs = s.pairs
+    let opens = s.opens
+    let closes = s.closes
+    BracketScan { pairs, opens, closes }
+}
+
+/// Net depth before `byte` from event arrays, saturating at 0.
+pub fn depth_before_events(opens: [i64], closes: [i64], byte: i64) -> i64 {
+    let o: i64 = 0
+    for v in opens {
+        if v < byte { o += 1 }
+    }
+    let c: i64 = 0
+    for v in closes {
+        if v < byte { c += 1 }
+    }
+    if o - c < 0 { 0 } else { o - c }
+}

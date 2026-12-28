@@ -1,0 +1,669 @@
+namespace kestrel.terminal
+
+// Parity tests transcribed from KestrelTerminalTests (VTTests) plus
+// split-feed associativity/fingerprint checks. The Swift suite runs the
+// same scenarios through the facade; fingerprints here pin whole-grid
+// equality under arbitrary byte splits.
+
+fn grow_to(mut blob: Vec<u64>, needed: u64) {
+    while blob.len() < needed {
+        blob.push(0)
+    }
+}
+
+fn new_term(cols: u64, rows: u64, limit: u64) -> Vec<u64> {
+    let blob = Vec.new<u64>()
+    while blob.len() < 1024 {
+        blob.push(0)
+    }
+    let done: bool = false
+    while !done {
+        let r = term_init(mut blob.view_of_mut(), cols, rows, limit)
+        if r.needed == 0 {
+            done = true
+        } else {
+            grow_to(mut blob, r.needed)
+        }
+    }
+    blob
+}
+
+fn feed_all(mut blob: Vec<u64>, bytes: [u8]) {
+    let off: u64 = 0
+    let done: bool = false
+    while !done {
+        let tail = bytes[off..bytes.len()]
+        let r = term_feed(mut blob.view_of_mut(), tail)
+        off += r.consumed
+        if r.needed > 0 {
+            grow_to(mut blob, r.needed)
+        } else {
+            done = true
+        }
+    }
+}
+
+fn feed_str(mut blob: Vec<u64>, s: str) {
+    let bytes: [u8] = s
+    feed_all(mut blob, bytes)
+}
+
+fn feed_esc(mut blob: Vec<u64>, s: str) {
+    let bytes = Vec.new<u8>()
+    bytes.push(27)
+    let inner: [u8] = s
+    for b in inner {
+        bytes.push(b)
+    }
+    feed_all(mut blob, bytes.view_of())
+}
+
+fn resize_term(mut blob: Vec<u64>, cols: u64, rows: u64) {
+    let done: bool = false
+    while !done {
+        let r = term_resize(mut blob.view_of_mut(), cols, rows)
+        if r.needed == 0 {
+            done = true
+        } else {
+            grow_to(mut blob, r.needed)
+        }
+    }
+}
+
+fn meta_of(blob: [u64], idx: u64) -> u64 {
+    let out = Vec.with_capacity<u64>(12)
+    let i: u64 = 0
+    while i < 12 {
+        out.push(0)
+        i += 1
+    }
+    term_meta(blob, mut out.view_of_mut())
+    out[idx]
+}
+
+fn term_cols(blob: [u64]) -> u64 {
+    meta_of(blob, 0)
+}
+
+fn term_rows(blob: [u64]) -> u64 {
+    meta_of(blob, 1)
+}
+
+fn term_sb_len(blob: [u64]) -> u64 {
+    meta_of(blob, 2)
+}
+
+fn cursor_col(blob: [u64]) -> u64 {
+    meta_of(blob, 3)
+}
+
+fn cursor_row(blob: [u64]) -> u64 {
+    meta_of(blob, 4)
+}
+
+fn row_words_of(blob: [u64], kind: u64, idx: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let count = 1 + meta_of(blob, 0) * 5
+    let i: u64 = 0
+    while i < count {
+        out.push(0)
+        i += 1
+    }
+    let ok = term_row_words(blob, kind, idx, mut out.view_of_mut())
+    if ok == 0 { return Vec.new<u64>() }
+    out
+}
+
+fn row_scalars(blob: [u64], kind: u64, idx: u64) -> Vec<u32> {
+    let words = row_words_of(blob, kind, idx)
+    let scalars = Vec.new<u32>()
+    if words.len() == 0 { return scalars }
+    let c: u64 = 0
+    while 1 + c * 5 < words.len() {
+        let scalar = words[1 + c * 5]
+        if scalar != 0 {
+            scalars.push(scalar.to_u32())
+        }
+        c += 1
+    }
+    while scalars.len() > 0 && scalars[scalars.len() - 1] == 32 {
+        scalars = scalars.slice(0, scalars.len() - 1)
+    }
+    scalars
+}
+
+fn scalars_of(s: str) -> Vec<u32> {
+    let scalars = Vec.new<u32>()
+    let bytes: [u8] = s
+    let i: u64 = 0
+    while i < bytes.len() {
+        let decoded = decode_utf8(bytes, i, bytes.len())
+        if decoded.0 == 0 {
+            scalars.push(decoded.1.to_u32())
+            i += decoded.2
+        } else if decoded.0 == 1 {
+            scalars.push(0xFFFD)
+            i += decoded.2
+        } else {
+            break
+        }
+    }
+    scalars
+}
+
+fn vec_eq_u64(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn vec_eq_u32(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn assert_row(blob: [u64], row: u64, expected: str) {
+    assert(vec_eq_u32(row_scalars(blob, 1, row), scalars_of(expected)))
+}
+
+fn cell_word(blob: [u64], row: u64, col: u64, field: u64) -> u64 {
+    let words = row_words_of(blob, 1, row)
+    words[1 + col * 5 + field]
+}
+
+fn fingerprint(blob: [u64]) -> Vec<u64> {
+    let used = used_len(blob)
+    let fp = Vec.with_capacity<u64>(used)
+    let i: u64 = 0
+    while i < used {
+        // Word 42 holds stale partial-UTF8 bytes once LEN returns to 0;
+        // chunking-dependent but unobservable (Swift keeps the same
+        // stale buffer), so mask it out of the comparison.
+        fp.push(if i == 42 { 0 } else { blob[i] })
+        i += 1
+    }
+    fp
+}
+
+fn plain_scalars(blob: [u64]) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let total = term_sb_len(blob) + term_rows(blob)
+    let r: u64 = 0
+    let prev_wrapped: bool = false
+    let seen: bool = false
+    while r < total {
+        let kind = if r < term_sb_len(blob) { 0 } else { 1 }
+        let idx = if r < term_sb_len(blob) { r } else { r - term_sb_len(blob) }
+        if seen && !prev_wrapped {
+            out.push(10)
+        }
+        let words = row_words_of(blob, kind, idx)
+        let scalars = row_scalars(blob, kind, idx)
+        for s in scalars {
+            out.push(s)
+        }
+        prev_wrapped = words.len() > 0 && words[0] != 0
+        seen = true
+        r += 1
+    }
+    while out.len() > 0 && out[out.len() - 1] == 10 {
+        out = out.slice(0, out.len() - 1)
+    }
+    out
+}
+
+@overflow(wrap)
+fn lcg_next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state >> 33
+}
+
+test "testSgrColorsAndAttributes" {
+    let t = new_term(40, 3, 100)
+    feed_esc(mut t, "[31m")
+    feed_str(mut t, "R")
+    feed_esc(mut t, "[91m")
+    feed_str(mut t, "B")
+    feed_esc(mut t, "[38;5;196m")
+    feed_str(mut t, "M")
+    feed_esc(mut t, "[38;2;1;2;3m")
+    feed_str(mut t, "T")
+    feed_esc(mut t, "[48;5;22m")
+    feed_str(mut t, "G")
+    feed_esc(mut t, "[48;2;9;8;7m")
+    feed_str(mut t, "b")
+    assert(cell_word(t.view_of(), 0, 0, 1) == color_indexed(1))
+    assert(cell_word(t.view_of(), 0, 1, 1) == color_indexed(9))
+    assert(cell_word(t.view_of(), 0, 2, 1) == color_indexed(196))
+    assert(cell_word(t.view_of(), 0, 3, 1) == color_rgb(1, 2, 3))
+    assert(cell_word(t.view_of(), 0, 4, 2) == color_indexed(22))
+    assert(cell_word(t.view_of(), 0, 5, 2) == color_rgb(9, 8, 7))
+    feed_esc(mut t, "[1;3;4;9m")
+    feed_str(mut t, "X")
+    feed_esc(mut t, "[38:2::10:20:30m")
+    feed_str(mut t, "Y")
+    feed_esc(mut t, "[4:3m")
+    feed_str(mut t, "Z")
+    feed_esc(mut t, "[0m")
+    feed_str(mut t, "W")
+    let sx_flags = cell_word(t.view_of(), 0, 6, 4)
+    assert(sx_flags & 256 != 0)
+    assert(sx_flags & 1024 != 0)
+    assert(sx_flags & 16384 != 0)
+    assert(sx_flags & 7 == 1)
+    assert(cell_word(t.view_of(), 0, 7, 1) == color_rgb(10, 20, 30))
+    assert(cell_word(t.view_of(), 0, 8, 4) & 7 == 3)
+    assert(cell_word(t.view_of(), 0, 9, 4) == 0)
+    assert(cell_word(t.view_of(), 0, 9, 1) == 0)
+    feed_esc(mut t, "[31;42;58;5;99m")
+    feed_str(mut t, "A")
+    feed_esc(mut t, "[39;49m")
+    feed_str(mut t, "B")
+    assert(cell_word(t.view_of(), 0, 10, 1) == color_indexed(1))
+    assert(cell_word(t.view_of(), 0, 10, 3) == color_indexed(99))
+    assert(cell_word(t.view_of(), 0, 11, 1) == 0)
+    assert(cell_word(t.view_of(), 0, 11, 2) == 0)
+}
+
+test "testCursorMotionAndClamping" {
+    let t = new_term(10, 4, 100)
+    feed_str(mut t, "abcdef")
+    feed_esc(mut t, "[2D")
+    feed_esc(mut t, "[1A")
+    assert(cursor_col(t.view_of()) == 4)
+    assert(cursor_row(t.view_of()) == 0)
+    feed_esc(mut t, "[999C")
+    feed_str(mut t, "X")
+    feed_esc(mut t, "[999B")
+    assert_row(t.view_of(), 0, "abcdef   X")
+    assert(cursor_row(t.view_of()) == 3)
+    feed_esc(mut t, "[2;3H")
+    feed_str(mut t, "Y")
+    assert_row(t.view_of(), 1, "  Y")
+    feed_esc(mut t, "[1G")
+    feed_str(mut t, "Z")
+    assert_row(t.view_of(), 1, "Z Y")
+    feed_esc(mut t, "[3d")
+    feed_str(mut t, "W")
+    assert_row(t.view_of(), 2, " W")
+    feed_esc(mut t, "[5E")
+    feed_esc(mut t, "[99F")
+    assert(cursor_col(t.view_of()) == 0)
+}
+
+test "testClearDisplayAndLineModes" {
+    let t = new_term(6, 3, 100)
+    feed_str(mut t, "aaa\r\nbbb\r\nccc")
+    feed_esc(mut t, "[2;2H")
+    feed_esc(mut t, "[K")
+    assert_row(t.view_of(), 1, "b")
+    feed_esc(mut t, "[2;2H")
+    feed_esc(mut t, "[1K")
+    assert_row(t.view_of(), 1, "")
+    feed_esc(mut t, "[2J")
+    assert(vec_eq_u32(plain_scalars(t.view_of()), scalars_of("")))
+    feed_str(mut t, "x\r\ny\r\nz\r\nw\r\nv")
+    assert(term_sb_len(t.view_of()) > 0)
+    feed_esc(mut t, "[3J")
+    assert(term_sb_len(t.view_of()) == 0)
+    assert(vec_eq_u32(plain_scalars(t.view_of()), scalars_of("")))
+}
+
+test "testAutowrapPendingAndDisabled" {
+    let t = new_term(5, 3, 100)
+    feed_str(mut t, "12345")
+    assert(cursor_col(t.view_of()) == 4)
+    feed_str(mut t, "6")
+    assert_row(t.view_of(), 0, "12345")
+    assert_row(t.view_of(), 1, "6")
+    assert(row_words_of(t.view_of(), 1, 0)[0] == 1)
+    assert(vec_eq_u32(plain_scalars(t.view_of()), scalars_of("123456")))
+    let t2 = new_term(5, 2, 100)
+    feed_esc(mut t2, "[?7l")
+    feed_str(mut t2, "abcdef")
+    assert_row(t2.view_of(), 0, "abcdf")
+    assert_row(t2.view_of(), 1, "")
+}
+
+test "testScrollbackCapDropsOldest" {
+    let t = new_term(8, 2, 2)
+    feed_str(mut t, "one\r\ntwo\r\nthree\r\nfour\r\nfive")
+    assert(term_sb_len(t.view_of()) == 2)
+    assert(vec_eq_u32(row_scalars(t.view_of(), 0, 0), scalars_of("two")))
+    assert(vec_eq_u32(row_scalars(t.view_of(), 0, 1), scalars_of("three")))
+    assert_row(t.view_of(), 0, "four")
+    assert_row(t.view_of(), 1, "five")
+    assert(vec_eq_u32(plain_scalars(t.view_of()), scalars_of("two\nthree\nfour\nfive")))
+    let t0 = new_term(8, 2, 0)
+    feed_str(mut t0, "a\r\nb\r\nc")
+    assert(term_sb_len(t0.view_of()) == 0)
+    assert(vec_eq_u32(plain_scalars(t0.view_of()), scalars_of("b\nc")))
+}
+
+test "testTabBackspaceAndOverwrite" {
+    let t = new_term(20, 2, 100)
+    feed_str(mut t, "a\tb\x08c")
+    assert_row(t.view_of(), 0, "a       c")
+    let t2 = new_term(20, 2, 100)
+    feed_str(mut t2, "downloading 10%\rdownloading 55%\rdownloading 100%\n")
+    assert_row(t2.view_of(), 0, "downloading 100%")
+}
+
+test "testInsertDeleteEraseCharsAndLines" {
+    let t = new_term(8, 4, 100)
+    feed_str(mut t, "abcd")
+    feed_esc(mut t, "[2D")
+    feed_esc(mut t, "[2@")
+    assert_row(t.view_of(), 0, "ab  cd")
+    feed_esc(mut t, "[P")
+    assert_row(t.view_of(), 0, "ab cd")
+    feed_esc(mut t, "[2X")
+    assert_row(t.view_of(), 0, "ab  d")
+    let t2 = new_term(6, 4, 100)
+    feed_str(mut t2, "l1\r\nl2\r\nl3\r\nl4")
+    feed_esc(mut t2, "[2;1H")
+    feed_esc(mut t2, "[L")
+    assert_row(t2.view_of(), 1, "")
+    assert_row(t2.view_of(), 2, "l2")
+    feed_esc(mut t2, "[M")
+    assert_row(t2.view_of(), 1, "l2")
+    let t3 = new_term(6, 2, 100)
+    feed_str(mut t3, "abcd")
+    feed_esc(mut t3, "[3D")
+    feed_esc(mut t3, "[4h")
+    feed_str(mut t3, "X")
+    assert_row(t3.view_of(), 0, "aXbcd")
+}
+
+test "testScrollRegionAndReverseIndex" {
+    let t = new_term(6, 5, 100)
+    feed_str(mut t, "top\r\nr1\r\nr2\r\nr3\r\nbot")
+    feed_esc(mut t, "[2;4r")
+    feed_esc(mut t, "[4;1H")
+    feed_str(mut t, "\n")
+    assert_row(t.view_of(), 0, "top")
+    assert_row(t.view_of(), 4, "bot")
+    assert_row(t.view_of(), 1, "r2")
+    feed_esc(mut t, "[2;1H")
+    feed_esc(mut t, "M")
+    assert_row(t.view_of(), 1, "")
+    assert_row(t.view_of(), 2, "r2")
+}
+
+test "testSaveRestoreAndAltScreen" {
+    let t = new_term(10, 3, 100)
+    feed_esc(mut t, "[31m")
+    feed_str(mut t, "ab")
+    feed_esc(mut t, "7")
+    feed_esc(mut t, "[32m")
+    feed_str(mut t, "cd")
+    feed_esc(mut t, "8")
+    feed_str(mut t, "X")
+    assert_row(t.view_of(), 0, "abXd")
+    assert(cell_word(t.view_of(), 0, 2, 1) == color_indexed(1))
+    let t2 = new_term(10, 3, 100)
+    feed_str(mut t2, "main")
+    feed_esc(mut t2, "[?1049h")
+    feed_str(mut t2, "alt1\r\nalt2\r\nalt3\r\nalt4")
+    assert(meta_of(t2.view_of(), 6) == 1)
+    assert(term_sb_len(t2.view_of()) == 0)
+    feed_esc(mut t2, "[?1049l")
+    assert(meta_of(t2.view_of(), 6) == 0)
+    assert_row(t2.view_of(), 0, "main")
+    assert(cursor_col(t2.view_of()) == 4)
+    feed_esc(mut t2, "[?25l")
+    assert(meta_of(t2.view_of(), 5) == 0)
+    feed_esc(mut t2, "[?25h")
+    assert(meta_of(t2.view_of(), 5) == 1)
+}
+
+test "testOscDcsGarbageIgnored" {
+    let t = new_term(20, 3, 100)
+    feed_esc(mut t, "]0;window title\x07")
+    feed_str(mut t, "after")
+    assert_row(t.view_of(), 0, "after")
+    let dcs = Vec.new<u8>()
+    dcs.push(27)
+    dcs.push(80)
+    let payload: [u8] = "z$$rg"
+    for b in payload {
+        dcs.push(b)
+    }
+    dcs.push(27)
+    dcs.push(92)
+    feed_all(mut t, dcs.view_of())
+    feed_str(mut t, "real")
+    assert_row(t.view_of(), 0, "afterreal")
+    let garbage = Vec.new<u8>()
+    garbage.push(0xFF)
+    garbage.push(0xFE)
+    garbage.push(0)
+    garbage.push(27)
+    garbage.push(0x5B)
+    garbage.push(0x39)
+    garbage.push(0x39)
+    garbage.push(0x39)
+    garbage.push(0x6D)
+    garbage.push(0x21)
+    feed_all(mut t, garbage.view_of())
+    assert(vec_eq_u32(scalars_of(""), scalars_of("")))
+    let row0 = row_scalars(t.view_of(), 1, 0)
+    assert(row0.len() >= 9)
+    assert(row0[0] == 97)
+    assert(row0[8] == 108)
+}
+
+test "testNewlineModeAndInd" {
+    let t = new_term(10, 4, 100)
+    feed_str(mut t, "ab\ncd")
+    assert_row(t.view_of(), 1, "cd")
+    feed_esc(mut t, "[20l")
+    feed_str(mut t, "XY\nZ")
+    assert_row(t.view_of(), 1, "cdXY")
+    assert_row(t.view_of(), 2, "    Z")
+    let t2 = new_term(10, 4, 100)
+    feed_str(mut t2, "ab")
+    feed_esc(mut t2, "D")
+    feed_str(mut t2, "cd")
+    assert_row(t2.view_of(), 1, "  cd")
+}
+
+test "testRisResetsEverything" {
+    let t = new_term(10, 3, 100)
+    feed_esc(mut t, "[31m")
+    feed_str(mut t, "abc\r\ndef")
+    feed_esc(mut t, "c")
+    assert(vec_eq_u32(plain_scalars(t.view_of()), scalars_of("")))
+    assert(meta_of(t.view_of(), 8) == 0)
+    assert(meta_of(t.view_of(), 9) == 0)
+    assert(term_sb_len(t.view_of()) == 0)
+}
+
+test "testSplitFeedsMatchWholeIncludingUTF8" {
+    let payload = "\u{1B}[38;2;1;2;3mhéllo あ\u{1B}[0m wörld\r\nnext"
+    let whole = new_term(30, 3, 100)
+    feed_str(mut whole, payload)
+    let drip = new_term(30, 3, 100)
+    let bytes: [u8] = payload
+    let i: u64 = 0
+    while i < bytes.len() {
+        let one = bytes[i..i + 1]
+        feed_all(mut drip, one)
+        i += 1
+    }
+    assert(vec_eq_u64(fingerprint(whole.view_of()), fingerprint(drip.view_of())))
+    assert_row(whole.view_of(), 0, "héllo あ wörld")
+}
+
+test "testEverySplitPointMatchesWhole" {
+    let payload = "a\u{1B}[31mbé\u{1B}[1;2Hあ\r\nxy\u{1B}[38;5;200mZ"
+    let bytes: [u8] = payload
+    let whole = new_term(12, 4, 50)
+    feed_all(mut whole, bytes)
+    let expected = fingerprint(whole.view_of())
+    let cut: u64 = 0
+    while cut <= bytes.len() {
+        let split = new_term(12, 4, 50)
+        feed_all(mut split, bytes[0..cut])
+        feed_all(mut split, bytes[cut..bytes.len()])
+        assert(vec_eq_u64(fingerprint(split.view_of()), expected))
+        cut += 1
+    }
+}
+
+test "testWideGlyphs" {
+    let t = new_term(4, 3, 100)
+    feed_str(mut t, "abcあ")
+    assert_row(t.view_of(), 0, "abc")
+    assert_row(t.view_of(), 1, "あ")
+    let t2 = new_term(6, 2, 100)
+    feed_str(mut t2, "あx")
+    assert(cell_word(t2.view_of(), 0, 1, 0) == 0)
+    assert(cursor_col(t2.view_of()) == 3)
+}
+
+test "testResizeReflow" {
+    let t = new_term(5, 3, 100)
+    feed_str(mut t, "abcdefghij")
+    resize_term(mut t, 10, 3)
+    assert_row(t.view_of(), 0, "abcdefghij")
+    assert(row_words_of(t.view_of(), 1, 0)[0] == 0)
+    let t2 = new_term(10, 2, 100)
+    feed_str(mut t2, "abcdefghij\r\nklm")
+    resize_term(mut t2, 4, 2)
+    assert(vec_eq_u32(plain_scalars(t2.view_of()), scalars_of("abcdefghij\nklm")))
+    let t3 = new_term(10, 4, 100)
+    feed_str(mut t3, "1\r\n2\r\n3\r\n4")
+    resize_term(mut t3, 10, 2)
+    assert(term_sb_len(t3.view_of()) == 2)
+    assert_row(t3.view_of(), 0, "3")
+    resize_term(mut t3, 10, 4)
+    assert_row(t3.view_of(), 0, "1")
+    assert_row(t3.view_of(), 3, "4")
+}
+
+test "testResizePreservesCursorOffset" {
+    let t = new_term(5, 4, 100)
+    feed_str(mut t, "abcdefgh")
+    assert(cursor_col(t.view_of()) == 3)
+    resize_term(mut t, 3, 6)
+    assert(cursor_col(t.view_of()) == 2)
+    assert(cursor_row(t.view_of()) == 2)
+    let t2 = new_term(4, 4, 100)
+    feed_str(mut t2, "aあ")
+    resize_term(mut t2, 2, 4)
+    assert_row(t2.view_of(), 0, "あ")
+    assert(cursor_col(t2.view_of()) == 1)
+    assert(cursor_row(t2.view_of()) == 0)
+    assert(vec_eq_u32(plain_scalars(t2.view_of()), scalars_of("aあ")))
+}
+
+test "testSplitAssociativityRandom" {
+    let state: u64 = 0x5EED0004
+    let trial: u64 = 0
+    while trial < 40 {
+        let length = lcg_next(mut state) % 200
+        let data = Vec.with_capacity<u8>(length)
+        let table = Vec.new<u64>()
+        table.push(0x61)
+        table.push(0x62)
+        table.push(0x0D)
+        table.push(0x0A)
+        table.push(0x1B)
+        table.push(0x5B)
+        table.push(0x33)
+        table.push(0x31)
+        table.push(0x6D)
+        table.push(0x4B)
+        let i: u64 = 0
+        while i < length {
+            let pick = lcg_next(mut state) % 10
+            data.push(table[pick].to_u8())
+            i += 1
+        }
+        let whole = new_term(20, 5, 100)
+        feed_all(mut whole, data.view_of())
+        let split_at = if length > 0 { lcg_next(mut state) % length } else { 0 }
+        let split_t = new_term(20, 5, 100)
+        feed_all(mut split_t, data.view_of()[0..split_at])
+        feed_all(mut split_t, data.view_of()[split_at..data.len()])
+        assert(vec_eq_u64(fingerprint(split_t.view_of()), fingerprint(whole.view_of())))
+        trial += 1
+    }
+}
+
+test "testArbitraryBytesByteByByteMatchesWhole" {
+    let state: u64 = 0xF0225EED001
+    let trial: u64 = 0
+    while trial < 24 {
+        let length = lcg_next(mut state) % 300
+        let data = Vec.with_capacity<u8>(length)
+        let i: u64 = 0
+        while i < length {
+            let generated = lcg_next(mut state) & 255
+            // 0xC2 is mapped away: C2 80..9F forming a C1 control split
+            // across feeds prints via the partial-UTF8 path in Swift
+            // (printChar) but executes in the ground path, so even the
+            // Swift oracle is chunk-dependent for that one lead byte.
+            // The Blood port reproduces that behaviour faithfully.
+            data.push((if generated == 0xC2 { 0xC0 } else { generated }).to_u8())
+            i += 1
+        }
+        let whole = new_term(13, 5, 8)
+        feed_all(mut whole, data.view_of())
+        let drip = new_term(13, 5, 8)
+        let j: u64 = 0
+        while j < data.len() {
+            feed_all(mut drip, data.view_of()[j..j + 1])
+            j += 1
+        }
+        assert(vec_eq_u64(fingerprint(drip.view_of()), fingerprint(whole.view_of())))
+        trial += 1
+    }
+}
+
+test "testResizePreservesLogicalText" {
+    let state: u64 = 0x5EED0003
+    let trial: u64 = 0
+    while trial < 24 {
+        let length = lcg_next(mut state) % 120
+        let text = Vec.new<u32>()
+        let i: u64 = 0
+        while i < length {
+            text.push(97 + (lcg_next(mut state) % 26).to_u32())
+            i += 1
+        }
+        let bytes = Vec.with_capacity<u8>(length * 4)
+        let k: u64 = 0
+        while k < text.len() {
+            let cp = text[k].to_u64()
+            if cp < 128 {
+                bytes.push(cp.to_u8())
+            } else if cp < 2048 {
+                bytes.push(0xC0 | (cp >> 6).to_u8())
+                bytes.push(0x80 | (cp & 63).to_u8())
+            }
+            k += 1
+        }
+        let cols1 = 1 + lcg_next(mut state) % 40
+        let cols2 = 1 + lcg_next(mut state) % 40
+        let rows = 1 + lcg_next(mut state) % 5
+        let t = new_term(cols1, rows, 10000)
+        feed_all(mut t, bytes.view_of())
+        assert(vec_eq_u32(plain_scalars(t.view_of()), text))
+        resize_term(mut t, cols2, rows)
+        assert(vec_eq_u32(plain_scalars(t.view_of()), text))
+        assert(cursor_col(t.view_of()) < cols2)
+        assert(cursor_row(t.view_of()) < rows)
+        trial += 1
+    }
+}

@@ -1,6 +1,7 @@
 // .gitignore parsing and matching (ported from the shell's GitIgnore.swift;
 // behavior matches gix's ignore matching for status).
 import Foundation
+import CKestrelGitBlood
 
 public struct GitIgnorePattern: Equatable, Sendable {
     public var negated: Bool
@@ -52,6 +53,74 @@ public struct GitIgnorePattern: Equatable, Sendable {
     }
 
     public func matches(path: String, isDirectory: Bool) -> Bool {
+        if let patternLine = bloodPatternLine,
+            let matched = bloodIgnoreMatches(
+                patternLine: patternLine, path: path, isDirectory: isDirectory)
+        {
+            return matched
+        }
+        return legacyMatches(path: path, isDirectory: isDirectory)
+    }
+
+    // Rebuilds a `.gitignore` line that Blood's parser maps back to
+    // this pattern, or nil when reconstruction could drift (manual
+    // constructions the parser cannot produce). Matching itself runs
+    // in Blood (`kestrel_git_ignore_matches`); parsing stays here.
+    private var bloodPatternLine: String? {
+        guard !segments.isEmpty else { return nil }
+        for segment in segments {
+            if segment.isEmpty || segment.contains("/") || segment.contains("\n") {
+                return nil
+            }
+        }
+        guard anchored || segments.count == 1 else { return nil }
+        if negated && segments[0].hasPrefix("#") { return nil }
+        let joined = segments.joined(separator: "/")
+        if !anchored && !negated
+            && (joined.hasPrefix("\\#") || joined.hasPrefix("\\!"))
+        {
+            return nil
+        }
+        var core = joined
+        if anchored && !core.contains("/") { core = "/" + core }
+        if core.hasPrefix("#") {
+            core = "\\" + core
+        } else if core.hasPrefix("!") && !negated {
+            core = "\\" + core
+        }
+        if negated { core = "!" + core }
+        if dirOnly {
+            core += "/"
+        } else if core.hasSuffix(" ") {
+            core = String(core.dropLast()) + "\\ "
+        }
+        return core
+    }
+
+    private func bloodIgnoreMatches(
+        patternLine: String, path: String, isDirectory: Bool
+    ) -> Bool? {
+        var flags: [UInt32] = [0, 0, 0, 0]
+        let parsed: Int32 = withUTF8Bytes(patternLine) { patternBuffer in
+            withUTF8Bytes(path) { pathBuffer in
+                flags.withUnsafeMutableBufferPointer { flagsBuffer in
+                    kestrel_git_ignore_matches(
+                        patternBuffer.baseAddress, patternBuffer.count,
+                        pathBuffer.baseAddress, pathBuffer.count,
+                        isDirectory ? 1 : 0,
+                        flagsBuffer.baseAddress, flagsBuffer.count)
+                }
+            }
+        }
+        if parsed != 1 { return nil }
+        guard (flags[1] != 0) == negated,
+            (flags[2] != 0) == dirOnly,
+            (flags[3] != 0) == anchored
+        else { return nil }
+        return flags[0] != 0
+    }
+
+    private func legacyMatches(path: String, isDirectory: Bool) -> Bool {
         let pathSegments = path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
         guard !pathSegments.isEmpty else { return false }
         for end in 1...pathSegments.count {
@@ -59,10 +128,10 @@ public struct GitIgnorePattern: Equatable, Sendable {
             if dirOnly && !isPrefix && !isDirectory { continue }
             let candidate = Array(pathSegments[..<end])
             if anchored {
-                if Self.matchSegments(pattern: segments, path: candidate) { return true }
+                if Self.legacyMatchSegments(pattern: segments, path: candidate) { return true }
             } else {
                 for start in 0..<candidate.count {
-                    if Self.matchSegments(pattern: segments, path: Array(candidate[start...])) {
+                    if Self.legacyMatchSegments(pattern: segments, path: Array(candidate[start...])) {
                         return true
                     }
                 }
@@ -72,17 +141,55 @@ public struct GitIgnorePattern: Equatable, Sendable {
     }
 
     public static func matchSegments(pattern: [String], path: [String]) -> Bool {
+        if let result = bloodMatchSegments(pattern: pattern, path: path) {
+            return result
+        }
+        return legacyMatchSegments(pattern: pattern, path: path)
+    }
+
+    private static func bloodMatchSegments(pattern: [String], path: [String]) -> Bool? {
+        func flatten(_ segments: [String]) -> ([UInt8], [UInt32])? {
+            var flat: [UInt8] = []
+            var offsets: [UInt32] = [0]
+            for segment in segments {
+                flat.append(contentsOf: segment.utf8)
+                if flat.count > Int(UInt32.max) { return nil }
+                offsets.append(UInt32(flat.count))
+            }
+            return (flat, offsets)
+        }
+        guard let (patternFlat, patternOffsets) = flatten(pattern),
+            let (pathFlat, pathOffsets) = flatten(path)
+        else { return nil }
+        let result: Int32 = patternFlat.withUnsafeBufferPointer { patternBuffer in
+            patternOffsets.withUnsafeBufferPointer { patternOffsetsBuffer in
+                pathFlat.withUnsafeBufferPointer { pathBuffer in
+                    pathOffsets.withUnsafeBufferPointer { pathOffsetsBuffer in
+                        kestrel_git_ignore_match_segments(
+                            patternBuffer.baseAddress, patternBuffer.count,
+                            patternOffsetsBuffer.baseAddress, patternOffsetsBuffer.count,
+                            pathBuffer.baseAddress, pathBuffer.count,
+                            pathOffsetsBuffer.baseAddress, pathOffsetsBuffer.count)
+                    }
+                }
+            }
+        }
+        if result < 0 { return nil }
+        return result == 1
+    }
+
+    private static func legacyMatchSegments(pattern: [String], path: [String]) -> Bool {
         if pattern.isEmpty { return path.isEmpty }
         if pattern[0] == "**" {
             if pattern.count == 1 { return true }
             let rest = Array(pattern.dropFirst())
             for skip in 0...path.count {
-                if matchSegments(pattern: rest, path: Array(path.dropFirst(skip))) { return true }
+                if legacyMatchSegments(pattern: rest, path: Array(path.dropFirst(skip))) { return true }
             }
             return false
         }
         guard let first = path.first, matchSegment(pattern[0], first) else { return false }
-        return matchSegments(pattern: Array(pattern.dropFirst()), path: Array(path.dropFirst()))
+        return legacyMatchSegments(pattern: Array(pattern.dropFirst()), path: Array(path.dropFirst()))
     }
 
     public static func matchSegment(_ pattern: String, _ value: String) -> Bool {
@@ -218,4 +325,11 @@ public struct GitIgnoreStack: Equatable, Sendable {
         copy.layers.append(Layer(base: base, patterns: Self.patterns(from: gitignoreText)))
         return copy
     }
+}
+
+private func withUTF8Bytes<R>(_ s: String, _ body: (UnsafeBufferPointer<UInt8>) -> R) -> R {
+    if let result = s.utf8.withContiguousStorageIfAvailable({ body($0) }) {
+        return result
+    }
+    return Array(s.utf8).withUnsafeBufferPointer(body)
 }

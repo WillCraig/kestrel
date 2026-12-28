@@ -1,0 +1,373 @@
+namespace kestrel.syntax
+
+// Port of KestrelSyntax Blood.swift fallback lexer: token scanning to
+// highlight spans. Scope numbers match the Swift Scope raw values.
+
+const SC_COMMENT: i64 = 1
+const SC_STRING: i64 = 2
+const SC_STRING_ESCAPE: i64 = 3
+const SC_NUMBER: i64 = 4
+const SC_CHARACTER: i64 = 5
+const SC_BOOL: i64 = 6
+const SC_KEYWORD: i64 = 7
+const SC_KEYWORD_CONTROL: i64 = 8
+const SC_TYPE: i64 = 9
+const SC_TYPE_BUILTIN: i64 = 10
+const SC_FUNCTION: i64 = 11
+const SC_FUNCTION_CALL: i64 = 12
+const SC_VARIABLE: i64 = 13
+const SC_PROPERTY: i64 = 15
+const SC_ATTRIBUTE: i64 = 18
+const SC_OPERATOR: i64 = 21
+
+const PREV_FN: i64 = 1
+const PREV_TYPE_INTRO: i64 = 2
+const PREV_OTHER: i64 = 3
+
+@derive(Copy)
+pub struct BloodSpan {
+    pub start: i64
+    pub end: i64
+    pub scope: i64
+}
+
+struct Lexer {
+    pos: u64
+    spans: Vec<BloodSpan>
+    prev: i64
+    prev_dot: bool
+}
+
+fn is_digit_b(b: i64) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn is_hex_b(b: i64) -> bool {
+    is_digit_b(b) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+}
+
+fn word_in(src: [u8], a: i64, b: i64, words: [str]) -> bool {
+    for w in words {
+        let wb: [u8] = w
+        if wb.len() != (b - a).to_u64() { continue }
+        let i: i64 = 0
+        let same: bool = true
+        while i < wb.len().to_i64() {
+            if src[(a + i).to_u64()] != wb[i.to_u64()] { same = false }
+            i += 1
+        }
+        if same { return true }
+    }
+    false
+}
+
+priv fn classify_word(src: [u8], a: i64, b: i64, prev: i64, after_dot: bool, followed_paren: bool) -> i64 {
+    if word_in(src, a, b, ["if", "else", "match", "while", "for", "return", "break", "continue", "in"]) {
+        return SC_KEYWORD_CONTROL
+    }
+    if word_in(src, a, b, ["fn", "let", "mut", "const", "var", "struct", "enum", "trait", "impl", "pub", "mod", "use", "type", "where", "async", "await", "move", "ref", "as", "static", "self", "super", "crate"]) {
+        return SC_KEYWORD
+    }
+    if word_in(src, a, b, ["true", "false"]) {
+        return SC_BOOL
+    }
+    if word_in(src, a, b, ["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "str", "char"]) {
+        return SC_TYPE_BUILTIN
+    }
+    if prev == PREV_FN { return SC_FUNCTION }
+    if prev == PREV_TYPE_INTRO { return SC_TYPE }
+    if followed_paren { return SC_FUNCTION_CALL }
+    if after_dot { return SC_PROPERTY }
+    let first = src[a.to_u64()].to_i64()
+    if first >= 65 && first <= 90 { return SC_TYPE }
+    SC_VARIABLE
+}
+
+fn lx_emit(mut lx: Lexer, start: i64, end: i64, scope: i64) {
+    if start >= end { return }
+    if !lx.spans.is_empty() {
+        let top = lx.spans.len() - 1
+        let last = lx.spans[top]
+        if last.scope == scope && last.end == start {
+            lx.spans[top] = BloodSpan { start: last.start, end, scope }
+            return
+        }
+    }
+    lx.spans.push(BloodSpan { start, end, scope })
+}
+
+fn lx_mark(mut lx: Lexer) {
+    lx.prev = PREV_OTHER
+    lx.prev_dot = false
+}
+
+fn lx_peek(src: [u8], lx: Lexer, offset: u64) -> i64 {
+    at(src, lx.pos + offset)
+}
+
+fn lx_line_comment(src: [u8], mut lx: Lexer) {
+    let start = lx.pos.to_i64()
+    while lx.pos < src.len() && src[lx.pos].to_i64() != 10 {
+        lx.pos += 1
+    }
+    let end = lx.pos.to_i64()
+    lx_emit(mut lx, start, end, SC_COMMENT)
+    lx_mark(mut lx)
+}
+
+fn lx_block_comment(src: [u8], mut lx: Lexer) {
+    let start = lx.pos.to_i64()
+    lx.pos += 2
+    while lx.pos < src.len() {
+        if src[lx.pos].to_i64() == 42 && lx_peek(src, lx, 1) == 47 {
+            lx.pos += 2
+            break
+        }
+        lx.pos += 1
+    }
+    let end = lx.pos.to_i64()
+    lx_emit(mut lx, start, end, SC_COMMENT)
+    lx_mark(mut lx)
+}
+
+fn lx_string(src: [u8], mut lx: Lexer) {
+    let n = src.len()
+    let start = lx.pos.to_i64()
+    lx.pos += 1
+    let segment: i64 = start
+    while lx.pos < n {
+        let b = src[lx.pos].to_i64()
+        if b == 34 {
+            lx.pos += 1
+            break
+        }
+        if b == 10 {
+            break
+        }
+        if b == 92 {
+            let escape_start = lx.pos.to_i64()
+            lx.pos += 1
+            let next = at(src, lx.pos)
+            if next >= 0 && next < 128 {
+                lx.pos += 1
+            }
+            let after = lx.pos.to_i64()
+            lx_emit(mut lx, segment, escape_start, SC_STRING)
+            lx_emit(mut lx, escape_start, after, SC_STRING_ESCAPE)
+            segment = after
+        } else {
+            lx.pos += 1
+        }
+    }
+    let end = lx.pos.to_i64()
+    lx_emit(mut lx, segment, end, SC_STRING)
+    lx_mark(mut lx)
+}
+
+fn lx_character(src: [u8], mut lx: Lexer) {
+    let n = src.len()
+    let start = lx.pos.to_i64()
+    let candidate: i64 = -1
+    if lx_peek(src, lx, 1) == 92 {
+        if lx_peek(src, lx, 2) == 117 && lx_peek(src, lx, 3) == 123 {
+            let j: i64 = start + 4
+            while j.to_u64() < n && src[j.to_u64()].to_i64() != 125 && src[j.to_u64()].to_i64() != 10 {
+                j += 1
+            }
+            let end = j + 1
+            if at(src, end.to_u64()) == 39 { candidate = end }
+        } else {
+            let c = lx_peek(src, lx, 2)
+            if c >= 0 && c < 128 && lx_peek(src, lx, 3) == 39 { candidate = start + 4 }
+        }
+    } else {
+        let c = lx_peek(src, lx, 1)
+        if c >= 0 && c < 128 && c != 39 && lx_peek(src, lx, 2) == 39 { candidate = start + 3 }
+    }
+    if candidate >= 0 {
+        lx_emit(mut lx, start, candidate, SC_CHARACTER)
+        lx.pos = candidate.to_u64()
+    } else {
+        lx.pos = (start + 1).to_u64()
+    }
+    lx_mark(mut lx)
+}
+
+fn lx_number_body(src: [u8], mut lx: Lexer, integer_part: bool, start: i64) {
+    let n = src.len()
+    let next1 = lx_peek(src, lx, 1)
+    let is_base_prefix = next1 == 120 || next1 == 88 || next1 == 98 || next1 == 66 || next1 == 111 || next1 == 79
+    if integer_part && lx.pos < n && src[lx.pos].to_i64() == 48 && is_base_prefix {
+        let kind: i64 = if next1 >= 65 { next1 + 32 } else { next1 }
+        lx.pos += 2
+        while lx.pos < n {
+            let b = src[lx.pos].to_i64()
+            let valid: bool = if kind == 120 {
+                is_hex_b(b)
+            } else if kind == 98 {
+                b == 48 || b == 49
+            } else {
+                b >= 48 && b <= 55
+            }
+            if valid || b == 95 {
+                lx.pos += 1
+            } else {
+                break
+            }
+        }
+    } else {
+        while lx.pos < n && (is_digit_b(src[lx.pos].to_i64()) || src[lx.pos].to_i64() == 95) {
+            lx.pos += 1
+        }
+        if lx_peek(src, lx, 0) == 46 && is_digit_b(lx_peek(src, lx, 1)) {
+            lx.pos += 1
+            while lx.pos < n && (is_digit_b(src[lx.pos].to_i64()) || src[lx.pos].to_i64() == 95) {
+                lx.pos += 1
+            }
+        }
+        let e = lx_peek(src, lx, 0)
+        if e == 101 || e == 69 {
+            let j: u64 = lx.pos + 1
+            let sign = at(src, j)
+            let jj: u64 = if sign == 43 || sign == 45 { j + 1 } else { j }
+            if is_digit_b(at(src, jj)) {
+                lx.pos = jj
+                while lx.pos < n && (is_digit_b(src[lx.pos].to_i64()) || src[lx.pos].to_i64() == 95) {
+                    lx.pos += 1
+                }
+            }
+        }
+    }
+    while lx.pos < n && (is_alnum_b(src[lx.pos].to_i64()) || src[lx.pos].to_i64() == 95) {
+        lx.pos += 1
+    }
+    let end = lx.pos.to_i64()
+    lx_emit(mut lx, start, end, SC_NUMBER)
+}
+
+fn lx_number(src: [u8], mut lx: Lexer) {
+    let start = lx.pos.to_i64()
+    lx_number_body(src, mut lx, true, start)
+    lx_mark(mut lx)
+}
+
+fn lx_word(src: [u8], mut lx: Lexer) {
+    let start = lx.pos.to_i64()
+    while lx.pos < src.len() && (is_alnum_b(src[lx.pos].to_i64()) || src[lx.pos].to_i64() == 95) {
+        lx.pos += 1
+    }
+    let end = lx.pos.to_i64()
+    let followed_paren = lx_peek(src, lx, 0) == 40
+    let scope = classify_word(src, start, end, lx.prev, lx.prev_dot, followed_paren)
+    lx_emit(mut lx, start, end, scope)
+    if word_in(src, start, end, ["fn"]) {
+        lx.prev = PREV_FN
+    } else if word_in(src, start, end, ["struct", "enum", "trait", "type"]) {
+        lx.prev = PREV_TYPE_INTRO
+    } else {
+        lx.prev = PREV_OTHER
+    }
+    lx.prev_dot = false
+}
+
+fn lx_attribute(src: [u8], mut lx: Lexer) {
+    lx.pos += 1
+    let first = lx_peek(src, lx, 0)
+    if is_alpha_b(first) || first == 95 {
+        let start = lx.pos.to_i64()
+        while lx.pos < src.len() && (is_alnum_b(src[lx.pos].to_i64()) || src[lx.pos].to_i64() == 95) {
+            lx.pos += 1
+        }
+        let end = lx.pos.to_i64()
+        lx_emit(mut lx, start, end, SC_ATTRIBUTE)
+    }
+    lx_mark(mut lx)
+}
+
+fn starts_with_at(src: [u8], start: i64, op: str) -> bool {
+    let ob: [u8] = op
+    if (start.to_u64() + ob.len()) > src.len() { return false }
+    let i: u64 = 0
+    while i < ob.len() {
+        if src[start.to_u64() + i] != ob[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn lx_operator_or_skip(src: [u8], mut lx: Lexer) {
+    let start = lx.pos.to_i64()
+    let ops3: [str] = ["<<=", ">>=", "..=", "**=", "//=", "&&=", "||="]
+    let ops2: [str] = ["->", "=>", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "..", "::", "?.", "??", ":=", "**"]
+    let matched: i64 = -1
+    for op in ops3 {
+        if starts_with_at(src, start, op) {
+            matched = op.len().to_i64()
+            break
+        }
+    }
+    if matched < 0 {
+        for op in ops2 {
+            if starts_with_at(src, start, op) {
+                matched = op.len().to_i64()
+                break
+            }
+        }
+    }
+    if matched >= 0 {
+        lx.pos += matched.to_u64()
+        let end = lx.pos.to_i64()
+        lx_emit(mut lx, start, end, SC_OPERATOR)
+        return
+    }
+    let byte = src[start.to_u64()].to_i64()
+    let is_single = byte == 43 || byte == 45 || byte == 42 || byte == 47 || byte == 37 || byte == 61 || byte == 60 || byte == 62 || byte == 33 || byte == 38 || byte == 124 || byte == 94 || byte == 126 || byte == 63 || byte == 58 || byte == 46
+    if is_single {
+        let is_dot = byte == 46
+        lx.pos += 1
+        let end = lx.pos.to_i64()
+        lx_emit(mut lx, start, end, SC_OPERATOR)
+        lx.prev_dot = is_dot
+        lx.prev = PREV_OTHER
+        return
+    }
+    if is_ws_b(byte) {
+        lx.pos += 1
+        return
+    }
+    lx.pos += 1
+    lx.prev_dot = false
+    lx.prev = PREV_OTHER
+}
+
+pub fn blood_highlight(src: [u8]) -> Vec<BloodSpan> {
+    let lx = Lexer { pos: 0, spans: [], prev: 0, prev_dot: false }
+    while lx.pos < src.len() {
+        let byte = src[lx.pos].to_i64()
+        let next = lx_peek(src, lx, 1)
+        if byte == 47 && next == 47 {
+            lx_line_comment(src, mut lx)
+        } else if byte == 47 && next == 42 {
+            lx_block_comment(src, mut lx)
+        } else if byte == 34 {
+            lx_string(src, mut lx)
+        } else if byte == 39 {
+            lx_character(src, mut lx)
+        } else if is_digit_b(byte) {
+            lx_number(src, mut lx)
+        } else if is_alpha_b(byte) || byte == 95 {
+            lx_word(src, mut lx)
+        } else if byte == 64 {
+            lx_attribute(src, mut lx)
+        } else if byte == 46 && is_digit_b(next) {
+            let start = lx.pos.to_i64()
+            lx.pos += 1
+            lx_number_body(src, mut lx, false, start)
+            lx_mark(mut lx)
+        } else {
+            lx_operator_or_skip(src, mut lx)
+        }
+    }
+    let spans = lx.spans
+    spans
+}

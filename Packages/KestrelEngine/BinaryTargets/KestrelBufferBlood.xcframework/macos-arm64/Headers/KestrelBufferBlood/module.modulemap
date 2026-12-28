@@ -1,0 +1,4 @@
+module KestrelBufferBlood {
+    header "kestrel_buffer.h"
+    export *
+}

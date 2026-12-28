@@ -1,28 +1,26 @@
 // Ported from core/crates/terminal/src/vt.rs and lib.rs
+// The VT parser and styled grid state live in Blood (KestrelTerminalBlood);
+// Grid wraps the blob and Terminal feeds bytes through it.
 
 /// A streaming terminal: a VT parser feeding a styled `Grid`.
 public struct Terminal {
     /// The styled grid (viewport + scrollback). Shells may resize it, change
     /// the pen, or place the cursor directly.
     public var grid: Grid
-    internal var parser: VTParser
 
     /// Creates a terminal with the default scrollback cap.
     public init() {
         self.grid = Grid.withDefaults(cols: 80, rows: 24)
-        self.parser = VTParser()
     }
 
     /// Creates a terminal with the default scrollback cap.
     public init(cols: Int, rows: Int) {
         self.grid = Grid.withDefaults(cols: cols, rows: rows)
-        self.parser = VTParser()
     }
 
     /// Creates a terminal retaining at most `scrollbackLimit` rows (0 retains none).
     public init(cols: Int, rows: Int, scrollbackLimit: Int) {
         self.grid = Grid(cols: cols, rows: rows, scrollbackLimit: scrollbackLimit)
-        self.parser = VTParser()
     }
 
     /// Creates a terminal retaining at most `scrollbackLimit` rows.
@@ -32,17 +30,17 @@ public struct Terminal {
 
     /// Feeds a chunk of streamed output. Split points are unrestricted.
     public mutating func feed(_ bytes: [UInt8]) {
-        parser.advance(grid: &grid, bytes: bytes)
+        grid.feed(bytes)
     }
 
     /// Feeds a slice of streamed output.
     public mutating func feed(_ bytes: ArraySlice<UInt8>) {
-        parser.advance(grid: &grid, bytes: Array(bytes))
+        grid.feed(Array(bytes))
     }
 
     /// Feeds output already decoded as UTF-8 text.
     public mutating func feedStr(_ text: String) {
-        parser.advance(grid: &grid, bytes: Array(text.utf8))
+        grid.feed(Array(text.utf8))
     }
 
     /// Resizes with reflow; see `Grid.resize`.
@@ -53,7 +51,6 @@ public struct Terminal {
     /// Full reset (RIS): clears grid and parser state, restores defaults.
     public mutating func reset() {
         grid.reset()
-        parser = VTParser()
     }
 }
 

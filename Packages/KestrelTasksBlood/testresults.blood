@@ -1,0 +1,1063 @@
+namespace kestrel.tasks
+
+// Port of KestrelTasks TestResults.swift: JUnit XML + Gradle console parsing.
+
+@derive(Copy, Eq)
+pub enum TestOutcome {
+    Passed
+    Failed
+    Error
+    Skipped
+}
+
+pub fn outcome_index(outcome: TestOutcome) -> u64 {
+    match outcome {
+        TestOutcome.Passed => 0,
+        TestOutcome.Failed => 1,
+        TestOutcome.Error => 2,
+        TestOutcome.Skipped => 3,
+    }
+}
+
+pub fn outcome_from_index(index: u64) -> TestOutcome {
+    match index {
+        0 => TestOutcome.Passed,
+        1 => TestOutcome.Failed,
+        2 => TestOutcome.Error,
+        _ => TestOutcome.Skipped,
+    }
+}
+
+pub struct TestFailure {
+    pub message: str
+    pub type_name: Option<str>
+    pub stack_trace: Option<str>
+    pub file: Option<str>
+    pub line: Option<u32>
+}
+
+pub struct TestResult {
+    pub class_name: Option<str>
+    pub name: str
+    pub outcome: TestOutcome
+    pub duration_secs: Option<f64>
+    pub failure: Option<TestFailure>
+}
+
+pub struct TestSuiteResult {
+    pub suite_name: Option<str>
+    pub duration_secs: Option<f64>
+    pub results: Vec<TestResult>
+}
+
+pub struct JunitError {
+    pub offset: u64
+    pub message: str
+}
+
+const MAX_STACK_CHARS: u64 = 65536
+const MAX_CONSOLE_STACK_LINES: u64 = 32
+
+pub fn decode_entities(text: str) -> str {
+    let bytes: [u8] = text
+    let has_amp: bool = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 38 { has_amp = true }
+        i += 1
+    }
+    if !has_amp { return text.clone() }
+    let out = Vec.new<u8>()
+    let j: u64 = 0
+    while j < bytes.len() {
+        if bytes[j] != 38 {
+            out.push(bytes[j])
+            j += 1
+            continue
+        }
+        let semi: Option<u64> = .None
+        let k = j + 1
+        while k < bytes.len() {
+            if semi.is_none() && bytes[k] == 59 { semi = .Some(k) }
+            k += 1
+        }
+        match semi {
+            .Some(s) => {
+                let entity = bytes_to_str(slice_bytes(bytes, j + 1, s).view_of())
+                let decoded: Option<u32> = decode_entity(entity)
+                match decoded {
+                    .Some(cp) => {
+                        push_utf8_bytes(mut out, cp)
+                        j = s + 1
+                    }
+                    .None => {
+                        out.push(38)
+                        j += 1
+                    }
+                }
+            }
+            .None => {
+                out.push(38)
+                j += 1
+            }
+        }
+    }
+    bytes_to_str(out.view_of())
+}
+
+fn slice_bytes(bytes: [u8], lo: u64, hi: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i = lo
+    while i < hi {
+        out.push(bytes[i])
+        i += 1
+    }
+    out
+}
+
+fn push_utf8_bytes(mut out: Vec<u8>, v: u32) {
+    if v < 128 {
+        out.push(v.to_u8())
+    } else if v < 2048 {
+        out.push((192 + v / 64).to_u8())
+        out.push((128 + v % 64).to_u8())
+    } else if v < 65536 {
+        out.push((224 + v / 4096).to_u8())
+        out.push((128 + (v / 64) % 64).to_u8())
+        out.push((128 + v % 64).to_u8())
+    } else {
+        out.push((240 + v / 262144).to_u8())
+        out.push((128 + (v / 4096) % 64).to_u8())
+        out.push((128 + (v / 64) % 64).to_u8())
+        out.push((128 + v % 64).to_u8())
+    }
+}
+
+fn decode_entity(entity: str) -> Option<u32> {
+    match entity {
+        "amp" => .Some(38),
+        "lt" => .Some(60),
+        "gt" => .Some(62),
+        "quot" => .Some(34),
+        "apos" => .Some(39),
+        _ => {
+            if entity.starts_with("#x") || entity.starts_with("#X") {
+                return parse_radix_u32(slice_str_of(entity, 2), 16)
+            }
+            if entity.starts_with("#") {
+                return parse_radix_u32(slice_str_of(entity, 1), 10)
+            }
+            .None
+        }
+    }
+}
+
+fn slice_str_of(s: str, from: u64) -> str {
+    let sc = scalars_of(s)
+    slice_to_str(sc.view_of(), from, sc.len())
+}
+
+pub fn parse_radix_u32(s: str, radix: u64) -> Option<u32> {
+    if s.is_empty() { return .None }
+    let sc = scalars_of(s)
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < sc.len() {
+        let v = sc[i]
+        let digit: u64 = if v >= 48 && v <= 57 {
+            (v - 48).to_u64()
+        } else if v >= 65 && v <= 70 {
+            (v - 65 + 10).to_u64()
+        } else if v >= 97 && v <= 102 {
+            (v - 97 + 10).to_u64()
+        } else {
+            return .None
+        }
+        if digit >= radix { return .None }
+        value = value * radix + digit
+        if value > 4294967295 { return .None }
+        if value > 1114111 && radix == 16 || value > 1114111 && radix == 10 {
+            // still return None below via scalar validity check
+        }
+        i += 1
+    }
+    if value > 1114111 { return .None }
+    if value >= 55296 && value <= 57343 { return .None }
+    .Some(value.to_u32())
+}
+
+// MARK: - JUnit scanner
+
+pub struct Attr {
+    pub name: str
+    pub value: str
+}
+
+pub enum JunitToken {
+    Open(str, Vec<Attr>, bool)
+    Close(str)
+    Text(str)
+}
+
+pub struct Scanner {
+    pub bytes: Vec<u8>
+    pub pos: u64
+}
+
+fn scanner_err(pos: u64, message: str) -> JunitError {
+    JunitError { offset: pos, message: message.clone() }
+}
+
+fn find_bytes(bytes: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.is_empty() {
+        if from <= bytes.len() { return .Some(from) }
+        return .None
+    }
+    if from >= bytes.len() || needle.len() > bytes.len() - from { return .None }
+    let limit = bytes.len() - needle.len()
+    let i = from
+    while i <= limit {
+        let matched: bool = true
+        let j: u64 = 0
+        while j < needle.len() {
+            if bytes[i + j] != needle[j] { matched = false }
+            j += 1
+        }
+        if matched { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn scanner_starts_with(sc: Scanner, prefix: str) -> bool {
+    let pb: [u8] = prefix
+    if sc.pos + pb.len() > sc.bytes.len() { return false }
+    let i: u64 = 0
+    while i < pb.len() {
+        if sc.bytes[sc.pos + i] != pb[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn skip_until(mut sc: Scanner, marker: str) -> Result<(), JunitError> {
+    let mb: [u8] = marker
+    match find_bytes(sc.bytes.view_of(), mb, sc.pos) {
+        .Some(at) => {
+            sc.pos = at + mb.len()
+            .Ok(())
+        }
+        .None => .Err(scanner_err(sc.pos, "unterminated, expected \"$marker\"")),
+    }
+}
+
+fn skip_declaration(mut sc: Scanner) -> Result<(), JunitError> {
+    let depth: i64 = 0
+    let quote: u8 = 0
+    while sc.pos < sc.bytes.len() {
+        let b = sc.bytes[sc.pos]
+        sc.pos += 1
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == 34 || b == 39 {
+            quote = b
+        } else if b == 91 {
+            depth += 1
+        } else if b == 93 {
+            depth -= 1
+        } else if b == 62 {
+            if depth <= 0 { return .Ok(()) }
+        }
+    }
+    .Err(scanner_err(sc.pos, "unterminated declaration"))
+}
+
+fn is_ascii_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+fn open_tag(mut sc: Scanner) -> Result<JunitToken, JunitError> {
+    let i = sc.pos + 1
+    let name_start = i
+    while i < sc.bytes.len() && !is_ascii_space(sc.bytes[i]) && sc.bytes[i] != 47 && sc.bytes[i] != 62 {
+        i += 1
+    }
+    if i == name_start {
+        return .Err(scanner_err(sc.pos, "empty tag name"))
+    }
+    let name = bytes_to_str(slice_bytes(sc.bytes.view_of(), name_start, i).view_of())
+    let attrs = Vec.new<Attr>()
+    while true {
+        while i < sc.bytes.len() && is_ascii_space(sc.bytes[i]) { i += 1 }
+        if i >= sc.bytes.len() {
+            sc.pos = i
+            return .Err(scanner_err(sc.pos, "unterminated tag"))
+        }
+        if sc.bytes[i] == 62 {
+            sc.pos = i + 1
+            return .Ok(JunitToken.Open(name, attrs, false))
+        }
+        if sc.bytes[i] == 47 {
+            if i + 1 < sc.bytes.len() && sc.bytes[i + 1] == 62 {
+                sc.pos = i + 2
+                return .Ok(JunitToken.Open(name, attrs, true))
+            }
+            return .Err(scanner_err(sc.pos, "stray '/' in tag"))
+        }
+        let attr_start = i
+        while i < sc.bytes.len() && !is_ascii_space(sc.bytes[i]) && sc.bytes[i] != 61 && sc.bytes[i] != 47 && sc.bytes[i] != 62 {
+            i += 1
+        }
+        if i == attr_start {
+            sc.pos = i
+            return .Err(scanner_err(sc.pos, "malformed attribute"))
+        }
+        let attr_name = bytes_to_str(slice_bytes(sc.bytes.view_of(), attr_start, i).view_of())
+        while i < sc.bytes.len() && is_ascii_space(sc.bytes[i]) { i += 1 }
+        let value = ""
+        if i < sc.bytes.len() && sc.bytes[i] == 61 {
+            i += 1
+            while i < sc.bytes.len() && is_ascii_space(sc.bytes[i]) { i += 1 }
+            if i >= sc.bytes.len() {
+                sc.pos = i
+                return .Err(scanner_err(sc.pos, "unterminated attribute"))
+            }
+            let quote = sc.bytes[i]
+            if quote != 34 && quote != 39 {
+                sc.pos = i
+                return .Err(scanner_err(sc.pos, "attribute value must be quoted"))
+            }
+            i += 1
+            let value_start = i
+            let bad: bool = false
+            while i < sc.bytes.len() && sc.bytes[i] != quote {
+                if sc.bytes[i] == 60 || sc.bytes[i] == 10 || sc.bytes[i] == 13 {
+                    bad = true
+                    break
+                }
+                i += 1
+            }
+            if bad {
+                sc.pos = i
+                return .Err(scanner_err(sc.pos, "invalid character in attribute value"))
+            }
+            if i >= sc.bytes.len() {
+                sc.pos = i
+                return .Err(scanner_err(sc.pos, "unterminated attribute value"))
+            }
+            value = decode_entities(bytes_to_str(slice_bytes(sc.bytes.view_of(), value_start, i).view_of()))
+            if value.contains("\n") || value.contains("\r") {
+                sc.pos = i
+                return .Err(scanner_err(sc.pos, "invalid character in attribute value"))
+            }
+            i += 1
+        }
+        attrs.push(Attr { name: attr_name, value })
+    }
+    .Err(scanner_err(sc.pos, "unterminated tag"))
+}
+
+fn next_token(mut sc: Scanner) -> Result<Option<JunitToken>, JunitError> {
+    while true {
+        if sc.pos >= sc.bytes.len() { return .Ok(.None) }
+        if sc.bytes[sc.pos] != 60 {
+            let end = match find_bytes(sc.bytes.view_of(), [60], sc.pos) {
+                .Some(v) => v,
+                .None => sc.bytes.len(),
+            }
+            let text = decode_entities(bytes_to_str(slice_bytes(sc.bytes.view_of(), sc.pos, end).view_of()))
+            sc.pos = end
+            return .Ok(.Some(JunitToken.Text(text)))
+        }
+        if scanner_starts_with(sc, "<?") {
+            sc.pos += 2
+            match skip_until(mut sc, "?>") {
+                .Ok(()) => continue,
+                .Err(e) => return .Err(e),
+            }
+        }
+        if scanner_starts_with(sc, "<!--") {
+            sc.pos += 4
+            match skip_until(mut sc, "-->") {
+                .Ok(()) => continue,
+                .Err(e) => return .Err(e),
+            }
+        }
+        if scanner_starts_with(sc, "<![CDATA[") {
+            let start = sc.pos + 9
+            let needle: Vec<u8> = [93, 93, 62]
+            match find_bytes(sc.bytes.view_of(), needle.view_of(), start) {
+                .Some(at) => {
+                    let text = bytes_to_str(slice_bytes(sc.bytes.view_of(), start, at).view_of())
+                    sc.pos = at + 3
+                    return .Ok(.Some(JunitToken.Text(text)))
+                }
+                .None => return .Err(scanner_err(sc.pos, "unterminated CDATA section")),
+            }
+        }
+        if scanner_starts_with(sc, "<!") {
+            sc.pos += 2
+            match skip_declaration(mut sc) {
+                .Ok(()) => continue,
+                .Err(e) => return .Err(e),
+            }
+        }
+        if scanner_starts_with(sc, "</") {
+            let after = sc.pos + 2
+            match find_bytes(sc.bytes.view_of(), [62], after) {
+                .Some(end) => {
+                    let raw = bytes_to_str(slice_bytes(sc.bytes.view_of(), after, end).view_of())
+                    let rsc = scalars_of(raw)
+                    let t = trim_range(rsc.view_of())
+                    let name = slice_to_str(rsc.view_of(), t.0, t.1)
+                    sc.pos = end + 1
+                    return .Ok(.Some(JunitToken.Close(name)))
+                }
+                .None => return .Err(scanner_err(sc.pos, "unterminated closing tag")),
+            }
+        }
+        match open_tag(mut sc) {
+            .Ok(tok) => return .Ok(.Some(tok)),
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(.None)
+}
+
+pub fn attr_value(attrs: [Attr], name: str) -> Option<str> {
+    let i = attrs.len()
+    while i > 0 {
+        if attrs[i - 1].name == name { return .Some(attrs[i - 1].value.clone()) }
+        i -= 1
+    }
+    .None
+}
+
+pub fn nonempty_attr(attrs: [Attr], name: str) -> Option<str> {
+    match attr_value(attrs, name) {
+        .Some(v) => {
+            if v.is_empty() { .None } else { .Some(v) }
+        }
+        .None => .None,
+    }
+}
+
+fn parse_f64_opt(s: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn parse_duration_attr(attrs: [Attr], name: str) -> Option<f64> {
+    match attr_value(attrs, name) {
+        .Some(v) => {
+            let sc = scalars_of(v)
+            let t = trim_range(sc.view_of())
+            parse_f64_opt(slice_to_str(sc.view_of(), t.0, t.1))
+        }
+        .None => .None,
+    }
+}
+
+// MARK: - failure capture / frames
+
+pub struct FailureCapture {
+    pub outcome: TestOutcome
+    pub message_attr: Option<str>
+    pub type_attr: Option<str>
+    pub text: Vec<u32>
+}
+
+pub fn first_user_frame(stack: [u32]) -> (Option<str>, Option<u32>) {
+    let lines = rust_lines(stack)
+    let i: u64 = 0
+    while i < lines.len() {
+        let raw = lines[i].view_of()
+        let t = trim_range(raw)
+        match parse_java_frame_full(raw, t.0, t.1) {
+            .Some(full) => {
+                if full.has_loc && !is_framework_class(full.cls)
+                    && kind_from_extension(full.file) == .Some(MatcherKind.Java)
+                {
+                    return (.Some(full.file), .Some(full.line))
+                }
+            }
+            .None => {}
+        }
+        i += 1
+    }
+    (.None, .None)
+}
+
+fn capture_finish(move cap: FailureCapture) -> TestFailure {
+    let end = drop_trailing_range(cap.text.view_of(), cap.text.len())
+    let trace_scalars = Vec.new<u32>()
+    let ti: u64 = 0
+    while ti < end {
+        trace_scalars.push(cap.text[ti])
+        ti += 1
+    }
+    let tv = trace_scalars.view_of()
+    let lines = rust_lines(tv)
+    let first_line: Vec<u32> = if lines.is_empty() {
+        Vec.new<u32>()
+    } else {
+        lines[0].clone()
+    }
+    let ft = trim_range_in(first_line.view_of(), 0, first_line.len())
+    let first_trimmed = slice_to_str(first_line.view_of(), ft.0, ft.1)
+    let exc = parse_junit_exception_scalars(first_line.view_of(), ft.0, ft.1)
+    let type_name: Option<str> = match cap.type_attr {
+        .Some(t) => {
+            if t.is_empty() { exc_code(exc.clone()) } else { .Some(t) }
+        }
+        .None => exc_code(exc.clone()),
+    }
+    let first_exc_message: Option<str> = match exc {
+        .Some(_) => .Some(first_trimmed),
+        .None => .None,
+    }
+    let msg_attr: Option<str> = match cap.message_attr {
+        .Some(m) => {
+            if m.is_empty() { .None } else { .Some(m) }
+        }
+        .None => .None,
+    }
+    let candidate: Option<str> = match msg_attr {
+        .Some(m) => .Some(m),
+        .None => first_exc_message,
+    }
+    let message: str = match candidate {
+        .Some(m) => {
+            if m.is_empty() {
+                if cap.outcome == TestOutcome.Error { "cur_test errored" } else { "cur_test failed" }
+            } else {
+                m
+            }
+        }
+        .None => {
+            if cap.outcome == TestOutcome.Error { "cur_test errored" } else { "cur_test failed" }
+        }
+    }
+    let frame = first_user_frame(tv)
+    let trace_text = encode_scalars(tv)
+    TestFailure {
+        message,
+        type_name,
+        stack_trace: if trace_text.is_empty() { .None } else { .Some(trace_text) },
+        file: frame.0,
+        line: frame.1,
+    }
+}
+
+fn exc_code(exc: Option<(str, str)>) -> Option<str> {
+    match exc {
+        .Some(pair) => .Some(pair.0.clone()),
+        .None => .None,
+    }
+}
+
+fn parse_junit_exception_scalars(scalars: [u32], lo: u64, hi: u64) -> Option<(str, str)> {
+    parse_junit_exception(scalars, lo, hi)
+}
+
+// MARK: - JUnit XML document
+
+pub fn parse_junit_xml(xml: str) -> Result<Vec<TestSuiteResult>, JunitError> {
+    let xml_bytes: [u8] = xml
+    let total_len = xml_bytes.len()
+    let sc = Scanner { bytes: slice_bytes(xml_bytes, 0, total_len), pos: 0 }
+    let suites = Vec.new<TestSuiteResult>()
+    let suite: Option<TestSuiteResult> = .None
+    let cur_test: Option<TestResult> = .None
+    let capture: Option<FailureCapture> = .None
+    let stack = Vec.new<str>()
+    while true {
+        let tok_r = next_token(mut sc)
+        let tok = match tok_r {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        let token = match tok {
+            .Some(t) => t,
+            .None => break,
+        }
+        match token {
+            JunitToken.Text(text) => {
+                if capture.is_some() {
+                    let cap = match capture.clone() {
+                        .Some(c) => c,
+                        .None => FailureCapture {
+                            outcome: TestOutcome.Failed,
+                            message_attr: .None,
+                            type_attr: .None,
+                            text: Vec.new<u32>(),
+                        },
+                    }
+                    let ncap = cap
+                    let text_bytes: [u8] = text
+                    let cur_len = utf8_len_of(ncap.text.view_of())
+                    if cur_len < MAX_STACK_CHARS {
+                        let room = MAX_STACK_CHARS - cur_len
+                        let end = text_bytes.len()
+                        if end > room { end = room }
+                        while end > 0 && end < text_bytes.len() && (text_bytes[end] & 192) == 128 {
+                            end -= 1
+                        }
+                        let piece = decode_utf8_scalars(slice_bytes(text_bytes, 0, end).view_of())
+                        let pi: u64 = 0
+                        while pi < piece.len() {
+                            ncap.text.push(piece[pi])
+                            pi += 1
+                        }
+                    }
+                    capture = .Some(ncap)
+                }
+            }
+            JunitToken.Close(name) => {
+                let last: Option<str> = if stack.is_empty() {
+                    .None
+                } else {
+                    .Some(stack[stack.len() - 1].clone())
+                }
+                match last {
+                    .Some(top) => {
+                        if top == name {
+                            let _popped = try { stack.pop()? } catch { std.NotFound { .. } => "" }
+                        } else {
+                            return .Err(scanner_err(sc.pos, "unexpected closing tag </$name>"))
+                        }
+                    }
+                    .None => {
+                        return .Err(scanner_err(sc.pos, "unexpected closing tag </$name>"))
+                    }
+                }
+                if name == "failure" || name == "error" || name == "skipped" {
+                    let cap = match capture.clone() {
+                        .Some(c) => c,
+                        .None => return .Err(scanner_err(sc.pos, "</$name> without opener")),
+                    }
+                    capture = .None
+                    match cur_test.clone() {
+                        .Some(t0) => {
+                            let t = t0
+                            t.outcome = cap.outcome
+                            let fin = capture_finish(move cap)
+                            t.failure = .Some(fin)
+                            cur_test = .Some(t)
+                        }
+                        .None => return .Err(scanner_err(sc.pos, "</$name> outside testcase")),
+                    }
+                } else if name == "testcase" {
+                    let t = match cur_test.clone() {
+                        .Some(v) => v,
+                        .None => return .Err(scanner_err(sc.pos, "</testcase> without opener")),
+                    }
+                    cur_test = .None
+                    match suite.clone() {
+                        .Some(s0) => {
+                            let s = s0
+                            s.results.push(t)
+                            suite = .Some(s)
+                        }
+                        .None => return .Err(scanner_err(sc.pos, "</testcase> outside testsuite")),
+                    }
+                } else if name == "testsuite" {
+                    match suite.clone() {
+                        .Some(s) => {
+                            suite = .None
+                            suites.push(s)
+                        }
+                        .None => return .Err(scanner_err(sc.pos, "</testsuite> without opener")),
+                    }
+                }
+            }
+            JunitToken.Open(name, attrs, self_closing) => {
+                if name == "testsuite" {
+                    if suite.is_some() {
+                        return .Err(scanner_err(sc.pos, "nested <testsuite>"))
+                    }
+                    let built = TestSuiteResult {
+                        suite_name: nonempty_attr(attrs.view_of(), "name"),
+                        duration_secs: parse_duration_attr(attrs.view_of(), "time"),
+                        results: Vec.new<TestResult>(),
+                    }
+                    if self_closing {
+                        suites.push(built)
+                    } else {
+                        suite = .Some(built)
+                        stack.push(name.clone())
+                    }
+                } else if name == "testcase" {
+                    if suite.is_none() {
+                        return .Err(scanner_err(sc.pos, "<testcase> outside <testsuite>"))
+                    }
+                    if cur_test.is_some() {
+                        return .Err(scanner_err(sc.pos, "nested <testcase>"))
+                    }
+                    let test_name = match attr_value(attrs.view_of(), "name") {
+                        .Some(n) => {
+                            if n.is_empty() {
+                                return .Err(scanner_err(sc.pos, "<testcase> without name"))
+                            }
+                            n
+                        }
+                        .None => return .Err(scanner_err(sc.pos, "<testcase> without name")),
+                    }
+                    let built = TestResult {
+                        class_name: nonempty_attr(attrs.view_of(), "classname"),
+                        name: test_name,
+                        outcome: TestOutcome.Passed,
+                        duration_secs: parse_duration_attr(attrs.view_of(), "time"),
+                        failure: .None,
+                    }
+                    if self_closing {
+                        match suite.clone() {
+                            .Some(s0) => {
+                                let s = s0
+                                s.results.push(built)
+                                suite = .Some(s)
+                            }
+                            .None => {}
+                        }
+                    } else {
+                        cur_test = .Some(built)
+                        stack.push(name.clone())
+                    }
+                } else if name == "failure" || name == "error" || name == "skipped" {
+                    if cur_test.is_none() {
+                        return .Err(scanner_err(sc.pos, "<$name> outside <testcase>"))
+                    }
+                    if capture.is_some() {
+                        return .Err(scanner_err(sc.pos, "nested failure element"))
+                    }
+                    let outcome = if name == "error" {
+                        TestOutcome.Error
+                    } else if name == "skipped" {
+                        TestOutcome.Skipped
+                    } else {
+                        TestOutcome.Failed
+                    }
+                    let cap = FailureCapture {
+                        outcome,
+                        message_attr: attr_value(attrs.view_of(), "message"),
+                        type_attr: attr_value(attrs.view_of(), "type"),
+                        text: Vec.new<u32>(),
+                    }
+                    if self_closing {
+                        match cur_test.clone() {
+                            .Some(t0) => {
+                                let t = t0
+                                t.outcome = cap.outcome
+                                t.failure = .Some(capture_finish(move cap))
+                                cur_test = .Some(t)
+                            }
+                            .None => {}
+                        }
+                    } else {
+                        capture = .Some(cap)
+                        stack.push(name.clone())
+                    }
+                } else {
+                    if !self_closing {
+                        stack.push(name.clone())
+                    }
+                }
+            }
+        }
+    }
+    if !stack.is_empty() {
+        let top = stack[stack.len() - 1].clone()
+        return .Err(scanner_err(total_len, "unterminated <$top>"))
+    }
+    if suites.is_empty() {
+        return .Err(scanner_err(0, "no <testsuite> found"))
+    }
+    .Ok(suites)
+}
+
+fn utf8_len_of(scalars: [u32]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < scalars.len() {
+        n += scalar_utf8_width(scalars[i])
+        i += 1
+    }
+    n
+}
+
+// MARK: - Gradle console test events
+
+pub struct ConsoleFailure {
+    pub result: TestResult
+    pub stack_lines: Vec<str>
+}
+
+fn console_finish(move pending: ConsoleFailure) -> TestResult {
+    let existing = pending.result.failure.clone()
+    let trace: Option<str> = if pending.stack_lines.is_empty() {
+        .None
+    } else {
+        .Some(join_strs(pending.stack_lines.view_of(), "\n"))
+    }
+    let frame: (Option<str>, Option<u32>) = match trace.clone() {
+        .Some(t) => first_user_frame(scalars_of(t).view_of()),
+        .None => (.None, .None),
+    }
+    let from_lines: Option<str> = first_exception_code(pending.stack_lines.view_of())
+    let type_name: Option<str> = match existing.clone() {
+        .Some(f) => match f.type_name {
+            .Some(t) => .Some(t),
+            .None => from_lines,
+        },
+        .None => from_lines,
+    }
+    let message: str = match existing {
+        .Some(f) => {
+            if f.message.is_empty() {
+                "${pending.result.name} failed"
+            } else {
+                f.message
+            }
+        }
+        .None => "${pending.result.name} failed",
+    }
+    let result = pending.result
+    result.failure = .Some(TestFailure {
+        message,
+        type_name,
+        stack_trace: trace,
+        file: frame.0,
+        line: frame.1,
+    })
+    result
+}
+
+fn first_exception_code(lines: [str]) -> Option<str> {
+    let i: u64 = 0
+    while i < lines.len() {
+        let sc = scalars_of(lines[i])
+        let t = trim_range(sc.view_of())
+        match parse_junit_exception(sc.view_of(), t.0, t.1) {
+            .Some(pair) => return .Some(pair.0),
+            .None => {}
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn parse_console_header(scalars: [u32], lo: u64, hi: u64) -> Option<(u64, u64, TestOutcome)> {
+    let suffixes = [" PASSED", " FAILED", " SKIPPED"]
+    let outcomes = [TestOutcome.Passed, TestOutcome.Failed, TestOutcome.Skipped]
+    let w: u64 = 0
+    while w < 3 {
+        let suffix = scalars_of(suffixes[w])
+        if ends_with_range(scalars, lo, hi, suffix.view_of()) {
+            let dhi = hi - suffix.len()
+            let has_arrow: bool = find_sub(scalars, scalars_of(" > ").view_of(), lo).is_some()
+            let starts_gt: bool = lo < dhi && scalars[lo] == 62
+            if has_arrow && !starts_gt {
+                let t = trim_range_in(scalars, lo, dhi)
+                return .Some((t.0, t.1, outcomes[w]))
+            }
+            return .None
+        }
+        w += 1
+    }
+    .None
+}
+
+pub fn split_display(scalars: [u32], lo: u64, hi: u64) -> (Option<str>, str) {
+    match find_sub_last(scalars, scalars_of(" > ").view_of()) {
+        .Some(at) => {
+            if at >= lo && at + 3 <= hi {
+                let ct = trim_range_in(scalars, lo, at)
+                let nt = trim_range_in(scalars, at + 3, hi)
+                return (
+                    .Some(slice_to_str(scalars, ct.0, ct.1)),
+                    slice_to_str(scalars, nt.0, nt.1),
+                )
+            }
+            (.None, slice_to_str(scalars, trim_range_in(scalars, lo, hi).0, trim_range_in(scalars, lo, hi).1))
+        }
+        .None => {
+            let t = trim_range_in(scalars, lo, hi)
+            (.None, slice_to_str(scalars, t.0, t.1))
+        }
+    }
+}
+
+pub fn parse_gradle_console_tests(text: str) -> Vec<TestResult> {
+    let results = Vec.new<TestResult>()
+    let pending: Option<ConsoleFailure> = .None
+    let all = scalars_of(text)
+    let raw_lines = split_newlines(all.view_of())
+    let li: u64 = 0
+    while li < raw_lines.len() {
+        let raw = raw_lines[li].clone()
+        let bytes = encode_scalars_bytes(raw.view_of())
+        let stripped = decode_utf8_scalars(strip_ansi_bytes(bytes.view_of()).view_of())
+        let hi = stripped.len()
+        if hi > 0 && stripped[hi - 1] == 13 { hi -= 1 }
+        let lo: u64 = 0
+        match last_index_in(stripped.view_of(), 13, 0, hi) {
+            .Some(at) => lo = at + 1,
+            .None => {}
+        }
+        let line = Vec.new<u32>()
+        let si = lo
+        while si < hi {
+            line.push(stripped[si])
+            si += 1
+        }
+        let lv = line.view_of()
+        let lhi = lv.len()
+        let tt = trim_range_in(lv, 0, lhi)
+        let tlo = tt.0
+        let thi = tt.1
+        match parse_console_header(lv, tlo, thi) {
+            .Some(header) => {
+                match pending.clone() {
+                    .Some(p0) => {
+                        pending = .None
+                        results.push(console_finish(move p0))
+                    }
+                    .None => {}
+                }
+                let parts = split_display(lv, header.0, header.1)
+                let result = TestResult {
+                    class_name: parts.0,
+                    name: parts.1,
+                    outcome: header.2,
+                    duration_secs: .None,
+                    failure: .None,
+                }
+                if header.2 == TestOutcome.Failed {
+                    pending = .Some(ConsoleFailure { result, stack_lines: Vec.new<str>() })
+                } else {
+                    results.push(result)
+                }
+                li += 1
+                continue
+            }
+            .None => {}
+        }
+        match pending.clone() {
+            .Some(p0) => {
+                let terminator = tlo >= thi
+                    || starts_with_at(lv, tlo, scalars_of("> Task").view_of())
+                    || starts_with_at(lv, tlo, scalars_of("BUILD ").view_of())
+                    || is_junit_summary_line(lv, tlo, thi)
+                if terminator {
+                    pending = .None
+                    results.push(console_finish(move p0))
+                    li += 1
+                    continue
+                }
+                let np = p0
+                if np.result.failure.is_none() {
+                    match parse_junit_exception(lv, tlo, thi) {
+                        .Some(pair) => {
+                            let t = np.result.clone()
+                            t.failure = .Some(TestFailure {
+                                message: pair.1,
+                                type_name: .Some(pair.0),
+                                stack_trace: .None,
+                                file: .None,
+                                line: .None,
+                            })
+                            np.result = t
+                        }
+                        .None => {}
+                    }
+                }
+                if lhi > 0 && (lv[0] == 32 || lv[0] == 9)
+                    && np.stack_lines.len() < MAX_CONSOLE_STACK_LINES
+                {
+                    np.stack_lines.push(slice_to_str(lv, tlo, thi))
+                }
+                pending = .Some(np)
+            }
+            .None => {}
+        }
+        li += 1
+    }
+    match pending.clone() {
+        .Some(p0) => {
+            results.push(console_finish(move p0))
+        }
+        .None => {}
+    }
+    results
+}
+
+// MARK: - results -> problems mapping
+
+pub fn result_display_name(result: TestResult) -> str {
+    match result.class_name.clone() {
+        .Some(cls) => {
+            if cls.is_empty() {
+                result.name.clone()
+            } else {
+                "$cls > ${result.name}"
+            }
+        }
+        .None => result.name.clone(),
+    }
+}
+
+pub fn result_to_problem(result: TestResult) -> Option<Problem> {
+    if result.outcome != TestOutcome.Failed && result.outcome != TestOutcome.Error {
+        return .None
+    }
+    let failure = match result.failure.clone() {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    let display = result_display_name(result)
+    let message: str = match failure.type_name.clone() {
+        .Some(tn) => {
+            if tn == failure.message {
+                display
+            } else {
+                "$display: ${failure.message}"
+            }
+        }
+        .None => "$display: ${failure.message}",
+    }
+    let prob = match failure.file.clone() {
+        .Some(file) => match failure.line {
+            .Some(line) => located_problem(
+                Severity.Error, message, MatcherKind.Java, file, .Some(line), .None),
+            .None => make_problem(Severity.Error, message, MatcherKind.Java),
+        },
+        .None => make_problem(Severity.Error, message, MatcherKind.Java),
+    }
+    prob.code = failure.type_name.clone()
+    match failure.stack_trace.clone() {
+        .Some(trace) => {
+            let lines = rust_lines(scalars_of(trace).view_of())
+            let capped = Vec.new<str>()
+            let i: u64 = 0
+            while i < lines.len() && i < MAX_CONTEXT_LINES {
+                capped.push(encode_scalars(lines[i].view_of()))
+                i += 1
+            }
+            prob.context = capped
+        }
+        .None => {}
+    }
+    .Some(prob)
+}
+
+pub fn results_to_problems(results: [TestResult]) -> Vec<Problem> {
+    let out = Vec.new<Problem>()
+    let i: u64 = 0
+    while i < results.len() {
+        match result_to_problem(results[i].clone()) {
+            .Some(p) => out.push(p),
+            .None => {}
+        }
+        i += 1
+    }
+    out
+}

@@ -3,6 +3,7 @@
 // Every mutation copies the small chunk directory when the storage is shared by a snapshot,
 // while chunk byte buffers remain shared until touched.
 import Foundation
+import KestrelBufferBlood
 
 public let EDIT_LOG_PRUNE_THRESHOLD = 4096
 public let EDIT_LOG_RETAINED = 1024
@@ -27,28 +28,12 @@ internal struct Chunk: Equatable {
 
     init(bytes: [UInt8]) {
         self.bytes = bytes
-        var chars = 0
-        var utf16 = 0
-        var i = 0
-        let n = bytes.count
-        while i < n {
-            let (len, units) = Chunk.scalarInfo(bytes, i)
-            chars += 1
-            utf16 += units
-            i += len
+        // Packed (chars | utf16 << 32) from the Blood chunk scan.
+        let packed = bytes.withUnsafeBufferPointer {
+            kestrel_buffer_chunk_info($0.baseAddress, $0.count)
         }
-        charCount = chars
-        utf16Count = utf16
-    }
-
-    /// Returns (byte length, UTF-16 width) of the valid scalar starting at `i`.
-    @inline(__always)
-    static func scalarInfo(_ bytes: [UInt8], _ i: Int) -> (Int, Int) {
-        let b = bytes[i]
-        if b < 0x80 { return (1, 1) }
-        if b < 0xE0 { return (2, 1) }
-        if b < 0xF0 { return (3, 1) }
-        return (4, 2)
+        charCount = Int(packed & 0xFFFF_FFFF)
+        utf16Count = Int(packed >> 32)
     }
 }
 
@@ -57,6 +42,11 @@ final class RopeStorage {
     var totalChars: Int = 0
     var totalBytes: Int = 0
     var totalUTF16: Int = 0
+    /// Cached per-chunk (bytes, chars, utf16) directory for Blood locates;
+    /// rebuilt alongside the totals on every mutation.
+    private(set) var metaBytes: [UInt64] = []
+    private(set) var metaChars: [UInt64] = []
+    private(set) var metaUTF16: [UInt64] = []
     private var lineStartsCache: [Int]?
 
     init() {}
@@ -75,10 +65,16 @@ final class RopeStorage {
         totalChars = 0
         totalBytes = 0
         totalUTF16 = 0
+        metaBytes.removeAll(keepingCapacity: true)
+        metaChars.removeAll(keepingCapacity: true)
+        metaUTF16.removeAll(keepingCapacity: true)
         for c in chunks {
             totalChars += c.charCount
             totalBytes += c.bytes.count
             totalUTF16 += c.utf16Count
+            metaBytes.append(UInt64(c.bytes.count))
+            metaChars.append(UInt64(c.charCount))
+            metaUTF16.append(UInt64(c.utf16Count))
         }
         lineStartsCache = nil
     }
@@ -93,12 +89,10 @@ final class RopeStorage {
         var start = 0
         let n = bytes.count
         while start < n {
-            var end = min(start + maxChunkBytes, n)
-            if end < n {
-                // Back up to a scalar boundary.
-                while end > start && (bytes[end] & 0xC0) == 0x80 { end -= 1 }
-                if end == start { end = min(start + maxChunkBytes, n) }
-            }
+            // Chunk end at (or backed up to) a scalar boundary, in Blood.
+            let end = Int(bytes.withUnsafeBufferPointer {
+                kestrel_buffer_next_chunk_end($0.baseAddress, $0.count, UInt64(start), UInt64(maxChunkBytes))
+            })
             result.append(Chunk(bytes: Array(bytes[start..<end])))
             start = end
         }
@@ -109,15 +103,30 @@ final class RopeStorage {
     static func byteOffset(in chunk: Chunk, charRel: Int) -> Int {
         if charRel <= 0 { return 0 }
         if charRel >= chunk.charCount { return chunk.bytes.count }
-        var i = 0
-        var chars = 0
-        let bytes = chunk.bytes
-        while chars < charRel && i < bytes.count {
-            let (len, _) = Chunk.scalarInfo(bytes, i)
-            i += len
-            chars += 1
-        }
-        return i
+        return Int(chunk.bytes.withUnsafeBufferPointer {
+            kestrel_buffer_byte_offset_in_chunk($0.baseAddress, $0.count, UInt64(charRel))
+        })
+    }
+
+    /// Floor char count for a byte offset inside one chunk (Blood scan).
+    static func charsUpToByte(in chunk: Chunk, byteRel: Int) -> Int {
+        Int(chunk.bytes.withUnsafeBufferPointer {
+            kestrel_buffer_chars_up_to_byte($0.baseAddress, $0.count, UInt64(max(0, byteRel)))
+        })
+    }
+
+    /// UTF-16 units consumed by the first `charRel` scalars of one chunk.
+    static func utf16UpToChar(in chunk: Chunk, charRel: Int) -> Int {
+        Int(chunk.bytes.withUnsafeBufferPointer {
+            kestrel_buffer_utf16_up_to_char($0.baseAddress, $0.count, UInt64(max(0, charRel)))
+        })
+    }
+
+    /// Floor char count for a UTF-16 offset inside one chunk (Blood scan).
+    static func charUpToUTF16(in chunk: Chunk, utf16Rel: Int) -> Int {
+        Int(chunk.bytes.withUnsafeBufferPointer {
+            kestrel_buffer_char_up_to_utf16($0.baseAddress, $0.count, UInt64(max(0, utf16Rel)))
+        })
     }
 
     static func slice(_ bytes: [UInt8], from: Int, to: Int) -> [UInt8] {
@@ -136,44 +145,40 @@ final class RopeStorage {
 
     private func computeLineStarts() -> [Int] {
         var starts: [Int] = [0]
-        var charIndex = 0
+        var charIndex: UInt64 = 0
         var pendingCR = false
+        var out = [UInt64](repeating: 0, count: 64)
+        var outCount = [UInt32](repeating: 0, count: 1)
         for chunk in chunks {
-            let bytes = chunk.bytes
-            var i = 0
-            let n = bytes.count
-            while i < n {
-                let (len, _) = Chunk.scalarInfo(bytes, i)
-                let b = bytes[i]
-                if pendingCR {
-                    if b == 0x0A {
-                        // CRLF: the line started after LF.
-                        charIndex += 1
-                        i += len
-                        starts.append(charIndex)
-                        pendingCR = false
-                        continue
-                    } else {
-                        // Previous lone CR ended the line; line started at current char.
-                        starts.append(charIndex)
-                        pendingCR = false
+            // Starts appended per chunk <= charCount + 1; retry once if the
+            // needed-count report exceeds the scratch capacity.
+            var cap = max(64, chunk.charCount + 2)
+            var pending: UInt32 = 0
+            while true {
+                if out.count < cap { out = [UInt64](repeating: 0, count: cap) }
+                pending = chunk.bytes.withUnsafeBufferPointer { bp in
+                    out.withUnsafeMutableBufferPointer { op in
+                        outCount.withUnsafeMutableBufferPointer { cp in
+                            kestrel_buffer_line_starts_chunk(
+                                bp.baseAddress, bp.count,
+                                op.baseAddress, op.count,
+                                cp.baseAddress, cp.count,
+                                charIndex, pendingCR ? 1 : 0
+                            )
+                        }
                     }
                 }
-                if b == 0x0D {
-                    pendingCR = true
-                    charIndex += 1
-                } else if b == 0x0A {
-                    charIndex += 1
-                    starts.append(charIndex)
-                } else {
-                    charIndex += 1
+                let needed = Int(outCount[0])
+                if needed <= cap {
+                    starts.append(contentsOf: out[0..<needed].map { Int($0) })
+                    break
                 }
-                i += len
+                cap = needed
             }
+            pendingCR = pending != 0
+            charIndex += UInt64(chunk.charCount)
         }
-        if pendingCR {
-            starts.append(charIndex)
-        }
+        if pendingCR { starts.append(Int(charIndex)) }
         return starts
     }
 
@@ -186,113 +191,107 @@ final class RopeStorage {
     @inline(__always)
     func clampUTF16(_ u: Int) -> Int { max(0, min(u, totalUTF16)) }
 
+    /// out = [chunk index, char rel, byte prefix, char prefix, utf16 prefix]
+    private func locateChar(_ target: Int) -> [UInt64] {
+        var out = [UInt64](repeating: 0, count: 5)
+        metaChars.withUnsafeBufferPointer { cp in
+            metaBytes.withUnsafeBufferPointer { bp in
+                metaUTF16.withUnsafeBufferPointer { up in
+                    out.withUnsafeMutableBufferPointer { op in
+                        _ = kestrel_buffer_locate_char(
+                            cp.baseAddress, cp.count,
+                            bp.baseAddress, bp.count,
+                            up.baseAddress, up.count,
+                            UInt64(target),
+                            op.baseAddress, op.count
+                        )
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    /// out = [chunk index, byte rel, char prefix]
+    private func locateByte(_ target: Int) -> [UInt64] {
+        var out = [UInt64](repeating: 0, count: 3)
+        metaBytes.withUnsafeBufferPointer { bp in
+            metaChars.withUnsafeBufferPointer { cp in
+                out.withUnsafeMutableBufferPointer { op in
+                    _ = kestrel_buffer_locate_byte(
+                        bp.baseAddress, bp.count,
+                        cp.baseAddress, cp.count,
+                        UInt64(target),
+                        op.baseAddress, op.count
+                    )
+                }
+            }
+        }
+        return out
+    }
+
+    /// out = [chunk index, utf16 rel, char prefix]
+    private func locateUTF16(_ target: Int) -> [UInt64] {
+        var out = [UInt64](repeating: 0, count: 3)
+        metaUTF16.withUnsafeBufferPointer { up in
+            metaChars.withUnsafeBufferPointer { cp in
+                out.withUnsafeMutableBufferPointer { op in
+                    _ = kestrel_buffer_locate_utf16(
+                        up.baseAddress, up.count,
+                        cp.baseAddress, cp.count,
+                        UInt64(target),
+                        op.baseAddress, op.count
+                    )
+                }
+            }
+        }
+        return out
+    }
+
     func charToByte(_ charOffset: Int) -> Int {
         let target = clampChar(charOffset)
         if target == 0 { return 0 }
         if target == totalChars { return totalBytes }
-        var chars = 0
-        var bytes = 0
-        for chunk in chunks {
-            let next = chars + chunk.charCount
-            if target < next {
-                let rel = target - chars
-                return bytes + RopeStorage.byteOffset(in: chunk, charRel: rel)
-            }
-            if target == next {
-                return bytes + chunk.bytes.count
-            }
-            chars = next
-            bytes += chunk.bytes.count
-        }
-        return totalBytes
+        let located = locateChar(target)
+        let chunk = chunks[Int(located[0])]
+        let rel = Int(located[1])
+        if rel == chunk.charCount { return Int(located[2]) + chunk.bytes.count }
+        return Int(located[2]) + RopeStorage.byteOffset(in: chunk, charRel: rel)
     }
 
     func byteToChar(_ byteOffset: Int) -> Int {
         let target = clampByte(byteOffset)
         if target == 0 { return 0 }
-        var chars = 0
-        var bytes = 0
-        for chunk in chunks {
-            let cb = chunk.bytes.count
-            if target < bytes + cb {
-                let rel = target - bytes
-                let chunkBytes = chunk.bytes
-                var i = 0
-                var c = 0
-                while i < chunkBytes.count && i <= rel {
-                    let (len, _) = Chunk.scalarInfo(chunkBytes, i)
-                    if i + len > rel {
-                        return chars + c
-                    }
-                    i += len
-                    c += 1
-                }
-                return chars + c
-            }
-            if target == bytes + cb { return chars + chunk.charCount }
-            chars += chunk.charCount
-            bytes += cb
-        }
-        return totalChars
+        let located = locateByte(target)
+        let idx = Int(located[0])
+        if idx >= chunks.count { return totalChars }
+        let chunk = chunks[idx]
+        let rel = Int(located[1])
+        if rel == chunk.bytes.count { return Int(located[2]) + chunk.charCount }
+        return Int(located[2]) + RopeStorage.charsUpToByte(in: chunk, byteRel: rel)
     }
 
     func charToUTF16(_ charOffset: Int) -> Int {
         let target = clampChar(charOffset)
         if target == 0 { return 0 }
         if target == totalChars { return totalUTF16 }
-        var chars = 0
-        var units = 0
-        for chunk in chunks {
-            let next = chars + chunk.charCount
-            if target < next {
-                let rel = target - chars
-                var i = 0
-                var c = 0
-                let bytes = chunk.bytes
-                while c < rel && i < bytes.count {
-                    let (len, u) = Chunk.scalarInfo(bytes, i)
-                    i += len
-                    units += u
-                    c += 1
-                }
-                return units
-            }
-            if target == next { return units + chunk.utf16Count }
-            chars = next
-            units += chunk.utf16Count
-        }
-        return totalUTF16
+        let located = locateChar(target)
+        let chunk = chunks[Int(located[0])]
+        let rel = Int(located[1])
+        if rel == chunk.charCount { return Int(located[4]) + chunk.utf16Count }
+        return Int(located[4]) + RopeStorage.utf16UpToChar(in: chunk, charRel: rel)
     }
 
     func utf16ToChar(_ utf16Offset: Int) -> Int {
         let target = clampUTF16(utf16Offset)
         if target == 0 { return 0 }
-        var chars = 0
-        var units = 0
-        for chunk in chunks {
-            let next = units + chunk.utf16Count
-            if target < next {
-                let rel = target - units
-                var i = 0
-                var c = 0
-                var u = 0
-                let bytes = chunk.bytes
-                while i < bytes.count && u < rel {
-                    let (len, width) = Chunk.scalarInfo(bytes, i)
-                    if u + width > rel {
-                        return chars + c
-                    }
-                    u += width
-                    i += len
-                    c += 1
-                }
-                return chars + c
-            }
-            if target == next { return chars + chunk.charCount }
-            chars += chunk.charCount
-            units = next
-        }
-        return totalChars
+        let located = locateUTF16(target)
+        let idx = Int(located[0])
+        if idx >= chunks.count { return totalChars }
+        let chunk = chunks[idx]
+        let rel = Int(located[1])
+        if rel == chunk.utf16Count { return Int(located[2]) + chunk.charCount }
+        return Int(located[2]) + RopeStorage.charUpToUTF16(in: chunk, utf16Rel: rel)
     }
 
     // MARK: Slicing

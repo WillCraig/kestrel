@@ -1,0 +1,219 @@
+namespace kestrel.buffer
+
+// Port of the byte-scan core of KestrelBuffer's RopeStorage (Buffer.swift):
+// chunk scalar info, within-chunk index conversions, chunk boundary
+// selection, line-start computation, and chunk-directory location over
+// per-chunk (bytes, chars, utf16) metadata. Inputs are valid UTF-8 chunk
+// bytes; every function is total and clamping like the Swift originals.
+// Swift owns the chunk directory and storage lifetime; these functions are
+// pure scans over caller-owned slices (zero-copy across FFI).
+
+pub const MAX_CHUNK_BYTES: u64 = 16384
+
+@inline
+pub fn scalar_len(b: u8) -> u64 {
+    if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+}
+
+@inline
+pub fn scalar_utf16_width(b: u8) -> u64 {
+    if b < 0xF0 { 1 } else { 2 }
+}
+
+// (byte length, UTF-16 width) of the scalar starting at `i`.
+pub fn scalar_info(bytes: [u8], i: u64) -> (u64, u64) {
+    let b = bytes[i]
+    (scalar_len(b), scalar_utf16_width(b))
+}
+
+// (charCount, utf16Count) over a whole chunk.
+pub fn chunk_counts(bytes: [u8]) -> (u64, u64) {
+    let chars: u64 = 0
+    let units: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        chars += 1
+        units += scalar_utf16_width(b)
+        i += scalar_len(b)
+    }
+    (chars, units)
+}
+
+// Byte offset of char `char_rel` inside one chunk (clamped to chunk size).
+pub fn byte_offset_in_chunk(bytes: [u8], char_rel: u64) -> u64 {
+    if char_rel == 0 { return 0 }
+    let i: u64 = 0
+    let chars: u64 = 0
+    while chars < char_rel && i < bytes.len() {
+        i += scalar_len(bytes[i])
+        chars += 1
+    }
+    if i > bytes.len() { bytes.len() } else { i }
+}
+
+// Floor char count for a byte offset inside one chunk (byteToChar inner scan):
+// a byte offset landing mid-scalar counts the chars fully before it.
+pub fn chars_up_to_byte(bytes: [u8], byte_rel: u64) -> u64 {
+    let i: u64 = 0
+    let c: u64 = 0
+    while i < bytes.len() && i <= byte_rel {
+        let len = scalar_len(bytes[i])
+        if i + len > byte_rel { return c }
+        i += len
+        c += 1
+    }
+    c
+}
+
+// UTF-16 units consumed by the first `char_rel` scalars of one chunk.
+pub fn utf16_up_to_char(bytes: [u8], char_rel: u64) -> u64 {
+    let i: u64 = 0
+    let c: u64 = 0
+    let units: u64 = 0
+    while c < char_rel && i < bytes.len() {
+        let b = bytes[i]
+        i += scalar_len(b)
+        units += scalar_utf16_width(b)
+        c += 1
+    }
+    units
+}
+
+// Floor char count for a UTF-16 offset inside one chunk (utf16ToChar inner
+// scan): an offset landing mid-surrogate-pair counts chars before it.
+pub fn char_up_to_utf16(bytes: [u8], utf16_rel: u64) -> u64 {
+    let i: u64 = 0
+    let c: u64 = 0
+    let u: u64 = 0
+    while i < bytes.len() && u < utf16_rel {
+        let b = bytes[i]
+        let width = scalar_utf16_width(b)
+        if u + width > utf16_rel { return c }
+        u += width
+        i += scalar_len(b)
+        c += 1
+    }
+    c
+}
+
+// End offset of the next makeChunks chunk starting at `start`: at most
+// `max_bytes` bytes, backed up to a scalar boundary unless that would empty
+// the chunk.
+pub fn next_chunk_end(bytes: [u8], start: u64, max_bytes: u64) -> u64 {
+    let n = bytes.len()
+    let want = start + max_bytes
+    let raw_end = if want < n { want } else { n }
+    let end: u64 = raw_end
+    if end < n {
+        while end > start && end < n && (bytes[end] & 0xC0) == 0x80 { end -= 1 }
+        if end == start { return raw_end }
+    }
+    end
+}
+
+// Appends line-start char offsets found in one chunk to `starts` (which the
+// caller seeds with [0] and feeds chunk by chunk). `char_index` is the char
+// offset of the chunk start; `pending_cr` carries a trailing CR from the
+// previous chunk. Returns (char index past this chunk, pending CR at end).
+pub fn line_starts_in_chunk(
+    bytes: [u8],
+    mut starts: Vec<u64>,
+    char_index: u64,
+    pending_cr: bool
+) -> (u64, bool) {
+    let i: u64 = 0
+    let ci: u64 = char_index
+    let pending: bool = pending_cr
+    while i < bytes.len() {
+        let b = bytes[i]
+        let len = scalar_len(b)
+        if pending {
+            if b == 0x0A {
+                ci += 1
+                i += len
+                starts.push(ci)
+                pending = false
+                continue
+            } else {
+                starts.push(ci)
+                pending = false
+            }
+        }
+        if b == 0x0D {
+            pending = true
+            ci += 1
+        } else if b == 0x0A {
+            ci += 1
+            starts.push(ci)
+        } else {
+            ci += 1
+        }
+        i += len
+    }
+    (ci, pending)
+}
+
+// Locates a char offset in the chunk directory. Returns
+// (chunk index, char rel inside chunk, byte prefix before chunk,
+// char prefix before chunk, utf16 prefix before chunk). A target exactly
+// at a chunk end reports that chunk with rel == its char count. Past-end
+// targets report the chunk count as index; callers clamp and early-return
+// totals like the Swift originals.
+pub fn locate_char(
+    chunk_chars: [u64],
+    chunk_bytes: [u64],
+    chunk_utf16: [u64],
+    target: u64
+) -> (u64, u64, u64, u64, u64) {
+    let idx: u64 = 0
+    let chars: u64 = 0
+    let byte_acc: u64 = 0
+    let unit_acc: u64 = 0
+    while idx < chunk_chars.len() {
+        let cc = chunk_chars[idx]
+        let next = chars + cc
+        if target < next { return (idx, target - chars, byte_acc, chars, unit_acc) }
+        if target == next { return (idx, cc, byte_acc, chars, unit_acc) }
+        chars = next
+        byte_acc += chunk_bytes[idx]
+        unit_acc += chunk_utf16[idx]
+        idx += 1
+    }
+    (idx, 0, byte_acc, chars, unit_acc)
+}
+
+// Locates a byte offset. Returns (chunk index, byte rel inside chunk,
+// char prefix before chunk); rel == chunk byte count means exact chunk end.
+pub fn locate_byte(chunk_bytes: [u64], chunk_chars: [u64], target: u64) -> (u64, u64, u64) {
+    let idx: u64 = 0
+    let chars: u64 = 0
+    let byte_acc: u64 = 0
+    while idx < chunk_bytes.len() {
+        let cb = chunk_bytes[idx]
+        if target < byte_acc + cb { return (idx, target - byte_acc, chars) }
+        if target == byte_acc + cb { return (idx, cb, chars) }
+        chars += chunk_chars[idx]
+        byte_acc += cb
+        idx += 1
+    }
+    (idx, 0, chars)
+}
+
+// Locates a UTF-16 offset. Returns (chunk index, utf16 rel inside chunk,
+// char prefix before chunk); rel == chunk utf16 count means exact chunk end.
+pub fn locate_utf16(chunk_utf16: [u64], chunk_chars: [u64], target: u64) -> (u64, u64, u64) {
+    let idx: u64 = 0
+    let chars: u64 = 0
+    let units: u64 = 0
+    while idx < chunk_utf16.len() {
+        let cu = chunk_utf16[idx]
+        let next = units + cu
+        if target < next { return (idx, target - units, chars) }
+        if target == next { return (idx, cu, chars) }
+        chars += chunk_chars[idx]
+        units = next
+        idx += 1
+    }
+    (idx, 0, chars)
+}

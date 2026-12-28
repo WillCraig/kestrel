@@ -1,0 +1,571 @@
+namespace kestrel.syntax
+
+// Port of KestrelSyntax Indent.swift pure parts: suggestIndent and
+// lineIndent over raw bytes. Unicode-whitespace trimming mirrors
+// CharacterSet.whitespacesAndNewlines; multi-byte scalars are decoded
+// where Swift compared whole Characters, and byte-wise comparison is
+// equivalent where Swift only compared against ASCII.
+
+fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn snap_b(src: [u8], offset: i64) -> i64 {
+    let n = src.len().to_i64()
+    let o: i64 = clamp_i64(offset, 0, n)
+    while o > 0 && o < n && (src[o.to_u64()].to_i64() & 192) == 128 {
+        o -= 1
+    }
+    o
+}
+
+fn line_start_of(src: [u8], offset: i64) -> i64 {
+    let n = src.len().to_i64()
+    let i: i64 = clamp_i64(offset, 0, n)
+    while i > 0 {
+        if src[(i - 1).to_u64()].to_i64() == 10 { return i }
+        i -= 1
+    }
+    0
+}
+
+fn line_end_of(src: [u8], offset: i64) -> i64 {
+    let n = src.len().to_i64()
+    let i: i64 = clamp_i64(offset, 0, n)
+    while i < n {
+        if src[i.to_u64()].to_i64() == 10 { return i }
+        i += 1
+    }
+    n
+}
+
+fn leading_ws_len(src: [u8], a: i64, b: i64) -> i64 {
+    let i: i64 = a
+    while i < b {
+        let v = src[i.to_u64()].to_i64()
+        if v != 32 && v != 9 { break }
+        i += 1
+    }
+    i - a
+}
+
+fn decode_at(src: [u8], i: i64) -> (u32, i64) {
+    let n = src.len().to_i64()
+    let b0 = src[i.to_u64()].to_u32()
+    if b0 < 128 {
+        return (b0, 1)
+    }
+    if b0 >= 194 && b0 <= 223 && i + 1 < n {
+        let s = ((b0 & 31) << 6) | (src[(i + 1).to_u64()].to_u32() & 63)
+        return (s, 2)
+    }
+    if b0 >= 224 && b0 <= 239 && i + 2 < n {
+        let s = ((b0 & 15) << 12) | ((src[(i + 1).to_u64()].to_u32() & 63) << 6) | (src[(i + 2).to_u64()].to_u32() & 63)
+        return (s, 3)
+    }
+    if b0 >= 240 && b0 <= 244 && i + 3 < n {
+        let s = ((b0 & 7) << 18) | ((src[(i + 1).to_u64()].to_u32() & 63) << 12) | ((src[(i + 2).to_u64()].to_u32() & 63) << 6) | (src[(i + 3).to_u64()].to_u32() & 63)
+        return (s, 4)
+    }
+    (65533, 1)
+}
+
+fn is_ws_scalar(s: u32) -> bool {
+    (s >= 9 && s <= 13) || s == 32 || s == 133 || s == 160 || s == 5760
+        || (s >= 8192 && s <= 8202) || s == 8232 || s == 8233 || s == 8239 || s == 8287 || s == 12288
+}
+
+fn trim_is_empty(src: [u8], a: i64, b: i64) -> bool {
+    let i: i64 = a
+    while i < b {
+        let pair = decode_at(src, i)
+        if !is_ws_scalar(pair.0) { return false }
+        i += pair.1
+    }
+    true
+}
+
+fn previous_nonblank(src: [u8], line_start: i64) -> (i64, i64, bool) {
+    let n = src.len().to_i64()
+    if line_start <= 0 { return (0, 0, false) }
+    let end0 = line_start - 1
+    let end: i64 = if end0 < n { end0 } else { n }
+    while true {
+        let start = line_start_of(src, end)
+        if start < end && !trim_is_empty(src, start, end) {
+            return (start, end, true)
+        }
+        if start == 0 { return (0, 0, false) }
+        end = start - 1
+    }
+    (0, 0, false)
+}
+
+fn all_byte(src: [u8], a: i64, b: i64, value: i64) -> bool {
+    let i: i64 = a
+    while i < b {
+        if src[i.to_u64()].to_i64() != value { return false }
+        i += 1
+    }
+    true
+}
+
+fn copy_range(src: [u8], a: i64, b: i64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>((b - a).to_u64())
+    let i: i64 = a
+    while i < b {
+        out.push(src[i.to_u64()])
+        i += 1
+    }
+    out
+}
+
+fn bytes_eq_slice(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn unit_is_tab(unit: [u8]) -> bool {
+    unit.len() == 1 && unit[0] == 9
+}
+
+pub fn default_unit_bytes(lang: i64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(4)
+    if lang == LANG_TS || lang == LANG_TSX {
+        out.push(32)
+        out.push(32)
+    } else {
+        out.push(32)
+        out.push(32)
+        out.push(32)
+        out.push(32)
+    }
+    out
+}
+
+fn level_for_base(src: [u8], base_a: i64, base_b: i64, unit: [u8], fallback: [u8]) -> Vec<u8> {
+    let base_len = base_b - base_a
+    if base_len > 0 && all_byte(src, base_a, base_b, 9) {
+        let out = Vec.with_capacity<u8>(1)
+        out.push(9)
+        return out
+    }
+    if unit_is_tab(unit) && base_len > 0 && all_byte(src, base_a, base_b, 32) {
+        return copy_range_of(fallback)
+    }
+    copy_range_of(unit)
+}
+
+fn copy_range_of(slice: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(slice.len())
+    for b in slice {
+        out.push(b)
+    }
+    out
+}
+
+fn space_level_fallback(src: [u8], prev_a: i64, prev_b: i64, prev_line_start: i64, lang: i64) -> Vec<u8> {
+    let base_b = prev_a + leading_ws_len(src, prev_a, prev_b)
+    let above = previous_nonblank(src, prev_line_start)
+    if above.2 {
+        let above_b = above.0 + leading_ws_len(src, above.0, above.1)
+        let base_len = base_b - prev_a
+        let above_len = above_b - above.0
+        if base_len > 0 && all_byte(src, prev_a, base_b, 32) && all_byte(src, above.0, above_b, 32) && base_len > above_len {
+            let ok: bool = true
+            let i: i64 = 0
+            while i < above_len {
+                if src[(prev_a + i).to_u64()] != src[(above.0 + i).to_u64()] { ok = false }
+                i += 1
+            }
+            // Swift uses the byte length of above indentation here; the
+            // guard above already ensured base is longer, and the prefix
+            // is all spaces when ok holds.
+            if ok {
+                return copy_range(src, prev_a + above_len, base_b)
+            }
+        }
+    }
+    default_unit_bytes(lang)
+}
+
+fn infer_source_level(src: [u8], unit: [u8]) -> Vec<u8> {
+    let n = src.len().to_i64()
+    let mut_min: i64 = -1
+    let line_start: i64 = 0
+    while line_start <= n {
+        let line_end: i64 = line_start
+        while line_end < n && src[line_end.to_u64()].to_i64() != 10 {
+            line_end += 1
+        }
+        if !trim_is_empty(src, line_start, line_end) {
+            let ilen = leading_ws_len(src, line_start, line_end)
+            if ilen > 0 {
+                if all_byte(src, line_start, line_start + ilen, 9) {
+                    if mut_min < 0 {
+                        let out = Vec.with_capacity<u8>(1)
+                        out.push(9)
+                        return out
+                    }
+                } else if all_byte(src, line_start, line_start + ilen, 32) {
+                    if mut_min < 0 || ilen < mut_min { mut_min = ilen }
+                }
+            }
+        }
+        if line_end >= n { break }
+        line_start = line_end + 1
+    }
+    if unit_is_tab(unit) && mut_min >= 0 {
+        let out = Vec.with_capacity<u8>(mut_min.to_u64())
+        let i: i64 = 0
+        while i < mut_min {
+            out.push(32)
+            i += 1
+        }
+        return out
+    }
+    copy_range_of(unit)
+}
+
+fn has_suffix_bytes(indent: [u8], unit: [u8]) -> bool {
+    if unit.is_empty() || indent.len() < unit.len() { return false }
+    let base = indent.len() - unit.len()
+    let i: u64 = 0
+    while i < unit.len() {
+        if indent[base + i] != unit[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn remove_one_level(move indent: Vec<u8>, unit: [u8]) -> Vec<u8> {
+    let has_suffix: bool = !unit.is_empty() && indent.len() >= unit.len()
+    if has_suffix {
+        let base = indent.len() - unit.len()
+        let i: u64 = 0
+        while i < unit.len() {
+            if indent[base + i] != unit[i] {
+                has_suffix = false
+            }
+            i += 1
+        }
+    }
+    if has_suffix {
+        let new_len = indent.len() - unit.len()
+        indent.truncate(new_len)
+        return indent
+    }
+    let spaces_to_strip: u64 = if !unit.is_empty() && all_byte(unit, 0, unit.len().to_i64(), 32) { unit.len() } else { 1 }
+    let stripped: u64 = 0
+    while stripped < spaces_to_strip {
+        if indent.is_empty() { break }
+        let last = indent[indent.len() - 1]
+        if last == 32 {
+            let nl = indent.len() - 1
+            indent.truncate(nl)
+            stripped += 1
+        } else if last == 9 {
+            let nl = indent.len() - 1
+            indent.truncate(nl)
+            break
+        } else {
+            break
+        }
+    }
+    indent
+}
+
+fn adjust_indent(src: [u8], base_a: i64, base_b: i64, level: [u8], delta: i64) -> Vec<u8> {
+    let out = copy_range(src, base_a, base_b)
+    if delta > 0 {
+        let times: i64 = 0
+        while times < delta {
+            for b in level {
+                out.push(b)
+            }
+            times += 1
+        }
+        return out
+    }
+    if delta < 0 {
+        let cur = out
+        let times: i64 = 0
+        while times < -delta {
+            cur = remove_one_level(move cur, level)
+            times += 1
+        }
+        return cur
+    }
+    out
+}
+
+fn last_two_significant(src: [u8], a: i64, b: i64, python: bool) -> (i64, i64) {
+    let mut_last: i64 = -1
+    let second_last: i64 = -1
+    let i: i64 = a
+    while i < b {
+        let byte = src[i.to_u64()].to_i64()
+        if python && byte == 35 { break }
+        if !python && byte == 47 && i + 1 < b && src[(i + 1).to_u64()].to_i64() == 47 { break }
+        if !python && byte == 47 && i + 1 < b && src[(i + 1).to_u64()].to_i64() == 42 {
+            let j: i64 = i + 2
+            while j + 1 < b && !(src[j.to_u64()].to_i64() == 42 && src[(j + 1).to_u64()].to_i64() == 47) {
+                j += 1
+            }
+            let ni = j + 2
+            i = if ni < b { ni } else { b }
+            continue
+        }
+        let quote: i64 = if byte == 34 || byte == 39 || (!python && byte == 96) { byte } else { -1 }
+        if quote >= 0 {
+            let j: i64 = i + 1
+            while j < b {
+                let c = src[j.to_u64()].to_i64()
+                if c == 92 {
+                    j += 2
+                } else if c == quote {
+                    j += 1
+                    break
+                } else if c == 10 {
+                    break
+                } else {
+                    j += 1
+                }
+            }
+            second_last = mut_last
+            mut_last = quote
+            i = if j < b { j } else { b }
+            continue
+        }
+        if !is_ws_b(byte) && byte != 13 {
+            second_last = mut_last
+            mut_last = byte
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    (second_last, mut_last)
+}
+
+fn ends_with_arrow(src: [u8], a: i64, b: i64, python: bool) -> bool {
+    let pair = last_two_significant(src, a, b, python)
+    pair.0 == 45 && pair.1 == 62
+}
+
+fn inside_java_text_block(src: [u8], offset: i64) -> bool {
+    let n = src.len().to_i64()
+    let end: i64 = clamp_i64(offset, 0, n)
+    let state: i64 = 0
+    let i: i64 = 0
+    while i < end {
+        let b = src[i.to_u64()].to_i64()
+        if state == 0 {
+            if b == 47 && at(src, i.to_u64() + 1) == 47 {
+                state = 1
+                i += 2
+            } else if b == 47 && at(src, i.to_u64() + 1) == 42 {
+                state = 2
+                i += 2
+            } else if b == 34 && at(src, i.to_u64() + 1) == 34 && at(src, i.to_u64() + 2) == 34 {
+                state = 5
+                i += 3
+            } else if b == 34 {
+                state = 3
+                i += 1
+            } else if b == 39 {
+                state = 4
+                i += 1
+            } else {
+                i += 1
+            }
+        } else if state == 1 {
+            if b == 10 { state = 0 }
+            i += 1
+        } else if state == 2 {
+            if b == 42 && at(src, i.to_u64() + 1) == 47 {
+                state = 0
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if state == 3 || state == 4 {
+            let quote: i64 = if state == 3 { 34 } else { 39 }
+            if b == 92 {
+                i += 2
+            } else if b == 10 {
+                state = 0
+                i += 1
+            } else if b == quote {
+                state = 0
+                i += 1
+            } else {
+                i += 1
+            }
+        } else {
+            if b == 92 {
+                i += 2
+            } else if b == 34 && at(src, i.to_u64() + 1) == 34 && at(src, i.to_u64() + 2) == 34 {
+                state = 0
+                i += 3
+            } else {
+                i += 1
+            }
+        }
+    }
+    state == 5
+}
+
+fn is_dedent_word(src: [u8], a: i64, b: i64) -> bool {
+    let wl = b - a
+    if wl == 4 {
+        return bytes_eq_slice(src[a.to_u64()..b.to_u64()], [101, 108, 115, 101])
+    }
+    if wl == 5 {
+        return bytes_eq_slice(src[a.to_u64()..b.to_u64()], [101, 108, 105, 102])
+    }
+    if wl == 6 {
+        return bytes_eq_slice(src[a.to_u64()..b.to_u64()], [101, 120, 99, 101, 112, 116])
+    }
+    if wl == 7 {
+        return bytes_eq_slice(src[a.to_u64()..b.to_u64()], [102, 105, 110, 97, 108, 108, 121])
+    }
+    false
+}
+
+fn first_word_at(src: [u8], a: i64, b: i64) -> (i64, i64) {
+    let end: i64 = a
+    while end < b {
+        let v = src[end.to_u64()].to_i64()
+        if is_alnum_b(v) || v == 95 {
+            end += 1
+        } else {
+            break
+        }
+    }
+    (a, end)
+}
+
+fn first_word_after_ws(src: [u8], a: i64, b: i64) -> (i64, i64) {
+    let i: i64 = a
+    while i < b {
+        let pair = decode_at(src, i)
+        if !is_ws_scalar(pair.0) {
+            return first_word_at(src, i, b)
+        }
+        i += pair.1
+    }
+    (i, i)
+}
+
+fn empty_vec() -> Vec<u8> {
+    Vec.with_capacity<u8>(0)
+}
+
+fn scan_depth_before(src: [u8], lang: i64, end: i64, byte: i64) -> i64 {
+    let scan = bracket_scan(src, lang, end)
+    let opens = scan.opens
+    let closes = scan.closes
+    depth_before_events(opens.view_of(), closes.view_of(), byte)
+}
+
+pub fn suggest_indent_blood(src: [u8], byte_offset: i64, lang: i64, unit: [u8]) -> Vec<u8> {
+    let offset = snap_b(src, byte_offset)
+    let line_start = line_start_of(src, offset)
+    let rem_b = line_end_of(src, offset)
+    let frag_empty = trim_is_empty(src, line_start, offset)
+    let found_prev = previous_nonblank(src, line_start)
+    if frag_empty && !found_prev.2 { return empty_vec() }
+    let prev_a: i64 = if frag_empty { found_prev.0 } else { line_start }
+    let prev_b: i64 = if frag_empty { found_prev.1 } else { offset }
+    let prev_line_start: i64 = if frag_empty { found_prev.0 } else { line_start }
+    let base_b = prev_a + leading_ws_len(src, prev_a, prev_b)
+    if lang == LANG_JAVA && inside_java_text_block(src, offset) {
+        return copy_range(src, prev_a, base_b)
+    }
+    let python = lang == LANG_PYTHON
+    let delta: i64 = 0
+    let last = last_two_significant(src, prev_a, prev_b, python).1
+    if last >= 0 && kind_from_open(last) >= 0 { delta += 1 }
+    if lang == LANG_JAVA && ends_with_arrow(src, prev_a, prev_b, python) { delta += 1 }
+    if python {
+        let balanced = scan_depth_before(src, lang, offset, prev_line_start) == scan_depth_before(src, lang, offset, offset)
+        if balanced && last == 58 { delta += 1 }
+        if balanced && last == 92 { delta += 1 }
+        let w = first_word_after_ws(src, offset, rem_b)
+        if is_dedent_word(src, w.0, w.1) { delta -= 1 }
+    }
+    let rem_idx: i64 = offset
+    while rem_idx < rem_b {
+        let v = src[rem_idx.to_u64()].to_i64()
+        if v != 32 && v != 9 && v != 13 { break }
+        rem_idx += 1
+    }
+    if rem_idx < rem_b && kind_from_close(src[rem_idx.to_u64()].to_i64()) >= 0 {
+        delta -= 1
+    }
+    let fallback = space_level_fallback(src, prev_a, prev_b, prev_line_start, lang)
+    let level = level_for_base(src, prev_a, base_b, unit, fallback.view_of())
+    adjust_indent(src, prev_a, base_b, level.view_of(), delta)
+}
+
+pub fn line_indent_blood(src: [u8], line_offset: i64, lang: i64, unit: [u8]) -> Vec<u8> {
+    let offset = snap_b(src, line_offset)
+    let start = line_start_of(src, offset)
+    let end = line_end_of(src, offset)
+    let trim_idx: i64 = start
+    while trim_idx < end {
+        let v = src[trim_idx.to_u64()].to_i64()
+        if v != 32 && v != 9 && v != 13 { break }
+        trim_idx += 1
+    }
+    if trim_idx >= end {
+        return copy_range(src, start, start + leading_ws_len(src, start, end))
+    }
+    let first_byte = trim_idx
+    let first_val = src[first_byte.to_u64()].to_i64()
+    if lang == LANG_JAVA && inside_java_text_block(src, first_byte) {
+        return copy_range(src, start, start + leading_ws_len(src, start, end))
+    }
+    let python = lang == LANG_PYTHON
+    if python {
+        let prev = previous_nonblank(src, start)
+        if !prev.2 { return empty_vec() }
+        let delta: i64 = 0
+        let balanced = scan_depth_before(src, lang, end, prev.0) == scan_depth_before(src, lang, end, start)
+        let last = last_two_significant(src, prev.0, prev.1, python).1
+        if balanced && (last == 58 || last == 92) { delta += 1 }
+        let w = first_word_at(src, first_byte, end)
+        if is_dedent_word(src, w.0, w.1) { delta -= 1 }
+        let base_b = prev.0 + leading_ws_len(src, prev.0, prev.1)
+        let fallback = space_level_fallback(src, prev.0, prev.1, prev.0, lang)
+        let level = level_for_base(src, prev.0, base_b, unit, fallback.view_of())
+        return adjust_indent(src, prev.0, base_b, level.view_of(), delta)
+    }
+    let mut_depth: i64 = scan_depth_before(src, lang, first_byte + 1, first_byte)
+    if first_val >= 0 && first_val < 128 && kind_from_close(first_val) >= 0 {
+        mut_depth -= 1
+    }
+    if lang == LANG_JAVA {
+        let prev = previous_nonblank(src, start)
+        if prev.2 && ends_with_arrow(src, prev.0, prev.1, python) {
+            mut_depth += 1
+        }
+    }
+    let unit2 = infer_source_level(src, unit)
+    if mut_depth <= 0 { return empty_vec() }
+    let out = Vec.with_capacity<u8>(unit2.len() * mut_depth.to_u64())
+    let times: i64 = 0
+    while times < mut_depth {
+        for b in unit2.view_of() {
+            out.push(b)
+        }
+        times += 1
+    }
+    out
+}

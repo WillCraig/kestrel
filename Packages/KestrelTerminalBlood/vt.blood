@@ -1,0 +1,395 @@
+namespace kestrel.terminal
+
+// Port of KestrelTerminal VT.swift: CSI/ESC dispatch and SGR handling.
+// Params live in the blob header (PA_PLEN words of values + subparams).
+
+fn params_len(blob: [u64]) -> u64 {
+    blob[PA_PLEN]
+}
+
+fn slice_count(blob: [u64]) -> u64 {
+    let len = params_len(blob)
+    let count: u64 = 0
+    let idx: u64 = 0
+    while idx < len {
+        let c = blob[PARAMS_SUBPARAMS + idx]
+        if c == 0 { break }
+        count += 1
+        idx += c
+    }
+    count
+}
+
+fn slice_start(blob: [u64], slice_idx: u64) -> u64 {
+    let len = params_len(blob)
+    let mut_idx: u64 = 0
+    let start: u64 = 0
+    while mut_idx < slice_idx && start < len {
+        let c = blob[PARAMS_SUBPARAMS + start]
+        if c == 0 { break }
+        start += c
+        mut_idx += 1
+    }
+    start
+}
+
+fn slice_len(blob: [u64], slice_idx: u64) -> u64 {
+    if slice_idx >= slice_count(blob) { return 0 }
+    let start = slice_start(blob, slice_idx)
+    let c = blob[PARAMS_SUBPARAMS + start]
+    let remaining = params_len(blob) - start
+    if c < remaining { c } else { remaining }
+}
+
+fn slice_val(blob: [u64], slice_idx: u64, j: u64) -> u64 {
+    if j >= slice_len(blob, slice_idx) { return 0 }
+    blob[PARAMS_VALUES + slice_start(blob, slice_idx) + j]
+}
+
+fn first_or_zero(blob: [u64], slice_idx: u64) -> u64 {
+    slice_val(blob, slice_idx, 0)
+}
+
+fn param_or(blob: [u64], slice_idx: u64, default_value: u64) -> u64 {
+    if slice_idx >= slice_count(blob) { return default_value }
+    let first = slice_val(blob, slice_idx, 0)
+    if first == 0 { default_value } else { first }
+}
+
+fn single_param(blob: [u64], slice_idx: u64) -> (bool, u64) {
+    if slice_idx >= slice_count(blob) { return (false, 0) }
+    if slice_len(blob, slice_idx) > 1 { return (false, 0) }
+    (true, slice_val(blob, slice_idx, 0))
+}
+
+struct ExtColor {
+    ok: bool
+    color: u64
+    used: u64
+}
+
+fn parse_extended_color(blob: [u64], at: u64) -> ExtColor {
+    let mode_probe = single_param(blob, at)
+    if !mode_probe.0 { return ExtColor { ok: false, color: 0, used: 0 } }
+    if mode_probe.1 == 5 {
+        let n_probe = single_param(blob, at + 1)
+        if n_probe.0 && n_probe.1 <= 255 {
+            return ExtColor { ok: true, color: color_indexed(n_probe.1), used: 2 }
+        }
+    } else if mode_probe.1 == 2 {
+        let r_probe = single_param(blob, at + 1)
+        let g_probe = single_param(blob, at + 2)
+        let b_probe = single_param(blob, at + 3)
+        if r_probe.0 && g_probe.0 && b_probe.0 && r_probe.1 <= 255 && g_probe.1 <= 255 && b_probe.1 <= 255 {
+            return ExtColor { ok: true, color: color_rgb(r_probe.1, g_probe.1, b_probe.1), used: 4 }
+        }
+    }
+    ExtColor { ok: false, color: 0, used: 0 }
+}
+
+fn parse_colon_color(blob: [u64], slice_idx: u64) -> (bool, u64) {
+    let sl = slice_len(blob, slice_idx)
+    if sl < 2 { return (false, 0) }
+    let mode = slice_val(blob, slice_idx, 1)
+    if mode == 5 {
+        if sl > 2 && slice_val(blob, slice_idx, 2) <= 255 {
+            return (true, color_indexed(slice_val(blob, slice_idx, 2)))
+        }
+    } else if mode == 2 {
+        if sl >= 6 {
+            let r = slice_val(blob, slice_idx, 3)
+            let g = slice_val(blob, slice_idx, 4)
+            let b = slice_val(blob, slice_idx, 5)
+            if r <= 255 && g <= 255 && b <= 255 { return (true, color_rgb(r, g, b)) }
+        } else if sl >= 5 {
+            let r = slice_val(blob, slice_idx, 2)
+            let g = slice_val(blob, slice_idx, 3)
+            let b = slice_val(blob, slice_idx, 4)
+            if r <= 255 && g <= 255 && b <= 255 { return (true, color_rgb(r, g, b)) }
+        }
+    }
+    (false, 0)
+}
+
+fn underline_from_code(code: u64) -> u64 {
+    if code == 0 { 0 } else if code == 2 { 2 } else if code == 3 { 3 } else if code == 4 { 4 } else if code == 5 { 5 } else { 1 }
+}
+
+fn set_underline(pen: StyleWords, ordinal: u64) -> StyleWords {
+    StyleWords { fg: pen.fg, bg: pen.bg, ul: pen.ul, flags: (pen.flags & 0xFFFFFFFFFFFFFFF8) | ordinal }
+}
+
+fn apply_colon_sgr(mut pen: StyleWords, blob: [u64], slice_idx: u64) {
+    let first = slice_val(blob, slice_idx, 0)
+    if first == 4 {
+        let sub = if slice_len(blob, slice_idx) > 1 { slice_val(blob, slice_idx, 1) } else { 1 }
+        pen = set_underline(pen, underline_from_code(sub))
+    } else if first == 38 || first == 48 || first == 58 {
+        let parsed = parse_colon_color(blob, slice_idx)
+        if parsed.0 {
+            if first == 38 {
+                pen.fg = parsed.1
+            } else if first == 48 {
+                pen.bg = parsed.1
+            } else {
+                pen.ul = parsed.1
+            }
+        }
+    }
+}
+
+fn apply_sgr(mut blob: [u64]) {
+    let count = slice_count(blob)
+    if count == 0 {
+        set_pen_words(mut blob, default_style())
+        return
+    }
+    let pen = pen_of(blob)
+    let i: u64 = 0
+    while i < count {
+        if slice_len(blob, i) > 1 {
+            apply_colon_sgr(mut pen, blob, i)
+            i += 1
+            continue
+        }
+        let code = first_or_zero(blob, i)
+        if code == 0 {
+            pen.fg = 0
+            pen.bg = 0
+            pen.ul = 0
+            pen.flags = 0
+        } else if code == 1 {
+            pen.flags |= 256
+        } else if code == 2 {
+            pen.flags |= 512
+        } else if code == 3 {
+            pen.flags |= 1024
+        } else if code == 4 {
+            pen = set_underline(pen, 1)
+        } else if code == 5 || code == 6 {
+            pen.flags |= 2048
+        } else if code == 7 {
+            pen.flags |= 4096
+        } else if code == 8 {
+            pen.flags |= 8192
+        } else if code == 9 {
+            pen.flags |= 16384
+        } else if code == 21 {
+            pen = set_underline(pen, 2)
+        } else if code == 22 {
+            pen.flags &= 0xFFFFFFFFFFFFFCFF
+        } else if code == 23 {
+            pen.flags &= 0xFFFFFFFFFFFFFBFF
+        } else if code == 24 {
+            pen = set_underline(pen, 0)
+        } else if code == 25 {
+            pen.flags &= 0xFFFFFFFFFFFFF7FF
+        } else if code == 27 {
+            pen.flags &= 0xFFFFFFFFFFFFEFFF
+        } else if code == 28 {
+            pen.flags &= 0xFFFFFFFFFFFFDFFF
+        } else if code == 29 {
+            pen.flags &= 0xFFFFFFFFFFFFBFFF
+        } else if code >= 30 && code <= 37 {
+            pen.fg = color_indexed(code - 30)
+        } else if code == 38 {
+            let parsed = parse_extended_color(blob, i + 1)
+            if parsed.ok {
+                pen.fg = parsed.color
+                i += parsed.used
+            }
+        } else if code == 39 {
+            pen.fg = 0
+        } else if code >= 40 && code <= 47 {
+            pen.bg = color_indexed(code - 40)
+        } else if code == 48 {
+            let parsed = parse_extended_color(blob, i + 1)
+            if parsed.ok {
+                pen.bg = parsed.color
+                i += parsed.used
+            }
+        } else if code == 49 {
+            pen.bg = 0
+        } else if code == 58 {
+            let parsed = parse_extended_color(blob, i + 1)
+            if parsed.ok {
+                pen.ul = parsed.color
+                i += parsed.used
+            }
+        } else if code == 59 {
+            pen.ul = 0
+        } else if code >= 90 && code <= 97 {
+            pen.fg = color_indexed(code - 90 + 8)
+        } else if code >= 100 && code <= 107 {
+            pen.bg = color_indexed(code - 100 + 8)
+        }
+        i += 1
+    }
+    set_pen_words(mut blob, pen)
+}
+
+fn intermediates_contains(blob: [u64], byte: u64) -> bool {
+    let count = blob[PA_INT_IDX]
+    let i: u64 = 0
+    while i < count {
+        let v = if i == 0 { blob[PA_INT0] } else { blob[PA_INT1] }
+        if v == byte { return true }
+        i += 1
+    }
+    false
+}
+
+fn apply_mode(mut blob: [u64], setting: bool) {
+    let count = slice_count(blob)
+    let i: u64 = 0
+    while i < count {
+        let code = first_or_zero(blob, i)
+        if code == 4 {
+            blob[H_INSERT] = if setting { 1 } else { 0 }
+        } else if code == 20 {
+            blob[H_NEWLINE] = if setting { 1 } else { 0 }
+        }
+        i += 1
+    }
+}
+
+fn apply_private_mode(mut blob: [u64], setting: bool) {
+    let count = slice_count(blob)
+    let i: u64 = 0
+    while i < count {
+        let code = first_or_zero(blob, i)
+        if code == 7 {
+            blob[H_AUTOWRAP] = if setting { 1 } else { 0 }
+            if !setting { blob[H_WRAP] = 0 }
+        } else if code == 25 {
+            blob[H_CURSOR_VISIBLE] = if setting { 1 } else { 0 }
+        } else if code == 47 || code == 1047 {
+            if setting {
+                enter_alt(mut blob, false)
+            } else {
+                exit_alt(mut blob, false)
+            }
+        } else if code == 1048 {
+            if setting {
+                save_cursor(mut blob)
+            } else {
+                restore_cursor(mut blob)
+            }
+        } else if code == 1049 {
+            if setting {
+                enter_alt(mut blob, true)
+            } else {
+                exit_alt(mut blob, true)
+            }
+        }
+        i += 1
+    }
+}
+
+fn csi_dispatch(mut blob: [u64], ignore: bool, action: u64) {
+    if ignore { return }
+    let is_private = intermediates_contains(blob, 0x3F)
+    let subspace = intermediates_contains(blob, 0x20)
+    if action == 0x6D && !is_private {
+        apply_sgr(mut blob)
+    } else if action == 0x41 {
+        move_up(mut blob, param_or(blob, 0, 1))
+    } else if action == 0x42 || action == 0x65 {
+        move_down(mut blob, param_or(blob, 0, 1))
+    } else if action == 0x43 || action == 0x61 {
+        move_forward(mut blob, param_or(blob, 0, 1))
+    } else if action == 0x44 {
+        move_back(mut blob, param_or(blob, 0, 1))
+    } else if action == 0x45 {
+        move_down(mut blob, param_or(blob, 0, 1))
+        blob[H_CCOL] = 0
+    } else if action == 0x46 {
+        move_up(mut blob, param_or(blob, 0, 1))
+        blob[H_CCOL] = 0
+    } else if action == 0x47 || action == 0x60 {
+        blob[H_CCOL] = min_u64(param_or(blob, 0, 1) - 1, blob[H_COLS] - 1)
+        blob[H_WRAP] = 0
+    } else if action == 0x48 || action == 0x66 {
+        let row = param_or(blob, 0, 1) - 1
+        let col = param_or(blob, 1, 1) - 1
+        set_cursor(mut blob, col, row)
+    } else if action == 0x64 {
+        blob[H_CROW] = min_u64(param_or(blob, 0, 1) - 1, blob[H_ROWS] - 1)
+        blob[H_WRAP] = 0
+    } else if action == 0x4A {
+        erase_display(mut blob, first_or_zero(blob, 0))
+    } else if action == 0x4B {
+        erase_line_mode(mut blob, first_or_zero(blob, 0))
+    } else if action == 0x58 {
+        erase_chars(mut blob, param_or(blob, 0, 1))
+    } else if action == 0x50 {
+        delete_chars(mut blob, param_or(blob, 0, 1))
+    } else if action == 0x40 {
+        insert_chars(mut blob, param_or(blob, 0, 1))
+    } else if action == 0x4C {
+        insert_lines(mut blob, param_or(blob, 0, 1))
+    } else if action == 0x4D {
+        delete_lines(mut blob, param_or(blob, 0, 1))
+    } else if action == 0x53 {
+        scroll_up_region(mut blob, param_or(blob, 0, 1))
+    } else if action == 0x54 {
+        scroll_down_region(mut blob, param_or(blob, 0, 1))
+    } else if action == 0x72 {
+        let top = param_or(blob, 0, 1) - 1
+        let bottom = if slice_count(blob) > 1 {
+            let raw = slice_val(blob, 1, 0)
+            if raw == 0 { blob[H_ROWS] - 1 } else { min_u64(raw - 1, blob[H_ROWS] - 1) }
+        } else {
+            blob[H_ROWS] - 1
+        }
+        set_scroll_region(mut blob, top, bottom)
+        set_cursor(mut blob, 0, 0)
+    } else if action == 0x73 && !is_private && !subspace {
+        save_cursor(mut blob)
+    } else if action == 0x75 && !is_private && !subspace {
+        restore_cursor(mut blob)
+    } else if action == 0x68 || action == 0x6C {
+        let setting = action == 0x68
+        if is_private {
+            apply_private_mode(mut blob, setting)
+        } else {
+            apply_mode(mut blob, setting)
+        }
+    }
+}
+
+fn esc_dispatch(mut blob: [u64], ignore: bool, byte: u64) {
+    if ignore { return }
+    let is_decaln = blob[PA_INT_IDX] == 1 && blob[PA_INT0] == 0x23 && byte == 0x38
+    if blob[PA_INT_IDX] > 0 && !is_decaln { return }
+    if byte == 0x37 {
+        save_cursor(mut blob)
+    } else if byte == 0x38 && blob[PA_INT_IDX] == 1 && blob[PA_INT0] == 0x23 {
+        let pen = pen_of(blob)
+        let cell = cell_with(0x45, pen)
+        let r: u64 = 0
+        while r < blob[H_ROWS] {
+            let off = screen_row_off(blob, r)
+            blob[off] = 0
+            let c: u64 = 0
+            while c < blob[H_COLS] {
+                set_cell(mut blob, off, c, cell)
+                c += 1
+            }
+            r += 1
+        }
+    } else if byte == 0x38 {
+        restore_cursor(mut blob)
+    } else if byte == 0x44 {
+        blob[cursor_row_off(blob)] = 0
+        linefeed(mut blob)
+    } else if byte == 0x45 {
+        blob[cursor_row_off(blob)] = 0
+        blob[H_CCOL] = 0
+        linefeed(mut blob)
+    } else if byte == 0x4D {
+        reverse_index(mut blob)
+    } else if byte == 0x63 {
+        reset_grid(mut blob)
+    }
+}

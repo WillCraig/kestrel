@@ -1,0 +1,2700 @@
+namespace kestrel.tasks
+
+// Port of KestrelTasks Problems.swift: streaming problem matchers for
+// rust/swift/clang/tsc/python/java output.
+
+@derive(Copy, Eq)
+pub enum Severity {
+    Error
+    Warning
+    Note
+}
+
+@derive(Copy, Eq)
+pub enum MatcherKind {
+    Rust
+    Swift
+    Clang
+    Tsc
+    Python
+    Java
+}
+
+pub fn kind_index(kind: MatcherKind) -> u64 {
+    match kind {
+        MatcherKind.Rust => 0,
+        MatcherKind.Swift => 1,
+        MatcherKind.Clang => 2,
+        MatcherKind.Tsc => 3,
+        MatcherKind.Python => 4,
+        MatcherKind.Java => 5,
+    }
+}
+
+pub fn kind_from_index(index: u64) -> MatcherKind {
+    match index {
+        0 => MatcherKind.Rust,
+        1 => MatcherKind.Swift,
+        2 => MatcherKind.Clang,
+        3 => MatcherKind.Tsc,
+        4 => MatcherKind.Python,
+        _ => MatcherKind.Java,
+    }
+}
+
+pub struct Problem {
+    pub severity: Severity
+    pub message: str
+    pub file: Option<str>
+    pub line: Option<u32>
+    pub col: Option<u32>
+    pub code: Option<str>
+    pub kind: MatcherKind
+    pub context: Vec<str>
+}
+
+pub fn make_problem(severity: Severity, message: str, kind: MatcherKind) -> Problem {
+    Problem {
+        severity,
+        message: message.clone(),
+        file: .None,
+        line: .None,
+        col: .None,
+        code: .None,
+        kind,
+        context: Vec.new<str>(),
+    }
+}
+
+pub fn located_problem(
+    severity: Severity,
+    message: str,
+    kind: MatcherKind,
+    file: str,
+    line: Option<u32>,
+    col: Option<u32>
+) -> Problem {
+    let p = make_problem(severity, message, kind)
+    let line_val = match line {
+        .Some(v) => v,
+        .None => 0,
+    }
+    if !(line_val == 0 && file == "<unknown>") {
+        p.file = .Some(file.clone())
+    }
+    if line_val > 0 {
+        p.line = .Some(line_val)
+    }
+    let col_val = match col {
+        .Some(v) => v,
+        .None => 0,
+    }
+    if line_val > 0 && col_val > 0 {
+        p.col = .Some(col_val)
+    }
+    p
+}
+
+pub fn kinds_for_program(program: str) -> u64 {
+    let sc = scalars_of(program)
+    let base_lo: u64 = 0
+    let i: u64 = 0
+    while i < sc.len() {
+        if sc[i] == 47 || sc[i] == 92 { base_lo = i + 1 }
+        i += 1
+    }
+    let base = Vec.new<u32>()
+    let j = base_lo
+    while j < sc.len() {
+        base.push(sc[j])
+        j += 1
+    }
+    kinds_for_base(move ascii_lower_scalars(base.view_of()))
+}
+
+fn mask_of(kind: MatcherKind) -> u64 { 1 << kind_index(kind) }
+
+fn kinds_for_base(move base: Vec<u32>) -> u64 {
+    let name = encode_scalars(base.view_of())
+    match name {
+        "cargo" => mask_of(MatcherKind.Rust),
+        "rustc" => mask_of(MatcherKind.Rust),
+        "rust-analyzer" => mask_of(MatcherKind.Rust),
+        "swift" => mask_of(MatcherKind.Swift),
+        "swiftc" => mask_of(MatcherKind.Swift),
+        "xcodebuild" => mask_of(MatcherKind.Swift),
+        "cc" => mask_of(MatcherKind.Clang),
+        "c++" => mask_of(MatcherKind.Clang),
+        "cpp" => mask_of(MatcherKind.Clang),
+        "clang" => mask_of(MatcherKind.Clang),
+        "clang++" => mask_of(MatcherKind.Clang),
+        "gcc" => mask_of(MatcherKind.Clang),
+        "g++" => mask_of(MatcherKind.Clang),
+        "make" => mask_of(MatcherKind.Clang),
+        "cmake" => mask_of(MatcherKind.Clang),
+        "ctest" => mask_of(MatcherKind.Clang),
+        "ld" => mask_of(MatcherKind.Clang),
+        "tsc" => mask_of(MatcherKind.Tsc),
+        "bun" => mask_of(MatcherKind.Tsc),
+        "node" => mask_of(MatcherKind.Tsc),
+        "npm" => mask_of(MatcherKind.Tsc),
+        "npx" => mask_of(MatcherKind.Tsc),
+        "deno" => mask_of(MatcherKind.Tsc),
+        "pnpm" => mask_of(MatcherKind.Tsc),
+        "yarn" => mask_of(MatcherKind.Tsc),
+        "python" => mask_of(MatcherKind.Python),
+        "python3" => mask_of(MatcherKind.Python),
+        "pytest" => mask_of(MatcherKind.Python),
+        "py" => mask_of(MatcherKind.Python),
+        "pyright" => mask_of(MatcherKind.Python),
+        "java" => mask_of(MatcherKind.Java),
+        "javac" => mask_of(MatcherKind.Java),
+        "gradle" => mask_of(MatcherKind.Java),
+        "gradlew" => mask_of(MatcherKind.Java),
+        "mvn" => mask_of(MatcherKind.Java),
+        _ => {
+            let core_len = base.len()
+            while core_len > 0 {
+                let v = base[core_len - 1]
+                if !(is_digit_scalar(v) || v == 46 || v == 45 || v == 95) { break }
+                core_len -= 1
+            }
+            if core_len == base.len() { return 63 }
+            kinds_for_base(drop_suffixes(move take_prefix(move base, core_len)))
+        }
+    }
+}
+
+fn drop_suffixes(move input: Vec<u32>) -> Vec<u32> {
+    let v = input
+    while v.len() >= 4 && ends_with_range(v.view_of(), 0, v.len(), scalars_of(".bat").view_of()) {
+        let n = v.len() - 4
+        v = take_prefix(move v, n)
+    }
+    while v.len() >= 4 && ends_with_range(v.view_of(), 0, v.len(), scalars_of(".exe").view_of()) {
+        let n = v.len() - 4
+        v = take_prefix(move v, n)
+    }
+    v
+}
+
+fn take_prefix(move v: Vec<u32>, count: u64) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let i: u64 = 0
+    while i < count {
+        out.push(v[i])
+        i += 1
+    }
+    out
+}
+
+pub fn kind_from_extension(path: str) -> Option<MatcherKind> {
+    let sc = scalars_of(path)
+    let ext_lo: u64 = 0
+    let i: u64 = 0
+    while i < sc.len() {
+        if sc[i] == 46 { ext_lo = i + 1 }
+        i += 1
+    }
+    let j = ext_lo
+    while j < sc.len() {
+        let v = sc[j]
+        let alnum = is_digit_scalar(v) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122)
+        if !alnum && v != 43 { return .None }
+        j += 1
+    }
+    let ext = slice_to_str(sc.view_of(), ext_lo, sc.len())
+    let lowered = ascii_lower_str(ext)
+    match lowered {
+        "rs" => .Some(MatcherKind.Rust),
+        "swift" => .Some(MatcherKind.Swift),
+        "c" => .Some(MatcherKind.Clang),
+        "cc" => .Some(MatcherKind.Clang),
+        "cpp" => .Some(MatcherKind.Clang),
+        "cxx" => .Some(MatcherKind.Clang),
+        "c++" => .Some(MatcherKind.Clang),
+        "h" => .Some(MatcherKind.Clang),
+        "hh" => .Some(MatcherKind.Clang),
+        "hpp" => .Some(MatcherKind.Clang),
+        "hxx" => .Some(MatcherKind.Clang),
+        "m" => .Some(MatcherKind.Clang),
+        "mm" => .Some(MatcherKind.Clang),
+        "s" => .Some(MatcherKind.Clang),
+        "ld" => .Some(MatcherKind.Clang),
+        "ts" => .Some(MatcherKind.Tsc),
+        "tsx" => .Some(MatcherKind.Tsc),
+        "mts" => .Some(MatcherKind.Tsc),
+        "cts" => .Some(MatcherKind.Tsc),
+        "js" => .Some(MatcherKind.Tsc),
+        "jsx" => .Some(MatcherKind.Tsc),
+        "mjs" => .Some(MatcherKind.Tsc),
+        "cjs" => .Some(MatcherKind.Tsc),
+        "py" => .Some(MatcherKind.Python),
+        "pyi" => .Some(MatcherKind.Python),
+        "java" => .Some(MatcherKind.Java),
+        "kt" => .Some(MatcherKind.Java),
+        "kts" => .Some(MatcherKind.Java),
+        "scala" => .Some(MatcherKind.Java),
+        _ => .None,
+    }
+}
+
+// MARK: - location suffix / message helpers
+
+pub struct LocSuffix {
+    pub file_lo: u64
+    pub file_hi: u64
+    pub line: Option<u32>
+    pub col: Option<u32>
+}
+
+fn split_leading_number(scalars: [u32], lo: u64, hi: u64) -> Option<(u64, u32)> {
+    let colon: u64 = hi
+    let found: bool = false
+    let i = hi
+    while i > lo {
+        if scalars[i - 1] == 58 {
+            colon = i - 1
+            found = true
+            break
+        }
+        i -= 1
+    }
+    if !found { return .None }
+    match parse_u32_range(scalars, colon + 1, hi) {
+        .Some(v) => .Some((colon, v)),
+        .None => .None,
+    }
+}
+
+pub fn parse_location_suffix(scalars: [u32], lo: u64, hi_in: u64) -> Option<LocSuffix> {
+    let hi: u64 = hi_in
+    while hi > lo && is_ws_scalar(scalars[hi - 1]) { hi -= 1 }
+    let first = match split_leading_number(scalars, lo, hi) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    match split_leading_number(scalars, lo, first.0) {
+        .Some(second) => {
+            if second.0 == lo { return .None }
+            .Some(LocSuffix {
+                file_lo: lo,
+                file_hi: second.0,
+                line: .Some(second.1),
+                col: .Some(first.1),
+            })
+        }
+        .None => {
+            if first.0 == lo { return .None }
+            .Some(LocSuffix {
+                file_lo: lo,
+                file_hi: first.0,
+                line: .Some(first.1),
+                col: .None,
+            })
+        }
+    }
+}
+
+pub fn clean_message(scalars: [u32], lo: u64, hi: u64) -> (u64, u64, Option<str>) {
+    let t = trim_range_in(scalars, lo, hi)
+    let tlo = t.0
+    let thi = t.1
+    if thi > tlo && scalars[thi - 1] == 93 {
+        let open = last_index_in(scalars, 91, tlo, thi - 1)
+        match open {
+            .Some(at) => {
+                let ilo = at + 1
+                let ihi = thi - 1
+                if ilo < ihi && scalars[ilo] == 45 && !range_contains(scalars, ilo, ihi, 32) {
+                    let code = slice_to_str(scalars, ilo, ihi)
+                    let mhi: u64 = at
+                    while mhi > tlo && is_ws_scalar(scalars[mhi - 1]) { mhi -= 1 }
+                    return (tlo, mhi, .Some(code))
+                }
+                (tlo, thi, .None)
+            }
+            .None => (tlo, thi, .None),
+        }
+    } else {
+        (tlo, thi, .None)
+    }
+}
+
+pub fn trim_range_in(scalars: [u32], lo_in: u64, hi_in: u64) -> (u64, u64) {
+    let lo: u64 = lo_in
+    let hi: u64 = hi_in
+    while lo < hi && is_ws_scalar(scalars[lo]) { lo += 1 }
+    while hi > lo && is_ws_scalar(scalars[hi - 1]) { hi -= 1 }
+    (lo, hi)
+}
+
+pub fn last_index_in(scalars: [u32], v: u32, lo: u64, hi: u64) -> Option<u64> {
+    let i = hi
+    while i > lo {
+        if scalars[i - 1] == v { return .Some(i - 1) }
+        i -= 1
+    }
+    .None
+}
+
+pub fn range_contains(scalars: [u32], lo: u64, hi: u64, v: u32) -> bool {
+    let i = lo
+    while i < hi {
+        if scalars[i] == v { return true }
+        i += 1
+    }
+    false
+}
+
+pub fn first_index_in(scalars: [u32], v: u32, lo: u64, hi: u64) -> Option<u64> {
+    let i = lo
+    while i < hi {
+        if scalars[i] == v { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn is_summary_range(scalars: [u32], lo: u64, hi: u64) -> bool {
+    starts_with_at(scalars, lo, scalars_of("could not compile").view_of())
+        || (lo + 8 <= hi && starts_with_at(scalars, lo, scalars_of("aborting").view_of()))
+        || starts_with_at(scalars, lo, scalars_of("build failed").view_of())
+}
+
+pub fn parse_bare_severity(scalars: [u32], lo: u64, hi: u64) -> Option<(Severity, u64, u64)> {
+    let words = ["error:", "warning:", "note:"]
+    let sevs = [Severity.Error, Severity.Warning, Severity.Note]
+    let w: u64 = 0
+    while w < 3 {
+        let prefix = scalars_of(words[w])
+        if starts_with_at(scalars, lo, prefix.view_of()) {
+            let t = trim_range_in(scalars, lo + prefix.len(), hi)
+            return .Some((sevs[w], t.0, t.1))
+        }
+        w += 1
+    }
+    .None
+}
+
+// MARK: - rustc shapes
+
+pub fn parse_rust_header(scalars: [u32], lo: u64, hi: u64) -> Option<(Severity, u64, u64, Option<str>)> {
+    let words = ["error", "warning", "note", "help"]
+    let sevs = [Severity.Error, Severity.Warning, Severity.Note, Severity.Note]
+    let w: u64 = 0
+    let rest = lo
+    let sev = Severity.Error
+    let code: Option<str> = .None
+    let matched: bool = false
+    while w < 4 {
+        let word = scalars_of(words[w])
+        if starts_with_at(scalars, lo, word.view_of()) {
+            rest = lo + word.len()
+            sev = sevs[w]
+            matched = true
+            break
+        }
+        w += 1
+    }
+    if !matched { return .None }
+    if rest < hi && scalars[rest] == 91 {
+        match first_index_in(scalars, 93, rest + 1, hi) {
+            .Some(close) => {
+                code = .Some(slice_to_str(scalars, rest + 1, close))
+                rest = close + 1
+            }
+            .None => return .None,
+        }
+    }
+    if rest >= hi || scalars[rest] != 58 { return .None }
+    let t = trim_range_in(scalars, rest + 1, hi)
+    if t.0 >= t.1 { return .None }
+    .Some((sev, t.0, t.1, code))
+}
+
+pub fn parse_arrow_location(scalars: [u32], lo: u64, hi: u64) -> Option<LocSuffix> {
+    let rest: u64 = lo
+    if starts_with_at(scalars, lo, scalars_of("-->").view_of()) {
+        rest = lo + 3
+    } else if starts_with_at(scalars, lo, scalars_of(":::").view_of()) {
+        rest = lo + 3
+    } else {
+        return .None
+    }
+    let tlo: u64 = rest
+    while tlo < hi && is_ws_scalar(scalars[tlo]) { tlo += 1 }
+    if tlo >= hi { return .None }
+    let thi: u64 = tlo
+    while thi < hi && !is_ws_scalar(scalars[thi]) { thi += 1 }
+    let end = thi
+    if end > tlo && scalars[end - 1] == 58 { end -= 1 }
+    parse_location_suffix(scalars, tlo, end)
+}
+
+pub fn is_rust_snippet_line(scalars: [u32], lo: u64, hi: u64) -> bool {
+    let tlo: u64 = lo
+    while tlo < hi && is_ws_scalar(scalars[tlo]) { tlo += 1 }
+    if tlo >= hi { return false }
+    if scalars[tlo] == 124 || scalars[tlo] == 61 { return true }
+    let i = tlo
+    while i < hi && (scalars[i] == 32 || is_digit_scalar(scalars[i])) { i += 1 }
+    i < hi && scalars[i] == 124
+}
+
+pub fn parse_rust_panic(scalars: [u32], lo: u64, hi: u64) -> Option<Problem> {
+    let needle = scalars_of("panicked at ")
+    let at = match find_sub(scalars, needle.view_of(), lo) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if at + needle.len() > hi { return .None }
+    if !range_contains(scalars, lo, at, 32) { return .None }
+    let thread = scalars_of("thread ")
+    let has_thread: bool = false
+    match find_sub(scalars, thread.view_of(), lo) {
+        .Some(tat) => {
+            if tat + thread.len() <= at { has_thread = true }
+        }
+        .None => {}
+    }
+    if !has_thread { return .None }
+    let rt = trim_range_in(scalars, at + needle.len(), hi)
+    let rlo = rt.0
+    let rhi = rt.1
+    if rlo < rhi && scalars[rlo] == 39 {
+        match first_index_in(scalars, 39, rlo + 1, rhi) {
+            .Some(end) => {
+                let msg = slice_to_str(scalars, rlo + 1, end)
+                let llo = end + 1
+                while llo < rhi && (scalars[llo] == 44 || scalars[llo] == 32) { llo += 1 }
+                let lhi = llo
+                while lhi < rhi && !is_ws_scalar(scalars[lhi]) { lhi += 1 }
+                if lhi > llo && scalars[lhi - 1] == 58 { lhi -= 1 }
+                match parse_location_suffix(scalars, llo, lhi) {
+                    .Some(loc) => {
+                        return .Some(located_problem(
+                            Severity.Error, msg, MatcherKind.Rust,
+                            slice_to_str(scalars, loc.file_lo, loc.file_hi), loc.line, loc.col))
+                    }
+                    .None => return .Some(make_problem(Severity.Error, msg, MatcherKind.Rust)),
+                }
+            }
+            .None => {}
+        }
+    }
+    let tok_hi = rlo
+    while tok_hi < rhi && !is_ws_scalar(scalars[tok_hi]) { tok_hi += 1 }
+    if tok_hi > rlo && scalars[tok_hi - 1] == 58 { tok_hi -= 1 }
+    let tt = trim_range_in(scalars, tok_hi, rhi)
+    let tlo2 = tt.0
+    while tlo2 < tt.1 && scalars[tlo2] == 58 { tlo2 += 1 }
+    let tt2 = trim_range_in(scalars, tlo2, tt.1)
+    match parse_location_suffix(scalars, rlo, tok_hi) {
+        .Some(loc) => {
+            let message = if tt2.0 >= tt2.1 {
+                "panicked"
+            } else {
+                slice_to_str(scalars, tt2.0, tt2.1)
+            }
+            .Some(located_problem(
+                Severity.Error, message, MatcherKind.Rust,
+                slice_to_str(scalars, loc.file_lo, loc.file_hi), loc.line, loc.col))
+        }
+        .None => .None,
+    }
+}
+
+// MARK: - tsc shapes
+
+pub fn parse_tsc_severity(scalars: [u32], lo: u64, hi: u64) -> Option<(Severity, str, u64, u64)> {
+    let sev = Severity.Error
+    let after: u64 = lo
+    if starts_with_at(scalars, lo, scalars_of("error TS").view_of()) {
+        sev = Severity.Error
+        after = lo + 8
+    } else if starts_with_at(scalars, lo, scalars_of("warning TS").view_of()) {
+        sev = Severity.Warning
+        after = lo + 10
+    } else {
+        return .None
+    }
+    let colon = match first_index_in(scalars, 58, after, hi) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let dt = trim_range_in(scalars, after, colon)
+    if !range_is_ascii_digits(scalars, dt.0, dt.1) { return .None }
+    let mt = trim_range_in(scalars, colon + 1, hi)
+    if mt.0 >= mt.1 { return .None }
+    let digits = slice_to_str(scalars, dt.0, dt.1)
+    .Some((sev, "TS$digits", mt.0, mt.1))
+}
+
+pub fn parse_tsc_paren(scalars: [u32], lo: u64, hi: u64) -> Option<Problem> {
+    let open = match first_index_in(scalars, 40, lo, hi) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let close = match first_index_in(scalars, 41, open + 1, hi) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let parts_hi = close
+    let comma = first_index_in(scalars, 44, open + 1, parts_hi)
+    let ln: u32 = 0
+    let col: Option<u32> = .None
+    match comma {
+        .Some(at) => {
+            if first_index_in(scalars, 44, at + 1, parts_hi).is_some() { return .None }
+            let t0 = trim_range_in(scalars, open + 1, at)
+            let t1 = trim_range_in(scalars, at + 1, parts_hi)
+            match parse_u32_range(scalars, t0.0, t0.1) {
+                .Some(v) => ln = v,
+                .None => return .None,
+            }
+            col = parse_u32_range(scalars, t1.0, t1.1)
+            if col.is_none() { return .None }
+        }
+        .None => {
+            let t0 = trim_range_in(scalars, open + 1, parts_hi)
+            match parse_u32_range(scalars, t0.0, t0.1) {
+                .Some(v) => ln = v,
+                .None => return .None,
+            }
+        }
+    }
+    let ft = trim_range_in(scalars, lo, open)
+    if ft.0 >= ft.1 { return .None }
+    let rlo: u64 = close + 1
+    if rlo >= hi || scalars[rlo] != 58 { return .None }
+    let rt = trim_range_in(scalars, rlo + 1, hi)
+    let parsed = match parse_tsc_severity(scalars, rt.0, rt.1) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let p = located_problem(
+        parsed.0, slice_to_str(scalars, parsed.2, parsed.3), MatcherKind.Tsc,
+        slice_to_str(scalars, ft.0, ft.1), .Some(ln), col)
+    let prob = p
+    prob.code = .Some(parsed.1)
+    .Some(prob)
+}
+
+pub fn parse_tsc_dash(scalars: [u32], lo: u64, hi: u64) -> Option<Problem> {
+    let markers = [" - error TS", " - warning TS"]
+    let sevs = [Severity.Error, Severity.Warning]
+    let m: u64 = 0
+    while m < 2 {
+        let marker = scalars_of(markers[m])
+        match find_sub(scalars, marker.view_of(), lo) {
+            .Some(at) => {
+                if at + marker.len() > hi { return .None }
+                let loc = match parse_location_suffix(scalars, lo, at) {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                let rest = at + marker.len()
+                let code_end = match first_index_in(scalars, 58, rest, hi) {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                let ct = trim_range_in(scalars, rest, code_end)
+                let mt = trim_range_in(scalars, code_end + 1, hi)
+                if mt.0 >= mt.1 { return .None }
+                let code = "TS${slice_to_str(scalars, ct.0, ct.1)}"
+                let p = located_problem(
+                    sevs[m], slice_to_str(scalars, mt.0, mt.1), MatcherKind.Tsc,
+                    slice_to_str(scalars, loc.file_lo, loc.file_hi), loc.line, loc.col)
+                let prob = p
+                prob.code = .Some(code)
+                return .Some(prob)
+            }
+            .None => {}
+        }
+        m += 1
+    }
+    .None
+}
+
+pub struct TscLocation {
+    pub file: str
+    pub line: Option<u32>
+    pub col: Option<u32>
+}
+
+pub fn parse_tsc_location_only(scalars: [u32], lo: u64, hi: u64) -> Option<TscLocation> {
+    if range_contains(scalars, lo, hi, 32) { return .None }
+    let loc = match parse_location_suffix(scalars, lo, hi) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let file = slice_to_str(scalars, loc.file_lo, loc.file_hi)
+    match kind_from_extension(file) {
+        .Some(MatcherKind.Tsc) => .Some(TscLocation { file, line: loc.line, col: loc.col }),
+        _ => .None,
+    }
+}
+
+// MARK: - python shapes
+
+pub fn parse_python_frame(scalars: [u32], lo: u64, hi: u64) -> Option<(str, u32)> {
+    if !starts_with_at(scalars, lo, scalars_of("File \"").view_of()) { return .None }
+    let close = match first_index_in(scalars, 34, lo + 6, hi) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if !starts_with_at(scalars, close, scalars_of("\", line ").view_of()) { return .None }
+    let after = trim_range_in(scalars, close + 8, hi)
+    let digits = match leading_digits_at(scalars, after.0) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if close == lo + 6 { return .None }
+    .Some((slice_to_str(scalars, lo + 6, close), digits.0))
+}
+
+fn is_name_char(v: u32) -> bool {
+    v == 95 || is_digit_scalar(v) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || v >= 128
+}
+
+pub fn parse_python_colon(scalars: [u32], lo: u64, hi: u64) -> Option<Problem> {
+    let t = trim_range_in(scalars, lo, hi)
+    let tlo = t.0
+    let thi = t.1
+    let needle = scalars_of(".py:")
+    let at = match find_sub(scalars, needle.view_of(), tlo) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if at + 3 > thi { return .None }
+    let after_py = at + 3
+    let digits = match leading_digits_at(scalars, after_py + 1) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if digits.0 == 0 { return .None }
+    let tail_start = after_py + 1 + digits.1
+    if tail_start >= thi || scalars[tail_start] != 58 { return .None }
+    let tail = trim_range_in(scalars, tail_start + 1, thi)
+    let name_end = tail.0
+    while name_end < tail.1 && is_name_char(scalars[name_end]) { name_end += 1 }
+    if name_end == tail.0 { return .None }
+    let first = scalars[tail.0]
+    if !(first >= 65 && first <= 90) { return .None }
+    let byte_len: u64 = name_end - tail.0
+    if name_end - tail.0 >= 2 {
+        // multi-byte scalars only increase byte length; scalar count >= 2 is safe
+    } else if first >= 128 {
+        // single multibyte char: byte length >= 2, Swift accepts; keep
+    } else {
+        return .None
+    }
+    let _used = byte_len
+    if name_end < tail.1 {
+        let a = scalars[name_end]
+        if a != 58 && a != 32 { return .None }
+    }
+    .Some(located_problem(
+        Severity.Error, slice_to_str(scalars, tail.0, tail.1), MatcherKind.Python,
+        slice_to_str(scalars, tlo, after_py), .Some(digits.0), .None))
+}
+
+// MARK: - java shapes
+
+pub fn is_java_exception_header(scalars: [u32], lo: u64, hi: u64) -> bool {
+    starts_with_at(scalars, lo, scalars_of("Exception in thread").view_of())
+        || starts_with_at(scalars, lo, scalars_of("Caused by:").view_of())
+        || starts_with_at(scalars, lo, scalars_of("Error in thread").view_of())
+}
+
+pub fn is_bare_java_exception_header(scalars: [u32], lo: u64, hi: u64) -> bool {
+    if lo >= hi { return false }
+    if is_ws_scalar(scalars[lo]) { return false }
+    let head_hi: u64 = match first_index_in(scalars, 58, lo, hi) {
+        .Some(c) => c,
+        .None => drop_trailing_range(scalars, hi),
+    }
+    if head_hi <= lo { return false }
+    let v = scalars[lo]
+    let first_ok = (v >= 65 && v <= 90) || (v >= 97 && v <= 122) || v == 95
+    if !first_ok { return false }
+    if !range_contains(scalars, lo, head_hi, 46) { return false }
+    if !ends_with_range(scalars, lo, head_hi, scalars_of("Exception").view_of())
+        && !ends_with_range(scalars, lo, head_hi, scalars_of("Error").view_of())
+        && !ends_with_range(scalars, lo, head_hi, scalars_of("Throwable").view_of())
+    {
+        return false
+    }
+    let i = lo
+    while i < head_hi {
+        let c = scalars[i]
+        let alnum = is_digit_scalar(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if !(alnum || c == 46 || c == 95 || c == 36) { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn java_header_message(scalars: [u32], lo: u64, hi: u64) -> str {
+    let end = drop_trailing_range(scalars, hi)
+    if starts_with_at(scalars, lo, scalars_of("Caused by:").view_of()) {
+        let t = trim_range_in(scalars, lo + 10, end)
+        return slice_to_str(scalars, t.0, end)
+    }
+    slice_to_str(scalars, lo, end)
+}
+
+pub fn parse_java_more_line(scalars: [u32], lo: u64, hi: u64) -> Option<u64> {
+    if !starts_with_at(scalars, lo, scalars_of("...").view_of()) { return .None }
+    let t = trim_range_in(scalars, lo + 3, hi)
+    if !ends_with_range(scalars, t.0, t.1, scalars_of("more").view_of()) { return .None }
+    let d = trim_range_in(scalars, t.0, t.1 - 4)
+    match parse_u32_range(scalars, d.0, d.1) {
+        .Some(v) => .Some(v.to_u64()),
+        .None => .None,
+    }
+}
+
+pub struct FrameFull {
+    pub cls: str
+    pub has_loc: bool
+    pub file: str
+    pub line: u32
+}
+
+pub fn parse_java_frame_full(scalars: [u32], lo: u64, hi: u64) -> Option<FrameFull> {
+    let bare = !starts_with_at(scalars, lo, scalars_of("at ").view_of())
+    let rlo: u64 = if bare { lo } else { lo + 3 }
+    let open = match last_index_in(scalars, 40, rlo, hi) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if open + 1 >= hi || scalars[hi - 1] != 41 { return .None }
+    let dot = match last_index_in(scalars, 46, rlo, open) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if dot == rlo || dot + 1 >= open { return .None }
+    if range_contains(scalars, rlo, dot, 32) { return .None }
+    if range_contains(scalars, dot + 1, open, 32) { return .None }
+    let cls = slice_to_str(scalars, rlo, dot)
+    let has_loc: bool = false
+    let file = ""
+    let line: u32 = 0
+    match parse_location_suffix(scalars, open + 1, hi - 1) {
+        .Some(loc) => {
+            match loc.line {
+                .Some(ln) => {
+                    if ln > 0 && loc.file_hi > loc.file_lo {
+                        has_loc = true
+                        file = slice_to_str(scalars, loc.file_lo, loc.file_hi)
+                        line = ln
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    if bare && !has_loc { return .None }
+    .Some(FrameFull { cls, has_loc, file, line })
+}
+
+pub struct FrameResult {
+    pub matched: bool
+    pub has_loc: bool
+    pub file: str
+    pub line: u32
+}
+
+pub fn parse_java_frame(scalars: [u32], lo: u64, hi: u64) -> FrameResult {
+    let none = FrameResult { matched: false, has_loc: false, file: "", line: 0 }
+    if !starts_with_at(scalars, lo, scalars_of("at ").view_of()) { return none }
+    match parse_java_frame_full(scalars, lo, hi) {
+        .Some(full) => FrameResult {
+            matched: true,
+            has_loc: full.has_loc,
+            file: full.file,
+            line: full.line,
+        },
+        .None => none,
+    }
+}
+
+pub fn is_framework_class(cls: str) -> bool {
+    cls.starts_with("org.junit.") || cls.starts_with("org.opentest4j.")
+        || cls.starts_with("java.") || cls.starts_with("jdk.")
+        || cls.starts_with("sun.") || cls.starts_with("org.gradle.")
+}
+
+pub fn parse_junit_header(scalars: [u32], lo: u64, hi: u64, tlo: u64, thi: u64) -> Option<str> {
+    if lo < hi && (scalars[lo] == 32 || scalars[lo] == 9) { return .None }
+    if starts_with_at(scalars, tlo, scalars_of("> Task").view_of()) { return .None }
+    if !ends_with_range(scalars, tlo, thi, scalars_of(" FAILED").view_of()) { return .None }
+    let nhi = thi - 7
+    if nhi <= tlo { return .None }
+    if !find_sub(scalars, scalars_of(" > ").view_of(), tlo).is_some() { return .None }
+    .Some(slice_to_str(scalars, tlo, nhi))
+}
+
+pub fn parse_junit_exception(scalars: [u32], lo: u64, hi: u64) -> Option<(str, str)> {
+    let tlo: u64 = lo
+    if starts_with_at(scalars, lo, scalars_of("=> ").view_of()) { tlo = lo + 3 }
+    let colon = match first_index_in(scalars, 58, tlo, hi) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if colon == tlo { return .None }
+    if range_contains(scalars, tlo, colon, 32) { return .None }
+    if !range_contains(scalars, tlo, colon, 46) { return .None }
+    let head = slice_to_str(scalars, tlo, colon)
+    if !head.ends_with("Exception") && !head.ends_with("Error")
+        && !head.contains("opentest4j.") && !head.contains("junit.")
+    {
+        return .None
+    }
+    let end = hi
+    while end > tlo && is_ws_scalar(scalars[end - 1]) { end -= 1 }
+    .Some((head, slice_to_str(scalars, tlo, end)))
+}
+
+pub fn parse_junit_short_exception(scalars: [u32], lo: u64, hi: u64) -> Option<(str, str, str, u32)> {
+    let tlo: u64 = lo
+    if starts_with_at(scalars, lo, scalars_of("=> ").view_of()) { tlo = lo + 3 }
+    let at = match find_sub_last(scalars, scalars_of(" at ").view_of()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if at < tlo || at + 4 > hi { return .None }
+    let loc = match parse_location_suffix(scalars, at + 4, hi) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let line = match loc.line {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if line == 0 || loc.file_hi <= loc.file_lo { return .None }
+    let file = slice_to_str(scalars, loc.file_lo, loc.file_hi)
+    match kind_from_extension(file) {
+        .Some(MatcherKind.Java) => {}
+        _ => return .None,
+    }
+    let code = slice_to_str(scalars, tlo, at)
+    let message: Option<str> = .None
+    match find_sub(scalars, scalars_of(": ").view_of(), tlo) {
+        .Some(sep) => {
+            if sep + 2 <= at {
+                code = slice_to_str(scalars, tlo, sep)
+                let mend = at
+                while mend > sep + 2 && is_ws_scalar(scalars[mend - 1]) { mend -= 1 }
+                message = .Some(slice_to_str(scalars, sep + 2, mend))
+            }
+        }
+        .None => {}
+    }
+    if code.is_empty() || code.contains(" ") || !code.contains(".") { return .None }
+    if !code.ends_with("Exception") && !code.ends_with("Error")
+        && !code.contains("opentest4j.") && !code.contains("junit.")
+    {
+        return .None
+    }
+    let exception = match message {
+        .Some(m) => {
+            if m.is_empty() { code.clone() } else { "$code: $m" }
+        }
+        .None => code.clone(),
+    }
+    .Some((code, exception, file, line))
+}
+
+pub fn is_junit_summary_line(scalars: [u32], lo: u64, hi: u64) -> bool {
+    if lo >= hi || !is_digit_scalar(scalars[lo]) { return false }
+    find_sub(scalars, scalars_of(" test").view_of(), lo).is_some()
+        && find_sub(scalars, scalars_of("failed").view_of(), lo).is_some()
+}
+
+pub fn gradle_task_code(scalars: [u32], lo: u64, hi: u64) -> Option<str> {
+    let needle = scalars_of("Execution failed for task '")
+    let at = match find_sub(scalars, needle.view_of(), lo) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let rest = at + needle.len()
+    if rest > hi { return .None }
+    let end = match first_index_in(scalars, 39, rest, hi) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if end == rest { return .None }
+    .Some(slice_to_str(scalars, rest, end))
+}
+
+// MARK: - kotlin / gradle script shapes
+
+pub fn percent_decode(s: str) -> str {
+    let bytes: [u8] = s
+    let has_pct: bool = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == 37 { has_pct = true }
+        i += 1
+    }
+    if !has_pct { return s.clone() }
+    let out = Vec.new<u8>()
+    let j: u64 = 0
+    while j < bytes.len() {
+        if bytes[j] == 37 && j + 2 < bytes.len() {
+            let hi = hex_val(bytes[j + 1])
+            let lo = hex_val(bytes[j + 2])
+            if hi <= 15 && lo <= 15 {
+                out.push((hi * 16 + lo).to_u8())
+                j += 3
+                continue
+            }
+        }
+        out.push(bytes[j])
+        j += 1
+    }
+    bytes_to_str(out.view_of())
+}
+
+fn hex_val(b: u8) -> u32 {
+    if b >= 48 && b <= 57 { return (b - 48).to_u32() }
+    if b >= 65 && b <= 70 { return (b - 65 + 10).to_u32() }
+    if b >= 97 && b <= 102 { return (b - 97 + 10).to_u32() }
+    255
+}
+
+pub fn kotlin_jvm_file(scalars: [u32], lo: u64, hi: u64) -> Option<str> {
+    let flo = lo
+    if starts_with_at(scalars, lo, scalars_of("file://").view_of()) { flo = lo + 7 }
+    let file = percent_decode(slice_to_str(scalars, flo, hi))
+    if file.is_empty() { return .None }
+    if file.ends_with(".kts") || file.ends_with(".kt") || file.ends_with(".java")
+        || file.ends_with(".gradle") || file.ends_with(".scala")
+    {
+        return .Some(file)
+    }
+    .None
+}
+
+fn parse_kotlin_space_diag(scalars: [u32], lo: u64, hi: u64, severity: Severity) -> Option<Problem> {
+    let at = hi
+    while at > lo {
+        if scalars[at - 1] == 58 {
+            let idx = at - 1
+            let after = idx + 1
+            match leading_digits_at(scalars, after) {
+                .Some(first) => {
+                    let after_line = after + first.1
+                    if after_line < hi && scalars[after_line] == 58 {
+                        match leading_digits_at(scalars, after_line + 1) {
+                            .Some(second) => {
+                                let tail = after_line + 1 + second.1
+                                if tail < hi && (scalars[tail] == 32 || scalars[tail] == 9) {
+                                    let mt = trim_range_in(scalars, tail, hi)
+                                    if mt.0 < mt.1 {
+                                        match kotlin_jvm_file(scalars, lo, idx) {
+                                            .Some(file) => {
+                                                return .Some(located_problem(
+                                                    severity,
+                                                    slice_to_str(scalars, mt.0, mt.1),
+                                                    MatcherKind.Java, file,
+                                                    .Some(first.0), .Some(second.0)))
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        at -= 1
+    }
+    .None
+}
+
+fn parse_kotlin_paren_diag(scalars: [u32], lo: u64, hi: u64, severity: Severity) -> Option<Problem> {
+    let needle = scalars_of(": (")
+    let at = match find_sub(scalars, needle.view_of(), lo) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if at + needle.len() > hi { return .None }
+    let file = match kotlin_jvm_file(scalars, lo, at) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let after = at + needle.len()
+    let first = match leading_digits_at(scalars, after) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let after_line_raw = after + first.1
+    if after_line_raw >= hi || scalars[after_line_raw] != 44 { return .None }
+    let after_line = trim_range_in(scalars, after_line_raw + 1, hi)
+    let second = match leading_digits_at(scalars, after_line.0) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let tail0 = after_line.0 + second.1
+    if tail0 >= hi || scalars[tail0] != 41 { return .None }
+    let tail = trim_range_in(scalars, tail0 + 1, hi)
+    let mlo = tail.0
+    if mlo < hi && scalars[mlo] == 58 { mlo += 1 }
+    let mt = trim_range_in(scalars, mlo, hi)
+    if mt.0 >= mt.1 { return .None }
+    .Some(located_problem(
+        severity, slice_to_str(scalars, mt.0, mt.1), MatcherKind.Java, file,
+        .Some(first.0), .Some(second.0)))
+}
+
+pub fn parse_kotlin_diag(scalars: [u32], lo: u64, hi: u64) -> Option<Problem> {
+    let prefixes = ["e: ", "w: ", "i: "]
+    let sevs = [Severity.Error, Severity.Warning, Severity.Note]
+    let w: u64 = 0
+    let severity = Severity.Error
+    let rlo = lo
+    let matched: bool = false
+    while w < 3 {
+        let prefix = scalars_of(prefixes[w])
+        if starts_with_at(scalars, lo, prefix.view_of()) {
+            severity = sevs[w]
+            rlo = lo + prefix.len()
+            matched = true
+            break
+        }
+        w += 1
+    }
+    if !matched { return .None }
+    match parse_kotlin_space_diag(scalars, rlo, hi, severity) {
+        .Some(p) => return .Some(p),
+        .None => {}
+    }
+    match parse_kotlin_paren_diag(scalars, rlo, hi, severity) {
+        .Some(p) => return .Some(p),
+        .None => {}
+    }
+    let at = hi
+    while at > rlo {
+        if scalars[at - 1] == 58 {
+            let idx = at - 1
+            match parse_location_suffix(scalars, rlo, idx) {
+                .Some(loc) => {
+                    match kotlin_jvm_file(scalars, loc.file_lo, loc.file_hi) {
+                        .Some(file) => {
+                            let mt = trim_range_in(scalars, idx + 1, hi)
+                            if mt.0 < mt.1 {
+                                return .Some(located_problem(
+                                    severity, slice_to_str(scalars, mt.0, mt.1),
+                                    MatcherKind.Java, file, loc.line, loc.col))
+                            }
+                            return .None
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        at -= 1
+    }
+    .None
+}
+
+pub fn parse_script_line(scalars: [u32], lo: u64, hi: u64) -> Option<u32> {
+    if !starts_with_at(scalars, lo, scalars_of("Line ").view_of()) { return .None }
+    let digits = match leading_digits_at(scalars, lo + 5) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let after = lo + 5 + digits.1
+    if after >= hi || scalars[after] != 58 { return .None }
+    .Some(digits.0)
+}
+
+pub fn parse_gradle_script_diag(scalars: [u32], lo: u64, hi: u64) -> Option<Problem> {
+    let at = match find_sub(scalars, scalars_of(".gradle").view_of(), lo) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    // pathEnd = at+7, plus ".kts" (4) if following text starts with it
+    let path_end = at + 7
+    if starts_with_at(scalars, path_end, scalars_of(".kts").view_of()) { path_end += 4 }
+    if path_end > hi { return .None }
+    let file_lo = lo
+    let quote_at: u64 = hi
+    let has_quote: bool = false
+    let q = at
+    let qi = q
+    while qi > lo {
+        let c = scalars[qi - 1]
+        if c == 39 || c == 34 {
+            quote_at = qi - 1
+            has_quote = true
+            break
+        }
+        qi -= 1
+    }
+    if has_quote {
+        file_lo = quote_at + 1
+    } else {
+        let t = trim_range_in(scalars, lo, path_end)
+        file_lo = t.0
+        path_end = t.1
+    }
+    if file_lo >= path_end { return .None }
+    let file = slice_to_str(scalars, file_lo, path_end)
+    if file.contains(" ") || file.contains("\t") {
+        if !file.contains("/") { return .None }
+    }
+    let rest = path_end
+    if rest < hi && (scalars[rest] == 39 || scalars[rest] == 34) { rest += 1 }
+    if rest >= hi || scalars[rest] != 58 { return .None }
+    let rt = trim_range_in(scalars, rest + 1, hi)
+    let digits = match leading_digits_at(scalars, rt.0) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if digits.0 == 0 { return .None }
+    let after_digits = rt.0 + digits.1
+    if after_digits >= hi || scalars[after_digits] != 58 { return .None }
+    let mt = trim_range_in(scalars, after_digits + 1, hi)
+    if mt.0 >= mt.1 { return .None }
+    let msg_full = slice_to_str(scalars, mt.0, mt.1)
+    if msg_full.starts_with("error:") || msg_full.starts_with("warning:") { return .None }
+    let col: Option<u32> = .None
+    let msg_hi = mt.1
+    match find_sub(scalars, scalars_of(" @ line ").view_of(), mt.0) {
+        .Some(at_line) => {
+            if at_line + 8 <= hi {
+                match find_sub(scalars, scalars_of(", column ").view_of(), at_line + 8) {
+                    .Some(col_sep) => {
+                        let after_sep = col_sep + 9
+                        match leading_digits_at(scalars, after_sep) {
+                            .Some(d) => col = .Some(d.0),
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            msg_hi = at_line
+            while msg_hi > mt.0 && is_ws_scalar(scalars[msg_hi - 1]) { msg_hi -= 1 }
+        }
+        .None => {}
+    }
+    if msg_hi <= mt.0 { return .None }
+    .Some(located_problem(
+        Severity.Error, slice_to_str(scalars, mt.0, msg_hi), MatcherKind.Java,
+        file, .Some(digits.0), col))
+}
+
+pub struct GradleWhere {
+    pub file: str
+    pub line: u32
+    pub col: Option<u32>
+}
+
+pub fn parse_gradle_where(scalars: [u32], lo: u64, hi: u64) -> Option<GradleWhere> {
+    let rest: u64 = lo
+    if starts_with_at(scalars, lo, scalars_of("Build file ").view_of()) {
+        rest = lo + 11
+    } else if starts_with_at(scalars, lo, scalars_of("Settings file ").view_of()) {
+        rest = lo + 14
+    } else {
+        return .None
+    }
+    if rest >= hi { return .None }
+    let quote = scalars[rest]
+    if quote != 39 && quote != 34 { return .None }
+    let close = match first_index_in(scalars, quote, rest + 1, hi) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if close == rest + 1 { return .None }
+    let path = slice_to_str(scalars, rest + 1, close)
+    let after = trim_range_in(scalars, close + 1, hi)
+    if !starts_with_at(scalars, after.0, scalars_of("line:").view_of()) { return .None }
+    let after_line = trim_range_in(scalars, after.0 + 5, hi)
+    let digits = match leading_digits_at(scalars, after_line.0) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if digits.0 == 0 { return .None }
+    let tail = trim_range_in(scalars, after_line.0 + digits.1, hi)
+    let col: Option<u32> = .None
+    if tail.0 < hi && scalars[tail.0] == 44 {
+        let t2 = trim_range_in(scalars, tail.0 + 1, hi)
+        if starts_with_at(scalars, t2.0, scalars_of("column").view_of()) {
+            let t4 = trim_range_in(scalars, t2.0 + 6, hi)
+            let t5lo = t4.0
+            if t5lo < hi && scalars[t5lo] == 58 { t5lo += 1 }
+            match leading_digits_at(scalars, t5lo) {
+                .Some(d) => col = .Some(d.0),
+                .None => {}
+            }
+        }
+    }
+    .Some(GradleWhere { file: path, line: digits.0, col })
+}
+
+// MARK: - shared colon shape / snippet helpers
+
+pub struct ColonDiag {
+    pub severity: Severity
+    pub message: str
+    pub code: Option<str>
+    pub file: Option<str>
+    pub line: Option<u32>
+    pub col: Option<u32>
+    pub kind: Option<MatcherKind>
+}
+
+pub fn parse_colon_diag(scalars: [u32], lo: u64, hi: u64) -> Option<ColonDiag> {
+    let idx = lo
+    while idx < hi {
+        if scalars[idx] == 58 {
+            let rest = trim_range_in(scalars, idx + 1, hi)
+            let severity = Severity.Error
+            let after_lo: u64 = hi
+            let matched: bool = false
+            let words = ["fatal error:", "error:", "warning:", "note:"]
+            let sevs = [Severity.Error, Severity.Error, Severity.Warning, Severity.Note]
+            let w: u64 = 0
+            while w < 4 {
+                let word = scalars_of(words[w])
+                if starts_with_at(scalars, rest.0, word.view_of()) {
+                    severity = sevs[w]
+                    after_lo = rest.0 + word.len()
+                    matched = true
+                    break
+                }
+                w += 1
+            }
+            if matched {
+                let mt = trim_range_in(scalars, after_lo, hi)
+                let cleaned = clean_message(scalars, mt.0, mt.1)
+                let message = slice_to_str(scalars, cleaned.0, cleaned.1)
+                match parse_location_suffix(scalars, lo, idx) {
+                    .Some(loc) => {
+                        let file = slice_to_str(scalars, loc.file_lo, loc.file_hi)
+                        return .Some(ColonDiag {
+                            severity,
+                            message,
+                            code: cleaned.2,
+                            file: .Some(file.clone()),
+                            line: loc.line,
+                            col: loc.col,
+                            kind: kind_from_extension(file),
+                        })
+                    }
+                    .None => {
+                        let lt = trim_range_in(scalars, lo, idx)
+                        let tool = slice_to_str(scalars, lt.0, lt.1)
+                        if !tool.is_empty() && !tool.contains(" ") {
+                            let has_digit: bool = contains_digit_str(tool)
+                            if !has_digit {
+                                return .Some(ColonDiag {
+                                    severity,
+                                    message,
+                                    code: cleaned.2,
+                                    file: .None,
+                                    line: .None,
+                                    col: .None,
+                                    kind: .None,
+                                })
+                            }
+                        }
+                        return .None
+                    }
+                }
+            }
+        }
+        idx += 1
+    }
+    .None
+}
+
+fn contains_digit_str(s: str) -> bool {
+    let sc = scalars_of(s)
+    range_contains(sc.view_of(), 0, sc.len(), 48) || {
+        let i: u64 = 0
+        let found: bool = false
+        while i < sc.len() {
+            if is_digit_scalar(sc[i]) { found = true }
+            i += 1
+        }
+        found
+    }
+}
+
+pub fn parse_gcc_gutter_source(scalars: [u32], lo: u64, hi: u64) -> Option<(u64, u64)> {
+    let rest: u64 = lo
+    while rest < hi && (scalars[rest] == 32 || scalars[rest] == 9) { rest += 1 }
+    let digits = match leading_digits_at(scalars, rest) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let after = rest + digits.1
+    while after < hi && scalars[after] == 32 { after += 1 }
+    if after >= hi || scalars[after] != 124 { return .None }
+    let src = after + 1
+    if src < hi && scalars[src] == 32 { src += 1 }
+    let end = drop_trailing_range_in(scalars, src, hi)
+    .Some((src, end))
+}
+
+pub fn drop_trailing_range_in(scalars: [u32], lo: u64, hi_in: u64) -> u64 {
+    let hi: u64 = hi_in
+    while hi > lo && is_ws_scalar(scalars[hi - 1]) { hi -= 1 }
+    hi
+}
+
+pub fn is_caret_line(scalars: [u32], lo: u64, hi: u64) -> bool {
+    let t = trim_range_in(scalars, lo, hi)
+    // dropLeadingWS only (leading): recompute
+    let l = lo
+    while l < hi && is_ws_scalar(scalars[l]) { l += 1 }
+    if l < hi && scalars[l] == 94 { return true }
+    if l < hi && scalars[l] == 124 {
+        let r = l + 1
+        while r < hi && is_ws_scalar(scalars[r]) { r += 1 }
+        if r < hi && scalars[r] == 94 { return true }
+    }
+    let _t = t
+    false
+}
+
+pub fn parse_tsc_snippet_source(scalars: [u32], lo: u64, hi: u64) -> Option<(u64, u64)> {
+    let rest: u64 = lo
+    while rest < hi && scalars[rest] == 32 { rest += 1 }
+    let digits = match leading_digits_at(scalars, rest) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let after = rest + digits.1
+    if after >= hi || scalars[after] != 32 { return .None }
+    let src = after + 1
+    let end = drop_trailing_range_in(scalars, src, hi)
+    .Some((src, end))
+}
+
+pub fn could_be_verbatim_snippet(scalars: [u32], lo: u64, hi: u64, tlo: u64, thi: u64) -> bool {
+    if tlo >= thi { return false }
+    if is_caret_line(scalars, lo, hi) { return false }
+    if parse_colon_diag(scalars, lo, hi).is_some() { return false }
+    if parse_bare_severity(scalars, tlo, thi).is_some() { return false }
+    if parse_rust_header(scalars, tlo, thi).is_some() { return false }
+    if parse_arrow_location(scalars, tlo, thi).is_some() { return false }
+    if is_java_exception_header(scalars, lo, hi) { return false }
+    if is_bare_java_exception_header(scalars, lo, hi) { return false }
+    if starts_with_at(scalars, lo, scalars_of("Traceback (most recent call last):").view_of()) { return false }
+    if thi - tlo == 18 && starts_with_at(scalars, tlo, scalars_of("* What went wrong:").view_of()) { return false }
+    if parse_gradle_where(scalars, tlo, thi).is_some() { return false }
+    if parse_script_line(scalars, tlo, thi).is_some() { return false }
+    if parse_junit_header(scalars, lo, hi, tlo, thi).is_some() { return false }
+    if parse_tsc_location_only(scalars, tlo, thi).is_some() { return false }
+    if parse_tsc_severity(scalars, tlo, thi).is_some() { return false }
+    if parse_tsc_paren(scalars, lo, hi).is_some() { return false }
+    if parse_tsc_dash(scalars, lo, hi).is_some() { return false }
+    true
+}
+
+// MARK: - streaming parser state
+
+pub struct PendingDiag {
+    pub severity: Severity
+    pub message: str
+    pub code: Option<str>
+}
+
+pub struct PythonTrace {
+    pub frames_file: Vec<str>
+    pub frames_line: Vec<u32>
+    pub context: Vec<str>
+}
+
+pub struct JavaTrace {
+    pub header: str
+    pub frames_file: Vec<str>
+    pub frames_line: Vec<u32>
+    pub encl_file: Vec<str>
+    pub encl_line: Vec<u32>
+    pub bare: bool
+}
+
+pub struct PendingJavac {
+    pub problem: Problem
+    pub snippet: Option<Vec<u32>>
+}
+
+pub struct PendingClang {
+    pub problem: Problem
+    pub printed_col: u32
+    pub gutter_source: Option<Vec<u32>>
+    pub gutter_raw: Option<str>
+    pub candidate: Option<Vec<u32>>
+}
+
+pub struct PendingTscSnippet {
+    pub problem: Problem
+    pub printed_col: u32
+    pub snippet: Option<Vec<u32>>
+    pub snippet_raw: Option<str>
+}
+
+pub struct GradleBlock {
+    pub lines: Vec<str>
+    pub task: Option<str>
+}
+
+pub struct JunitFailure {
+    pub test_name: Option<str>
+    pub exception: Option<str>
+    pub code: Option<str>
+}
+
+pub struct Parser {
+    pub enabled_mask: u64
+    pub problems: Vec<Problem>
+    pub pending: Option<PendingDiag>
+    pub pending_tsc: Option<TscLocation>
+    pub python: Option<PythonTrace>
+    pub java: Option<JavaTrace>
+    pub gradle_block: Option<GradleBlock>
+    pub junit: Option<JunitFailure>
+    pub script_line: Option<u32>
+    pub gradle_where: Option<GradleWhere>
+    pub rust_context: Option<u64>
+    pub pending_javac: Option<PendingJavac>
+    pub pending_clang: Option<PendingClang>
+    pub pending_tsc_snippet: Option<PendingTscSnippet>
+}
+
+const MAX_CONTEXT_LINES: u64 = 16
+
+pub fn new_parser(mask: u64) -> Parser {
+    Parser {
+        enabled_mask: mask,
+        problems: Vec.new<Problem>(),
+        pending: .None,
+        pending_tsc: .None,
+        python: .None,
+        java: .None,
+        gradle_block: .None,
+        junit: .None,
+        script_line: .None,
+        gradle_where: .None,
+        rust_context: .None,
+        pending_javac: .None,
+        pending_clang: .None,
+        pending_tsc_snippet: .None,
+    }
+}
+
+fn kind_enabled(p: Parser, kind: MatcherKind) -> bool {
+    (p.enabled_mask & (1 << kind_index(kind))) != 0
+}
+
+fn fallback_kind(p: Parser) -> MatcherKind {
+    let i: u64 = 0
+    while i < 6 {
+        if (p.enabled_mask & (1 << i)) != 0 { return kind_from_index(i) }
+        i += 1
+    }
+    MatcherKind.Rust
+}
+
+fn emit(mut p: Parser, move prob: Problem) {
+    let out = prob
+    if out.kind == MatcherKind.Java && p.gradle_where.is_some() {
+        match take_gradle_where(mut p) {
+            .Some(where_loc) => {
+                if out.file.is_none() {
+                    out.file = .Some(where_loc.file)
+                    if where_loc.line > 0 {
+                        out.line = .Some(where_loc.line)
+                    } else {
+                        out.line = .None
+                    }
+                    match where_loc.col {
+                        .Some(c) => {
+                            if c > 0 && out.line.is_some() {
+                                out.col = .Some(c)
+                            } else {
+                                out.col = .None
+                            }
+                        }
+                        .None => out.col = .None,
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    p.problems.push(move out)
+}
+
+fn take_gradle_where(mut p: Parser) -> Option<GradleWhere> {
+    let held = p.gradle_where.clone()
+    p.gradle_where = .None
+    held
+}
+
+fn flush_pending(mut p: Parser) {
+    let held = p.pending.clone()
+    p.pending = .None
+    match held {
+        .Some(pd) => {
+            let msg_scalars = scalars_of(pd.message)
+            if !is_summary_range(msg_scalars.view_of(), 0, msg_scalars.len())
+                && kind_enabled(p, MatcherKind.Rust)
+            {
+                let prob = make_problem(pd.severity, pd.message, MatcherKind.Rust)
+                prob.code = pd.code
+                emit(mut p, move prob)
+                return
+            }
+        }
+        .None => {}
+    }
+    p.pending_tsc = .None
+}
+
+fn flush_javac(mut p: Parser) {
+    let held_field = p.pending_javac.clone()
+    p.pending_javac = .None
+    match held_field {
+        .Some(held) => {
+            emit(mut p, move held.problem)
+        }
+        .None => {}
+    }
+}
+
+fn flush_clang(mut p: Parser) {
+    let held_field = p.pending_clang.clone()
+    p.pending_clang = .None
+    match held_field {
+        .Some(held) => {
+            let prob = held.problem
+            let candidate: Option<Vec<u32>> = .None
+            match held.gutter_source {
+                .Some(source) => {
+                    prob.col = .Some(printed_col_to_char_col(
+                        source.view_of(), held.printed_col, 0))
+                    let raw = match held.gutter_raw {
+                        .Some(r) => r,
+                        .None => "",
+                    }
+                    prob.context = [raw]
+                }
+                .None => {
+                    candidate = held.candidate
+                }
+            }
+            emit(mut p, move prob)
+            match candidate {
+                .Some(cand) => process_line(mut p, cand.view_of()),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+fn emit_clang_at_caret(mut p: Parser, caret: Vec<u32>) {
+    let held_field = p.pending_clang.clone()
+    p.pending_clang = .None
+    match held_field {
+        .Some(held) => {
+            let prob = held.problem
+            let source = Vec.new<u32>()
+            let raw_str = ""
+            let unit: u64 = 1
+            match held.gutter_source {
+                .Some(gs) => {
+                    source = gs
+                    raw_str = match held.gutter_raw {
+                        .Some(r) => r,
+                        .None => "",
+                    }
+                    unit = 0
+                }
+                .None => {
+                    source = match held.candidate {
+                        .Some(c) => c,
+                        .None => Vec.new<u32>(),
+                    }
+                    raw_str = encode_scalars(source.view_of())
+                    if contains_scalar(source.view_of(), 9) { unit = 0 }
+                }
+            }
+            prob.col = .Some(printed_col_to_char_col(
+                source.view_of(), held.printed_col, unit))
+            let caret_end = drop_trailing_range(caret.view_of(), caret.len())
+            prob.context = [raw_str.clone(), slice_to_str(caret.view_of(), 0, caret_end)]
+            emit(mut p, move prob)
+        }
+        .None => {}
+    }
+}
+
+fn flush_tsc_snippet(mut p: Parser) {
+    let held_field = p.pending_tsc_snippet.clone()
+    p.pending_tsc_snippet = .None
+    match held_field {
+        .Some(held) => {
+            emit(mut p, move held.problem)
+        }
+        .None => {}
+    }
+}
+
+fn hold_or_emit_javac(mut p: Parser, move problem: Problem) {
+    let holdable = problem.kind == MatcherKind.Java && problem.col.is_none()
+        && problem.line.is_some() && match problem.file {
+            .Some(f) => ascii_lower_str(f).ends_with(".java"),
+            .None => false,
+        }
+    if holdable {
+        p.gradle_where = .None
+        p.pending_javac = .Some(PendingJavac { problem, snippet: .None })
+    } else {
+        emit(mut p, move problem)
+    }
+}
+
+fn hold_or_emit_tsc(mut p: Parser, move problem: Problem) {
+    match problem.col {
+        .Some(c) => {
+            p.pending_tsc_snippet = .Some(PendingTscSnippet {
+                problem,
+                printed_col: c,
+                snippet: .None,
+                snippet_raw: .None,
+            })
+        }
+        .None => emit(mut p, move problem),
+    }
+}
+
+fn emit_python(mut p: Parser, move trace: PythonTrace, exception: Option<str>) {
+    if !kind_enabled(p, MatcherKind.Python) { return }
+    if trace.frames_file.is_empty() { return }
+    let last = trace.frames_file.len() - 1
+    let file = trace.frames_file[last].clone()
+    let line = trace.frames_line[last]
+    let message = match exception {
+        .Some(e) => e,
+        .None => "Python traceback",
+    }
+    let prob = located_problem(Severity.Error, message, MatcherKind.Python, file, .Some(line), .None)
+    let ctx: Vec<str> = trace.context.clone()
+    let capped = Vec.new<str>()
+    let i: u64 = 0
+    while i < ctx.len() && i < MAX_CONTEXT_LINES {
+        capped.push(ctx[i].clone())
+        i += 1
+    }
+    prob.context = capped
+    emit(mut p, move prob)
+}
+
+fn emit_java(mut p: Parser, trace: JavaTrace) {
+    if !kind_enabled(p, MatcherKind.Java) { return }
+    let prob = if trace.frames_file.is_empty() {
+        make_problem(Severity.Error, trace.header.clone(), MatcherKind.Java)
+    } else {
+        located_problem(
+            Severity.Error, trace.header.clone(), MatcherKind.Java,
+            trace.frames_file[0].clone(), .Some(trace.frames_line[0]), .None)
+    }
+    emit(mut p, move prob)
+}
+
+fn emit_script_caret(mut p: Parser, scalars: [u32], lo: u64, hi: u64) {
+    let n = p.script_line
+    p.script_line = .None
+    if !kind_enabled(p, MatcherKind.Java) { return }
+    let after_lo = hi
+    match last_index_in(scalars, 94, lo, hi) {
+        .Some(at) => {
+            let t = trim_range_in(scalars, at + 1, hi)
+            after_lo = t.0
+        }
+        .None => {}
+    }
+    let message = if after_lo >= hi {
+        "script compilation error"
+    } else {
+        slice_to_str(scalars, after_lo, hi)
+    }
+    let prob = make_problem(Severity.Error, message, MatcherKind.Java)
+    match n {
+        .Some(v) => {
+            if v > 0 { prob.line = .Some(v) }
+        }
+        .None => {}
+    }
+    emit(mut p, move prob)
+}
+
+fn emit_gradle_block(mut p: Parser, block: GradleBlock) {
+    if !kind_enabled(p, MatcherKind.Java) { return }
+    if block.lines.is_empty() { return }
+    let joined: str = join_strs(block.lines.view_of(), " ")
+    let prob = make_problem(Severity.Error, joined, MatcherKind.Java)
+    prob.code = block.task.clone()
+    emit(mut p, move prob)
+}
+
+fn join_strs(parts: [str], sep: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < parts.len() {
+        if i > 0 { out.push(sep) }
+        out.push(parts[i])
+        i += 1
+    }
+    out
+}
+
+fn flush_junit(mut p: Parser) {
+    let held_field = p.junit.clone()
+    p.junit = .None
+    match held_field {
+        .Some(j) => {
+            if !kind_enabled(p, MatcherKind.Java) { return }
+            match j.exception {
+                .Some(exception) => {
+                    let message = match j.test_name {
+                        .Some(tname) => "$tname: $exception",
+                        .None => exception,
+                    }
+                    let prob = make_problem(Severity.Error, message, MatcherKind.Java)
+                    prob.code = j.code
+                    emit(mut p, move prob)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+fn encode_scalars_bytes(scalars: [u32]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    while i < scalars.len() {
+        let v = scalars[i]
+        if v < 128 {
+            out.push(v.to_u8())
+        } else if v < 2048 {
+            out.push((192 + v / 64).to_u8())
+            out.push((128 + v % 64).to_u8())
+        } else if v < 65536 {
+            out.push((224 + v / 4096).to_u8())
+            out.push((128 + (v / 64) % 64).to_u8())
+            out.push((128 + v % 64).to_u8())
+        } else {
+            out.push((240 + v / 262144).to_u8())
+            out.push((128 + (v / 4096) % 64).to_u8())
+            out.push((128 + (v / 64) % 64).to_u8())
+            out.push((128 + v % 64).to_u8())
+        }
+        i += 1
+    }
+    out
+}
+
+fn line_str(scalars: [u32], lo: u64, hi: u64) -> str {
+    slice_to_str(scalars, lo, hi)
+}
+
+fn process_line(mut p: Parser, raw: [u32]) {
+    let stripped_bytes = strip_ansi_bytes(encode_scalars_bytes(raw).view_of())
+    let stripped = decode_utf8_scalars(stripped_bytes.view_of())
+    let hi = stripped.len()
+    if hi > 0 && stripped[hi - 1] == 13 { hi -= 1 }
+    let lo: u64 = 0
+    match last_index_in(stripped.view_of(), 13, 0, hi) {
+        .Some(at) => lo = at + 1,
+        .None => {}
+    }
+    let line = Vec.new<u32>()
+    let li = lo
+    while li < hi {
+        line.push(stripped[li])
+        li += 1
+    }
+    let lv = line.view_of()
+    let lhi = lv.len()
+    let tt = trim_range_in(lv, 0, lhi)
+    let tlo = tt.0
+    let thi = tt.1
+    if tlo >= thi {
+        flush_pending(mut p)
+        flush_javac(mut p)
+        flush_clang(mut p)
+        let awaiting: bool = match p.pending_tsc_snippet.clone() {
+            .Some(held) => held.snippet.is_none(),
+            .None => false,
+        }
+        if !awaiting { flush_tsc_snippet(mut p) }
+        match p.java.clone() {
+            .Some(trace) => {
+                if !trace.frames_file.is_empty() {
+                    p.java = .None
+                    emit_java(mut p, trace)
+                }
+            }
+            .None => {}
+        }
+        flush_junit(mut p)
+        p.script_line = .None
+        p.rust_context = .None
+        return
+    }
+
+    // --- inside a Python traceback ---
+    if p.python.is_some() {
+        match parse_python_frame(lv, tlo, thi) {
+            .Some(frame) => {
+                match p.python.clone() {
+                    .Some(tr) => {
+                        let ntr = tr
+                        ntr.frames_file.push(frame.0)
+                        ntr.frames_line.push(frame.1)
+                        p.python = .Some(ntr)
+                        return
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        if lhi > 0 && (lv[0] == 32 || lv[0] == 9) {
+            match p.python.clone() {
+                .Some(tr) => {
+                    if tr.context.len() < MAX_CONTEXT_LINES {
+                        let ntr = tr
+                        let end = drop_trailing_range_in(lv, 0, lhi)
+                        ntr.context.push(line_str(lv, 0, end))
+                        p.python = .Some(ntr)
+                    }
+                    return
+                }
+                .None => {}
+            }
+        }
+        match p.python.clone() {
+            .Some(trace) => {
+                p.python = .None
+                let end = drop_trailing_range_in(lv, 0, lhi)
+                emit_python(mut p, trace, .Some(line_str(lv, 0, end)))
+                if starts_with_at(lv, 0, scalars_of("Traceback (most recent call last):").view_of()) {
+                    p.python = .Some(PythonTrace {
+                        frames_file: Vec.new<str>(),
+                        frames_line: Vec.new<u32>(),
+                        context: Vec.new<str>(),
+                    })
+                }
+                return
+            }
+            .None => {}
+        }
+    }
+
+    // --- inside a JUnit failure report ---
+    if p.junit.is_some() {
+        let terminator = starts_with_at(lv, tlo, scalars_of("> Task").view_of())
+            || starts_with_at(lv, tlo, scalars_of("FAILURE:").view_of())
+            || starts_with_at(lv, tlo, scalars_of("BUILD ").view_of())
+            || (thi - tlo == 18 && starts_with_at(lv, tlo, scalars_of("* What went wrong:").view_of()))
+            || is_junit_summary_line(lv, tlo, thi)
+            || is_java_exception_header(lv, 0, lhi)
+        if terminator {
+            flush_junit(mut p)
+        } else {
+            match parse_java_frame_full(lv, tlo, thi) {
+                .Some(full) => {
+                    if full.has_loc && !is_framework_class(full.cls)
+                        && kind_from_extension(full.file) == .Some(MatcherKind.Java)
+                    {
+                        match p.junit.clone() {
+                            .Some(j) => {
+                                p.junit = .None
+                                let final_msg = match j.test_name {
+                                    .Some(tn2) => match j.exception {
+                                        .Some(ex2) => "$tn2: $ex2",
+                                        .None => tn2.clone(),
+                                    },
+                                    .None => match j.exception {
+                                        .Some(ex2) => ex2,
+                                        .None => "JUnit failure",
+                                    },
+                                }
+                                let prob = located_problem(
+                                    Severity.Error, final_msg, MatcherKind.Java,
+                                    full.file.clone(), .Some(full.line), .None)
+                                prob.code = j.code
+                                emit(mut p, move prob)
+                                return
+                            }
+                            .None => {}
+                        }
+                    }
+                    return
+                }
+                .None => {}
+            }
+            let jex_none: bool = match p.junit.clone() {
+                .Some(j) => j.exception.is_none(),
+                .None => false,
+            }
+            if jex_none {
+                match parse_junit_short_exception(lv, tlo, thi) {
+                    .Some(parsed) => {
+                        match p.junit.clone() {
+                            .Some(j) => {
+                                p.junit = .None
+                                let message = match j.test_name {
+                                    .Some(tn) => "$tn: ${parsed.1}",
+                                    .None => parsed.1.clone(),
+                                }
+                                let prob = located_problem(
+                                    Severity.Error, message, MatcherKind.Java,
+                                    parsed.2.clone(), .Some(parsed.3), .None)
+                                prob.code = .Some(parsed.0)
+                                emit(mut p, move prob)
+                                return
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                match parse_junit_exception(lv, tlo, thi) {
+                    .Some(parsed) => {
+                        match p.junit.clone() {
+                            .Some(j) => {
+                                let nj = j
+                                nj.exception = .Some(parsed.1)
+                                nj.code = .Some(parsed.0)
+                                p.junit = .Some(nj)
+                                return
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                if lhi > 0 && (lv[0] == 32 || lv[0] == 9) {
+                    return
+                }
+                p.junit = .None
+            } else {
+                flush_junit(mut p)
+            }
+        }
+    }
+
+    // --- inside a Gradle `* What went wrong:` block ---
+    if p.gradle_block.is_some() {
+        if starts_with_at(lv, tlo, scalars_of("* Try:").view_of())
+            || starts_with_at(lv, tlo, scalars_of("BUILD FAILED").view_of())
+            || starts_with_at(lv, tlo, scalars_of("FAILURE:").view_of())
+        {
+            match p.gradle_block.clone() {
+                .Some(block) => {
+                    p.gradle_block = .None
+                    emit_gradle_block(mut p, block)
+                }
+                .None => {}
+            }
+        } else {
+            if p.script_line.is_some() && range_contains(lv, tlo, thi, 94) {
+                emit_script_caret(mut p, lv, tlo, thi)
+                return
+            }
+            match parse_script_line(lv, tlo, thi) {
+                .Some(n) => {
+                    p.script_line = .Some(n)
+                    return
+                }
+                .None => {}
+            }
+            if kind_enabled(p, MatcherKind.Java) {
+                match parse_gradle_script_diag(lv, tlo, thi) {
+                    .Some(prob) => {
+                        emit(mut p, move prob)
+                        return
+                    }
+                    .None => {}
+                }
+            }
+            match p.gradle_block.clone() {
+                .Some(block) => {
+                    let nblock = block
+                    if nblock.task.is_none() {
+                        nblock.task = gradle_task_code(lv, tlo, thi)
+                    }
+                    if nblock.lines.len() < MAX_CONTEXT_LINES {
+                        nblock.lines.push(line_str(lv, tlo, thi))
+                    }
+                    p.gradle_block = .Some(nblock)
+                    return
+                }
+                .None => {}
+            }
+        }
+    }
+
+    // --- inside a Java stack trace ---
+    if p.java.is_some() {
+        match parse_java_more_line(lv, tlo, thi) {
+            .Some(more) => {
+                match p.java.clone() {
+                    .Some(trace) => {
+                        let ntr = trace
+                        let skip = if ntr.encl_file.len() > more {
+                            ntr.encl_file.len() - more
+                        } else {
+                            0
+                        }
+                        let si: u64 = skip
+                        while si < ntr.encl_file.len() {
+                            ntr.frames_file.push(ntr.encl_file[si].clone())
+                            ntr.frames_line.push(ntr.encl_line[si])
+                            si += 1
+                        }
+                        p.java = .Some(ntr)
+                        return
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        let frame = parse_java_frame(lv, tlo, thi)
+        if frame.matched {
+            if frame.has_loc {
+                match p.java.clone() {
+                    .Some(trace) => {
+                        let ntr = trace
+                        ntr.frames_file.push(frame.file)
+                        ntr.frames_line.push(frame.line)
+                        p.java = .Some(ntr)
+                    }
+                    .None => {}
+                }
+            }
+            return
+        }
+        let strong_header = is_java_exception_header(lv, 0, lhi)
+        let txt = trim_range_in(lv, 0, lhi)
+        let bare_header = is_bare_java_exception_header(lv, txt.0, txt.1)
+        let restarting = strong_header || bare_header
+        match p.java.clone() {
+            .Some(trace) => {
+                p.java = .None
+                let enclosing_file = Vec.new<str>()
+                let enclosing_line = Vec.new<u32>()
+                let caused: bool = starts_with_at(lv, 0, scalars_of("Caused by:").view_of())
+                if caused {
+                    enclosing_file = trace.frames_file.clone()
+                    enclosing_line = trace.frames_line.clone()
+                }
+                if !trace.frames_file.is_empty() || (!restarting && !trace.bare) {
+                    let header = trace.header.clone()
+                    let _h = header
+                    emit_java(mut p, trace)
+                }
+                if restarting {
+                    p.java = .Some(JavaTrace {
+                        header: java_header_message(lv, 0, lhi),
+                        frames_file: Vec.new<str>(),
+                        frames_line: Vec.new<u32>(),
+                        encl_file: enclosing_file,
+                        encl_line: enclosing_line,
+                        bare: !strong_header,
+                    })
+                    return
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // --- held javac diagnostic awaiting its caret line ---
+    if p.pending_javac.is_some() {
+        let have_snippet: bool = match p.pending_javac.clone() {
+            .Some(held) => held.snippet.is_some(),
+            .None => false,
+        }
+        if have_snippet && tlo < thi && lv[tlo] == 94 {
+            match p.pending_javac.clone() {
+                .Some(held) => {
+                    p.pending_javac = .None
+                    let prob = held.problem
+                    let snippet = match held.snippet {
+                        .Some(s) => s,
+                        .None => Vec.new<u32>(),
+                    }
+                    match javac_caret_char_col(snippet.view_of(), lv) {
+                        .Some(c) => prob.col = .Some(c),
+                        .None => prob.col = .None,
+                    }
+                    let caret_end = drop_trailing_range_in(lv, 0, lhi)
+                    prob.context = [
+                        line_str(snippet.view_of(), 0, snippet.len()),
+                        line_str(lv, 0, caret_end),
+                    ]
+                    emit(mut p, move prob)
+                    return
+                }
+                .None => {}
+            }
+        }
+        if !have_snippet && lhi > 0 && (lv[0] == 32 || lv[0] == 9)
+            && parse_colon_diag(lv, 0, lhi).is_none()
+            && !is_java_exception_header(lv, 0, lhi)
+        {
+            match p.pending_javac.clone() {
+                .Some(held) => {
+                    let nheld = held
+                    let end = drop_trailing_range_in(lv, 0, lhi)
+                    let snip = Vec.new<u32>()
+                    let si: u64 = 0
+                    while si < end {
+                        snip.push(lv[si])
+                        si += 1
+                    }
+                    nheld.snippet = .Some(snip)
+                    p.pending_javac = .Some(nheld)
+                    return
+                }
+                .None => {}
+            }
+        }
+        flush_javac(mut p)
+    }
+
+    // --- held gcc/clang diagnostic awaiting snippet/caret ---
+    if p.pending_clang.is_some() {
+        let awaiting_caret: bool = match p.pending_clang.clone() {
+            .Some(held) => held.gutter_source.is_some() || held.candidate.is_some(),
+            .None => false,
+        }
+        if !awaiting_caret {
+            match parse_gcc_gutter_source(lv, 0, lhi) {
+                .Some(src) => {
+                    match p.pending_clang.clone() {
+                        .Some(held) => {
+                            let nheld = held
+                            let end = drop_trailing_range_in(lv, 0, lhi)
+                            nheld.gutter_raw = .Some(line_str(lv, 0, end))
+                            let sv = Vec.new<u32>()
+                            let si = src.0
+                            while si < src.1 {
+                                sv.push(lv[si])
+                                si += 1
+                            }
+                            nheld.gutter_source = .Some(sv)
+                            p.pending_clang = .Some(nheld)
+                            return
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            if could_be_verbatim_snippet(lv, 0, lhi, tlo, thi) {
+                match p.pending_clang.clone() {
+                    .Some(held) => {
+                        let nheld = held
+                        let end = drop_trailing_range_in(lv, 0, lhi)
+                        let cv = Vec.new<u32>()
+                        let si: u64 = 0
+                        while si < end {
+                            cv.push(lv[si])
+                            si += 1
+                        }
+                        nheld.candidate = .Some(cv)
+                        p.pending_clang = .Some(nheld)
+                        return
+                    }
+                    .None => {}
+                }
+            }
+            flush_clang(mut p)
+        } else if is_caret_line(lv, 0, lhi) {
+            let caret = Vec.new<u32>()
+            let si: u64 = 0
+            while si < lhi {
+                caret.push(lv[si])
+                si += 1
+            }
+            emit_clang_at_caret(mut p, caret)
+            return
+        } else {
+            flush_clang(mut p)
+        }
+    }
+
+    // --- held tsc `--pretty` diagnostic awaiting snippet/tilde ---
+    if p.pending_tsc_snippet.is_some() {
+        let have_snippet: bool = match p.pending_tsc_snippet.clone() {
+            .Some(held) => held.snippet.is_some(),
+            .None => false,
+        }
+        if !have_snippet {
+            match parse_tsc_snippet_source(lv, 0, lhi) {
+                .Some(src) => {
+                    match p.pending_tsc_snippet.clone() {
+                        .Some(held) => {
+                            let nheld = held
+                            let end = drop_trailing_range_in(lv, 0, lhi)
+                            nheld.snippet_raw = .Some(line_str(lv, 0, end))
+                            let sv = Vec.new<u32>()
+                            let si = src.0
+                            while si < src.1 {
+                                sv.push(lv[si])
+                                si += 1
+                            }
+                            nheld.snippet = .Some(sv)
+                            p.pending_tsc_snippet = .Some(nheld)
+                            return
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            flush_tsc_snippet(mut p)
+        } else if tlo < thi && lv[tlo] == 126 {
+            match p.pending_tsc_snippet.clone() {
+                .Some(held) => {
+                    p.pending_tsc_snippet = .None
+                    let prob = held.problem
+                    let snippet = match held.snippet {
+                        .Some(s) => s,
+                        .None => Vec.new<u32>(),
+                    }
+                    prob.col = .Some(printed_col_to_char_col(
+                        snippet.view_of(), held.printed_col, 2))
+                    let raw = match held.snippet_raw {
+                        .Some(r) => r,
+                        .None => "",
+                    }
+                    let end = drop_trailing_range_in(lv, 0, lhi)
+                    prob.context = [raw, line_str(lv, 0, end)]
+                    emit(mut p, move prob)
+                    return
+                }
+                .None => {}
+            }
+        } else {
+            flush_tsc_snippet(mut p)
+        }
+    }
+
+    // --- states that open a multi-line diagnostic ---
+    if starts_with_at(lv, 0, scalars_of("Traceback (most recent call last):").view_of())
+        && kind_enabled(p, MatcherKind.Python)
+    {
+        p.python = .Some(PythonTrace {
+            frames_file: Vec.new<str>(),
+            frames_line: Vec.new<u32>(),
+            context: Vec.new<str>(),
+        })
+        return
+    }
+    let strong_header = is_java_exception_header(lv, 0, lhi)
+    let head_txt = trim_range_in(lv, 0, lhi)
+    let bare_head = is_bare_java_exception_header(lv, head_txt.0, head_txt.1)
+    if (strong_header || bare_head) && kind_enabled(p, MatcherKind.Java) {
+        let hlo = if strong_header { 0 } else { head_txt.0 }
+        p.java = .Some(JavaTrace {
+            header: java_header_message(lv, hlo, lhi),
+            frames_file: Vec.new<str>(),
+            frames_line: Vec.new<u32>(),
+            encl_file: Vec.new<str>(),
+            encl_line: Vec.new<u32>(),
+            bare: !strong_header,
+        })
+        return
+    }
+    if kind_enabled(p, MatcherKind.Java) {
+        match parse_gradle_where(lv, tlo, thi) {
+            .Some(loc) => {
+                p.gradle_where = .Some(loc)
+                return
+            }
+            .None => {}
+        }
+    }
+    if thi - tlo == 18 && starts_with_at(lv, tlo, scalars_of("* What went wrong:").view_of())
+        && kind_enabled(p, MatcherKind.Java)
+    {
+        p.gradle_block = .Some(GradleBlock { lines: Vec.new<str>(), task: .None })
+        return
+    }
+    if kind_enabled(p, MatcherKind.Java) {
+        match parse_junit_header(lv, 0, lhi, tlo, thi) {
+            .Some(test_name) => {
+                p.junit = .Some(JunitFailure {
+                    test_name: .Some(test_name),
+                    exception: .None,
+                    code: .None,
+                })
+                return
+            }
+            .None => {}
+        }
+        if starts_with_at(lv, tlo, scalars_of("JUnit Jupiter:").view_of()) {
+            let t = trim_range_in(lv, tlo + 14, thi)
+            p.junit = .Some(JunitFailure {
+                test_name: .Some(line_str(lv, t.0, t.1)),
+                exception: .None,
+                code: .None,
+            })
+            return
+        }
+    }
+
+    // --- rustc pending header ---
+    if p.pending.is_some() {
+        match parse_arrow_location(lv, tlo, thi) {
+            .Some(loc) => {
+                match p.pending.clone() {
+                    .Some(pd) => {
+                        p.pending = .None
+                        let prob = located_problem(
+                            pd.severity, pd.message, MatcherKind.Rust,
+                            line_str(lv, loc.file_lo, loc.file_hi), loc.line, loc.col)
+                        prob.code = pd.code
+                        emit(mut p, move prob)
+                        p.rust_context = .Some(p.problems.len() - 1)
+                        return
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        flush_pending(mut p)
+    }
+
+    // --- tsc location awaiting its `error TS...` line ---
+    if p.pending_tsc.is_some() {
+        match parse_tsc_severity(lv, tlo, thi) {
+            .Some(parsed) => {
+                match p.pending_tsc.clone() {
+                    .Some(loc) => {
+                        p.pending_tsc = .None
+                        let prob = located_problem(
+                            parsed.0, line_str(lv, parsed.2, parsed.3),
+                            MatcherKind.Tsc, loc.file, loc.line, loc.col)
+                        prob.code = .Some(parsed.1)
+                        hold_or_emit_tsc(mut p, move prob)
+                        return
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        p.pending_tsc = .None
+    }
+
+    // --- Kotlin DSL `Line <n>:` script-error opener ---
+    if kind_enabled(p, MatcherKind.Java) {
+        match parse_script_line(lv, tlo, thi) {
+            .Some(n) => {
+                p.script_line = .Some(n)
+                return
+            }
+            .None => {}
+        }
+    }
+
+    // --- Kotlin DSL script-error caret line ---
+    if p.script_line.is_some() {
+        if range_contains(lv, tlo, thi, 94) {
+            emit_script_caret(mut p, lv, tlo, thi)
+            return
+        }
+        p.script_line = .None
+    }
+
+    // --- rustc snippet/context lines ---
+    match p.rust_context {
+        .Some(idx) => {
+            if is_rust_snippet_line(lv, 0, lhi) {
+                if idx < p.problems.len() {
+                    if p.problems[idx].context.len() < MAX_CONTEXT_LINES {
+                        let end = drop_trailing_range_in(lv, 0, lhi)
+                        p.problems[idx].context.push(line_str(lv, 0, end))
+                    }
+                }
+                return
+            }
+        }
+        .None => {}
+    }
+    p.rust_context = .None
+
+    // --- rustc / cargo header ---
+    if kind_enabled(p, MatcherKind.Rust) {
+        match parse_rust_panic(lv, tlo, thi) {
+            .Some(prob) => {
+                emit(mut p, move prob)
+                return
+            }
+            .None => {}
+        }
+        match parse_rust_header(lv, tlo, thi) {
+            .Some(parsed) => {
+                if !is_summary_range(lv, parsed.1, parsed.2) {
+                    p.pending = .Some(PendingDiag {
+                        severity: parsed.0,
+                        message: line_str(lv, parsed.1, parsed.2),
+                        code: parsed.3,
+                    })
+                }
+                return
+            }
+            .None => {}
+        }
+        if parse_arrow_location(lv, tlo, thi).is_some() {
+            return
+        }
+    }
+
+    // --- tsc shapes ---
+    if kind_enabled(p, MatcherKind.Tsc) {
+        match parse_tsc_paren(lv, 0, lhi) {
+            .Some(prob) => {
+                emit(mut p, move prob)
+                return
+            }
+            .None => {}
+        }
+        match parse_tsc_dash(lv, 0, lhi) {
+            .Some(prob) => {
+                hold_or_emit_tsc(mut p, move prob)
+                return
+            }
+            .None => {}
+        }
+        match parse_tsc_location_only(lv, tlo, thi) {
+            .Some(loc) => {
+                p.pending_tsc = .Some(loc)
+                return
+            }
+            .None => {}
+        }
+    }
+
+    // --- Kotlin `e:` / `w:` / `i:` diagnostics ---
+    if kind_enabled(p, MatcherKind.Java) {
+        match parse_kotlin_diag(lv, 0, lhi) {
+            .Some(prob) => {
+                emit(mut p, move prob)
+                return
+            }
+            .None => {}
+        }
+    }
+
+    // --- Gradle task-failure wrapper (`Execution failed for task ':test'.`) ---
+    if kind_enabled(p, MatcherKind.Java)
+        && starts_with_at(lv, tlo, scalars_of("Execution failed for task").view_of())
+    {
+        let end = drop_trailing_range_in(lv, tlo, thi)
+        let prob = make_problem(Severity.Error, line_str(lv, tlo, end), MatcherKind.Java)
+        emit(mut p, move prob)
+        return
+    }
+
+    // --- shared `path:line:col: severity:` shape ---
+    match parse_colon_diag(lv, 0, lhi) {
+        .Some(colon) => {
+            let kind = match colon.kind {
+                .Some(k) => k,
+                .None => fallback_kind(p),
+            }
+            let allowed = match colon.kind {
+                .Some(k) => kind_enabled(p, k),
+                .None => true,
+            }
+            if allowed {
+                let prob = match colon.file {
+                    .Some(f) => located_problem(
+                        colon.severity, colon.message, kind, f,
+                        colon.line, colon.col),
+                    .None => make_problem(colon.severity, colon.message, kind),
+                }
+                prob.code = colon.code
+                if !is_summary_range(lv, 0, 0) && !is_summary_str(prob.message) {
+                    if prob.kind == MatcherKind.Clang && prob.col.is_some() {
+                        let printed = match prob.col {
+                            .Some(c) => c,
+                            .None => 0,
+                        }
+                        p.pending_clang = .Some(PendingClang {
+                            problem: prob,
+                            printed_col: printed,
+                            gutter_source: .None,
+                            gutter_raw: .None,
+                            candidate: .None,
+                        })
+                    } else {
+                        hold_or_emit_javac(mut p, move prob)
+                    }
+                }
+            }
+            return
+        }
+        .None => {}
+    }
+
+    // --- Groovy DSL `build.gradle: 5: ...` script errors ---
+    if kind_enabled(p, MatcherKind.Java) {
+        match parse_gradle_script_diag(lv, 0, lhi) {
+            .Some(prob) => {
+                emit(mut p, move prob)
+                return
+            }
+            .None => {}
+        }
+    }
+
+    // --- python `path.py:12: SomeError: ...` ---
+    if kind_enabled(p, MatcherKind.Python) {
+        match parse_python_colon(lv, 0, lhi) {
+            .Some(prob) => {
+                emit(mut p, move prob)
+                return
+            }
+            .None => {}
+        }
+    }
+
+    // --- location-less `error: ...` / `warning: ...` ---
+    match parse_bare_severity(lv, tlo, thi) {
+        .Some(parsed) => {
+            let message = line_str(lv, parsed.1, parsed.2)
+            if !is_summary_str(message) && p.enabled_mask != 0 {
+                let kind = fallback_kind(p)
+                let n_enabled = popcount(p.enabled_mask)
+                let should_emit: bool = if n_enabled >= 6 {
+                    !starts_with_at(lv, tlo, scalars_of("npm ").view_of())
+                        && !starts_with_at(lv, tlo, scalars_of("make").view_of())
+                } else if n_enabled == 1 {
+                    parsed.0 == Severity.Error && kind != MatcherKind.Rust
+                } else {
+                    false
+                }
+                if should_emit {
+                    emit(mut p, make_problem(parsed.0, message, kind))
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+fn is_summary_str(message: str) -> bool {
+    let sc = scalars_of(message)
+    is_summary_range(sc.view_of(), 0, sc.len())
+}
+
+fn popcount(mask: u64) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    let m = mask
+    while i < 6 {
+        if (m & (1 << i)) != 0 { n += 1 }
+        i += 1
+    }
+    n
+}
+
+pub fn parse_problems_scalars(text: [u32], mask: u64, finish: bool) -> Vec<Problem> {
+    let p = new_parser(mask)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == 10 {
+            let piece = Vec.new<u32>()
+            let j = start
+            while j < i {
+                piece.push(text[j])
+                j += 1
+            }
+            process_line(mut p, piece.view_of())
+            start = i + 1
+        }
+        i += 1
+    }
+    if finish {
+        if start < text.len() {
+            let piece = Vec.new<u32>()
+            let j = start
+            while j < text.len() {
+                piece.push(text[j])
+                j += 1
+            }
+            process_line(mut p, piece.view_of())
+        }
+        finish_all(mut p)
+    }
+    p.problems.clone()
+}
+
+fn finish_all(mut p: Parser) {
+    flush_pending(mut p)
+    flush_javac(mut p)
+    flush_clang(mut p)
+    flush_tsc_snippet(mut p)
+    match p.python.clone() {
+        .Some(trace) => {
+            p.python = .None
+            emit_python(mut p, trace, .None)
+        }
+        .None => {}
+    }
+    match p.java.clone() {
+        .Some(trace) => {
+            p.java = .None
+            if !(trace.bare && trace.frames_file.is_empty()) {
+                emit_java(mut p, trace)
+            }
+        }
+        .None => {}
+    }
+    match p.gradle_block.clone() {
+        .Some(block) => {
+            p.gradle_block = .None
+            emit_gradle_block(mut p, block)
+        }
+        .None => {}
+    }
+    flush_junit(mut p)
+    p.script_line = .None
+}
+
+pub fn parse_problems_text(text: str, mask: u64, finish: bool) -> Vec<Problem> {
+    parse_problems_scalars(scalars_of(text).view_of(), mask, finish)
+}

@@ -1,0 +1,4 @@
+module KestrelFindBlood {
+    header "kestrel_find.h"
+    export *
+}

@@ -2,6 +2,7 @@ import Darwin
 // Branch listing, creation, checkout, deletion and revision resolution.
 // Ported from core/crates/git/src/branch.rs.
 import Foundation
+import KestrelSupport
 
 private enum HeadTarget {
     case symbolic(String)

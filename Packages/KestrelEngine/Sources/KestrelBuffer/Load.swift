@@ -1,22 +1,41 @@
 // Ported from core/crates/buffer/src/load.rs
 import Foundation
+import KestrelBufferBlood
 
 public let DEFAULT_CHUNK_SIZE = 64 * 1024
 public let DEFAULT_LARGE_FILE_THRESHOLD_BYTES: UInt64 = 8 * 1024 * 1024
 private let SAMPLE_SIZE = 2048
 private let MAX_CHUNK_SIZE = 1024 * 1024
-private let REPLACEMENT: Character = "\u{FFFD}"
 
 public enum Encoding: Sendable, Hashable {
     case utf8, utf16Le, utf16Be, utf32Le, utf32Be
 
     public var bom: [UInt8] {
+        var out = [UInt8](repeating: 0, count: 4)
+        let n = Int(out.withUnsafeMutableBufferPointer {
+            kestrel_buffer_encoding_bom(bloodCode, $0.baseAddress, $0.count)
+        })
+        return Array(out[0..<n])
+    }
+
+    /// Blood-side encoding code (see KestrelBufferBlood load.blood).
+    var bloodCode: UInt32 {
         switch self {
-        case .utf8: return [0xEF, 0xBB, 0xBF]
-        case .utf16Le: return [0xFF, 0xFE]
-        case .utf16Be: return [0xFE, 0xFF]
-        case .utf32Le: return [0xFF, 0xFE, 0x00, 0x00]
-        case .utf32Be: return [0x00, 0x00, 0xFE, 0xFF]
+        case .utf8: return 0
+        case .utf16Le: return 1
+        case .utf16Be: return 2
+        case .utf32Le: return 3
+        case .utf32Be: return 4
+        }
+    }
+
+    init(bloodCode: UInt32) {
+        switch bloodCode {
+        case 1: self = .utf16Le
+        case 2: self = .utf16Be
+        case 3: self = .utf32Le
+        case 4: self = .utf32Be
+        default: self = .utf8
         }
     }
 }
@@ -58,25 +77,29 @@ internal struct LineCounter {
     var counts = LineEndingCounts()
     var pendingCR = false
     mutating func observe(_ text: String) {
-        for b in text.utf8 {
-            switch b {
-            case 0x0D:
-                if pendingCR { counts.cr += 1 }
-                pendingCR = true
-            case 0x0A:
-                if pendingCR {
-                    counts.crlf += 1
-                    pendingCR = false
-                } else {
-                    counts.lf += 1
-                }
-            default:
-                if pendingCR {
-                    counts.cr += 1
-                    pendingCR = false
-                }
-            }
+        var c: [UInt64] = [counts.lf, counts.crlf, counts.cr]
+        let pending: UInt32 = c.withUnsafeMutableBufferPointer { cp in
+            text.utf8.withContiguousStorageIfAvailable { buf in
+                kestrel_buffer_count_line_endings_chunk(
+                    buf.baseAddress, buf.count, cp.baseAddress, cp.count, pendingCR ? 1 : 0)
+            } ?? UInt32.max
         }
+        if pending == UInt32.max {
+            // Non-contiguous UTF-8 view (not expected for String storage):
+            // fall back to a copied byte array, still counted in Blood.
+            let bytes = Array(text.utf8)
+            pendingCR = bytes.withUnsafeBufferPointer { bp in
+                c.withUnsafeMutableBufferPointer { cp in
+                    kestrel_buffer_count_line_endings_chunk(
+                        bp.baseAddress, bp.count, cp.baseAddress, cp.count, pendingCR ? 1 : 0)
+                }
+            } != 0
+        } else {
+            pendingCR = pending != 0
+        }
+        counts.lf = c[0]
+        counts.crlf = c[1]
+        counts.cr = c[2]
     }
     mutating func finish() -> LineEndingCounts {
         if pendingCR {
@@ -100,52 +123,16 @@ public func detectEncoding(_ sample: [UInt8]) -> Encoding {
 internal func detectEncodingAndBOM(_ sample: [UInt8]) -> (
     encoding: Encoding, bomLen: Int, lowConfidence: Bool
 ) {
-    func startsWith(_ prefix: [UInt8]) -> Bool {
-        sample.count >= prefix.count && Array(sample.prefix(prefix.count)) == prefix
+    // Packed: encoding | bomLen << 8 | lowConfidence << 16 (Blood detection,
+    // including the UTF-16 zero-byte heuristic).
+    let packed = sample.withUnsafeBufferPointer {
+        kestrel_buffer_detect_encoding($0.baseAddress, $0.count)
     }
-    if startsWith([0xFF, 0xFE, 0x00, 0x00]) { return (.utf32Le, 4, false) }
-    if startsWith([0x00, 0x00, 0xFE, 0xFF]) { return (.utf32Be, 4, false) }
-    if startsWith([0xFF, 0xFE]) { return (.utf16Le, 2, false) }
-    if startsWith([0xFE, 0xFF]) { return (.utf16Be, 2, false) }
-    if startsWith([0xEF, 0xBB, 0xBF]) { return (.utf8, 3, false) }
-    if let m = heuristicUTF16(sample) {
-        return (m.encoding, 0, m.lowConfidence)
-    }
-    return (.utf8, 0, false)
-}
-
-private func heuristicUTF16(_ sample: [UInt8]) -> (encoding: Encoding, lowConfidence: Bool)? {
-    let pairs = min(sample.count / 2, 1024)
-    if pairs < 2 { return nil }
-    var leZeros = 0
-    var beZeros = 0
-    var leHits = 0
-    var beHits = 0
-    for i in 0..<pairs {
-        let even = sample[2 * i]
-        let odd = sample[2 * i + 1]
-        if odd == 0 {
-            leZeros += 1
-            if even != 0 { leHits += 1 }
-        }
-        if even == 0 {
-            beZeros += 1
-            if odd != 0 { beHits += 1 }
-        }
-    }
-    func direction(pairs: Int, zeros: Int, oppositeZeros: Int, hits: Int) -> Bool? {
-        let perfect = hits == pairs
-        if perfect { return pairs < 16 }
-        if pairs >= 4 && zeros * 2 >= pairs && zeros > oppositeZeros && hits > 0 { return true }
-        return nil
-    }
-    if let low = direction(pairs: pairs, zeros: leZeros, oppositeZeros: beZeros, hits: leHits) {
-        return (.utf16Le, low)
-    }
-    if let low = direction(pairs: pairs, zeros: beZeros, oppositeZeros: leZeros, hits: beHits) {
-        return (.utf16Be, low)
-    }
-    return nil
+    return (
+        Encoding(bloodCode: UInt32(packed & 0xFF)),
+        Int((packed >> 8) & 0xFF),
+        ((packed >> 16) & 1) != 0
+    )
 }
 
 public enum HighlightScope: Sendable, Hashable { case full, viewportOnly }
@@ -235,92 +222,37 @@ internal struct UTF8Decoder {
     /// Validates input per Rust `std::str::from_utf8`; returns (validUpTo, errorLen).
     /// errorLen == nil means incomplete sequence at end of input.
     static func validate(_ bytes: [UInt8], _ start: Int = 0) -> (validUpTo: Int, errorLen: Int?) {
-        var i = start
-        let n = bytes.count
-        while i < n {
-            let b0 = bytes[i]
-            if b0 < 0x80 {
-                i += 1
-                continue
-            }
-            if b0 < 0xC2 { return (i, 1) }
-            if b0 <= 0xDF {
-                if i + 1 >= n { return (i, nil) }
-                let b1 = bytes[i + 1]
-                if b1 & 0xC0 != 0x80 { return (i, 1) }
-                i += 2
-                continue
-            }
-            if b0 <= 0xEF {
-                if i + 1 >= n { return (i, nil) }
-                let b1 = bytes[i + 1]
-                let b2 = i + 2 < n ? bytes[i + 2] : 0
-                if b0 == 0xE0 {
-                    if !(0xA0...0xBF).contains(b1) { return (i, 1) }
-                } else if b0 == 0xED {
-                    if !(0x80...0x9F).contains(b1) { return (i, 1) }
-                } else if b1 & 0xC0 != 0x80 {
-                    return (i, 1)
-                }
-                if i + 2 >= n { return (i, nil) }
-                if b2 & 0xC0 != 0x80 { return (i, 2) }
-                i += 3
-                continue
-            }
-            if b0 <= 0xF4 {
-                if i + 1 >= n { return (i, nil) }
-                let b1 = bytes[i + 1]
-                if b0 == 0xF0 {
-                    if !(0x90...0xBF).contains(b1) { return (i, 1) }
-                } else if b0 == 0xF4 {
-                    if !(0x80...0x8F).contains(b1) { return (i, 1) }
-                } else if b1 & 0xC0 != 0x80 {
-                    return (i, 1)
-                }
-                if i + 2 >= n { return (i, nil) }
-                if bytes[i + 2] & 0xC0 != 0x80 { return (i, 2) }
-                if i + 3 >= n { return (i, nil) }
-                if bytes[i + 3] & 0xC0 != 0x80 { return (i, 3) }
-                i += 4
-                continue
-            }
-            return (i, 1)
+        let packed = bytes.withUnsafeBufferPointer {
+            kestrel_buffer_utf8_validate($0.baseAddress, $0.count, UInt64(max(0, start)))
         }
-        return (n, nil)
+        let errField = Int(packed >> 32)
+        return (Int(packed & 0xFFFF_FFFF), errField == 0 ? nil : errField - 1)
     }
 
     mutating func decode(_ bytes: [UInt8], out: inout [UInt8], replacements: inout Int, eof: Bool) {
-        var input: [UInt8]
-        if carry.isEmpty {
-            input = bytes
-        } else {
-            input = carry
-            input.append(contentsOf: bytes)
-            carry.removeAll(keepingCapacity: true)
-        }
-        var start = 0
-        while start < input.count {
-            let (validUpTo, errorLen) = UTF8Decoder.validate(input, start)
-            if validUpTo > start {
-                out.append(contentsOf: input[start..<validUpTo])
-            }
-            if let errLen = errorLen {
-                // Replacement for invalid sequence.
-                out.append(contentsOf: Array("\u{FFFD}".utf8))
-                replacements += 1
-                start = validUpTo + max(1, errLen)
-                if start >= input.count { return }
-            } else {
-                if validUpTo < input.count {
-                    if eof {
-                        out.append(contentsOf: Array("\u{FFFD}".utf8))
-                        replacements += 1
-                    } else {
-                        carry.append(contentsOf: input[validUpTo...])
+        let input: [UInt8] = carry.isEmpty ? bytes : carry + bytes
+        carry.removeAll(keepingCapacity: true)
+        var cap = max(16, input.count * 3 + 3)
+        while true {
+            var buf = [UInt8](repeating: 0, count: cap)
+            var meta = [UInt64](repeating: 0, count: 3)
+            let needed = Int(input.withUnsafeBufferPointer { ip in
+                buf.withUnsafeMutableBufferPointer { op in
+                    meta.withUnsafeMutableBufferPointer { mp in
+                        kestrel_buffer_decode_utf8(
+                            ip.baseAddress, ip.count, op.baseAddress, op.count, eof ? 1 : 0,
+                            mp.baseAddress, mp.count)
                     }
                 }
-                return
+            })
+            if needed <= cap {
+                out.append(contentsOf: buf[0..<needed])
+                replacements += Int(meta[2])
+                let consumed = Int(meta[0])
+                if consumed < input.count { carry.append(contentsOf: input[consumed...]) }
+                break
             }
+            cap = needed
         }
     }
 }
@@ -333,61 +265,34 @@ internal struct UTF16Decoder {
     init(bigEndian: Bool) { self.bigEndian = bigEndian }
 
     mutating func decode(_ bytes: [UInt8], out: inout String, replacements: inout Int, eof: Bool) {
-        var buf: [UInt8] = []
-        if let b = carryByte {
-            buf.append(b)
-            carryByte = nil
-        }
-        buf.append(contentsOf: bytes)
-        var trailingInvalid = false
-        if buf.count % 2 == 1 {
-            let last = buf.removeLast()
-            if eof { trailingInvalid = true } else { carryByte = last }
-        }
-        var units: [UInt16] = []
-        units.reserveCapacity(buf.count / 2 + 1)
-        var i = 0
-        while i + 1 < buf.count {
-            let a = UInt16(buf[i])
-            let b = UInt16(buf[i + 1])
-            let u: UInt16 = bigEndian ? (a << 8) | b : a | (b << 8)
-            units.append(u)
-            i += 2
-        }
-        if let high = pendingHigh {
-            units.insert(high, at: 0)
-            pendingHigh = nil
-        }
-        if !eof, let last = units.last, (0xD800..<0xDC00).contains(last) {
-            units.removeLast()
-            pendingHigh = last
-        }
-        var j = 0
-        while j < units.count {
-            let u = units[j]
-            if (0xD800..<0xDC00).contains(u) {
-                if j + 1 < units.count {
-                    let low = units[j + 1]
-                    if (0xDC00..<0xE000).contains(low) {
-                        let scalar = 0x10000 + ((UInt32(u - 0xD800) << 10) | UInt32(low - 0xDC00))
-                        out.append(Character(UnicodeScalar(scalar)!))
-                        j += 2
-                        continue
+        // state = [pendingHigh(-1), carryByte(-1), replacements, neededOut]
+        var state: [Int64] = [
+            pendingHigh.map { Int64($0) } ?? -1,
+            carryByte.map { Int64($0) } ?? -1,
+            0, 0,
+        ]
+        var cap = max(16, bytes.count * 3 / 2 + 4)
+        while true {
+            var buf = [UInt8](repeating: 0, count: cap)
+            let savedState = state
+            let needed = Int(bytes.withUnsafeBufferPointer { bp in
+                buf.withUnsafeMutableBufferPointer { op in
+                    state.withUnsafeMutableBufferPointer { sp in
+                        kestrel_buffer_decode_utf16(
+                            bp.baseAddress, bp.count, bigEndian ? 1 : 0,
+                            sp.baseAddress, sp.count, op.baseAddress, op.count, eof ? 1 : 0)
                     }
                 }
-                out.append(REPLACEMENT)
-                replacements += 1
-            } else if (0xDC00..<0xE000).contains(u) {
-                out.append(REPLACEMENT)
-                replacements += 1
-            } else if let scalar = UnicodeScalar(UInt32(u)) {
-                out.append(Character(scalar))
+            })
+            if needed <= cap {
+                out.append(String(decoding: buf[0..<needed], as: UTF8.self))
+                replacements += Int(state[2])
+                pendingHigh = state[0] >= 0 ? UInt16(state[0]) : nil
+                carryByte = state[1] >= 0 ? UInt8(state[1]) : nil
+                break
             }
-            j += 1
-        }
-        if trailingInvalid {
-            out.append(REPLACEMENT)
-            replacements += 1
+            state = savedState
+            cap = needed
         }
     }
 }
@@ -399,35 +304,29 @@ internal struct UTF32Decoder {
     init(bigEndian: Bool) { self.bigEndian = bigEndian }
 
     mutating func decode(_ bytes: [UInt8], out: inout String, replacements: inout Int, eof: Bool) {
-        var buf = carry
-        buf.append(contentsOf: bytes)
+        let input: [UInt8] = carry.isEmpty ? bytes : carry + bytes
         carry.removeAll(keepingCapacity: true)
-        var i = 0
-        while i + 4 <= buf.count {
-            let b0 = UInt32(buf[i])
-            let b1 = UInt32(buf[i + 1])
-            let b2 = UInt32(buf[i + 2])
-            let b3 = UInt32(buf[i + 3])
-            let cp: UInt32 =
-                bigEndian
-                ? (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
-                : b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
-            if let scalar = UnicodeScalar(cp) {
-                out.append(Character(scalar))
-            } else {
-                out.append(REPLACEMENT)
-                replacements += 1
+        var cap = max(16, input.count + 3)
+        while true {
+            var buf = [UInt8](repeating: 0, count: cap)
+            var meta = [UInt64](repeating: 0, count: 3)
+            let needed = Int(input.withUnsafeBufferPointer { ip in
+                buf.withUnsafeMutableBufferPointer { op in
+                    meta.withUnsafeMutableBufferPointer { mp in
+                        kestrel_buffer_decode_utf32(
+                            ip.baseAddress, ip.count, bigEndian ? 1 : 0,
+                            op.baseAddress, op.count, mp.baseAddress, mp.count, eof ? 1 : 0)
+                    }
+                }
+            })
+            if needed <= cap {
+                out.append(String(decoding: buf[0..<needed], as: UTF8.self))
+                replacements += Int(meta[2])
+                let consumed = Int(meta[0])
+                if consumed < input.count { carry.append(contentsOf: input[consumed...]) }
+                break
             }
-            i += 4
-        }
-        let rem = buf[i...]
-        if !rem.isEmpty {
-            if eof {
-                out.append(REPLACEMENT)
-                replacements += 1
-            } else {
-                carry = Array(rem)
-            }
+            cap = needed
         }
     }
 }
@@ -600,76 +499,70 @@ extension Buffer {
             // core/crates/buffer/src/load.rs::utf16_write_to_mixed_scripts_byte_identical_le_and_be
             for chunk in storage.chunks { try write(chunk.bytes) }
         case .utf16Le, .utf16Be:
-            let big = meta.encoding == .utf16Be
-            var scratch: [UInt8] = []
-            scratch.reserveCapacity(8192 + 4)
-            for chunk in storage.chunks {
-                let allBytes = chunk.bytes
-                var i = 0
-                while i < allBytes.count {
-                    let (len, _) = Chunk.scalarInfo(allBytes, i)
-                    let scalar = decodeScalar(allBytes, i, len)
-                    if let s = UnicodeScalar(scalar) {
-                        for u in Character(s).utf16 {
-                            if big {
-                                scratch.append(UInt8(u >> 8))
-                                scratch.append(UInt8(u & 0xFF))
-                            } else {
-                                scratch.append(UInt8(u & 0xFF))
-                                scratch.append(UInt8(u >> 8))
-                            }
-                        }
-                    }
-                    if scratch.count >= 8192 {
-                        try write(scratch)
-                        scratch.removeAll(keepingCapacity: true)
-                    }
-                    i += len
-                }
-            }
-            if !scratch.isEmpty { try write(scratch) }
+            try writeEncoded(isUTF16: true, bigEndian: meta.encoding == .utf16Be, write)
         case .utf32Le, .utf32Be:
-            let big = meta.encoding == .utf32Be
-            var scratch: [UInt8] = []
-            scratch.reserveCapacity(8192 + 4)
-            for chunk in storage.chunks {
-                let allBytes = chunk.bytes
-                var i = 0
-                while i < allBytes.count {
-                    let (len, _) = Chunk.scalarInfo(allBytes, i)
-                    let scalar = decodeScalar(allBytes, i, len)
-                    if big {
-                        scratch.append(UInt8((scalar >> 24) & 0xFF))
-                        scratch.append(UInt8((scalar >> 16) & 0xFF))
-                        scratch.append(UInt8((scalar >> 8) & 0xFF))
-                        scratch.append(UInt8(scalar & 0xFF))
-                    } else {
-                        scratch.append(UInt8(scalar & 0xFF))
-                        scratch.append(UInt8((scalar >> 8) & 0xFF))
-                        scratch.append(UInt8((scalar >> 16) & 0xFF))
-                        scratch.append(UInt8((scalar >> 24) & 0xFF))
-                    }
-                    if scratch.count >= 8192 {
-                        try write(scratch)
-                        scratch.removeAll(keepingCapacity: true)
-                    }
-                    i += len
-                }
-            }
-            if !scratch.isEmpty { try write(scratch) }
+            try writeEncoded(isUTF16: false, bigEndian: meta.encoding == .utf32Be, write)
         }
     }
 
-    private func decodeScalar(_ bytes: [UInt8], _ i: Int, _ len: Int) -> UInt32 {
-        switch len {
-        case 1: return UInt32(bytes[i])
-        case 2: return (UInt32(bytes[i] & 0x1F) << 6) | UInt32(bytes[i + 1] & 0x3F)
-        case 3:
-            return (UInt32(bytes[i] & 0x0F) << 12) | (UInt32(bytes[i + 1] & 0x3F) << 6)
-                | UInt32(bytes[i + 2] & 0x3F)
-        default:
-            return (UInt32(bytes[i] & 0x07) << 18) | (UInt32(bytes[i + 1] & 0x3F) << 12)
-                | (UInt32(bytes[i + 2] & 0x3F) << 6) | UInt32(bytes[i + 3] & 0x3F)
+    /// UTF-16/UTF-32 write-back through the Blood encoders. Mirrors the
+    /// original 8 KiB scratch contract: encoded bytes accumulate in a
+    /// scratch buffer flushed once it reaches 8192 bytes, and flushes never
+    /// split a scalar (surrogate pairs stay whole) because the Blood
+    /// encoder stops at scalar boundaries within the flush budget.
+    private func writeEncoded(
+        isUTF16: Bool, bigEndian: Bool, _ write: ([UInt8]) throws -> Void
+    ) throws {
+        var scratch: [UInt8] = []
+        scratch.reserveCapacity(8192 + 8)
+        for chunk in storage.chunks {
+            var offset = 0
+            while offset < chunk.bytes.count {
+                if scratch.count >= 8192 {
+                    try write(scratch)
+                    scratch.removeAll(keepingCapacity: true)
+                }
+                let (consumed, written) = encodeChunk(
+                    chunk.bytes, from: offset, isUTF16: isUTF16, bigEndian: bigEndian,
+                    scratch: &scratch)
+                offset += consumed
+                if consumed == 0 && written == 0 { break }
+            }
         }
+        if !scratch.isEmpty { try write(scratch) }
+    }
+
+    /// Encodes a prefix of `bytes[from...]` into the scratch spare capacity
+    /// (at most `8196 - scratch.count` bytes, never splitting a scalar).
+    /// Returns (consumed input bytes, written output bytes).
+    private func encodeChunk(
+        _ bytes: [UInt8], from offset: Int, isUTF16: Bool, bigEndian: Bool,
+        scratch: inout [UInt8]
+    ) -> (consumed: Int, written: Int) {
+        let budget = 8196 - scratch.count
+        let oldCount = scratch.count
+        let cap = oldCount + budget
+        if scratch.capacity < cap { scratch.reserveCapacity(cap) }
+        while scratch.count < cap { scratch.append(0) }
+        var meta = [UInt64](repeating: 0, count: 2)
+        let written = bytes.withUnsafeBufferPointer { bp in
+            scratch.withUnsafeMutableBufferPointer { sp in
+                meta.withUnsafeMutableBufferPointer { mp in
+                    let ptr = bp.baseAddress!.advanced(by: offset)
+                    let remaining = bp.count - offset
+                    let spare = sp.baseAddress!.advanced(by: oldCount)
+                    if isUTF16 {
+                        return Int(kestrel_buffer_encode_utf16(
+                            ptr, remaining, bigEndian ? 1 : 0, spare, budget,
+                            mp.baseAddress, mp.count))
+                    }
+                    return Int(kestrel_buffer_encode_utf32(
+                        ptr, remaining, bigEndian ? 1 : 0, spare, budget,
+                        mp.baseAddress, mp.count))
+                }
+            }
+        }
+        if written < budget { scratch.removeLast(budget - written) }
+        return (Int(meta[0]), written)
     }
 }

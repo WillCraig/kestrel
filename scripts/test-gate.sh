@@ -148,6 +148,12 @@ blood_tests() {
   command -v blood >/dev/null || die "blood toolchain not on PATH"
   (cd Packages/KestrelRegexBlood && blood test)
   (cd Packages/KestrelFuzzyBlood && blood test)
+  (cd Packages/KestrelFindBlood && blood test)
+  (cd Packages/KestrelBufferBlood && blood test)
+  (cd Packages/KestrelSyntaxBlood && blood test)
+  (cd Packages/KestrelGitBlood && blood test)
+  (cd Packages/KestrelTasksBlood && blood test)
+  (cd Packages/KestrelTerminalBlood && blood test)
 }
 
 licenses() { say "licenses"; scripts/check-vendored-licenses.sh; }

@@ -6,3 +6,7 @@ module KestrelFuzzyBlood {
     header "kestrel_fuzzy.h"
     export *
 }
+module KestrelFindBlood {
+    header "kestrel_find.h"
+    export *
+}
