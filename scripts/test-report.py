@@ -499,12 +499,38 @@ def report_swiftpm(args):
         return finish(args.get("exit_code"), default=1)
     failures = parse_swiftpm_log(lines)
     counts = None
+    used_xunit = []
     if args.get("xunit"):
-        try:
-            counts, xunit_failures = parse_xunit(args["xunit"])
-        except (OSError, ET.ParseError) as error:
-            print(f"test-report: warning: xunit report unreadable ({error}); using log")
-            counts, xunit_failures = None, []
+        # SwiftPM splits --xunit-output into <name>.xml (XCTest) and
+        # <name>-swift-testing.xml (Swift Testing; suites carry counts but
+        # no testcase elements in Xcode 27, and the base file is absent
+        # entirely when only Swift Testing tests ran). Merge whichever
+        # files exist and actually contain cases; the log stays primary
+        # for Swift Testing counts.
+        xunit_path = Path(args["xunit"])
+        candidates = [xunit_path,
+                      xunit_path.with_name(xunit_path.stem + "-swift-testing.xml")]
+        any_exist = any(c.exists() for c in candidates)
+        merged_counts = {"total": 0, "passed": 0, "failed": 0, "skipped": 0}
+        xunit_failures = []
+        for candidate in candidates:
+            if not candidate.exists():
+                continue
+            try:
+                cand_counts, cand_failures = parse_xunit(candidate)
+            except (OSError, ET.ParseError) as error:
+                print(f"test-report: warning: xunit report unreadable ({candidate}: {error}); using log")
+                continue
+            if cand_counts["total"] == 0:
+                continue
+            used_xunit.append(str(candidate))
+            for key in merged_counts:
+                merged_counts[key] += cand_counts[key]
+            xunit_failures.extend(cand_failures)
+        if used_xunit:
+            counts = merged_counts
+        elif not any_exist:
+            print(f"test-report: warning: xunit report missing ({args['xunit']}); using log")
         if counts is not None:
             known = {key for key, _ in xunit_failures}
             merged = list(xunit_failures)
@@ -535,8 +561,8 @@ def report_swiftpm(args):
     line = phase_line(args["phases"])
     if line:
         print(line)
-    if args.get("xunit"):
-        print(f"xunit: {args['xunit']}")
+    for used in used_xunit:
+        print(f"xunit: {used}")
     if failures:
         print(f"failures ({len(failures)}):")
         for index, (name, messages) in enumerate(failures, 1):

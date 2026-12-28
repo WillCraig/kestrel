@@ -313,6 +313,39 @@ class ReportTestCase(unittest.TestCase):
         self.assertIn("only in xunit", result.stdout)
         self.assertIn("testFive", result.stdout)  # log-only failure kept
 
+    def test_swiftpm_swift_testing_sibling_xunit(self):
+        # Xcode 27 SwiftPM: Swift-Testing-only runs write an empty
+        # <name>-swift-testing.xml and no base file. Log counts must be
+        # used, with no spurious "unreadable" warning. A sibling that
+        # does carry cases merges its failures with the log's.
+        log = self.root / "st.log"
+        log.write_text(
+            "Test Case '-[S testOne]' passed (0.01 seconds).\n"
+            "/x/S.swift:3: error: -[S testTwo] : failed: sibling bad\n"
+            "Test Case '-[S testTwo]' failed (0.01 seconds).\n")
+        base = self.root / "out.xml"
+        sibling = self.root / "out-swift-testing.xml"
+        sibling.write_text(
+            '<testsuites><testsuite name="TestResults" tests="0" failures="0">'
+            '</testsuite></testsuites>')
+        result = self.run_report(["swiftpm", str(log), "--xunit", str(base)])
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("testTwo", result.stdout)
+        self.assertIn("sibling bad", result.stdout)
+        self.assertNotIn("unreadable", result.stdout)
+        self.assertNotIn("xunit:", result.stdout)
+
+        sibling.write_text(
+            '<testsuites><testsuite name="s" tests="1" failures="1">'
+            '<testcase classname="ST" name="testThree">'
+            '<failure message="sibling only">x</failure></testcase>'
+            '</testsuite></testsuites>')
+        result = self.run_report(["swiftpm", str(log), "--xunit", str(base)])
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("sibling only", result.stdout)
+        self.assertIn("testTwo", result.stdout)
+        self.assertIn(f"xunit: {sibling}", result.stdout)
+
     def test_swiftpm_success_and_empty_log(self):
         log = self.root / "ok.log"
         log.write_text(
