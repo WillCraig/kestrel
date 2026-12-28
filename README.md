@@ -282,6 +282,17 @@ width gets a persistent sidebar, and a connected external display runs as
 an independent scene (sidebar + inspector) instead of mirroring the main
 screen. Window state (workspace, tabs, caret) restores per scene.
 
+The chrome follows a desktop-editor (Zed/LazyVim) layout rather than a
+typical iPad app: an integrated title bar (sidebar toggle, workspace
+name, centered ⌘P search pill, tiered icon actions), flush rectangular
+tabs that merge into the editor canvas, one tabbed bottom dock for the
+run panel / terminal / project search (⌘J / ⌘` switch tabs), and a
+single-row status line (Vim mode pill, file, branch, problems, Ln/Col).
+Quick Open (⌘P) and the command palette (⌘⇧P) are floating palettes
+with ↑/↓ selection. Density scales up at accessibility Dynamic Type
+sizes (44pt targets, two-row status bar) so the audit-sized layout
+never clips.
+
 ## Remote workspaces and security
 
 Open a folder on a configured build host (sidebar → Development → Open

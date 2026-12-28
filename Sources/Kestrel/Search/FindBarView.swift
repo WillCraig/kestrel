@@ -72,7 +72,10 @@ struct FindBarView: View {
                     }
 
                 TextField("Find", text: $model.query)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
                     .frame(minWidth: 80, idealWidth: 180, maxWidth: 260)
                     .layoutPriority(1)
                     .disableAutocorrection(true)
@@ -96,6 +99,8 @@ struct FindBarView: View {
                     Label("Previous Match", systemImage: "chevron.up")
                 }
                 .labelStyle(.iconOnly)
+                .frame(minWidth: 28, minHeight: 28)
+                .contentShape(Rectangle())
                 .accessibilityLabel("Find previous")
                 .accessibilityIdentifier("findBar.previous")
 
@@ -105,6 +110,8 @@ struct FindBarView: View {
                     Label("Next Match", systemImage: "chevron.down")
                 }
                 .labelStyle(.iconOnly)
+                .frame(minWidth: 28, minHeight: 28)
+                .contentShape(Rectangle())
                 .accessibilityLabel("Find next")
                 .accessibilityIdentifier("findBar.next")
 
@@ -123,6 +130,8 @@ struct FindBarView: View {
                     Label("Close Find", systemImage: "xmark")
                 }
                 .labelStyle(.iconOnly)
+                .frame(minWidth: 28, minHeight: 28)
+                .contentShape(Rectangle())
                 .accessibilityLabel("Close find bar")
                 .accessibilityIdentifier("findBar.close")
             }
@@ -130,7 +139,10 @@ struct FindBarView: View {
             if model.isReplaceExpanded {
                 HStack(spacing: 6) {
                     TextField("Replace", text: $model.replacement)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(.plain)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
                         .frame(minWidth: 80, idealWidth: 180, maxWidth: 260)
                         .layoutPriority(1)
                         .disableAutocorrection(true)
@@ -180,10 +192,16 @@ struct FindBarView: View {
     ) -> some View {
         Button(action: action) {
             content()
-                .frame(minWidth: 28, minHeight: 28)
+                .frame(minWidth: 26, minHeight: 24)
+                .padding(.horizontal, 2)
         }
-        .buttonStyle(.bordered)
-        .tint(active ? .blue : .secondary)
+        .buttonStyle(.plain)
+        .background(
+            active ? Color.white.opacity(0.16) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 5))
+        .overlay(
+            RoundedRectangle(cornerRadius: 5)
+                .stroke(Color.white.opacity(active ? 0.22 : 0.10), lineWidth: 1))
         .accessibilityLabel(label)
         .accessibilityAddTraits(active ? [.isSelected] : [])
         .accessibilityIdentifier(identifier)

@@ -97,6 +97,22 @@ public struct EditorWindowView: View {
             : Color(red: 0x28 / 255, green: 0x2a / 255, blue: 0x36 / 255)
     }
 
+    /// Dock/panel chrome surface (desktop-chrome pass): a step
+    /// darker than the editor canvas so the title bar, tab bar,
+    /// sidebar, inspector and status line read as one Zed-style
+    /// frame around the text instead of the same flat fill.
+    /// Follows the explicit light theme (the day gutter colour),
+    /// Increase Contrast (black), and the custom panel colour
+    /// the run/terminal/search panels already hard-code.
+    private var panelBackground: Color {
+        if isLightEditorTheme {
+            return Color(editorRGBA: KestrelDayPalette.gutterBackground)
+        }
+        return colorSchemeContrast == .increased
+            ? .black
+            : Color(red: 0x1e / 255, green: 0x1f / 255, blue: 0x29 / 255)
+    }
+
     /// Vim chrome surfaces (issue #45): translucent white over
     /// dark chrome, translucent black over the light theme.
     private var vimChromeSurface: Color {
@@ -231,6 +247,61 @@ public struct EditorWindowView: View {
     @StateObject private var projectSearchModel = ProjectSearchViewModel()
     @State private var showFindBar = false
     @State private var showProjectSearch = false
+    /// The one bottom dock (desktop-chrome pass): run panel,
+    /// terminal and project search used to stack as three
+    /// fixed-height panes that ate the editor between them.
+    /// They now share a single dock region with a tab strip —
+    /// Zed/LazyVim style — and only one is visible at a time.
+    /// The three `show*` bools stay the source of truth for
+    /// visibility (shortcuts, palettes and run actions flip
+    /// them); this only records which tab is frontmost.
+    private enum BottomPanel: CaseIterable {
+        case run, terminal, search
+    }
+    @State private var activeBottomPanel: BottomPanel?
+
+    /// Frontmost dock panel: the recorded tab when its bool is
+    /// still on, else the first visible panel (covers direct
+    /// bool flips that bypass `showBottomPanel`).
+    private var dockPanel: BottomPanel? {
+        if let active = activeBottomPanel, isBottomPanelShown(active) {
+            return active
+        }
+        if showRunPanel { return .run }
+        if showTerminalPane { return .terminal }
+        if showProjectSearch { return .search }
+        return nil
+    }
+
+    private func isBottomPanelShown(_ panel: BottomPanel) -> Bool {
+        switch panel {
+        case .run: return showRunPanel
+        case .terminal: return showTerminalPane
+        case .search: return showProjectSearch
+        }
+    }
+
+    /// Opens `panel` as the dock's frontmost (and only visible)
+    /// panel, closing the other two.
+    private func showBottomPanel(_ panel: BottomPanel) {
+        activeBottomPanel = panel
+        showRunPanel = panel == .run
+        showTerminalPane = panel == .terminal
+        showProjectSearch = panel == .search
+    }
+
+    /// ⌘J / ⌘` semantics for the dock: toggling the frontmost
+    /// panel closes the dock; toggling another switches to it.
+    private func toggleBottomPanel(_ panel: BottomPanel) {
+        if dockPanel == panel {
+            activeBottomPanel = nil
+            showRunPanel = false
+            showTerminalPane = false
+            showProjectSearch = false
+        } else {
+            showBottomPanel(panel)
+        }
+    }
     @State private var findReplaceRequest: EditorFindReplaceRequest?
     @State private var caretCharIndex = 0
     /// Remote folder tasks run in; empty means "the selected
@@ -251,7 +322,6 @@ public struct EditorWindowView: View {
     @State private var lspNotice: String?
     @State private var lspChangeTask: Task<Void, Never>?
     @State private var didScheduleDeferredStartup = false
-    private let core = EngineBuffer()
 
     // Vim mode (issue #16): UI mirror + settings, the live Metal
     // view, and the picked-vimrc store.
@@ -296,6 +366,11 @@ public struct EditorWindowView: View {
                 hasSelectedDocument: model.selectedDocument != nil)
 
             VStack(spacing: 0) {
+                titleBar(
+                    mode: mode,
+                    sidebarVisible: sidebarVisible,
+                    visibleActions: toolbarVisibleActions,
+                    overflowActions: toolbarOverflowActions)
                 tabBar
                 Divider()
                 HStack(spacing: 0) {
@@ -334,44 +409,49 @@ public struct EditorWindowView: View {
                         displayText: cmdline, backgroundColor: vimChromeSurface)
                     Divider()
                 }
-                if showRunPanel {
+                // One bottom dock (desktop-chrome pass): a tab
+                // strip over the frontmost panel at a single
+                // height, instead of up to three stacked panes.
+                // Vim output/ex line above stay transient
+                // message-area residents, as in Neovim.
+                if let dockPanel {
                     Divider()
-                    RunPanelView(
-                        runner: taskRunner,
-                        hosts: remoteStore.hosts,
-                        selectedHostID: selectedRemoteHostID,
-                        remoteFolder: $remoteFolder,
-                        debug: debug,
-                        onJumpToProblem: jumpToProblem,
-                        onJumpToDebugLocation: revealDebugLocation,
-                        onClose: { showRunPanel = false },
-                        onConfigureHosts: { showRemoteHosts = true }
-                    )
-                    .frame(height: 280)
-                }
-                if showTerminalPane {
-                    Divider()
-                    TerminalPaneView(
-                        model: terminalModel,
-                        theme: resolvedEditorTheme,
-                        isLight: isLightEditorTheme,
-                        fontFamily: editorSettings.fontFamily,
-                        fontSize: editorSettings.fontSize,
-                        onRestart: { restartTerminal() },
-                        onClose: { showTerminalPane = false }
-                    )
-                    .frame(height: 300)
-                }
-                if showProjectSearch {
-                    Divider()
-                    ProjectSearchPanelView(
-                        model: projectSearchModel,
-                        makeSearch: makeProjectSearchContext,
-                        onJumpToHit: jumpToProjectHit,
-                        onApplyReplacements: applyProjectReplacements,
-                        onClose: { showProjectSearch = false }
-                    )
-                    .frame(height: 320)
+                    VStack(spacing: 0) {
+                        bottomDockTabStrip(active: dockPanel)
+                        switch dockPanel {
+                        case .run:
+                            RunPanelView(
+                                runner: taskRunner,
+                                hosts: remoteStore.hosts,
+                                selectedHostID: selectedRemoteHostID,
+                                remoteFolder: $remoteFolder,
+                                debug: debug,
+                                onJumpToProblem: jumpToProblem,
+                                onJumpToDebugLocation: revealDebugLocation,
+                                onClose: { showRunPanel = false },
+                                onConfigureHosts: { showRemoteHosts = true }
+                            )
+                        case .terminal:
+                            TerminalPaneView(
+                                model: terminalModel,
+                                theme: resolvedEditorTheme,
+                                isLight: isLightEditorTheme,
+                                fontFamily: editorSettings.fontFamily,
+                                fontSize: editorSettings.fontSize,
+                                onRestart: { restartTerminal() },
+                                onClose: { showTerminalPane = false }
+                            )
+                        case .search:
+                            ProjectSearchPanelView(
+                                model: projectSearchModel,
+                                makeSearch: makeProjectSearchContext,
+                                onJumpToHit: jumpToProjectHit,
+                                onApplyReplacements: applyProjectReplacements,
+                                onClose: { showProjectSearch = false }
+                            )
+                        }
+                    }
+                    .frame(height: 328)
                 }
                 statusBar(mode: mode)
             }
@@ -391,116 +471,18 @@ public struct EditorWindowView: View {
                 }
                 .presentationDetents([.medium, .large])
             }
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button {
-                        if mode == .regular || mode == .externalLarge {
-                            sidebarOverride = !sidebarVisible
-                            model.sidebarVisible = sidebarOverride ?? mode.showsSidebarByDefault
-                        } else {
-                            showSidebarSheet = true
-                        }
-                    } label: {
-                        Label("File Browser", systemImage: "sidebar.left")
-                    }
-                    .accessibilityLabel("Toggle file browser")
-                }
-                // Primary actions (issue #96): tiered by window
-                // width (EditorToolbarPolicy) so Save and the key
-                // actions stay visible at iPad Air widths. Each
-                // direct action is its OWN ToolbarItem, not one
-                // ToolbarItemGroup: a group collapses as a unit
-                // into the system overflow once it outgrows the
-                // bar beside the title — at 820pt that swallowed
-                // even the bounded direct set, Save included
-                // (verified on the iPad Air (4th generation) sim:
-                // only the leading toggle and "…" showed; the
-                // smoke run timed out waiting for toolbar.save).
-                // As separate items the system overflows only
-                // trailing excess, so Save (first) stays direct
-                // longest. Actions not direct live in the
-                // explicit More menu; each helper renders in
-                // exactly one of the two places per pass.
-                if toolbarVisibleActions.contains(.save),
-                   let selected = model.selectedDocument {
-                    ToolbarItem(placement: .primaryAction) {
-                        saveToolbarButton(for: selected)
-                    }
-                }
-                if toolbarVisibleActions.contains(.openScratchpad) {
-                    ToolbarItem(placement: .primaryAction) {
-                        openScratchpadToolbarButton
-                    }
-                }
-                if toolbarVisibleActions.contains(.runMenu) {
-                    ToolbarItem(placement: .primaryAction) {
-                        runMenuToolbarButton
-                    }
-                }
-                if toolbarVisibleActions.contains(.findMenu) {
-                    ToolbarItem(placement: .primaryAction) {
-                        findMenuToolbarButton
-                    }
-                }
-                if toolbarVisibleActions.contains(.commandPalette) {
-                    ToolbarItem(placement: .primaryAction) {
-                        commandPaletteToolbarButton
-                    }
-                }
-                if toolbarVisibleActions.contains(.goToFile) {
-                    ToolbarItem(placement: .primaryAction) {
-                        goToFileToolbarButton
-                    }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Menu {
-                        if toolbarOverflowActions.contains(.openScratchpad) {
-                            openScratchpadToolbarButton
-                        }
-                        if toolbarOverflowActions.contains(.openFolder) {
-                            openFolderToolbarButton
-                        }
-                        if toolbarOverflowActions.contains(.newWindow) {
-                            newWindowToolbarButton
-                        }
-                        if toolbarOverflowActions.contains(.openInNewWindow),
-                           let selected = model.selectedDocument {
-                            openInNewWindowToolbarButton(for: selected)
-                        }
-                        if toolbarOverflowActions.contains(.runMenu) {
-                            runMenuToolbarButton
-                        }
-                        if toolbarOverflowActions.contains(.terminal) {
-                            terminalToolbarButton
-                        }
-                        if toolbarOverflowActions.contains(.findMenu) {
-                            findMenuToolbarButton
-                        }
-                        if toolbarOverflowActions.contains(.goToFile) {
-                            goToFileToolbarButton
-                        }
-                        if toolbarOverflowActions.contains(.settings) {
-                            settingsToolbarButton
-                        }
-                        if toolbarOverflowActions.contains(.inspector) {
-                            inspectorToolbarButton
-                        }
-                    } label: {
-                        Label("More", systemImage: "ellipsis.circle")
-                    }
-                    .accessibilityLabel("More actions")
-                    .accessibilityIdentifier("toolbar.moreMenu")
-                }
-                // Tab keyboard shortcuts (issue #32) live in
-                // `tabShortcutButtons` (background, below), NOT in
-                // the toolbar: as toolbar items each hidden button
-                // still reserved a ~40pt slot, and thirteen of
-                // them filled the navigation bar at iPad Air
-                // width, forcing every primary action — Save
-                // included — into the system overflow (issue
-                // #96; verified in the smoke-test accessibility
-                // hierarchy: twelve empty slots + "…").
-            }
+            // Desktop-chrome pass: the system navigation bar is
+            // gone — `titleBar` (in the VStack above) owns the
+            // leading sidebar toggle, the centered search pill
+            // and the tiered primary actions (issue #96 policy
+            // unchanged), Zed-style. The NavigationStack stays
+            // for sidebar pushes (Source Control, Remote Hosts),
+            // which show their own bar with a back button.
+            // Tab keyboard shortcuts (issue #32) still live in
+            // `tabShortcutButtons` (background, below), never in
+            // chrome: as visible items they filled the old bar
+            // and pushed Save into the system overflow (#96).
+            .toolbar(.hidden, for: .navigationBar)
             .background { tabShortcutButtons }
             .onAppear {
                 // Session restore is on the first-frame path (it
@@ -730,6 +712,11 @@ public struct EditorWindowView: View {
                 commands: paletteCommands(),
                 onDismiss: { showCommandPalette = false }
             )
+            // Floating-palette sizing (desktop-chrome pass):
+            // a fixed-height card, no grabber — the content's
+            // own × and Esc dismiss it.
+            .presentationDetents([.height(440)])
+            .presentationDragIndicator(.hidden)
         }
         .sheet(isPresented: $showQuickOpen) {
             QuickOpenView(
@@ -739,6 +726,8 @@ public struct EditorWindowView: View {
                 onPick: openQuickOpenItem,
                 onDismiss: { showQuickOpen = false }
             )
+            .presentationDetents([.height(440)])
+            .presentationDragIndicator(.hidden)
         }
         .sheet(isPresented: $showSettings) {
             NavigationStack {
@@ -1164,7 +1153,7 @@ public struct EditorWindowView: View {
             .hidden()
             .accessibilityHidden(true)
             Button {
-                showRunPanel.toggle()
+                toggleBottomPanel(.run)
             } label: {
                 Label("Toggle Run Panel", systemImage: "terminal")
             }
@@ -1172,7 +1161,7 @@ public struct EditorWindowView: View {
             .hidden()
             .accessibilityHidden(true)
             Button {
-                showTerminalPane.toggle()
+                toggleBottomPanel(.terminal)
             } label: {
                 Label("Toggle Terminal", systemImage: "apple.terminal")
             }
@@ -1180,7 +1169,7 @@ public struct EditorWindowView: View {
             .hidden()
             .accessibilityHidden(true)
             Button {
-                showTerminalPane.toggle()
+                toggleBottomPanel(.terminal)
             } label: {
                 Label("Toggle Terminal", systemImage: "apple.terminal")
             }
@@ -1259,11 +1248,11 @@ public struct EditorWindowView: View {
     // Shortcuts and accessibility identifiers are unchanged from
     // the pre-tiering inline buttons.
 
-    private func saveToolbarButton(for selected: EditorDocument) -> some View {
+    private func saveToolbarButton(for selected: EditorDocument, iconOnly: Bool = false) -> some View {
         Button {
             saveSelectedDocument()
         } label: {
-            Label("Save", systemImage: "square.and.arrow.down")
+            menuTriggerLabel(title: "Save", systemImage: "square.and.arrow.down", iconOnly: iconOnly)
         }
         .keyboardShortcut("s", modifiers: .command)
         .accessibilityLabel("Save file")
@@ -1271,11 +1260,11 @@ public struct EditorWindowView: View {
         .accessibilityIdentifier("toolbar.save")
     }
 
-    private var openScratchpadToolbarButton: some View {
+    private func openScratchpadToolbarButton(iconOnly: Bool = false) -> some View {
         Button {
             openScratchpad()
         } label: {
-            Label("Open Scratchpad", systemImage: "square.and.pencil")
+            menuTriggerLabel(title: "Open Scratchpad", systemImage: "square.and.pencil", iconOnly: iconOnly)
         }
         .keyboardShortcut("j", modifiers: [.command, .shift])
         .accessibilityLabel("Open Scratchpad")
@@ -1318,7 +1307,23 @@ public struct EditorWindowView: View {
     // ⌘J toggle panel (lives in the editor keymap, issue #85 —
     // a menu-item shortcut does not fire while the Metal editor
     // owns the key chain), ⌘⇧P palette.
-    private var runMenuToolbarButton: some View {
+    /// Menu trigger label: a real `Label` in menus (where its
+    /// text belongs), a bare image in the title bar. An
+    /// icon-only `Label` still carries a hidden text node that
+    /// the accessibility audit flags as clipped (null element);
+    /// a bare image has no text node to flag.
+    @ViewBuilder
+    private func menuTriggerLabel(
+        title: String, systemImage: String, iconOnly: Bool
+    ) -> some View {
+        if iconOnly {
+            Image(systemName: systemImage)
+        } else {
+            Label(title, systemImage: systemImage)
+        }
+    }
+
+    private func runMenuToolbarButton(iconOnly: Bool = false) -> some View {
         Menu {
             Button {
                 runDefaultTask(group: .run)
@@ -1370,13 +1375,13 @@ public struct EditorWindowView: View {
                 Label("All Tasks…", systemImage: "list.bullet")
             }
             Button {
-                showRunPanel.toggle()
+                toggleBottomPanel(.run)
             } label: {
-                Label(showRunPanel ? "Hide Run Panel" : "Show Run Panel",
+                Label(dockPanel == .run ? "Hide Run Panel" : "Show Run Panel",
                       systemImage: "terminal")
             }
         } label: {
-            Label("Run", systemImage: "play.fill")
+            menuTriggerLabel(title: "Run", systemImage: "play.fill", iconOnly: iconOnly)
         }
         .accessibilityLabel("Run, build, or test a task")
         .accessibilityIdentifier("toolbar.runMenu")
@@ -1387,12 +1392,12 @@ public struct EditorWindowView: View {
     // editor keymap binding; all three toggle the same pane.
     private var terminalToolbarButton: some View {
         Button {
-            showTerminalPane.toggle()
+            toggleBottomPanel(.terminal)
         } label: {
-            Label(showTerminalPane ? "Hide Terminal" : "Show Terminal",
+            Label(dockPanel == .terminal ? "Hide Terminal" : "Show Terminal",
                   systemImage: "terminal")
         }
-        .accessibilityLabel(showTerminalPane ? "Hide terminal" : "Show terminal")
+        .accessibilityLabel(dockPanel == .terminal ? "Hide terminal" : "Show terminal")
         .accessibilityIdentifier("toolbar.terminal")
     }
 
@@ -1401,7 +1406,7 @@ public struct EditorWindowView: View {
     // whichever responder sees the chord first handles it
     // exactly once, so the editor, the find fields and this
     // menu all drive the same actions.
-    private var findMenuToolbarButton: some View {
+    private func findMenuToolbarButton(iconOnly: Bool = false) -> some View {
         Menu {
             Button {
                 openFindBar()
@@ -1423,24 +1428,24 @@ public struct EditorWindowView: View {
             .keyboardShortcut("g", modifiers: [.command, .shift])
             Divider()
             Button {
-                showProjectSearch = true
+                showBottomPanel(.search)
             } label: {
                 Label("Search in Files…", systemImage: "folder.badge.magnifyingglass")
             }
             .keyboardShortcut("f", modifiers: [.command, .shift])
         } label: {
-            Label("Find", systemImage: "magnifyingglass")
+            menuTriggerLabel(title: "Find", systemImage: "magnifyingglass", iconOnly: iconOnly)
         }
         .accessibilityLabel("Find and search")
         .accessibilityIdentifier("toolbar.findMenu")
     }
 
-    private var commandPaletteToolbarButton: some View {
+    private func commandPaletteToolbarButton(iconOnly: Bool = false) -> some View {
         Button {
             refreshAvailableTasks()
             showCommandPalette = true
         } label: {
-            Label("Command Palette", systemImage: "command")
+            menuTriggerLabel(title: "Command Palette", systemImage: "command", iconOnly: iconOnly)
         }
         .keyboardShortcut("p", modifiers: [.command, .shift])
         .accessibilityLabel("Open command palette")
@@ -1449,11 +1454,11 @@ public struct EditorWindowView: View {
 
     // Quick Open (issue #32): ⌘P jumps to any recent file, open
     // tab, or workspace file.
-    private var goToFileToolbarButton: some View {
+    private func goToFileToolbarButton(iconOnly: Bool = false) -> some View {
         Button {
             openQuickOpen()
         } label: {
-            Label("Go to File", systemImage: "doc.magnifyingglass")
+            menuTriggerLabel(title: "Go to File", systemImage: "doc.magnifyingglass", iconOnly: iconOnly)
         }
         .keyboardShortcut("p", modifiers: .command)
         .accessibilityLabel("Go to file")
@@ -1670,42 +1675,362 @@ public struct EditorWindowView: View {
             }
         }
         .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
+        .background(panelBackground)
         .accessibilityLabel("Files")
     }
 
-    private var tabBar: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
+    /// Hit size for title-bar icon buttons: desktop-dense
+    /// (32pt) normally, the full 44pt at accessibility Dynamic
+    /// Type sizes, matching the tab bar's contract.
+    private var titleBarButtonSize: CGFloat {
+        dynamicTypeSize.isAccessibilitySize ? 44 : 32
+    }
+
+    /// Integrated title bar (desktop-chrome pass), replacing
+    /// the system navigation bar: sidebar toggle and workspace
+    /// name leading, a centered search pill (Zed's title-bar
+    /// search; opens Quick Open, ⌘P), and the issue-#96 tiered
+    /// primary actions trailing as icon buttons plus the
+    /// explicit More menu for the overflow set. Each helper
+    /// renders in exactly one place per pass, as before, and
+    /// keeps its shortcut and accessibility identifier.
+    private func titleBar(
+        mode: AdaptiveLayoutMode,
+        sidebarVisible: Bool,
+        visibleActions: [EditorToolbarAction],
+        overflowActions: [EditorToolbarAction]
+    ) -> some View {
+        let workspaceName = workspaceSession.openWorkspace?.displayName
+            ?? remoteSession.openWorkspace?.displayName
+            ?? "Kestrel"
+        return HStack(spacing: 4) {
+            Button {
+                if mode == .regular || mode == .externalLarge {
+                    sidebarOverride = !sidebarVisible
+                    model.sidebarVisible = sidebarOverride ?? mode.showsSidebarByDefault
+                } else {
+                    showSidebarSheet = true
+                }
+            } label: {
+                // Bare image (no Label text node — see
+                // `menuTriggerLabel` on the accessibility audit).
+                Image(systemName: "sidebar.left")
+            }
+            .buttonStyle(.plain)
+            .font(.callout)
+            .frame(minWidth: titleBarButtonSize, minHeight: titleBarButtonSize)
+            .contentShape(Rectangle())
+            .accessibilityLabel("Toggle file browser")
+            .accessibilityIdentifier("toolbar.sidebarToggle")
+
+            Text(workspaceName)
+                .font(.callout.weight(.semibold))
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 99 : 1)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel("Workspace \(workspaceName)")
+
+            Spacer(minLength: 8)
+
+            // Centered search pill: the one obvious home for
+            // ⌘P, at a capped width so it reads as a search
+            // field, not a button among buttons.
+            Button {
+                openQuickOpen()
+            } label: {
                 HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    // Inner texts hidden from accessibility: the
+                    // pill button's own label speaks for it.
+                    Text("Search files…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 99 : 1)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityHidden(true)
+                    Spacer(minLength: 4)
+                    Text("⌘P")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 10)
+                .frame(
+                    maxWidth: 420,
+                    minHeight: dynamicTypeSize.isAccessibilitySize ? 48 : 30)
+                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color.primary.opacity(0.12), lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Go to file. Search recent files, open tabs, and workspace files")
+            .accessibilityIdentifier("titlebar.search")
+
+            Spacer(minLength: 8)
+
+            if visibleActions.contains(.save),
+               let selected = model.selectedDocument {
+                saveToolbarButton(for: selected, iconOnly: true)
+                    .font(.callout)
+                    .frame(minWidth: titleBarButtonSize, minHeight: titleBarButtonSize)
+                    .contentShape(Rectangle())
+                    .overlay(alignment: .topTrailing) {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 7, height: 7)
+                            .accessibilityHidden(true)
+                    }
+            }
+            if visibleActions.contains(.openScratchpad) {
+                openScratchpadToolbarButton(iconOnly: true)
+                    .font(.callout)
+                    .frame(minWidth: titleBarButtonSize, minHeight: titleBarButtonSize)
+                    .contentShape(Rectangle())
+            }
+            if visibleActions.contains(.runMenu) {
+                runMenuToolbarButton(iconOnly: true)
+                    .font(.callout)
+                    .frame(minWidth: titleBarButtonSize, minHeight: titleBarButtonSize)
+                    .contentShape(Rectangle())
+            }
+            if visibleActions.contains(.findMenu) {
+                findMenuToolbarButton(iconOnly: true)
+                    .font(.callout)
+                    .frame(minWidth: titleBarButtonSize, minHeight: titleBarButtonSize)
+                    .contentShape(Rectangle())
+            }
+            if visibleActions.contains(.commandPalette) {
+                commandPaletteToolbarButton(iconOnly: true)
+                    .font(.callout)
+                    .frame(minWidth: titleBarButtonSize, minHeight: titleBarButtonSize)
+                    .contentShape(Rectangle())
+            }
+            if visibleActions.contains(.goToFile) {
+                goToFileToolbarButton(iconOnly: true)
+                    .font(.callout)
+                    .frame(minWidth: titleBarButtonSize, minHeight: titleBarButtonSize)
+                    .contentShape(Rectangle())
+            }
+            Menu {
+                if overflowActions.contains(.openScratchpad) {
+                    openScratchpadToolbarButton()
+                }
+                if overflowActions.contains(.openFolder) {
+                    openFolderToolbarButton
+                }
+                if overflowActions.contains(.newWindow) {
+                    newWindowToolbarButton
+                }
+                if overflowActions.contains(.openInNewWindow),
+                   let selected = model.selectedDocument {
+                    openInNewWindowToolbarButton(for: selected)
+                }
+                if overflowActions.contains(.runMenu) {
+                    runMenuToolbarButton()
+                }
+                if overflowActions.contains(.terminal) {
+                    terminalToolbarButton
+                }
+                if overflowActions.contains(.findMenu) {
+                    findMenuToolbarButton()
+                }
+                if overflowActions.contains(.goToFile) {
+                    goToFileToolbarButton()
+                }
+                if overflowActions.contains(.settings) {
+                    settingsToolbarButton
+                }
+                if overflowActions.contains(.inspector) {
+                    inspectorToolbarButton
+                }
+            } label: {
+                // Bare image, not an icon-only Label: no hidden
+                // text node for the audit to flag (see
+                // `menuTriggerLabel`).
+                Image(systemName: "ellipsis.circle")
+            }
+            .font(.callout)
+            .frame(minWidth: titleBarButtonSize, minHeight: titleBarButtonSize)
+            .contentShape(Rectangle())
+            .accessibilityLabel("More actions")
+            .accessibilityIdentifier("toolbar.moreMenu")
+        }
+        .padding(.horizontal, 8)
+        // minHeight: the bar grows with accessibility-size
+        // text instead of clipping it (accessibility audit).
+        .frame(minHeight: dynamicTypeSize.isAccessibilitySize ? 52 : 40)
+        .background(panelBackground)
+        // Neutral icons (Zed-style), not the iOS accent tint.
+        .foregroundStyle(.primary)
+    }
+
+    /// Bottom-dock tab strip (desktop-chrome pass): one row of
+    /// panel tabs over the dock content — Run (with the live
+    /// problem count), Terminal, Search — switching the
+    /// frontmost panel, plus a close affordance for the dock.
+    /// The panels keep their own headers (Cancel/Clear, status,
+    /// close), so this strip only switches and closes.
+    private func bottomDockTabStrip(active: BottomPanel) -> some View {
+        HStack(spacing: 2) {
+            dockTab(.run, title: "Run", systemImage: "terminal", active: active)
+            dockTab(.terminal, title: "Terminal", systemImage: "apple.terminal", active: active)
+            dockTab(.search, title: "Search", systemImage: "magnifyingglass", active: active)
+            Spacer(minLength: 8)
+            Button {
+                toggleBottomPanel(active)
+            } label: {
+                Label("Hide Panel", systemImage: "xmark")
+                    .labelStyle(.iconOnly)
+                    .font(.caption)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .frame(minWidth: 28, minHeight: 28)
+            .contentShape(Rectangle())
+            .accessibilityLabel("Hide bottom panel")
+            .accessibilityIdentifier("bottomDock.close")
+        }
+        .padding(.horizontal, 8)
+        .frame(minHeight: 28)
+        .background(panelBackground)
+    }
+
+    private func dockTab(
+        _ panel: BottomPanel, title: String, systemImage: String, active: BottomPanel
+    ) -> some View {
+        let isActive = panel == active
+        return Button {
+            showBottomPanel(panel)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .font(.caption2)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .font(.callout)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? 99 : 1)
+                    .fixedSize(horizontal: false, vertical: true)
+                if panel == .run, !taskRunner.problems.isEmpty {
+                    Text("\(taskRunner.problems.count)")
+                        .font(.caption2.weight(.bold).monospaced())
+                        .foregroundStyle(Color.orange)
+                        .accessibilityLabel("\(taskRunner.problems.count) problems")
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(minHeight: 22)
+            .background(
+                isActive ? Color.primary.opacity(0.14) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 5))
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(isActive ? Color.primary : Color.secondary)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isActive ? [.isSelected] : [])
+        .accessibilityIdentifier("bottomDock.tab.\(title.lowercased())")
+    }
+
+    /// Flush rectangular tabs (desktop-chrome pass), Zed-style:
+    /// square tabs attached to the editor — the active tab takes
+    /// the editor canvas colour and merges into it, inactive
+    /// tabs sit on the panel surface. Dense (36pt) at standard
+    /// Dynamic Type sizes, full 44pt at accessibility sizes
+    /// (the issue-#5 hit-target contract, scaled like the
+    /// inspector rows). The close × lives on the active tab
+    /// (dirty budgets ask first); inactive dirty tabs show the
+    /// unsaved-changes dot (issue #50).
+    private var tabBar: some View {
+        let tabHeight: CGFloat = dynamicTypeSize.isAccessibilitySize ? 44 : 36
+        let editorBackground = Color(editorRGBA: resolvedEditorTheme.background)
+        return ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 0) {
                     ForEach(model.documents) { document in
                         let isSelected = document.id == model.selectedFileID
                         let title = model.tabDisplayName(forPath: document.path)
-                        Button {
-                            model.select(path: document.path)
-                        } label: {
-                            HStack(spacing: 6) {
-                                // Unsaved-changes dot (issue #50): the
-                                // tab-level dirty indicator, driven by
-                                // the saved-baseline comparison.
-                                if document.isDirty {
-                                    Circle()
-                                        .fill(Color.orange)
-                                        .frame(width: 8, height: 8)
+                        HStack(spacing: 6) {
+                            Button {
+                                model.select(path: document.path)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: document.reference.symbolName)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
                                         .accessibilityHidden(true)
+                                    // No lineLimit: at accessibility
+                                    // sizes the title wraps and the
+                                    // tab grows (the old capsule
+                                    // behaviour) — a limit here is
+                                    // what the audit flags as clipped.
+                                    Text(title)
+                                        .font(.callout)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
-                                Label(title, systemImage: document.reference.symbolName)
-                                    .labelStyle(.titleAndIcon)
+                                // minHeight (not fixed height): the
+                                // tap target fills the tab at
+                                // standard sizes and grows with
+                                // wrapped accessibility-size titles.
+                                .frame(minHeight: tabHeight)
+                                .contentShape(Rectangle())
                             }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                // 44pt hit target (issue #5): the capsule
-                                // was text-height (~27pt), under the HIG
-                                // minimum the accessibility audit flags.
-                                .frame(minHeight: 44)
-                                .background(isSelected ? Color.white.opacity(0.18) : Color.white.opacity(0.06), in: Capsule())
+                            .buttonStyle(.plain)
+                            // Label on the button itself, not the
+                            // tab HStack: a container-level label
+                            // over the two tab buttons emits a
+                            // zero-frame null element the audit
+                            // flags (issue #98 pattern).
+                            .accessibilityLabel(
+                                document.isDirty
+                                    ? "\(title) tab, unsaved changes"
+                                    : "\(title) tab")
+                            .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                            if isSelected {
+                                Button {
+                                    requestCloseTab(path: document.path)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption2.weight(.semibold))
+                                        .frame(
+                                            width: dynamicTypeSize.isAccessibilitySize ? 28 : 20,
+                                            height: dynamicTypeSize.isAccessibilitySize ? 28 : 20)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.secondary)
+                                .accessibilityLabel("Close \(title)")
+                                .accessibilityIdentifier("tab.close")
+                            } else if document.isDirty {
+                                Circle()
+                                    .fill(Color.orange)
+                                    .frame(width: 7, height: 7)
+                                    .accessibilityHidden(true)
+                            }
                         }
-                        .buttonStyle(.plain)
+                        .padding(.horizontal, 10)
+                        // minHeight, not height: at accessibility
+                        // sizes the title wraps/grows and the tab
+                        // (and bar) must grow with it, never clip
+                        // (the smoke test's accessibility audit).
+                        .frame(minHeight: tabHeight)
+                        .frame(maxWidth: 220)
                         .foregroundStyle(.primary)
+                        .background(isSelected ? editorBackground : Color.clear)
+                        .overlay(alignment: .top) {
+                            Rectangle()
+                                .fill(isSelected ? Color.accentColor : Color.clear)
+                                .frame(height: 2)
+                                .accessibilityHidden(true)
+                        }
+                        .overlay(alignment: .trailing) {
+                            Rectangle()
+                                .fill(Color.primary.opacity(0.08))
+                                .frame(width: 1)
+                                .accessibilityHidden(true)
+                        }
                         .draggable(document.reference)
                         .id(document.id)
                         .contextMenu {
@@ -1720,16 +2045,25 @@ public struct EditorWindowView: View {
                                 Label("Close Tab", systemImage: "xmark")
                             }
                         }
-                        .accessibilityLabel(
-                            document.isDirty
-                                ? "\(title) tab, unsaved changes"
-                                : "\(title) tab")
-                        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
                     }
+                    Button {
+                        newScratchFile()
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.callout)
+                            .frame(width: 32, height: tabHeight)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("New scratch file")
+                    .accessibilityIdentifier("tabBar.newScratchFile")
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
             }
+            // Content-sized height: 36pt at standard sizes,
+            // taller when accessibility-size tab titles grow.
+            .fixedSize(horizontal: false, vertical: true)
+            .background(panelBackground)
             .onDrop(of: [.data, .plainText], delegate: TabBarDropDelegate(model: model))
             .onAppear { scrollTabIntoView(proxy, animated: false) }
             .onChange(of: model.selectedFileID) { _, _ in
@@ -1947,8 +2281,8 @@ public struct EditorWindowView: View {
                     onFontKeyCommand: { action, currentSize in
                         handleFontSizeKeyCommand(action, currentSize: currentSize)
                     },
-                    onRunPanelKeyCommand: { showRunPanel.toggle() },
-                    onTerminalKeyCommand: { showTerminalPane.toggle() },
+                    onRunPanelKeyCommand: { toggleBottomPanel(.run) },
+                    onTerminalKeyCommand: { toggleBottomPanel(.terminal) },
                     theme: resolvedEditorTheme,
                     themeIsExplicit: editorSettings.theme.isExplicit,
                     smoothScrollingEnabled: editorSettings.smoothScrollingEnabled
@@ -2012,8 +2346,11 @@ public struct EditorWindowView: View {
     }
 
     private func inspector(mode: AdaptiveLayoutMode) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Inspector").font(.headline)
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Inspector")
+                .font(.caption.weight(.semibold))
+                .textCase(.uppercase)
+                .foregroundStyle(.secondary)
             if let document = model.selectedDocument {
                 inspectorRow("File", document.path)
                 inspectorRow(document.isPreviewOnly ? "Lines (preview)" : "Lines",
@@ -2028,8 +2365,9 @@ public struct EditorWindowView: View {
                     }
                 }
             }
-            inspectorRow("Layout", mode.rawValue)
-            inspectorRow("Core", core.version)
+            if let branchName = sourceControl.currentBranch?.name {
+                inspectorRow("Branch", branchName)
+            }
             if let document = model.selectedDocument,
                document.isRemote,
                let lsp = remoteSession.lspSession {
@@ -2049,7 +2387,10 @@ public struct EditorWindowView: View {
             // `VimUIState` (default ON); the vimrc actions load a
             // user file from Files (security-scoped bookmark) or
             // reset to Will's shipped ideavimrc.
-            Text("Vim").font(.headline)
+            Text("Vim")
+                .font(.caption.weight(.semibold))
+                .textCase(.uppercase)
+                .foregroundStyle(.secondary)
             Toggle("Vim Mode", isOn: $vimUI.isEnabled)
                 .accessibilityLabel("Vim mode")
                 .accessibilityHint("Routes keyboard input through the Vim engine")
@@ -2087,8 +2428,9 @@ public struct EditorWindowView: View {
             }
             Spacer()
         }
-        .padding()
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(panelBackground)
         .accessibilityLabel("Inspector")
     }
 
@@ -2112,12 +2454,95 @@ public struct EditorWindowView: View {
 
     @ViewBuilder
     private func statusBar(mode: AdaptiveLayoutMode) -> some View {
-        // Two rows (issue #84): the old single-row bar truncated
-        // the path and squeezed the Vim/cursor/mode items at
-        // larger Dynamic Type sizes (the audit's clipped
-        // element). The path gets its own wrapping row; cursor
-        // and layout mode share the second row, which always
-        // fits because its items are short.
+        if dynamicTypeSize.isAccessibilitySize {
+            accessibilityStatusBar(mode: mode)
+        } else {
+            statusLine
+        }
+    }
+
+    /// Single-row status line (desktop-chrome pass): a status
+    /// line, not a second toolbar — Vim mode pill leading,
+    /// then the current file (name only; the full path stays
+    /// the accessibility label), branch, and the problems
+    /// count, with Ln/Col trailing. The debug-only layout-mode
+    /// text and the wrapping full path are gone at standard
+    /// sizes; accessibility sizes keep the two-row layout
+    /// below (issue #84). No soft-wrap micro-indicator here:
+    /// a custom-labelled text wider than its frame is what
+    /// the accessibility audit flags as clipped (verified by
+    /// bisection) — wrap state lives in Settings.
+    private var statusLine: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 10) {
+                if vimUI.isEnabled {
+                    VimModeIndicatorView(
+                        indicatorText: vimUI.modeIndicatorText,
+                        showcmdText: vimUI.showcmdText,
+                        searchCountText: vimUI.searchCountText,
+                        modeColor: vimModeColor)
+                }
+                if let document = model.selectedDocument {
+                    HStack(spacing: 5) {
+                        if document.isDirty {
+                            Circle()
+                                .fill(Color.orange)
+                                .frame(width: 7, height: 7)
+                                .accessibilityHidden(true)
+                        }
+                        Text(document.displayName)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                            .accessibilityLabel("Current file path: \(document.path)")
+                        if case .remote(_, let hostName) = document.origin {
+                            Label(hostName, systemImage: "server.rack")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                if let branchName = sourceControl.currentBranch?.name {
+                    Label(branchName, systemImage: "arrow.triangle.branch")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .accessibilityLabel("Branch \(branchName)")
+                }
+                if !taskRunner.problems.isEmpty {
+                    Button {
+                        showBottomPanel(.run)
+                    } label: {
+                        Label("\(taskRunner.problems.count) problems",
+                              systemImage: "exclamationmark.circle")
+                            .font(.caption)
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color.orange)
+                    .accessibilityLabel("\(taskRunner.problems.count) problems from the last task run. Show run panel.")
+                    .accessibilityIdentifier("statusBar.problems")
+                }
+                Spacer(minLength: 8)
+                Text("Ln \(model.cursorLine), Col \(model.cursorColumn)")
+                    .font(.caption.monospaced())
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 26)
+            .background(panelBackground)
+        }
+    }
+
+    /// Two-row status bar at accessibility Dynamic Type sizes
+    /// (issue #84): the old single-row bar truncated the path
+    /// and squeezed the Vim/cursor/mode items at larger sizes
+    /// (the audit's clipped element). The path gets its own
+    /// wrapping row; cursor and layout mode share the second
+    /// row, which always fits because its items are short.
+    @ViewBuilder
+    private func accessibilityStatusBar(mode: AdaptiveLayoutMode) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 14) {
                 if vimUI.isEnabled {
@@ -2143,7 +2568,7 @@ public struct EditorWindowView: View {
             HStack(spacing: 14) {
                 if !taskRunner.problems.isEmpty {
                     Button {
-                        showRunPanel = true
+                        showBottomPanel(.run)
                     } label: {
                         Label("\(taskRunner.problems.count) problems",
                               systemImage: "exclamationmark.circle")
@@ -2259,7 +2684,7 @@ public struct EditorWindowView: View {
 
     private func runTask(_ spec: TaskSpec) {
         refreshAvailableTasks()
-        showRunPanel = true
+        showBottomPanel(.run)
         guard let host = selectedHost else {
             taskRunner.failToStart(
                 message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
@@ -2361,7 +2786,7 @@ public struct EditorWindowView: View {
             }
             return
         }
-        showRunPanel = true
+        showBottomPanel(.run)
         guard let host = selectedHost else {
             taskRunner.failToStart(
                 message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
@@ -2395,7 +2820,7 @@ public struct EditorWindowView: View {
     private func executeRemotePlan(
         _ planned: (plan: RunPlanConfig, root: String, file: String)
     ) async {
-        showRunPanel = true
+        showBottomPanel(.run)
         guard let host = selectedHost else {
             taskRunner.failToStart(
                 message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
@@ -2447,7 +2872,7 @@ public struct EditorWindowView: View {
         if let task = availableTasks.first(where: { $0.group == group }) {
             runTask(task)
         } else {
-            showRunPanel = true
+            showBottomPanel(.run)
             showTaskPicker = true
         }
     }
@@ -2469,13 +2894,13 @@ public struct EditorWindowView: View {
         if let task = availableTasks.first(where: { $0.group == group }) {
             runTask(task)
         } else {
-            showRunPanel = true
+            showBottomPanel(.run)
             showTaskPicker = true
         }
     }
 
     private func rerunLastTask() {
-        showRunPanel = true
+        showBottomPanel(.run)
         guard let host = selectedHost else {
             taskRunner.failToStart(
                 message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
@@ -2783,12 +3208,12 @@ public struct EditorWindowView: View {
             action: { showSettings = true }))
         registry.register(EditorCommand(
             id: "toggle-terminal",
-            title: showTerminalPane ? "Hide Terminal" : "Show Terminal",
+            title: dockPanel == .terminal ? "Hide Terminal" : "Show Terminal",
             subtitle: "Interactive shell on the connected remote host",
             systemImage: "terminal",
             shortcutDisplay: "⌘` / ⌘\\",
             category: "Terminal",
-            action: { showTerminalPane.toggle() }))
+            action: { toggleBottomPanel(.terminal) }))
         registry.register(EditorCommand(
             id: "font-increase",
             title: "Increase Font Size",
@@ -2900,11 +3325,11 @@ public struct EditorWindowView: View {
         }
         registry.register(EditorCommand(
             id: "toggle-panel",
-            title: showRunPanel ? "Hide Run Panel" : "Show Run Panel",
+            title: dockPanel == .run ? "Hide Run Panel" : "Show Run Panel",
             systemImage: "terminal",
             shortcutDisplay: "⌘J",
             category: "Run",
-            action: { showRunPanel.toggle() }))
+            action: { toggleBottomPanel(.run) }))
         registry.register(EditorCommand(
             id: "all-tasks",
             title: "All Tasks…",
@@ -2935,7 +3360,7 @@ public struct EditorWindowView: View {
             systemImage: "folder.badge.magnifyingglass",
             shortcutDisplay: "⌘⇧F",
             category: "Editor",
-            action: { showProjectSearch = true }))
+            action: { showBottomPanel(.search) }))
         registry.register(EditorCommand(
             id: "lsp-hover",
             title: "Show Hover",
@@ -3687,7 +4112,7 @@ public struct EditorWindowView: View {
         case .find: openFindBar()
         case .findNext: findNextOccurrence()
         case .findPrevious: findPreviousOccurrence()
-        case .projectSearch: showProjectSearch = true
+        case .projectSearch: showBottomPanel(.search)
         default: break
         }
     }

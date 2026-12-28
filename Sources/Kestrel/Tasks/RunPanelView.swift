@@ -551,6 +551,7 @@ struct CommandPaletteView: View {
     var onDismiss: () -> Void
 
     @State private var query = ""
+    @State private var selectedIndex = 0
     @FocusState private var searchFocused: Bool
 
     init(commands: [PaletteCommand], onDismiss: @escaping () -> Void) {
@@ -567,25 +568,54 @@ struct CommandPaletteView: View {
         }
     }
 
+    /// Floating palette (desktop-chrome pass), matching Quick
+    /// Open: borderless input row, dense list, ↑/↓ selection,
+    /// Return runs the selected row, Esc/× dismisses.
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
                 TextField("Type a command or task name", text: $query)
-                    .textFieldStyle(.roundedBorder)
-                    .padding()
+                    .textFieldStyle(.plain)
+                    .font(.body)
                     .autocorrectionDisabled()
                     .focused($searchFocused)
-                    .onSubmit { runFirstMatch() }
+                    .onSubmit { runSelected() }
                     .accessibilityLabel("Command search")
                     .accessibilityIdentifier("commandPalette.search")
-                if filtered.isEmpty {
-                    ContentUnavailableView(
-                        "No Matching Commands",
-                        systemImage: "magnifyingglass",
-                        description: Text("Try a task label like “Test”, or open the workspace folder settings."))
-                        .frame(maxHeight: .infinity)
-                } else {
-                    List(filtered) { command in
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear search")
+                }
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark")
+                        .font(.callout.weight(.semibold))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("Close command palette")
+                .accessibilityIdentifier("commandPalette.close")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            Divider()
+            if filtered.isEmpty {
+                ContentUnavailableView(
+                    "No Matching Commands",
+                    systemImage: "magnifyingglass",
+                    description: Text("Try a task label like “Test”, or open the workspace folder settings."))
+                    .frame(maxWidth: .infinity, minHeight: 180)
+            } else {
+                List {
+                    ForEach(Array(filtered.enumerated()), id: \.element.id) { index, command in
                         Button {
                             command.action()
                             onDismiss()
@@ -605,14 +635,15 @@ struct CommandPaletteView: View {
                             }
                         }
                         .accessibilityLabel(command.title)
+                        .accessibilityAddTraits(index == selectedIndex ? [.isSelected] : [])
+                        .listRowBackground(
+                            Color.primary.opacity(index == selectedIndex ? 0.10 : 0))
+                        .onHover { hovering in
+                            if hovering { selectedIndex = index }
+                        }
                     }
                 }
-            }
-            .navigationTitle("Commands")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel", action: onDismiss)
-                }
+                .listStyle(.plain)
             }
         }
         .accessibilityElement(children: .contain)
@@ -620,11 +651,29 @@ struct CommandPaletteView: View {
         // Match Quick Open: the sheet opens ready for typing, so the
         // first keystrokes land in search instead of being dropped.
         .onAppear { searchFocused = true }
+        .onChange(of: query) { _, _ in selectedIndex = 0 }
+        .onKeyPress(.upArrow) {
+            moveSelection(by: -1)
+            return .handled
+        }
+        .onKeyPress(.downArrow) {
+            moveSelection(by: 1)
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            onDismiss()
+            return .handled
+        }
     }
 
-    private func runFirstMatch() {
-        guard let first = filtered.first else { return }
-        first.action()
+    private func moveSelection(by delta: Int) {
+        guard !filtered.isEmpty else { return }
+        selectedIndex = min(max(selectedIndex + delta, 0), filtered.count - 1)
+    }
+
+    private func runSelected() {
+        guard filtered.indices.contains(selectedIndex) else { return }
+        filtered[selectedIndex].action()
         onDismiss()
     }
 }
