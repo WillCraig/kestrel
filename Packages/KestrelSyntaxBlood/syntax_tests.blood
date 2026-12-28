@@ -1,0 +1,54 @@
+namespace kestrel.syntax
+
+fn scan_src(s: str, lang: i64) -> BracketScan {
+    let b: [u8] = s
+    bracket_scan(b, lang, b.len().to_i64())
+}
+
+fn matching_of(scan: BracketScan, byte: i64) -> i64 {
+    for p in scan.pairs {
+        if p.open == byte { return p.close }
+        if p.close == byte { return p.open }
+    }
+    -1
+}
+
+test "nested rust brackets" {
+    let src = "fn f(x: i32) { vec![x, (1 + 2)] }"
+    let scan = scan_src(src, LANG_RUST)
+    assert(scan.pairs.len() == 4)
+    assert(scan.pairs[0].depth == 0)
+    assert(scan.pairs[1].depth == 0)
+    assert(scan.pairs[2].depth == 1)
+    assert(scan.pairs[3].depth == 2)
+    assert(matching_of(scan, 13) == 32)
+}
+
+test "strings chars and comments skipped" {
+    let src = "fn f() { let s = \"}{(\"; let c = '}'; /* { */ } // }\n// tail {"
+    let scan = scan_src(src, LANG_RUST)
+    assert(scan.pairs.len() == 2)
+}
+
+test "python triple strings" {
+    let src = "s = f'''{[( \n still string }])'''\nt = r\"{\"\nx = (1)\n"
+    let scan = scan_src(src, LANG_PYTHON)
+    assert(scan.pairs.len() == 1)
+}
+
+test "typescript templates and regexes" {
+    let src = "const s = `a $${fn({x: 1})} b }`;\nconst r = /[{(]+/g;\nconst d = a / b;\n"
+    let scan = scan_src(src, LANG_TS)
+    assert(matching_of(scan, 18) == 23)
+    for p in scan.pairs {
+        assert(p.open < 43 || p.open > 50)
+    }
+}
+
+test "prefix truncation" {
+    let src = "fn f() { let x = (1;"
+    let b: [u8] = src
+    let scan = bracket_scan(b, LANG_RUST, 8)
+    assert(scan.opens.len() == 2)
+    assert(depth_before_events(scan.opens.view_of(), scan.closes.view_of(), 8) == 1)
+}

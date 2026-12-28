@@ -1,0 +1,8 @@
+/// KestrelSyntax pure scanners rewritten in Blood: bracket lexical index,
+/// auto-indent suggestions, and the Blood fallback highlighter lexer.
+Package {
+    name: "kestrel.syntax"
+    toolchain: "0.0.24"
+    caps: []
+    ffi: Ffi { symbols: ["kestrel_syntax_*"] }
+}

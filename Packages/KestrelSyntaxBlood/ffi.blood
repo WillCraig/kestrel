@@ -1,0 +1,45 @@
+namespace kestrel.syntax
+
+// C ABI for the Swift KestrelSyntax wrapper. All calls are stateless and
+// operate on caller-owned UTF-8 byte buffers with a needed-count contract:
+// out_counts always receives the full counts; buffers receive a prefix.
+
+@export("kestrel_syntax_bracket_scan")
+pub fn kestrel_syntax_bracket_scan(
+    src: [u8],
+    lang: i64,
+    end: i64,
+    mut out_pairs: [i64],
+    mut out_opens: [i64],
+    mut out_closes: [i64],
+    mut out_counts: [i64]
+) -> i64 {
+    if out_counts.len() < 3 { return -1 }
+    let scan = bracket_scan(src, lang, end)
+    out_counts[0] = scan.pairs.len().to_i64()
+    out_counts[1] = scan.opens.len().to_i64()
+    out_counts[2] = scan.closes.len().to_i64()
+    let pair_limit = if scan.pairs.len() * 4 < out_pairs.len() { scan.pairs.len() } else { out_pairs.len() / 4 }
+    let i: u64 = 0
+    while i < pair_limit {
+        let p = scan.pairs[i]
+        out_pairs[i * 4] = p.open
+        out_pairs[i * 4 + 1] = p.close
+        out_pairs[i * 4 + 2] = p.kind
+        out_pairs[i * 4 + 3] = p.depth
+        i += 1
+    }
+    let open_limit = if scan.opens.len() < out_opens.len() { scan.opens.len() } else { out_opens.len() }
+    let j: u64 = 0
+    while j < open_limit {
+        out_opens[j] = scan.opens[j]
+        j += 1
+    }
+    let close_limit = if scan.closes.len() < out_closes.len() { scan.closes.len() } else { out_closes.len() }
+    let k: u64 = 0
+    while k < close_limit {
+        out_closes[k] = scan.closes[k]
+        k += 1
+    }
+    0
+}
