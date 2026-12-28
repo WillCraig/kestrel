@@ -1,0 +1,283 @@
+namespace kestrel.buffer
+
+// C ABI for the Swift KestrelBuffer wrapper. All calls are stateless and
+// operate on caller-owned buffers; Swift owns chunk storage, copy-on-write
+// snapshot semantics, and mutation lifetime. No locks are held across FFI
+// and Blood keeps no state between calls, so calls are reentrant and may
+// run on any thread that owns the buffers it passes.
+//
+// Output-slice contract (decode/line-starts): functions return the full
+// needed length; when it exceeds the passed mutable slice capacity the
+// caller retries once with a larger slice (same inputs, same result).
+// Line-ending counts travel in a 3-element [lf, crlf, cr] u64 slice.
+
+fn copy_out_bytes(data: [u8], mut out: [u8]) -> u64 {
+    let limit = if data.len() < out.len() { data.len() } else { out.len() }
+    let i: u64 = 0
+    while i < limit {
+        out[i] = data[i]
+        i += 1
+    }
+    data.len()
+}
+
+fn copy_out_u64s(data: Vec<u64>, mut out: [u64]) -> u64 {
+    let limit = if data.len() < out.len() { data.len() } else { out.len() }
+    let i: u64 = 0
+    while i < limit {
+        out[i] = data[i]
+        i += 1
+    }
+    data.len()
+}
+
+// (chars | utf16 << 32) for one valid UTF-8 chunk.
+@export("kestrel_buffer_chunk_info")
+pub fn kestrel_buffer_chunk_info(bytes: [u8]) -> u64 {
+    let counts = chunk_counts(bytes)
+    counts.0 | (counts.1 << 32)
+}
+
+@export("kestrel_buffer_byte_offset_in_chunk")
+pub fn kestrel_buffer_byte_offset_in_chunk(bytes: [u8], char_rel: u64) -> u64 {
+    byte_offset_in_chunk(bytes, char_rel)
+}
+
+@export("kestrel_buffer_chars_up_to_byte")
+pub fn kestrel_buffer_chars_up_to_byte(bytes: [u8], byte_rel: u64) -> u64 {
+    chars_up_to_byte(bytes, byte_rel)
+}
+
+@export("kestrel_buffer_utf16_up_to_char")
+pub fn kestrel_buffer_utf16_up_to_char(bytes: [u8], char_rel: u64) -> u64 {
+    utf16_up_to_char(bytes, char_rel)
+}
+
+@export("kestrel_buffer_char_up_to_utf16")
+pub fn kestrel_buffer_char_up_to_utf16(bytes: [u8], utf16_rel: u64) -> u64 {
+    char_up_to_utf16(bytes, utf16_rel)
+}
+
+@export("kestrel_buffer_next_chunk_end")
+pub fn kestrel_buffer_next_chunk_end(bytes: [u8], start: u64, max_bytes: u64) -> u64 {
+    next_chunk_end(bytes, start, max_bytes)
+}
+
+// Appends this chunk's line starts into `out_starts`; out_count[0] receives
+// the total needed (retry with a larger slice when truncated). Returns the
+// pending-CR flag (0/1) at chunk end; char_index threads the running count.
+@export("kestrel_buffer_line_starts_chunk")
+pub fn kestrel_buffer_line_starts_chunk(
+    bytes: [u8],
+    mut out_starts: [u64],
+    mut out_count: [u32],
+    char_index: u64,
+    pending_cr: u32
+) -> u32 {
+    let starts = Vec.new<u64>()
+    let done = line_starts_in_chunk(bytes, mut starts, char_index, pending_cr != 0)
+    let needed = copy_out_u64s(starts, mut out_starts)
+    if out_count.len() > 0 { out_count[0] = needed.to_u32() }
+    if done.1 { 1 } else { 0 }
+}
+
+// out = [chunk index, char rel, byte prefix, char prefix, utf16 prefix]
+@export("kestrel_buffer_locate_char")
+pub fn kestrel_buffer_locate_char(
+    chunk_chars: [u64],
+    chunk_bytes: [u64],
+    chunk_utf16: [u64],
+    target: u64,
+    mut out: [u64]
+) -> u32 {
+    let located = locate_char(chunk_chars, chunk_bytes, chunk_utf16, target)
+    if out.len() > 0 { out[0] = located.0 }
+    if out.len() > 1 { out[1] = located.1 }
+    if out.len() > 2 { out[2] = located.2 }
+    if out.len() > 3 { out[3] = located.3 }
+    if out.len() > 4 { out[4] = located.4 }
+    5
+}
+
+// out = [chunk index, byte rel, char prefix]
+@export("kestrel_buffer_locate_byte")
+pub fn kestrel_buffer_locate_byte(
+    chunk_bytes: [u64],
+    chunk_chars: [u64],
+    target: u64,
+    mut out: [u64]
+) -> u32 {
+    let located = locate_byte(chunk_bytes, chunk_chars, target)
+    if out.len() > 0 { out[0] = located.0 }
+    if out.len() > 1 { out[1] = located.1 }
+    if out.len() > 2 { out[2] = located.2 }
+    3
+}
+
+// out = [chunk index, utf16 rel, char prefix]
+@export("kestrel_buffer_locate_utf16")
+pub fn kestrel_buffer_locate_utf16(
+    chunk_utf16: [u64],
+    chunk_chars: [u64],
+    target: u64,
+    mut out: [u64]
+) -> u32 {
+    let located = locate_utf16(chunk_utf16, chunk_chars, target)
+    if out.len() > 0 { out[0] = located.0 }
+    if out.len() > 1 { out[1] = located.1 }
+    if out.len() > 2 { out[2] = located.2 }
+    3
+}
+
+// Packed: encoding | bomLen << 8 | lowConfidence << 16.
+@export("kestrel_buffer_detect_encoding")
+pub fn kestrel_buffer_detect_encoding(sample: [u8]) -> u64 {
+    let detected = detect_encoding(sample)
+    detected.0.to_u64() | (detected.1 << 8) | (if detected.2 { 1 } else { 0 } << 16)
+}
+
+@export("kestrel_buffer_encoding_bom")
+pub fn kestrel_buffer_encoding_bom(enc: u32, mut out: [u8]) -> u64 {
+    let bom = encoding_bom(enc)
+    copy_out_bytes(bom.view_of(), mut out)
+}
+
+// counts in/out as [lf, crlf, cr]; returns pending CR (0/1) at chunk end.
+@export("kestrel_buffer_count_line_endings_chunk")
+pub fn kestrel_buffer_count_line_endings_chunk(
+    bytes: [u8],
+    mut counts: [u64],
+    pending_cr: u32
+) -> u32 {
+    let lf = if counts.len() > 0 { counts[0] } else { 0 }
+    let crlf = if counts.len() > 1 { counts[1] } else { 0 }
+    let cr = if counts.len() > 2 { counts[2] } else { 0 }
+    let done = count_line_endings_chunk(bytes, (lf, crlf, cr), pending_cr != 0)
+    if counts.len() > 0 { counts[0] = done.0.0 }
+    if counts.len() > 1 { counts[1] = done.0.1 }
+    if counts.len() > 2 { counts[2] = done.0.2 }
+    if done.1 { 1 } else { 0 }
+}
+
+// Packed: validUpTo | (errorLen + 1) << 32; error field 0 = no error
+// (complete, or incomplete trailing sequence).
+@export("kestrel_buffer_utf8_validate")
+pub fn kestrel_buffer_utf8_validate(bytes: [u8], start: u64) -> u64 {
+    let checked = utf8_validate(bytes, start)
+    let err_field = if checked.1 < 0 { 0 } else { checked.1.to_u64() + 1 }
+    checked.0 | (err_field << 32)
+}
+
+// meta = [consumed, neededOut, replacements]; returns meta[1].
+@export("kestrel_buffer_decode_utf8")
+pub fn kestrel_buffer_decode_utf8(
+    input: [u8],
+    mut out: [u8],
+    eof: u32,
+    mut meta: [u64]
+) -> u64 {
+    let decoded = decode_utf8_bytes(input, eof != 0)
+    let needed = copy_out_bytes(decoded.0.view_of(), mut out)
+    if meta.len() > 0 { meta[0] = decoded.1 }
+    if meta.len() > 1 { meta[1] = needed }
+    if meta.len() > 2 { meta[2] = decoded.2 }
+    needed
+}
+
+// state = [pendingHigh(-1), carryByte(-1), replacements, neededOut] in/out;
+// returns neededOut.
+@export("kestrel_buffer_decode_utf16")
+pub fn kestrel_buffer_decode_utf16(
+    input: [u8],
+    big_endian: u32,
+    mut state: [i64],
+    mut out: [u8],
+    eof: u32
+) -> u64 {
+    let pending_in = if state.len() > 0 { state[0] } else { -1 }
+    let carry_in = if state.len() > 1 { state[1] } else { -1 }
+    let decoded = decode_utf16_bytes(input, big_endian != 0, pending_in, carry_in, eof != 0)
+    let needed = copy_out_bytes(decoded.0.view_of(), mut out)
+    if state.len() > 0 { state[0] = decoded.1 }
+    if state.len() > 1 { state[1] = decoded.2 }
+    if state.len() > 2 { state[2] = decoded.3.to_i64() }
+    if state.len() > 3 { state[3] = needed.to_i64() }
+    needed
+}
+
+// meta = [consumed, neededOut, replacements]; returns meta[1].
+@export("kestrel_buffer_decode_utf32")
+pub fn kestrel_buffer_decode_utf32(
+    input: [u8],
+    big_endian: u32,
+    mut out: [u8],
+    mut meta: [u64],
+    eof: u32
+) -> u64 {
+    let decoded = decode_utf32_bytes(input, big_endian != 0, eof != 0)
+    let needed = copy_out_bytes(decoded.0.view_of(), mut out)
+    if meta.len() > 0 { meta[0] = decoded.1 }
+    if meta.len() > 1 { meta[1] = needed }
+    if meta.len() > 2 { meta[2] = decoded.2 }
+    needed
+}
+
+// Encodes a prefix of `bytes` into `out` without splitting a scalar.
+// meta = [consumedInputBytes, written]; returns written length.
+@export("kestrel_buffer_encode_utf16")
+pub fn kestrel_buffer_encode_utf16(
+    bytes: [u8],
+    big_endian: u32,
+    mut out: [u8],
+    mut meta: [u64]
+) -> u64 {
+    let encoded = encode_utf16_prefix(bytes, big_endian != 0, out.len())
+    let written = copy_out_bytes(encoded.0.view_of(), mut out)
+    if meta.len() > 0 { meta[0] = encoded.1 }
+    if meta.len() > 1 { meta[1] = written }
+    written
+}
+
+@export("kestrel_buffer_encode_utf32")
+pub fn kestrel_buffer_encode_utf32(
+    bytes: [u8],
+    big_endian: u32,
+    mut out: [u8],
+    mut meta: [u64]
+) -> u64 {
+    let encoded = encode_utf32_prefix(bytes, big_endian != 0, out.len())
+    let written = copy_out_bytes(encoded.0.view_of(), mut out)
+    if meta.len() > 0 { meta[0] = encoded.1 }
+    if meta.len() > 1 { meta[1] = written }
+    written
+}
+
+@export("kestrel_buffer_edit_transform")
+pub fn kestrel_buffer_edit_transform(kind: u32, a: i64, b: i64, offset: i64, bias: u32) -> i64 {
+    edit_transform(kind, a, b, offset, bias != 0)
+}
+
+@export("kestrel_buffer_resolve_anchors")
+pub fn kestrel_buffer_resolve_anchors(
+    kinds: [u8],
+    starts: [i64],
+    ends: [i64],
+    base_version: u64,
+    offsets: [i64],
+    versions: [u64],
+    biases: [u8],
+    cur_version: u64,
+    len_chars: u64,
+    mut out: [i64]
+) -> u32 {
+    let resolved = resolve_offsets(
+        kinds, starts, ends, base_version, offsets, versions, biases, cur_version, len_chars
+    )
+    let limit = if resolved.len() < out.len() { resolved.len() } else { out.len() }
+    let i: u64 = 0
+    while i < limit {
+        out[i] = resolved[i]
+        i += 1
+    }
+    limit.to_u32()
+}

@@ -1,0 +1,253 @@
+namespace kestrel.buffer
+
+fn bytes_of(s: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        out.push(b[i])
+        i += 1
+    }
+    out
+}
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn lcg_next(s: u64) -> (u64, u64) {
+    let v = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (v >> 33, v)
+}
+
+// Brute-force byte offset of char `target` computed via std.text.Chars, an
+// independent path from scalar_len walking.
+fn brute_byte_offset(s: str, target: u64) -> u64 {
+    let off: u64 = 0
+    let seen: u64 = 0
+    for cp in s.chars() {
+        if seen == target { return off }
+        off += if cp < 0x80 { 1 } else if cp < 0x800 { 2 } else if cp < 0x10000 { 3 } else { 4 }
+        seen += 1
+    }
+    off
+}
+
+test "chunk counts ascii and astral" {
+    let c1 = chunk_counts(bytes_of("hello").view_of())
+    assert(c1.0 == 5)
+    assert(c1.1 == 5)
+    let c2 = chunk_counts(bytes_of("héllo😀中").view_of())
+    assert(c2.0 == 7)
+    assert(c2.1 == 8)
+    let c3 = chunk_counts(bytes_of("").view_of())
+    assert(c3.0 == 0)
+    assert(c3.1 == 0)
+}
+
+test "byte offset in chunk clamps" {
+    let b = bytes_of("aé😀b")
+    assert(byte_offset_in_chunk(b.view_of(), 0) == 0)
+    assert(byte_offset_in_chunk(b.view_of(), 1) == 1)
+    assert(byte_offset_in_chunk(b.view_of(), 2) == 3)
+    assert(byte_offset_in_chunk(b.view_of(), 3) == 7)
+    assert(byte_offset_in_chunk(b.view_of(), 4) == 8)
+    assert(byte_offset_in_chunk(b.view_of(), 999) == 8)
+}
+
+test "chars up to byte floors mid scalar" {
+    let b = bytes_of("aé😀b")
+    assert(chars_up_to_byte(b.view_of(), 0) == 0)
+    assert(chars_up_to_byte(b.view_of(), 1) == 1)
+    assert(chars_up_to_byte(b.view_of(), 2) == 1)
+    assert(chars_up_to_byte(b.view_of(), 3) == 2)
+    assert(chars_up_to_byte(b.view_of(), 5) == 2)
+    assert(chars_up_to_byte(b.view_of(), 7) == 3)
+    assert(chars_up_to_byte(b.view_of(), 8) == 4)
+    assert(chars_up_to_byte(b.view_of(), 999) == 4)
+}
+
+test "utf16 conversions floor mid pair" {
+    let b = bytes_of("aé😀b")
+    assert(utf16_up_to_char(b.view_of(), 0) == 0)
+    assert(utf16_up_to_char(b.view_of(), 2) == 2)
+    assert(utf16_up_to_char(b.view_of(), 3) == 4)
+    assert(utf16_up_to_char(b.view_of(), 4) == 5)
+    assert(char_up_to_utf16(b.view_of(), 0) == 0)
+    assert(char_up_to_utf16(b.view_of(), 2) == 2)
+    assert(char_up_to_utf16(b.view_of(), 3) == 2)
+    assert(char_up_to_utf16(b.view_of(), 4) == 3)
+    assert(char_up_to_utf16(b.view_of(), 5) == 4)
+    assert(char_up_to_utf16(b.view_of(), 999) == 4)
+}
+
+test "next chunk end backs up to boundary" {
+    let b = bytes_of("éééé")
+    assert(next_chunk_end(b.view_of(), 0, 3) == 2)
+    assert(next_chunk_end(b.view_of(), 0, 4) == 4)
+    assert(next_chunk_end(b.view_of(), 2, 3) == 4)
+    assert(next_chunk_end(b.view_of(), 0, 8) == 8)
+    assert(next_chunk_end(b.view_of(), 0, 100) == 8)
+    // max smaller than one scalar: forced raw end (no empty chunk).
+    let e = bytes_of("😀x")
+    assert(next_chunk_end(e.view_of(), 0, 2) == 2)
+    assert(next_chunk_end(e.view_of(), 0, 4) == 4)
+    assert(next_chunk_end(e.view_of(), 4, 4) == 5)
+}
+
+test "line starts crlf split across chunks" {
+    let starts = Vec.new<u64>()
+    starts.push(0)
+    let a = line_starts_in_chunk(bytes_of("ab\r").view_of(), mut starts, 0, false)
+    assert(a.1)
+    assert(starts.len() == 1)
+    let b = line_starts_in_chunk(bytes_of("\ncd\r").view_of(), mut starts, 3, a.1)
+    assert(b.1)
+    assert(starts.len() == 2)
+    assert(starts[1] == 4)
+    let c = line_starts_in_chunk(bytes_of("e\nf").view_of(), mut starts, 7, b.1)
+    assert(!c.1)
+    assert(starts.len() == 4)
+    assert(starts[2] == 7)
+    assert(starts[3] == 9)
+}
+
+test "line starts lone trailing cr" {
+    let starts = Vec.new<u64>()
+    starts.push(0)
+    let done = line_starts_in_chunk(bytes_of("ab\r").view_of(), mut starts, 0, false)
+    assert(done.1)
+    assert(starts.len() == 1)
+    // Caller appends the final start for a trailing CR (Swift pendingCR tail).
+    let starts2 = Vec.new<u64>()
+    starts2.push(0)
+    let done2 = line_starts_in_chunk(bytes_of("ab\n\rx").view_of(), mut starts2, 0, false)
+    assert(!done2.1)
+    assert(starts2.len() == 3)
+    assert(starts2[1] == 3)
+    assert(starts2[2] == 4)
+}
+
+test "locate in chunk directory" {
+    let u16s0 = [3u64, 3, 6]
+    let chars = [3u64, 2, 4]
+    let bytes = [5u64, 4, 9]
+    let a = locate_char(chars, bytes, u16s0, 0)
+    assert(a.0 == 0 && a.1 == 0 && a.2 == 0 && a.3 == 0)
+    let b = locate_char(chars, bytes, u16s0, 3)
+    assert(b.0 == 0 && b.1 == 3 && b.2 == 0)
+    let c = locate_char(chars, bytes, u16s0, 4)
+    assert(c.0 == 1 && c.1 == 1 && c.2 == 5 && c.3 == 3)
+    let d = locate_char(chars, bytes, u16s0, 9)
+    assert(d.0 == 2 && d.1 == 4 && d.2 == 9)
+    assert(d.4 == 6)
+    let e = locate_byte(bytes, chars, 5)
+    assert(e.0 == 0 && e.1 == 5 && e.2 == 0)
+    let f = locate_byte(bytes, chars, 6)
+    assert(f.0 == 1 && f.1 == 1 && f.2 == 3)
+    let g = locate_byte(bytes, chars, 18)
+    assert(g.0 == 2 && g.1 == 9 && g.2 == 5)
+    let u16s = [3u64, 3, 6]
+    let h = locate_utf16(u16s, chars, 3)
+    assert(h.0 == 0 && h.1 == 3 && h.2 == 0)
+    let i2 = locate_utf16(u16s, chars, 4)
+    assert(i2.0 == 1 && i2.1 == 1 && i2.2 == 3)
+    let j = locate_utf16(u16s, chars, 12)
+    assert(j.0 == 2 && j.1 == 6 && j.2 == 5)
+}
+
+test "randomized chunk scans match brute force" {
+    let alphabet = ["a", "é", "中", "😀", "ß", "z", "\n", "€"]
+    let state: u64 = 0x12345678
+    let trial: u64 = 0
+    while trial < 200 {
+        let step = lcg_next(state)
+        state = step.1
+        let len_chars = step.0 % 40
+        let text = ""
+        let k: u64 = 0
+        while k < len_chars {
+            step = lcg_next(state)
+            state = step.1
+            text.push(alphabet[step.0 % 8])
+            k += 1
+        }
+        let b = bytes_of(text)
+        let counts = chunk_counts(b.view_of())
+        let total_chars: u64 = 0
+        for _cp in text.chars() { total_chars += 1 }
+        assert(counts.0 == total_chars)
+        let at: u64 = 0
+        while at <= total_chars + 2 {
+            assert(byte_offset_in_chunk(b.view_of(), at) == brute_byte_offset(text, at))
+            at += 1
+        }
+        // Round trips: byte offset -> char floor is identity at boundaries.
+        let at2: u64 = 0
+        while at2 <= total_chars {
+            let bo = byte_offset_in_chunk(b.view_of(), at2)
+            assert(chars_up_to_byte(b.view_of(), bo) == at2)
+            let u = utf16_up_to_char(b.view_of(), at2)
+            assert(char_up_to_utf16(b.view_of(), u) == at2)
+            at2 += 1
+        }
+        trial += 1
+    }
+}
+
+test "randomized line starts chunked equals whole" {
+    let state0: u64 = 0xABCDEF
+    let state: u64 = state0
+    let trial: u64 = 0
+    let pieces = ["a", "\r", "\n", "é", "\r\n", "b"]
+    while trial < 120 {
+        let step = lcg_next(state)
+        state = step.1
+        let n = step.0 % 30
+        let text = ""
+        let k: u64 = 0
+        while k < n {
+            step = lcg_next(state)
+            state = step.1
+            text.push(pieces[step.0 % 6])
+            k += 1
+        }
+        let b = bytes_of(text)
+        let whole_starts = Vec.new<u64>()
+        whole_starts.push(0)
+        let whole = line_starts_in_chunk(b.view_of(), mut whole_starts, 0, false)
+        if whole.1 { whole_starts.push(whole.0) }
+        // Chunked every 3 chars (scalar-boundary cuts, like makeChunks;
+        // CRLF pairs still split across chunks).
+        let chunked_starts = Vec.new<u64>()
+        chunked_starts.push(0)
+        let ci: u64 = 0
+        let pending = false
+        let char_off: u64 = 0
+        let total_chars = chunk_counts(b.view_of()).0
+        while char_off < total_chars {
+            let next_char = if char_off + 3 < total_chars { char_off + 3 } else { total_chars }
+            let byte_lo = byte_offset_in_chunk(b.view_of(), char_off)
+            let byte_hi = byte_offset_in_chunk(b.view_of(), next_char)
+            let slice = b.slice(byte_lo, byte_hi)
+            let done = line_starts_in_chunk(slice.view_of(), mut chunked_starts, ci, pending)
+            ci = done.0
+            pending = done.1
+            char_off = next_char
+        }
+        if pending { chunked_starts.push(ci) }
+        assert(chunked_starts.len() == whole_starts.len())
+        let q: u64 = 0
+        while q < whole_starts.len() {
+            assert(chunked_starts[q] == whole_starts[q])
+            q += 1
+        }
+        trial += 1
+    }
+}

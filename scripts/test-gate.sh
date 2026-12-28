@@ -149,6 +149,7 @@ blood_tests() {
   (cd Packages/KestrelRegexBlood && blood test)
   (cd Packages/KestrelFuzzyBlood && blood test)
   (cd Packages/KestrelFindBlood && blood test)
+  (cd Packages/KestrelBufferBlood && blood test)
   (cd Packages/KestrelSyntaxBlood && blood test)
   (cd Packages/KestrelGitBlood && blood test)
   (cd Packages/KestrelTasksBlood && blood test)

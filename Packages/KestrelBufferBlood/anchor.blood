@@ -1,0 +1,77 @@
+namespace kestrel.buffer
+
+// Port of KestrelBuffer's Edit.transform and Anchor resolution (Anchor.swift).
+// Offsets are signed 64-bit (Swift Int) with the same saturating arithmetic
+// as the original: insert shifts saturate at Int.max, delete shifts clamp
+// through the same overflow rules on valid (non-negative, ordered) ranges.
+
+pub const EDIT_INSERT: u32 = 0
+pub const EDIT_DELETE: u32 = 1
+
+fn sat_add(x: i64, y: i64) -> i64 {
+    if y > 0 && x > std.i64.MAX - y { return std.i64.MAX }
+    if y < 0 && x < std.i64.MIN - y { return std.i64.MIN }
+    x + y
+}
+
+fn sat_sub(x: i64, y: i64) -> i64 {
+    if y < 0 && x > std.i64.MAX + y { return std.i64.MAX }
+    if y > 0 && x < std.i64.MIN + y { return std.i64.MIN }
+    x - y
+}
+
+// Transforms one offset through one edit. For inserts `a` is the insert
+// position and `b` the inserted char length; for deletes `a`/`b` are the
+// deleted range start/end. `bias_right` selects the right-bias behavior at
+// an exact insert position.
+pub fn edit_transform(kind: u32, a: i64, b: i64, offset: i64, bias_right: bool) -> i64 {
+    if kind == EDIT_INSERT {
+        if a < offset { return sat_add(offset, b) }
+        if a > offset { return offset }
+        if bias_right { return sat_add(offset, b) }
+        return offset
+    }
+    // delete(start=a, end=b)
+    if offset < a { return offset }
+    if offset >= b { return sat_sub(offset, b - a) }
+    a
+}
+
+// Resolves anchors against the edit log exactly like Anchor.resolve:
+// anchors newer than `cur_version` pass through untransformed, older ones
+// fold every edit since their version, and every result clamps down to
+// `len_chars` (no lower clamp, matching the Swift original).
+pub fn resolve_offsets(
+    kinds: [u8],
+    starts: [i64],
+    ends: [i64],
+    base_version: u64,
+    offsets: [i64],
+    versions: [u64],
+    bias_right: [u8],
+    cur_version: u64,
+    len_chars: u64
+) -> Vec<i64> {
+    let out = Vec.with_capacity<i64>(offsets.len())
+    let count = offsets.len()
+    let k: u64 = 0
+    while k < count {
+        let off = offsets[k]
+        let ver = versions[k]
+        let result: i64 = off
+        if ver <= cur_version {
+            let raw_since = if ver >= base_version { ver - base_version } else { 0 }
+            let since = if raw_since > kinds.len() { kinds.len() } else { raw_since }
+            let e: u64 = since
+            while e < kinds.len() {
+                let kind = kinds[e].to_u32()
+                result = edit_transform(kind, starts[e], ends[e], result, bias_right[k] != 0)
+                e += 1
+            }
+        }
+        let cap = len_chars.to_i64()
+        out.push(if result > cap { cap } else { result })
+        k += 1
+    }
+    out
+}
