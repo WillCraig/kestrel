@@ -169,7 +169,7 @@ class QueueTestCase(unittest.TestCase):
         holder = self.launch("holder", 1.5, "repo-a")
         time.sleep(0.35)
         waiter = self.launch("impatient", 0.1, "repo-b", extra=["--timeout", "0.3"])
-        self.assertEqual(waiter.wait(timeout=10), 124)
+        self.finish(waiter, expected=124)
         self.finish(holder)
         self.assert_runs_in_order(["holder"])
 

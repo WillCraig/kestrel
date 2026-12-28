@@ -58,12 +58,25 @@ scripts/test-gate.sh fast     # engine + daemon + Blood + licenses
 scripts/test-gate.sh all      # everything, incl. app + UI on the gate sim
 ```
 
+Fast inner loop while iterating (batch related fixes first, then run one
+filtered command per area; finish with `test-gate.sh all`):
+
+```sh
+scripts/dev.sh engine <filter>   # filtered engine tests, no simulator
+scripts/dev.sh unit <filter>     # one filtered unit test (gate iPad)
+scripts/dev.sh ui <filter>       # one filtered UI test
+scripts/dev.sh build             # compile only
+```
+
 The individual commands it wraps, for reference:
 
-- Serialize heavy local gates (builds/tests) under
-  `/tmp/kestrel-shell-gate.lock` (macOS `shlock`; see the `gate.sh` pattern
-  in recent scratch worktrees or `scripts/swift-rewrite-gate.sh`, which uses
-  the same lock for its `all` step).
+- Serialize heavy local gates (builds/tests) on the Mac-wide waiting
+  queue (`scripts/with-apple-job-lock.py`, issue #260): the same
+  flock/file as Cadentri/MacType (`~/Library/Caches/com.willcsoftware/apple-test.lock`),
+  FIFO tickets, current holder and waiting position printed. Both
+  `scripts/dev.sh` and `scripts/test-gate.sh` use it; other repos adopt
+  it by invoking that script under the same lock (see
+  [docs/testing.md](docs/testing.md), "Adopting the Mac-wide queue").
 - Engine and daemon package tests (macOS, no simulator needed):
 
   ```sh
@@ -77,25 +90,23 @@ The individual commands it wraps, for reference:
   scripts/check-vendored-licenses.sh
   ```
 
-- App gates on an iPad simulator. If `xcrun simctl list devices available`
-  shows no iPad, install a runtime first with
-  `xcodebuild -downloadPlatform iOS`. Then:
+- App gates on the dedicated `Kestrel Gate iPad Air 4` simulator. If
+  `xcrun simctl list devices available` shows no iPad, install a runtime
+  first with `xcodebuild -downloadPlatform iOS`. Use the wrapper — it
+  manages the simulator, per-worktree DerivedData, build reuse and the
+  Mac-wide queue (raw `xcodebuild test` still works, but is not the
+  recommended path):
 
   ```sh
-  xcodegen generate
-  # pick an iPad simulator UDID from: xcrun simctl list devices available
-  xcodebuild test -project Kestrel.xcodeproj -scheme Kestrel \
-    -destination "platform=iOS Simulator,id=<UDID>" -configuration Debug \
-    CODE_SIGNING_ALLOWED=NO -only-testing:KestrelTests
-  # UI smoke test (strict accessibility audit), serial — never parallel:
-  xcodebuild test -project Kestrel.xcodeproj -scheme Kestrel \
-    -destination "platform=iOS Simulator,id=<UDID>" -configuration Debug \
-    CODE_SIGNING_ALLOWED=NO -only-testing:KestrelUITests \
-    -parallel-testing-enabled NO
-  # Generic iOS device compile/link gate, no signing:
-  xcodebuild build -project Kestrel.xcodeproj -scheme Kestrel \
-    -destination 'generic/platform=iOS' -configuration Debug \
-    CODE_SIGNING_ALLOWED=NO
+  scripts/dev.sh build
+  scripts/dev.sh unit KestrelTests/AccessibilityTests
+  scripts/dev.sh ui KestrelUITests/MarksJumpsPanelTests/testJumpListShowsMarkers
+  scripts/dev.sh reset   # explicit only: erase the gate simulator
+  # Generic iOS device compile/link gate, no signing (queued like the rest):
+  python3 scripts/with-apple-job-lock.py --label kestrel:generic-build -- \
+    xcodebuild build -project Kestrel.xcodeproj -scheme Kestrel \
+      -destination 'generic/platform=iOS' -configuration Debug \
+      CODE_SIGNING_ALLOWED=NO
   ```
 
 - Run the full unit tests and the strict iPad UI smoke test

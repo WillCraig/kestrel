@@ -2,6 +2,18 @@
 
 See README.md for the project.
 
+## Testing map (fast loop)
+
+- Engine: `scripts/dev.sh engine <filter>` (no simulator)
+- App logic: `scripts/dev.sh unit <filter>` (one test, gate iPad)
+- UI/visual: `scripts/dev.sh ui <filter>`; compile only: `scripts/dev.sh build`
+- Erase gate sim only via `scripts/dev.sh reset` or the final gate
+- Batch related fixes before retesting; format only changed lines
+- Heavy jobs queue Mac-wide: `scripts/with-apple-job-lock.py` (one at a time)
+- Reports print every failure (`scripts/test-report.py`); full logs in artifact dirs
+- Flake: rerun only that test once, same build; same failure ×2 fixes → stop, inspect artifacts
+- Finish: `scripts/test-gate.sh all` (strict final gate, erases sim for UI)
+
 <!-- will-agent-hygiene v1 2026-12-21 -->
 ## Agent hygiene — finish clean (hard rule)
 

@@ -1,9 +1,12 @@
 #!/bin/sh
 # Local gate for the Swift package, app tests and UI tests.
-# Serializes heavy builds under /tmp/kestrel-shell-gate.lock.
+# Superseded by scripts/test-gate.sh; kept working. Its `all` step waits
+# on the Mac-wide job queue (scripts/with-apple-job-lock.py, issue #260)
+# instead of the old fail-fast /tmp shlock.
 set -eu
 
-LOCK=/tmp/kestrel-shell-gate.lock
+REPO=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+QUEUE="$REPO/scripts/with-apple-job-lock.py"
 STEP="${1:-all}"
 
 resolve_ipad_udid() {
@@ -35,12 +38,12 @@ resolve_ipad_udid() {
 }
 
 run_locked() {
-    # macOS shlock: fail cleanly if another gate is running.
-    if ! /usr/bin/shlock -f "$LOCK" -p $$; then
-        echo "another heavy gate holds $LOCK; retry later" >&2
-        exit 75
+    # Re-exec once under the Mac-wide waiting queue; nested calls reuse it.
+    if python3 "$QUEUE" --check >/dev/null 2>&1; then
+        return 0
     fi
-    trap 'rm -f "$LOCK"' EXIT
+    exec python3 "$QUEUE" --label "kestrel-swift-rewrite-gate:$STEP" \
+        -- sh "$REPO/scripts/swift-rewrite-gate.sh" "$STEP"
 }
 
 case "$STEP" in
