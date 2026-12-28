@@ -1,6 +1,44 @@
 import Foundation
 import SwiftUI
 
+/// Shared sidebar panel surface (desktop-chrome pass): the
+/// darker-than-canvas chrome colour, following the explicit
+/// light theme and Increase Contrast exactly like
+/// `EditorWindowView.panelBackground` (which delegates here).
+/// Sidebar rows use it as their concrete unselected background:
+/// a clear row background audits as contrast-clipped in
+/// full-plan runs because the detector cannot attribute a
+/// background to the row node.
+enum SidebarChrome {
+    static func panelBackground(isLightTheme: Bool, increasedContrast: Bool) -> Color {
+        if isLightTheme {
+            return Color(editorRGBA: KestrelDayPalette.gutterBackground)
+        }
+        return increasedContrast
+            ? .black
+            : Color(red: 0x1e / 255, green: 0x1f / 255, blue: 0x29 / 255)
+    }
+
+    static var isLightTheme: Bool {
+        EditorSettingsStore.shared.theme == .light
+    }
+
+    /// Foreground paired with `panelBackground` (mirrors the
+    /// window's `editorForeground`): explicit theme colours,
+    /// NOT `.primary` — the accessibility audit evaluates
+    /// contrast under both colour-scheme overrides, where
+    /// trait-adaptive `.primary` flips against the fixed
+    /// panel background and flags as contrast-clipped.
+    static func foreground(isLightTheme: Bool, increasedContrast: Bool) -> Color {
+        if isLightTheme {
+            return Color(editorRGBA: KestrelDayPalette.foreground)
+        }
+        return increasedContrast
+            ? .white
+            : Color(red: 0xf8 / 255, green: 0xf8 / 255, blue: 0xf2 / 255)
+    }
+}
+
 /// One row of the file browser: a file or folder directly inside its parent.
 struct DirectoryEntry: Identifiable, Equatable {
     let url: URL
@@ -398,17 +436,27 @@ struct ScratchpadPinSection: View {
     var onOpenScratchpad: () -> Void
     var onNewScratchFile: () -> Void
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    /// Dense dev-panel row height (desktop-chrome pass): 28pt
+    /// at standard sizes, the full 44pt at accessibility sizes.
+    private var rowHeight: CGFloat {
+        dynamicTypeSize.isAccessibilitySize ? 44 : 28
+    }
+
     var body: some View {
         Section {
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Button(action: onOpenScratchpad) {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         Image(systemName: "square.and.pencil")
-                            .foregroundStyle(Color.accentColor)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
                         Text("Scratchpad")
-                            .font(.body)
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
                         if isCurrentWorkspace {
                             Image(systemName: "checkmark")
                                 .font(.caption.weight(.semibold))
@@ -416,7 +464,7 @@ struct ScratchpadPinSection: View {
                                 .accessibilityHidden(true)
                         }
                     }
-                    .frame(minHeight: 44)
+                    .frame(minHeight: rowHeight, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -429,15 +477,18 @@ struct ScratchpadPinSection: View {
 
                 Button(action: onNewScratchFile) {
                     Image(systemName: "plus")
-                        .font(.body.weight(.semibold))
-                        .frame(width: 44, height: 44)
+                        .font(.subheadline.weight(.semibold))
+                        .frame(width: rowHeight, height: rowHeight)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
                 .accessibilityLabel("New scratch file")
                 .accessibilityHint("Creates a timestamped file in the Scratchpad and opens it")
                 .accessibilityIdentifier("sidebar.scratchpadNew")
             }
+            .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 4))
+            .listRowSeparator(.hidden)
             if isLocalOnly {
                 // Issue #116: caption-sized text in a sidebar row
                 // fails the strict Dynamic Type audit at iPad Air
@@ -448,6 +499,8 @@ struct ScratchpadPinSection: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityLabel(ScratchpadStore.localOnlyBanner)
+                    .listRowInsets(EdgeInsets(top: 0, leading: 12, bottom: 8, trailing: 12))
+                    .listRowSeparator(.hidden)
             }
         }
     }
@@ -510,14 +563,16 @@ struct RecentWorkspacesSection: View {
                     Button {
                         onOpenRecent(recent)
                     } label: {
-                        HStack(spacing: 10) {
+                        HStack(spacing: 8) {
                             Image(systemName: "folder")
-                                .foregroundStyle(Color.accentColor)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
                                 .accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: 1) {
                                 Text(recent.displayName)
-                                    .font(.body)
+                                    .font(.subheadline.weight(.medium))
                                     .foregroundStyle(.primary)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 Text(relativeDate(recent.lastOpenedAt))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -525,6 +580,8 @@ struct RecentWorkspacesSection: View {
                         }
                     }
                     .accessibilityLabel("Open \(recent.displayName)")
+                    .listRowInsets(EdgeInsets(top: 3, leading: 12, bottom: 3, trailing: 8))
+                    .listRowSeparator(.hidden)
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         Button(role: .destructive) {
                             session.removeRecent(id: recent.id)
@@ -556,16 +613,75 @@ struct SidebarSectionHeaderRow: View {
     let title: String
 
     var body: some View {
+        // Micro-label style (desktop-chrome pass): caption
+        // semibold uppercase, like a Zed panel header — still a
+        // text-style font directly on the Text with an explicit
+        // label (issue #116), just no longer body-sized.
         Text(title)
-            .font(.body)
-            .fontWeight(.semibold)
+            .font(.caption.weight(.semibold))
+            .textCase(.uppercase)
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
             .selectionDisabled(true)
             .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 3, trailing: 8))
             .accessibilityAddTraits(.isHeader)
             .accessibilityLabel(title)
+    }
+}
+
+/// Workspace section header (desktop-chrome pass): the project
+/// name as a micro-label with the two create actions as dense
+/// trailing icon buttons — Zed's project-panel header — instead
+/// of full-width text rows under the tree. The actions keep the
+/// labels the old bottom rows carried.
+struct WorkspaceSectionHeaderRow: View {
+    let title: String
+    var onNewFile: () -> Void
+    var onNewFolder: () -> Void
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var hitSize: CGFloat {
+        dynamicTypeSize.isAccessibilitySize ? 44 : 28
+    }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .textCase(.uppercase)
+                .foregroundStyle(.secondary)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 99 : 1)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel(title)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 4)
+            Button(action: onNewFile) {
+                Image(systemName: "doc.badge.plus")
+                    .font(.subheadline)
+                    .frame(width: hitSize, height: hitSize)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel("New file in \(title)")
+            .accessibilityIdentifier("sidebar.workspace.newFile")
+            Button(action: onNewFolder) {
+                Image(systemName: "folder.badge.plus")
+                    .font(.subheadline)
+                    .frame(width: hitSize, height: hitSize)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .accessibilityLabel("New folder in \(title)")
+            .accessibilityIdentifier("sidebar.workspace.newFolder")
+        }
+        .selectionDisabled(true)
+        .listRowSeparator(.hidden)
+        .listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 3, trailing: 4))
     }
 }
 
@@ -595,6 +711,12 @@ struct WorkspaceTreeSection: View {
 
     @State private var renamingEntry: DirectoryEntry?
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var rowHeight: CGFloat {
+        dynamicTypeSize.isAccessibilitySize ? 44 : 28
+    }
+
     private func isScratchpadRoot(_ workspaceURL: URL) -> Bool {
         guard let scratchpadRoot else { return false }
         return workspaceURL.standardizedFileURL.path
@@ -604,7 +726,10 @@ struct WorkspaceTreeSection: View {
     var body: some View {
         if let workspace = session.openWorkspace {
             Section {
-                SidebarSectionHeaderRow(title: workspace.displayName)
+                WorkspaceSectionHeaderRow(
+                    title: workspace.displayName,
+                    onNewFile: { onNewFile(workspace.url) },
+                    onNewFolder: { onNewFolder(workspace.url) })
                 let window = store.visibleEntries(for: workspace.url)
                 ForEach(window.visible) { entry in
                     DirectoryRow(
@@ -630,18 +755,13 @@ struct WorkspaceTreeSection: View {
                     showMoreRow(directory: workspace.url, depth: 0, total: window.total)
                 }
 
-                // Issue #86: these actions used to sit side-by-side in
-                // HStacks whose combined width exceeds the ~220pt
-                // sidebar, so labels wrapped mid-word ("Close Work-
-                // space", "New" / "Folder"). Stacked full-width rows
-                // reflow by word at any sidebar width / Dynamic Type.
-                // Issue #84: the Dynamic Type font goes directly on
-                // each Label — a container-level `.font(.body)` does
-                // not reach Button labels in sidebar list rows (the
-                // audit flagged exactly these as "partially
-                // unsupported"), and `.foregroundStyle(.primary)`
-                // keeps the accent-blue button tint off body text
-                // (the "Open Other Folder…" contrast failure).
+                // Remaining workspace actions as dense rows
+                // (desktop-chrome pass). New File / New Folder
+                // moved to the section header's trailing icon
+                // buttons (`WorkspaceSectionHeaderRow`); these
+                // rows keep the issue-#86 stacking (never wider
+                // than the sidebar) and issue-#84 shape (font
+                // directly on each Label, primary foreground).
                 if isScratchpadRoot(workspace.url) {
                     Button(action: onNewScratchFile) {
                         // Text-only (issue #84): an icon in this
@@ -651,52 +771,42 @@ struct WorkspaceTreeSection: View {
                         // both parts, in every arrangement tried;
                         // the text-only row passes.
                         Text("New Scratch File")
-                            .font(.body)
+                            .font(.subheadline)
                             .foregroundStyle(.primary)
-                            .padding(.leading, 24)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .accessibilityLabel("Create a new scratch file in the Scratchpad")
+                    .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
+                    .listRowSeparator(.hidden)
                 }
-                Button {
-                    onNewFile(workspace.url)
-                } label: {
-                    Label("New File", systemImage: "doc.badge.plus")
-                        .font(.body)
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .accessibilityLabel("New file in \(workspace.displayName)")
-                Button {
-                    onNewFolder(workspace.url)
-                } label: {
-                    Label(
-                        isScratchpadRoot(workspace.url)
-                            ? "New Project Folder" : "New Folder",
-                        systemImage: "folder.badge.plus")
-                        .font(.body)
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .accessibilityLabel(
-                    isScratchpadRoot(workspace.url)
-                        ? "New project folder in Scratchpad"
-                        : "New folder in \(workspace.displayName)")
-
                 Button(action: onOpenFolder) {
-                    Label("Open Other Folder…", systemImage: "folder.badge.plus")
-                        .font(.body)
+                    // Text-only (issue #84): icon-in-label sidebar
+                    // Button rows audit as partially unsupported
+                    // under Dynamic Type in every arrangement
+                    // tried; the text-only row passes.
+                    Text("Open Other Folder…")
+                        .font(.subheadline)
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .accessibilityLabel("Open another folder")
-                Button(role: .destructive, action: onRequestCloseWorkspace) {
-                    Label("Close Workspace", systemImage: "xmark.circle")
-                        .font(.body)
+                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
+                .listRowSeparator(.hidden)
+                // No destructive role (desktop-chrome pass): a
+                // role-styled sidebar Button's text node audits
+                // as Dynamic-Type-unsupported; the explicit red
+                // foregrounds carry the affordance instead.
+                Button(action: onRequestCloseWorkspace) {
+                    // Text-only (issue #84), explicit red instead
+                    // of the destructive role (see note above).
+                    Text("Close Workspace")
+                        .font(.subheadline)
+                        .foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .accessibilityLabel("Close workspace")
-                .accessibilityHint("Returns to the start screen")
+                .accessibilityLabel("Close workspace. Returns to the start screen")
+                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
+                .listRowSeparator(.hidden)
             }
             .task(id: workspace.url.path) {
                 store.loadIfNeeded(workspace.url)
@@ -718,7 +828,7 @@ struct WorkspaceTreeSection: View {
 
     private func indent(depth: Int) -> some View {
         Color.clear
-            .frame(width: CGFloat(depth) * 18, height: 1)
+            .frame(width: CGFloat(depth) * 14, height: 1)
             .accessibilityHidden(true)
     }
 
@@ -727,7 +837,7 @@ struct WorkspaceTreeSection: View {
             indent(depth: depth)
             ProgressView()
             Text("Loading…")
-                .font(.body)
+                .font(.subheadline)
                 .foregroundStyle(.secondary)
                 // Issue #98: label the text, not the HStack container.
                 // A container-level `.accessibilityLabel` on these
@@ -737,6 +847,8 @@ struct WorkspaceTreeSection: View {
                 // Element:(null).
                 .accessibilityLabel("Loading folder contents")
         }
+        .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 8))
+        .listRowSeparator(.hidden)
     }
 
     private func emptyRow(depth: Int) -> some View {
@@ -746,11 +858,14 @@ struct WorkspaceTreeSection: View {
         // element and failed the strict Dynamic Type audit on the
         // Scratchpad's empty listing ("Empty folder", Element:(null)).
         Text("Empty folder")
-            .font(.body)
+            .font(.subheadline)
             .foregroundStyle(.secondary)
             // Match the old HStack's indent column plus 6pt spacing.
-            .padding(.leading, CGFloat(depth) * 18 + 6)
+            .padding(.leading, CGFloat(depth) * 14 + 6)
+            .fixedSize(horizontal: false, vertical: true)
             .accessibilityLabel("Empty folder")
+            .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 8))
+            .listRowSeparator(.hidden)
     }
 
     private func showMoreRow(directory: URL, depth: Int, total: Int) -> some View {
@@ -763,12 +878,14 @@ struct WorkspaceTreeSection: View {
                     "Show More (\(total) items)",
                     systemImage: "chevron.down.circle"
                 )
-                .font(.body)
-                .frame(minHeight: 44)
+                .font(.subheadline)
+                .frame(minHeight: rowHeight)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Show more items, \(total) total")
         }
+        .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 8))
+        .listRowSeparator(.hidden)
     }
 }
 
@@ -802,6 +919,53 @@ private struct DirectoryRow: View {
     /// changes nothing for VoiceOver.
     @State private var isHovered = false
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    /// Concrete unselected row background (see `SidebarChrome`).
+    private var rowBackground: Color {
+        SidebarChrome.panelBackground(
+            isLightTheme: SidebarChrome.isLightTheme,
+            increasedContrast: colorSchemeContrast == .increased)
+    }
+
+    /// Explicit foreground paired with `rowBackground`.
+    private var rowForeground: Color {
+        SidebarChrome.foreground(
+            isLightTheme: SidebarChrome.isLightTheme,
+            increasedContrast: colorSchemeContrast == .increased)
+    }
+
+    /// Dense tree-row height (desktop-chrome pass): 28pt at
+    /// standard sizes, full 44pt at accessibility sizes — the
+    /// chevron column, file labels and tap targets all key off
+    /// it so rows stay aligned at every size.
+    private var rowHeight: CGFloat {
+        dynamicTypeSize.isAccessibilitySize ? 44 : 28
+    }
+
+    /// Vertical indent guides (desktop-chrome pass): one hairline
+    /// per depth level, drawn in the row background so the tree
+    /// reads as a tree. Hidden from accessibility.
+    @ViewBuilder
+    private var indentGuides: some View {
+        if depth > 0 {
+            HStack(spacing: 0) {
+                ForEach(0..<depth, id: \.self) { _ in
+                    ZStack(alignment: .leading) {
+                        Color.clear.frame(width: 14)
+                        Rectangle()
+                            .fill(Color.primary.opacity(0.09))
+                            .frame(width: 1)
+                            .padding(.leading, 13)
+                    }
+                }
+            }
+            .frame(maxHeight: .infinity)
+            .accessibilityHidden(true)
+        }
+    }
+
     private var isExpanded: Bool {
         store.isExpanded(entry.url)
     }
@@ -810,7 +974,7 @@ private struct DirectoryRow: View {
         Group {
             HStack(spacing: 6) {
                 Color.clear
-                    .frame(width: CGFloat(depth) * 18, height: 1)
+                    .frame(width: CGFloat(depth) * 14, height: 1)
                     .accessibilityHidden(true)
 
                 if entry.isDirectory {
@@ -818,21 +982,22 @@ private struct DirectoryRow: View {
                         store.toggleExpanded(entry.url)
                     } label: {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.caption.weight(.semibold))
+                            .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
-                            // 44pt hit target (issue #5): a 20pt
-                            // chevron is untappable for switch/motor
-                            // users and fails the hit-region audit.
-                            .frame(minWidth: 44, minHeight: 44)
+                            // Scaled hit target (issue #5): 28pt
+                            // at standard sizes keeps the tree
+                            // dense; the full 44pt at accessibility
+                            // sizes keeps it tappable there.
+                            .frame(minWidth: rowHeight, minHeight: rowHeight)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(isExpanded ? "Collapse \(entry.name)" : "Expand \(entry.name)")
                     .accessibilityAddTraits(.isButton)
                 } else {
-                    // Matches the 44pt chevron column beside it.
+                    // Matches the chevron column beside it.
                     Color.clear
-                        .frame(width: 44, height: 44)
+                        .frame(width: rowHeight, height: 1)
                         .accessibilityHidden(true)
                 }
 
@@ -853,12 +1018,12 @@ private struct DirectoryRow: View {
                             // Type audit ("partially unsupported") once
                             // the workspace tree actually had entries.
                             Image(systemName: fileIconName(for: entry.url))
-                                .font(.body)
-                                .foregroundStyle(.primary)
+                                .font(.subheadline)
+                                .foregroundStyle(rowForeground)
                                 .accessibilityHidden(true)
                             Text(entry.name)
-                                .font(.body)
-                                .foregroundStyle(.primary)
+                                .font(.subheadline)
+                                .foregroundStyle(rowForeground)
                                 .fixedSize(horizontal: false, vertical: true)
                                 .accessibilityLabel(entry.name)
                             if entry.isEvictedFromCloud {
@@ -870,6 +1035,8 @@ private struct DirectoryRow: View {
                                     .accessibilityHidden(true)
                             }
                         }
+                        .frame(minHeight: rowHeight, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(
@@ -879,6 +1046,9 @@ private struct DirectoryRow: View {
                     .accessibilityIdentifier("sidebar.workspace.entry")
                     .accessibilityAddTraits(selectedFileURL == entry.url ? [.isSelected] : [])
                 }
+            }
+            .background(alignment: .leading) {
+                indentGuides
             }
 
             if entry.isDirectory && isExpanded {
@@ -924,12 +1094,14 @@ private struct DirectoryRow: View {
         .onHover { hovering in
             isHovered = hovering
         }
+        .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 8))
+        .listRowSeparator(.hidden)
         .listRowBackground(
             selectedFileURL == entry.url && !entry.isDirectory
-                ? Color.accentColor.opacity(0.15)
+                ? Color.primary.opacity(0.12)
                 : isHovered
-                    ? Color.white.opacity(0.08)
-                    : Color.clear
+                    ? Color.primary.opacity(0.06)
+                    : rowBackground
         )
     }
 
@@ -939,23 +1111,28 @@ private struct DirectoryRow: View {
         if store.isLoading(entry.url), !store.isLoaded(entry.url) {
             HStack(spacing: 8) {
                 Color.clear
-                    .frame(width: CGFloat(depth + 1) * 18, height: 1)
+                    .frame(width: CGFloat(depth + 1) * 14, height: 1)
                     .accessibilityHidden(true)
                 ProgressView()
                 Text("Loading…")
-                    .font(.body)
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .accessibilityLabel("Loading \(entry.name)")
             }
+            .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 8))
+            .listRowSeparator(.hidden)
         } else if store.isLoaded(entry.url), window.total == 0 {
             // Issue #98: bare Text (label directly on it) rather than
             // an HStack whose hidden indent + container-level label
             // produced an unattributed extra accessibility element.
             Text("Empty folder")
-                .font(.body)
+                .font(.subheadline)
                 .foregroundStyle(.secondary)
-                .padding(.leading, CGFloat(depth + 1) * 18 + 6)
+                .padding(.leading, CGFloat(depth + 1) * 14 + 6)
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityLabel("Empty folder \(entry.name)")
+                .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 8))
+                .listRowSeparator(.hidden)
         } else {
             ForEach(window.visible) { child in
                 DirectoryRow(
@@ -975,7 +1152,7 @@ private struct DirectoryRow: View {
             if window.hasMore {
                 HStack(spacing: 6) {
                     Color.clear
-                        .frame(width: CGFloat(depth + 1) * 18, height: 1)
+                        .frame(width: CGFloat(depth + 1) * 14, height: 1)
                         .accessibilityHidden(true)
                     Button {
                         store.showMore(in: entry.url)
@@ -984,12 +1161,14 @@ private struct DirectoryRow: View {
                             "Show More (\(window.total) items)",
                             systemImage: "chevron.down.circle"
                         )
-                        .font(.body)
-                        .frame(minHeight: 44)
+                        .font(.subheadline)
+                        .frame(minHeight: rowHeight)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Show more items in \(entry.name), \(window.total) total")
                 }
+                .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 8))
+                .listRowSeparator(.hidden)
             }
         }
     }
@@ -1001,15 +1180,17 @@ private struct DirectoryRow: View {
             HStack(spacing: 6) {
                 // Issue #98: direct font on the Text (see file row).
                 Image(systemName: isExpanded ? "folder.fill" : "folder")
-                    .font(.body)
-                    .foregroundStyle(.primary)
+                    .font(.subheadline)
+                    .foregroundStyle(rowForeground)
                     .accessibilityHidden(true)
                 Text(entry.name)
-                    .font(.body)
-                    .foregroundStyle(.primary)
+                    .font(.subheadline)
+                    .foregroundStyle(rowForeground)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityLabel(entry.name)
             }
+            .frame(minHeight: rowHeight, alignment: .leading)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(isExpanded ? "Collapse" : "Expand") folder \(entry.name)")

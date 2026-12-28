@@ -105,12 +105,9 @@ public struct EditorWindowView: View {
     /// Increase Contrast (black), and the custom panel colour
     /// the run/terminal/search panels already hard-code.
     private var panelBackground: Color {
-        if isLightEditorTheme {
-            return Color(editorRGBA: KestrelDayPalette.gutterBackground)
-        }
-        return colorSchemeContrast == .increased
-            ? .black
-            : Color(red: 0x1e / 255, green: 0x1f / 255, blue: 0x29 / 255)
+        SidebarChrome.panelBackground(
+            isLightTheme: isLightEditorTheme,
+            increasedContrast: colorSchemeContrast == .increased)
     }
 
     /// Vim chrome surfaces (issue #45): translucent white over
@@ -1545,30 +1542,51 @@ public struct EditorWindowView: View {
                 SidebarSectionHeaderRow(title: "Open Documents")
                 ForEach(model.documents) { document in
                     let title = model.tabDisplayName(forPath: document.path)
-                    Label(title, systemImage: document.reference.symbolName)
-                        .font(.body)
-                        .tag(document.id)
-                        .draggable(document.reference)
-                        .contextMenu {
-                            Button {
-                                openFileInNewWindow(document.reference)
-                            } label: {
-                                Label("Open in New Window", systemImage: "macwindow.badge.plus")
-                            }
-                            Button {
-                                model.select(path: document.path)
-                            } label: {
-                                Label("Open Here", systemImage: "doc")
-                            }
+                    let isSelected = document.id == model.selectedFileID
+                    // Hidden icon + direct Text (issue #98 shape),
+                    // single-line middle truncation: a wrapped
+                    // disambiguated path at the list's bottom edge
+                    // audits as contrast-clipped in full-plan runs.
+                    HStack(spacing: 6) {
+                        Image(systemName: document.reference.symbolName)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                        Text(title)
+                            .font(.subheadline)
+                            .foregroundStyle(SidebarChrome.foreground(
+                                isLightTheme: isLightEditorTheme,
+                                increasedContrast: colorSchemeContrast == .increased))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .fixedSize(horizontal: false, vertical: true)
+                            // Issue #84: a bare filename is not a
+                            // human-readable label ("solution.py"
+                            // fails the audit); spell the action
+                            // out like the file-tree rows do.
+                            .accessibilityLabel(
+                                document.isDirty
+                                    ? "Open file \(title), unsaved changes"
+                                    : "Open file \(title)")
+                    }
+                    .tag(document.id)
+                    .draggable(document.reference)
+                    .contextMenu {
+                        Button {
+                            openFileInNewWindow(document.reference)
+                        } label: {
+                            Label("Open in New Window", systemImage: "macwindow.badge.plus")
                         }
-                        // Issue #84: a bare filename is not a
-                        // human-readable label ("solution.py" fails
-                        // the audit); spell the action out like the
-                        // file-tree rows do.
-                        .accessibilityLabel(
-                            document.isDirty
-                                ? "Open file \(title), unsaved changes"
-                                : "Open file \(title)")
+                        Button {
+                            model.select(path: document.path)
+                        } label: {
+                            Label("Open Here", systemImage: "doc")
+                        }
+                    }
+                    .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(
+                        isSelected ? Color.primary.opacity(0.12) : panelBackground)
                 }
             }
             Section {
@@ -1594,10 +1612,10 @@ public struct EditorWindowView: View {
                     // (see DirectoryRow).
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.triangle.branch")
-                            .font(.body)
+                            .font(.subheadline)
                             .accessibilityHidden(true)
                         Text("Source Control")
-                            .font(.body)
+                            .font(.subheadline)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityLabel("Source Control")
                     }
@@ -1605,20 +1623,24 @@ public struct EditorWindowView: View {
                 .badge(sourceControl.changeCount)
                 .accessibilityIdentifier("sidebar.sourceControl")
                 .accessibilityLabel("Source Control, \(sourceControl.changeCount) changes")
+                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
+                .listRowSeparator(.hidden)
                 Button {
                     showGitCredentials = true
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "key")
-                            .font(.body)
+                            .font(.subheadline)
                             .accessibilityHidden(true)
                         Text("Credentials & SSH Keys")
-                            .font(.body)
+                            .font(.subheadline)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityLabel("Credentials and SSH keys")
                     }
                 }
                 .accessibilityIdentifier("sidebar.gitCredentials")
+                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
+                .listRowSeparator(.hidden)
             }
             // Issue #84: Remote Hosts gets its own section — as the
             // second NavigationLink in one section its text stayed
@@ -1634,47 +1656,60 @@ public struct EditorWindowView: View {
                     // sidebar-row shape as Source Control above.
                     HStack(spacing: 6) {
                         Image(systemName: "server.rack")
-                            .font(.body)
+                            .font(.subheadline)
                             .accessibilityHidden(true)
                         Text("Remote Hosts")
-                            .font(.body)
+                            .font(.subheadline)
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityLabel("Remote Hosts")
                     }
                 }
                 .accessibilityIdentifier("sidebar.remoteHosts")
+                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
+                .listRowSeparator(.hidden)
                 Button {
                     showRemotePicker = true
                 } label: {
                     Label("Open Remote Folder…", systemImage: "folder.badge.plus")
-                        .font(.body)
+                        .font(.subheadline)
                         .foregroundStyle(.primary)
                 }
                 .accessibilityLabel("Open a folder on a remote host")
                 .accessibilityIdentifier("sidebar.openRemoteFolder")
+                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
+                .listRowSeparator(.hidden)
                 Button {
                     openWindow(id: SceneID.editor.rawValue)
                 } label: {
                     Label("New Editor Window", systemImage: "macwindow.badge.plus")
-                        .font(.body)
+                        .font(.subheadline)
                         .foregroundStyle(.primary)
                 }
                 .accessibilityLabel("Open a new editor window")
                 .accessibilityIdentifier("sidebar.newEditorWindow")
+                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
+                .listRowSeparator(.hidden)
                 if remoteSession.isConnected {
                     Button {
                         showRemoteSearch = true
                     } label: {
                         Label("Search on Host…", systemImage: "magnifyingglass")
-                            .font(.body)
+                            .font(.subheadline)
                             .foregroundStyle(.primary)
                     }
                     .accessibilityLabel("Search files on the remote host")
                     .accessibilityIdentifier("sidebar.remoteSearch")
+                    .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
+                    .listRowSeparator(.hidden)
                 }
             }
         }
-        .listStyle(.sidebar)
+        // Plain, not .sidebar (desktop-chrome pass): the sidebar
+        // style renders sections as rounded inset cards with
+        // tall rows — the "pilled" iPad look. Plain list rows are
+        // flush full-width with per-row insets/separators below,
+        // like a Zed project panel.
+        .listStyle(.plain)
         .scrollContentBackground(.hidden)
         .background(panelBackground)
         .accessibilityLabel("Files")
@@ -1942,13 +1977,15 @@ public struct EditorWindowView: View {
     /// (the issue-#5 hit-target contract, scaled like the
     /// inspector rows). The close × lives on the active tab
     /// (dirty budgets ask first); inactive dirty tabs show the
-    /// unsaved-changes dot (issue #50).
+    /// unsaved-changes dot (issue #50). Shrink-to-fit, no
+    /// horizontal scroll (sidebar pass): tabs compress and
+    /// truncate instead of sliding off-edge — a tab half-clipped
+    /// at a scroll edge audits as contrast-failed, and every
+    /// tab stays reachable at any count.
     private var tabBar: some View {
         let tabHeight: CGFloat = dynamicTypeSize.isAccessibilitySize ? 44 : 36
         let editorBackground = Color(editorRGBA: resolvedEditorTheme.background)
-        return ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 0) {
+        return HStack(spacing: 0) {
                     ForEach(model.documents) { document in
                         let isSelected = document.id == model.selectedFileID
                         let title = model.tabDisplayName(forPath: document.path)
@@ -1961,13 +1998,17 @@ public struct EditorWindowView: View {
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .accessibilityHidden(true)
-                                    // No lineLimit: at accessibility
-                                    // sizes the title wraps and the
-                                    // tab grows (the old capsule
-                                    // behaviour) — a limit here is
-                                    // what the audit flags as clipped.
+                                    // Middle-truncate at standard
+                                    // sizes so compressed tabs stay
+                                    // one line; wrap at accessibility
+                                    // sizes (the tab grows, never clips).
                                     Text(title)
                                         .font(.callout)
+                                        .foregroundStyle(SidebarChrome.foreground(
+                                            isLightTheme: isLightEditorTheme,
+                                            increasedContrast: colorSchemeContrast == .increased))
+                                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 99 : 1)
+                                        .truncationMode(.middle)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                                 // minHeight (not fixed height): the
@@ -2018,7 +2059,7 @@ public struct EditorWindowView: View {
                         .frame(minHeight: tabHeight)
                         .frame(maxWidth: 220)
                         .foregroundStyle(.primary)
-                        .background(isSelected ? editorBackground : Color.clear)
+                        .background(isSelected ? editorBackground : panelBackground)
                         .overlay(alignment: .top) {
                             Rectangle()
                                 .fill(isSelected ? Color.accentColor : Color.clear)
@@ -2059,37 +2100,9 @@ public struct EditorWindowView: View {
                     .accessibilityLabel("New scratch file")
                     .accessibilityIdentifier("tabBar.newScratchFile")
                 }
-            }
-            // Content-sized height: 36pt at standard sizes,
-            // taller when accessibility-size tab titles grow.
-            .fixedSize(horizontal: false, vertical: true)
-            .background(panelBackground)
-            .onDrop(of: [.data, .plainText], delegate: TabBarDropDelegate(model: model))
-            .onAppear { scrollTabIntoView(proxy, animated: false) }
-            .onChange(of: model.selectedFileID) { _, _ in
-                scrollTabIntoView(proxy, animated: true)
-            }
-            .onChange(of: model.documents.map(\.id)) { _, _ in
-                scrollTabIntoView(proxy, animated: true)
-            }
-        }
+        .background(panelBackground)
+        .onDrop(of: [.data, .plainText], delegate: TabBarDropDelegate(model: model))
         .accessibilityLabel("Open files. Drag a tab out of the bar to open it in a new window.")
-    }
-
-    /// Keeps the selected tab fully visible: with many files open the
-    /// horizontal bar used to leave the newly selected/rightmost tab
-    /// clipped off-screen.
-    private func scrollTabIntoView(
-        _ proxy: ScrollViewProxy, animated: Bool
-    ) {
-        guard let id = model.selectedFileID ?? model.documents.last?.id else { return }
-        if animated {
-            withAnimation(.easeInOut(duration: 0.2)) {
-                proxy.scrollTo(id, anchor: .center)
-            }
-        } else {
-            proxy.scrollTo(id, anchor: .center)
-        }
     }
 
     @ViewBuilder
