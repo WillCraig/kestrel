@@ -43,3 +43,63 @@ pub fn kestrel_syntax_bracket_scan(
     }
     0
 }
+
+fn copy_indent_out(result: Vec<u8>, mut out: [u8], mut out_len: [i64]) -> i64 {
+    if out_len.len() < 1 { return -1 }
+    out_len[0] = result.len().to_i64()
+    let limit = if result.len() < out.len() { result.len() } else { out.len() }
+    let i: u64 = 0
+    while i < limit {
+        out[i] = result[i]
+        i += 1
+    }
+    result.len().to_i64()
+}
+
+@export("kestrel_syntax_suggest_indent")
+pub fn kestrel_syntax_suggest_indent(
+    src: [u8],
+    offset: i64,
+    lang: i64,
+    unit: [u8],
+    mut out: [u8],
+    mut out_len: [i64]
+) -> i64 {
+    let result = suggest_indent_blood(src, offset, lang, unit)
+    copy_indent_out(result, mut out, mut out_len)
+}
+
+@export("kestrel_syntax_line_indent")
+pub fn kestrel_syntax_line_indent(
+    src: [u8],
+    line_offset: i64,
+    lang: i64,
+    unit: [u8],
+    mut out: [u8],
+    mut out_len: [i64]
+) -> i64 {
+    let result = line_indent_blood(src, line_offset, lang, unit)
+    copy_indent_out(result, mut out, mut out_len)
+}
+
+@export("kestrel_syntax_blood_highlight")
+pub fn kestrel_syntax_blood_highlight(
+    src: [u8],
+    mut out: [i64],
+    mut out_count: [i64]
+) -> i64 {
+    if out_count.len() < 1 { return -1 }
+    let spans = blood_highlight(src)
+    out_count[0] = spans.len().to_i64()
+    let capacity = out.len() / 3
+    let limit = if spans.len() < capacity { spans.len() } else { capacity }
+    let i: u64 = 0
+    while i < limit {
+        let sp = spans[i]
+        out[i * 3] = sp.start
+        out[i * 3 + 1] = sp.end
+        out[i * 3 + 2] = sp.scope
+        i += 1
+    }
+    spans.len().to_i64()
+}
