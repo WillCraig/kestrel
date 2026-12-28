@@ -230,7 +230,9 @@ prepare_gate_sim() { # $1=udid — boot + pin; never erases (inner loop stays bo
   xcrun simctl boot "$udid" 2>/dev/null || true
   xcrun simctl bootstatus "$udid" -b >/dev/null || die "gate simulator $udid did not finish booting"
   xcrun simctl ui "$udid" appearance light || true
-  xcrun simctl ui "$udid" content_size medium || true
+  # Large is the erased-simulator default the final gate runs with; pinning
+  # any other size changes text metrics (and geometry tests) vs the gate.
+  xcrun simctl ui "$udid" content_size large || true
   xcrun simctl status_bar "$udid" override --time "9:41" --wifiBars 3 \
     --batteryState charged --batteryLevel 100 || true
 }

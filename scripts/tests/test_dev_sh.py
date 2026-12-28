@@ -253,7 +253,7 @@ class DevShTestCase(unittest.TestCase):
         xcrun_log = "\n".join(self.stub_lines("xcrun "))
         self.assertIn("boot GATE-UDID", xcrun_log)
         self.assertIn("appearance light", xcrun_log)
-        self.assertIn("content_size medium", xcrun_log)
+        self.assertIn("content_size large", xcrun_log)
         self.assertNotIn("erase", xcrun_log)
 
         second = self.run_dev(args)
