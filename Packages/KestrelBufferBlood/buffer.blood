@@ -156,23 +156,31 @@ pub fn line_starts_in_chunk(
 
 // Locates a char offset in the chunk directory. Returns
 // (chunk index, char rel inside chunk, byte prefix before chunk,
-// char prefix before chunk). A target exactly at a chunk end reports that
-// chunk with rel == its char count. Past-end targets report the chunk count
-// as index; callers clamp and early-return totals like the Swift originals.
-pub fn locate_char(chunk_chars: [u64], chunk_bytes: [u64], target: u64) -> (u64, u64, u64, u64) {
+// char prefix before chunk, utf16 prefix before chunk). A target exactly
+// at a chunk end reports that chunk with rel == its char count. Past-end
+// targets report the chunk count as index; callers clamp and early-return
+// totals like the Swift originals.
+pub fn locate_char(
+    chunk_chars: [u64],
+    chunk_bytes: [u64],
+    chunk_utf16: [u64],
+    target: u64
+) -> (u64, u64, u64, u64, u64) {
     let idx: u64 = 0
     let chars: u64 = 0
     let byte_acc: u64 = 0
+    let unit_acc: u64 = 0
     while idx < chunk_chars.len() {
         let cc = chunk_chars[idx]
         let next = chars + cc
-        if target < next { return (idx, target - chars, byte_acc, chars) }
-        if target == next { return (idx, cc, byte_acc, chars) }
+        if target < next { return (idx, target - chars, byte_acc, chars, unit_acc) }
+        if target == next { return (idx, cc, byte_acc, chars, unit_acc) }
         chars = next
         byte_acc += chunk_bytes[idx]
+        unit_acc += chunk_utf16[idx]
         idx += 1
     }
-    (idx, 0, byte_acc, chars)
+    (idx, 0, byte_acc, chars, unit_acc)
 }
 
 // Locates a byte offset. Returns (chunk index, byte rel inside chunk,

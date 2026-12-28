@@ -81,20 +81,22 @@ pub fn kestrel_buffer_line_starts_chunk(
     if done.1 { 1 } else { 0 }
 }
 
-// out = [chunk index, char rel, byte prefix, char prefix]
+// out = [chunk index, char rel, byte prefix, char prefix, utf16 prefix]
 @export("kestrel_buffer_locate_char")
 pub fn kestrel_buffer_locate_char(
     chunk_chars: [u64],
     chunk_bytes: [u64],
+    chunk_utf16: [u64],
     target: u64,
     mut out: [u64]
 ) -> u32 {
-    let located = locate_char(chunk_chars, chunk_bytes, target)
+    let located = locate_char(chunk_chars, chunk_bytes, chunk_utf16, target)
     if out.len() > 0 { out[0] = located.0 }
     if out.len() > 1 { out[1] = located.1 }
     if out.len() > 2 { out[2] = located.2 }
     if out.len() > 3 { out[3] = located.3 }
-    4
+    if out.len() > 4 { out[4] = located.4 }
+    5
 }
 
 // out = [chunk index, byte rel, char prefix]

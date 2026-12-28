@@ -27,7 +27,6 @@ blood build kestrel.buffer --emit staticlib --opt 3 --target ios-sim-arm64 -o "$
 for slice in macos ios iossim; do
     mkdir -p "$TMP/$slice/include"
     cp "$TMP/include/kestrel_buffer.h" "$TMP/$slice/include/"
-    cp "$TMP/include/module.modulemap" "$TMP/$slice/include/"
 done
 
 rm -rf "$XCFRAMEWORK"
