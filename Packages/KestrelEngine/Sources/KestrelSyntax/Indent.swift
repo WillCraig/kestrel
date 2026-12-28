@@ -1,5 +1,8 @@
 // Auto-indent suggestions for newline handling (issue #36).
+// suggestIndent/lineIndent run in Blood (Packages/KestrelSyntaxBlood);
+// the tree-sitter-driven variant below stays in Swift.
 import Foundation
+import KestrelSyntaxBlood
 
 /// How much one indent level is, as a literal string.
 public struct IndentOptions: Equatable {
@@ -110,24 +113,6 @@ private func previousNonblankLine(_ bytes: [UInt8], _ lineStart: Int) -> (String
     }
 }
 
-/// First identifier-ish word of `text` (`else`, `elif`, ...).
-private func firstWord(_ text: String) -> String {
-    let bytes = bytesOf(text)
-    var end = 0
-    for byte in bytes {
-        if isAsciiAlnum(byte) || byte == UInt8(ascii: "_") {
-            end += 1
-        } else {
-            break
-        }
-    }
-    return String(decoding: bytes[0..<end], as: UTF8.self)
-}
-
-private func isPythonDedentWord(_ word: String) -> Bool {
-    ["else", "elif", "except", "finally"].contains(word)
-}
-
 private func levelForBase(_ base: String, _ unit: String, _ spaceFallback: String) -> String {
     let baseBytes = bytesOf(base)
     if !base.isEmpty && baseBytes.allSatisfy({ $0 == 0x09 }) {
@@ -135,58 +120,6 @@ private func levelForBase(_ base: String, _ unit: String, _ spaceFallback: Strin
     }
     if unit == "\t" && !base.isEmpty && baseBytes.allSatisfy({ $0 == 0x20 }) {
         return spaceFallback
-    }
-    return unit
-}
-
-private func spaceLevelFallback(
-    _ source: [UInt8],
-    _ prevText: String,
-    _ prevLineStart: Int,
-    _ language: Language
-) -> String {
-    let base = leadingWhitespace(prevText)
-    if let (aboveText, _) = previousNonblankLine(source, prevLineStart) {
-        let above = leadingWhitespace(aboveText)
-        let baseBytes = bytesOf(base)
-        let aboveBytes = bytesOf(above)
-        if !base.isEmpty
-            && baseBytes.allSatisfy({ $0 == 0x20 })
-            && aboveBytes.allSatisfy({ $0 == 0x20 })
-            && baseBytes.count > aboveBytes.count
-            && baseBytes.starts(with: aboveBytes)
-        {
-            return String(decoding: baseBytes[aboveBytes.count...], as: UTF8.self)
-        }
-    }
-    return defaultIndentUnit(language)
-}
-
-private func inferSourceLevel(_ source: [UInt8], _ unit: String) -> String {
-    var minSpace: Int?
-    var lineStart = 0
-    while lineStart <= source.count {
-        var lineEnd = lineStart
-        while lineEnd < source.count && source[lineEnd] != 0x0A {
-            lineEnd += 1
-        }
-        let lineBytes = Array(source[lineStart..<lineEnd])
-        let line = String(decoding: lineBytes, as: UTF8.self)
-        if !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let indentBytes = bytesOf(leadingWhitespace(line))
-            if !indentBytes.isEmpty {
-                if indentBytes.allSatisfy({ $0 == 0x09 }) {
-                    if minSpace == nil { return "\t" }
-                } else if indentBytes.allSatisfy({ $0 == 0x20 }) {
-                    minSpace = min(minSpace ?? indentBytes.count, indentBytes.count)
-                }
-            }
-        }
-        if lineEnd >= source.count { break }
-        lineStart = lineEnd + 1
-    }
-    if unit == "\t", let width = minSpace {
-        return String(repeating: " ", count: width)
     }
     return unit
 }
@@ -227,10 +160,6 @@ private func removeOneLevel(_ indent: String, _ unit: String) -> String {
         }
     }
     return String(chars)
-}
-
-private func lastSignificantChar(_ fragment: String, _ language: Language) -> Character? {
-    lastTwoSignificantChars(fragment, language).1
 }
 
 private func endsWithArrow(_ fragment: String, _ language: Language) -> Bool {
@@ -395,66 +324,7 @@ public func suggestIndent(
     language: Language,
     options: IndentOptions
 ) -> String {
-    let bytes = bytesOf(source)
-    let offset = snap(bytes, min(max(0, byteOffset), bytes.count))
-    let lineStart = lineStartOf(bytes, offset)
-    let fragment = sliceString(bytes, lineStart..<offset)
-    let remainder = sliceString(bytes, offset..<lineEndOf(bytes, offset))
-
-    let prevText: String
-    let prevLineStart: Int
-    if fragment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        guard let (text, start) = previousNonblankLine(bytes, lineStart) else { return "" }
-        prevText = text
-        prevLineStart = start
-    } else {
-        prevText = fragment
-        prevLineStart = lineStart
-    }
-
-    let base = leadingWhitespace(prevText)
-    if language == .java && insideJavaTextBlock(bytes, offset) {
-        return base
-    }
-
-    var delta = 0
-    let last = lastSignificantChar(prevText, language)
-    if let last, let b = last.asciiValue, BracketKind.fromOpen(b) != nil {
-        delta += 1
-    }
-    if language == .java && endsWithArrow(prevText, language) {
-        delta += 1
-    }
-    if language == .python {
-        let index = BracketIndex.buildPrefix(bytes, language, offset)
-        let depthBeforePrev = index.depthBefore(prevLineStart)
-        let depthNow = index.depthBefore(offset)
-        let balanced = depthBeforePrev == depthNow
-        if balanced && last == ":" { delta += 1 }
-        if balanced && last == "\\" { delta += 1 }
-        let trimmedRemainder = remainder.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isPythonDedentWord(firstWord(trimmedRemainder)) {
-            delta -= 1
-        }
-    }
-
-    let remBytes = bytesOf(remainder)
-    var remIndex = 0
-    while remIndex < remBytes.count,
-        remBytes[remIndex] == 0x20 || remBytes[remIndex] == 0x09 || remBytes[remIndex] == 0x0D
-    {
-        remIndex += 1
-    }
-    if remIndex < remBytes.count, BracketKind.fromClose(remBytes[remIndex]) != nil {
-        delta -= 1
-    }
-
-    let level = levelForBase(
-        base,
-        options.unit,
-        spaceLevelFallback(bytes, prevText, prevLineStart, language)
-    )
-    return adjustIndent(base, level, delta)
+    bloodIndent(source: source, offset: byteOffset, language: language, unit: options.unit, suggest: true)
 }
 
 /// The correct indentation for the line containing `lineOffset`.
@@ -464,66 +334,53 @@ public func lineIndent(
     language: Language,
     options: IndentOptions
 ) -> String {
-    let bytes = bytesOf(source)
-    let offset = snap(bytes, min(max(0, lineOffset), bytes.count))
-    let start = lineStartOf(bytes, offset)
-    let end = lineEndOf(bytes, offset)
-    let line = sliceString(bytes, start..<end)
-    let lineBytes = bytesOf(line)
-    var trimIndex = 0
-    while trimIndex < lineBytes.count,
-        lineBytes[trimIndex] == 0x20 || lineBytes[trimIndex] == 0x09 || lineBytes[trimIndex] == 0x0D
-    {
-        trimIndex += 1
-    }
-    let trimmedStart = sliceString(lineBytes, trimIndex..<lineBytes.count)
-    if trimmedStart.isEmpty {
-        return leadingWhitespace(line)
-    }
-    let firstByte = start + trimIndex
-    let firstChar = trimmedStart.first ?? "\0"
+    bloodIndent(source: source, offset: lineOffset, language: language, unit: options.unit, suggest: false)
+}
 
-    if language == .java && insideJavaTextBlock(bytes, firstByte) {
-        return leadingWhitespace(line)
-    }
-
-    if language == .python {
-        guard let (prevText, prevStart) = previousNonblankLine(bytes, start) else {
-            return ""
+private func bloodIndent(
+    source: String,
+    offset: Int,
+    language: Language,
+    unit: String,
+    suggest: Bool
+) -> String {
+    let bytes = Array(source.utf8)
+    let unitBytes = Array(unit.utf8)
+    let code = language.syntaxBloodCode
+    func call(_ out: UnsafeMutablePointer<UInt8>?, _ outCount: Int) -> Int64 {
+        var needed: [Int64] = [0]
+        if suggest {
+            return bytes.withUnsafeBufferPointer { src in
+                unitBytes.withUnsafeBufferPointer { ub in
+                    needed.withUnsafeMutableBufferPointer { nl in
+                        kestrel_syntax_suggest_indent(
+                            src.baseAddress, src.count, Int64(offset), code,
+                            ub.baseAddress, ub.count,
+                            out, outCount,
+                            nl.baseAddress, nl.count
+                        )
+                    }
+                }
+            }
         }
-        var delta = 0
-        let index = BracketIndex.buildPrefix(bytes, language, end)
-        let balanced = index.depthBefore(prevStart) == index.depthBefore(start)
-        let last = lastSignificantChar(prevText, language)
-        if balanced && (last == ":" || last == "\\") {
-            delta += 1
+        return bytes.withUnsafeBufferPointer { src in
+            unitBytes.withUnsafeBufferPointer { ub in
+                needed.withUnsafeMutableBufferPointer { nl in
+                    kestrel_syntax_line_indent(
+                        src.baseAddress, src.count, Int64(offset), code,
+                        ub.baseAddress, ub.count,
+                        out, outCount,
+                        nl.baseAddress, nl.count
+                    )
+                }
+            }
         }
-        if isPythonDedentWord(firstWord(trimmedStart)) {
-            delta -= 1
-        }
-        let base = leadingWhitespace(prevText)
-        let level = levelForBase(
-            base,
-            options.unit,
-            spaceLevelFallback(bytes, prevText, prevStart, language)
-        )
-        return adjustIndent(base, level, delta)
     }
-
-    let index = BracketIndex.buildPrefix(bytes, language, firstByte + 1)
-    var depth = index.depthBefore(firstByte)
-    if let ascii = firstChar.asciiValue, BracketKind.fromClose(ascii) != nil {
-        depth -= 1
-    }
-    if language == .java,
-        let (prev, _) = previousNonblankLine(bytes, start),
-        endsWithArrow(prev, language)
-    {
-        depth += 1
-    }
-    let unit = inferSourceLevel(bytes, options.unit)
-    if depth <= 0 { return "" }
-    return String(repeating: unit, count: depth)
+    let needed = call(nil, 0)
+    if needed <= 0 { return "" }
+    var out = [UInt8](repeating: 0, count: Int(needed))
+    _ = out.withUnsafeMutableBufferPointer { call($0.baseAddress, $0.count) }
+    return String(decoding: out, as: UTF8.self)
 }
 
 /// Tree-sitter-driven newline indent: one unit past the opening line of the
@@ -587,16 +444,6 @@ public func suggestIndentWithTree(
     return closerFirst
         ? adjustIndent(base, level, 0)
         : adjustIndent(base, level, 1)
-}
-
-private func isDigitIndent(_ byte: UInt8) -> Bool {
-    byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9")
-}
-
-private func isAsciiAlnum(_ byte: UInt8) -> Bool {
-    isDigitIndent(byte)
-        || (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z"))
-        || (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z"))
 }
 
 private func isAsciiWhitespace(_ byte: UInt8) -> Bool {

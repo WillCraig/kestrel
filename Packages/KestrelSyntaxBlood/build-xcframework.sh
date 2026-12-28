@@ -24,10 +24,13 @@ blood build kestrel.syntax --emit staticlib --opt 3 --target ios-arm64 -o "$TMP/
 blood build kestrel.syntax --emit staticlib --opt 3 --target ios-sim-arm64 -o "$TMP/syntax_iossim.a"
 
 for slice in macos ios iossim; do
-    mkdir -p "$TMP/$slice/include"
+    # Headers live in a KestrelSyntaxBlood/ subdirectory: SwiftPM copies
+    # binary-target modulemaps into a shared include dir, where a bare
+    # module.modulemap collides with KestrelEngineBlood's.
+    mkdir -p "$TMP/$slice/include/KestrelSyntaxBlood"
     cp "$TMP/syntax_$slice.a" "$TMP/$slice/libkestrel_syntax_blood.a"
-    cp "$TMP/include/kestrel_syntax.h" "$TMP/$slice/include/"
-    cp "$TMP/include/module.modulemap" "$TMP/$slice/include/"
+    cp "$TMP/include/kestrel_syntax.h" "$TMP/$slice/include/KestrelSyntaxBlood/"
+    cp "$TMP/include/module.modulemap" "$TMP/$slice/include/KestrelSyntaxBlood/"
 done
 
 rm -rf "$XCFRAMEWORK"
