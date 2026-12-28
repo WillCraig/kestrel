@@ -1,0 +1,10 @@
+/// KestrelTasks problem matchers and test-result parsers rewritten in Blood:
+/// streaming compiler-output diagnostics (rust/swift/clang/tsc/python/java),
+/// ANSI stripping, Unicode display-width caret math, JUnit XML and Gradle
+/// console parsing behind a stateless C ABI.
+Package {
+    name: "kestrel.tasks"
+    toolchain: "0.0.24"
+    caps: []
+    ffi: Ffi { symbols: ["kestrel_tasks_*"] }
+}
