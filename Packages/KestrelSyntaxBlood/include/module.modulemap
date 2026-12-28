@@ -1,0 +1,4 @@
+module KestrelSyntaxBlood {
+    header "kestrel_syntax.h"
+    export *
+}

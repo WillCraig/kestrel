@@ -39,6 +39,7 @@ let package = Package(
         .target(name: "KestrelText", dependencies: ["KestrelBuffer"], path: "Sources/KestrelText", swiftSettings: swiftSettings),
         .target(name: "KestrelRender", dependencies: ["KestrelText", "KestrelTheme"], path: "Sources/KestrelRender", swiftSettings: swiftSettings),
         .binaryTarget(name: "KestrelEngineBlood", path: "BinaryTargets/KestrelEngineBlood.xcframework"),
+        .binaryTarget(name: "KestrelSyntaxBlood", path: "BinaryTargets/KestrelSyntaxBlood.xcframework"),
         .target(name: "KestrelRegex", dependencies: ["KestrelEngineBlood"], path: "Sources/KestrelRegex", swiftSettings: swiftSettings),
         .target(
             name: "CTreeSitter",
@@ -56,7 +57,7 @@ let package = Package(
         ),
         .target(
             name: "KestrelSyntax",
-            dependencies: ["KestrelBuffer", "CTreeSitter", "KestrelSupport"],
+            dependencies: ["KestrelBuffer", "CTreeSitter", "KestrelSupport", "KestrelSyntaxBlood"],
             path: "Sources/KestrelSyntax",
             resources: [.copy("Resources")],
             swiftSettings: swiftSettings

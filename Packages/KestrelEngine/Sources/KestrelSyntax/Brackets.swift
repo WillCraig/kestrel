@@ -1,5 +1,8 @@
 // Bracket-pair matching and rainbow depth (issue #36).
+// The lexical scanner lives in Blood (Packages/KestrelSyntaxBlood);
+// this file keeps the Swift index types and query helpers.
 import Foundation
+import KestrelSyntaxBlood
 
 /// Which bracket family a pair belongs to.
 public enum BracketKind: CaseIterable, Hashable, Sendable {
@@ -101,9 +104,66 @@ public struct BracketIndex {
     /// Builds the lexical index over `source[..<end]` only (clamped).
     public static func buildPrefix(_ source: [UInt8], _ language: Language, _ end: Int) -> BracketIndex {
         let clamped = max(0, min(end, source.count))
-        var scanner = Scanner(source: Array(source[..<clamped]), language: language)
-        let (pairs, opens, closes) = scanner.run()
-        return fromParts(pairs: pairs, opens: opens, closes: closes)
+        let code = language.syntaxBloodCode
+        var counts: [Int64] = [0, 0, 0]
+        var dummyPairs: [Int64] = [0]
+        var dummyOpens: [Int64] = [0]
+        var dummyCloses: [Int64] = [0]
+        source.withUnsafeBufferPointer { src in
+            counts.withUnsafeMutableBufferPointer { cnt in
+                dummyPairs.withUnsafeMutableBufferPointer { dp in
+                    dummyOpens.withUnsafeMutableBufferPointer { do_ in
+                        dummyCloses.withUnsafeMutableBufferPointer { dc in
+                            _ = kestrel_syntax_bracket_scan(
+                                src.baseAddress, src.count, code, Int64(clamped),
+                                dp.baseAddress, dp.count,
+                                do_.baseAddress, do_.count,
+                                dc.baseAddress, dc.count,
+                                cnt.baseAddress, cnt.count
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        let pairCount = Int(counts[0])
+        let openCount = Int(counts[1])
+        let closeCount = Int(counts[2])
+        var pairWords = [Int64](repeating: 0, count: pairCount * 4)
+        var opens = [Int64](repeating: 0, count: openCount)
+        var closes = [Int64](repeating: 0, count: closeCount)
+        if pairCount > 0 || openCount > 0 || closeCount > 0 {
+            source.withUnsafeBufferPointer { src in
+                counts.withUnsafeMutableBufferPointer { cnt in
+                    pairWords.withUnsafeMutableBufferPointer { pw in
+                        opens.withUnsafeMutableBufferPointer { op in
+                            closes.withUnsafeMutableBufferPointer { cl in
+                                _ = kestrel_syntax_bracket_scan(
+                                    src.baseAddress, src.count, code, Int64(clamped),
+                                    pw.baseAddress, pw.count,
+                                    op.baseAddress, op.count,
+                                    cl.baseAddress, cl.count,
+                                    cnt.baseAddress, cnt.count
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        var pairs: [BracketPair] = []
+        pairs.reserveCapacity(pairCount)
+        for i in 0..<pairCount {
+            let base = i * 4
+            let kind: BracketKind = pairWords[base + 2] == 0 ? .paren : (pairWords[base + 2] == 1 ? .bracket : .brace)
+            pairs.append(BracketPair(
+                openByte: Int(pairWords[base]),
+                closeByte: Int(pairWords[base + 1]),
+                kind: kind,
+                depth: UInt32(clamping: pairWords[base + 3])
+            ))
+        }
+        return fromParts(pairs: pairs, opens: opens.map { Int($0) }, closes: closes.map { Int($0) })
     }
 
     /// Builds the index from a tree-sitter tree's delimiter leaves.
@@ -244,6 +304,23 @@ public struct BracketIndex {
     }
 }
 
+extension Language {
+    /// Code for the Blood scanner FFI, matching the Swift registry order.
+    var syntaxBloodCode: Int64 {
+        switch self {
+        case .swift: return 0
+        case .blood: return 1
+        case .rust: return 2
+        case .cpp: return 3
+        case .c: return 4
+        case .python: return 5
+        case .typeScript: return 6
+        case .tsx: return 7
+        case .java: return 8
+        }
+    }
+}
+
 /// Collects delimiter leaves in document (preorder) order.
 private func collectDelimiters(
     _ root: TSNode,
@@ -290,566 +367,3 @@ private func collectDelimiters(
     }
 }
 
-private enum Family {
-    case rust
-    case python
-    case cStyle
-}
-
-private func familyOf(_ language: Language) -> Family {
-    switch language {
-    case .rust: return .rust
-    case .python: return .python
-    case .swift, .blood, .cpp, .c, .typeScript, .tsx, .java: return .cStyle
-    }
-}
-
-private enum Frame {
-    case open(kind: BracketKind, byte: Int, depth: UInt32)
-    case template
-    case interp
-}
-
-private struct Scanner {
-    let source: [UInt8]
-    let language: Language
-    let family: Family
-    var pos = 0
-    var frames: [Frame] = []
-    var pairs: [BracketPair] = []
-    var opens: [Int] = []
-    var closes: [Int] = []
-    var prevByte: UInt8?
-    var prevWord: [UInt8] = []
-
-    init(source: [UInt8], language: Language) {
-        self.source = source
-        self.language = language
-        self.family = familyOf(language)
-    }
-
-    func byteAt(_ offset: Int) -> UInt8? {
-        let index = pos + offset
-        return source.indices.contains(index) ? source[index] : nil
-    }
-
-    mutating func run() -> ([BracketPair], [Int], [Int]) {
-        while pos < source.count {
-            if case .template = frames.last {
-                stepTemplateText()
-                continue
-            }
-            stepCode()
-        }
-        return (pairs, opens, closes)
-    }
-
-    func openDepth() -> UInt32 {
-        var count: UInt32 = 0
-        for frame in frames {
-            if case .open = frame { count += 1 }
-        }
-        return count
-    }
-
-    mutating func noteSignificant(_ byte: UInt8) {
-        if isAsciiAlphanumeric(byte) || byte == UInt8(ascii: "_") {
-            prevWord.append(byte)
-        } else {
-            prevWord.removeAll(keepingCapacity: true)
-        }
-        prevByte = byte
-    }
-
-    mutating func stepTemplateText() {
-        guard let byte = byteAt(0) else {
-            pos = source.count
-            return
-        }
-        switch byte {
-        case UInt8(ascii: "\\"):
-            pos = min(pos + 2, source.count)
-        case UInt8(ascii: "`"):
-            pos += 1
-            frames.removeLast()
-            noteSignificant(byte)
-        case UInt8(ascii: "$") where byteAt(1) == UInt8(ascii: "{"):
-            pos += 2
-            frames.append(.interp)
-            prevWord.removeAll()
-            prevByte = UInt8(ascii: "{")
-        default:
-            pos += 1
-        }
-    }
-
-    mutating func stepCode() {
-        let byte = source[pos]
-        if family == .python {
-            if byte == UInt8(ascii: "#") {
-                skipLineComment()
-                return
-            }
-        } else {
-            if byte == UInt8(ascii: "/") && byteAt(1) == UInt8(ascii: "/") {
-                skipLineComment()
-                return
-            }
-            if byte == UInt8(ascii: "/") && byteAt(1) == UInt8(ascii: "*") {
-                skipBlockComment()
-                return
-            }
-        }
-
-        if let end = stringTokenEnd() {
-            pos = end
-            let last = end > 0 ? source[end - 1] : byte
-            prevWord.removeAll(keepingCapacity: true)
-            prevByte = last
-            return
-        }
-
-        if byte == UInt8(ascii: "`") && (language == .typeScript || language == .tsx) {
-            frames.append(.template)
-            pos += 1
-            noteSignificant(byte)
-            return
-        }
-
-        if byte == UInt8(ascii: "/")
-            && (language == .typeScript || language == .tsx)
-            && regexAllowed()
-        {
-            if let end = regexEnd() {
-                pos = end
-                prevWord.removeAll(keepingCapacity: true)
-                prevByte = UInt8(ascii: "/")
-                return
-            }
-        }
-
-        if let kind = BracketKind.fromOpen(byte) {
-            let depth = openDepth()
-            frames.append(.open(kind: kind, byte: pos, depth: depth))
-            opens.append(pos)
-            pos += 1
-            noteSignificant(byte)
-            return
-        }
-
-        if let kind = BracketKind.fromClose(byte) {
-            var closesInterp = false
-            if kind == .brace, case .interp = frames.last {
-                closesInterp = true
-            }
-            if !closesInterp {
-                closes.append(pos)
-            }
-            pos += 1
-            handleClose(kind)
-            noteSignificant(byte)
-            return
-        }
-
-        if isAsciiWhitespace(byte) {
-            pos += 1
-            return
-        }
-        noteSignificant(byte)
-        pos += 1
-    }
-
-    mutating func handleClose(_ kind: BracketKind) {
-        if kind == .brace, case .interp = frames.last {
-            frames.removeLast()
-            return
-        }
-        if let last = frames.last, case let .open(openKind, openByte, depth) = last {
-            if openKind == kind {
-                frames.removeLast()
-                pairs.append(
-                    BracketPair(openByte: openByte, closeByte: pos - 1, kind: kind, depth: depth)
-                )
-            }
-        }
-    }
-
-    mutating func skipLineComment() {
-        while pos < source.count && source[pos] != 0x0A {
-            pos += 1
-        }
-    }
-
-    mutating func skipBlockComment() {
-        let nested = family == .rust
-        pos += 2
-        var depth = 1
-        while pos < source.count && depth > 0 {
-            let byte = source[pos]
-            let next = byteAt(1)
-            if nested && byte == UInt8(ascii: "/") && next == UInt8(ascii: "*") {
-                depth += 1
-                pos += 2
-            } else if byte == UInt8(ascii: "*") && next == UInt8(ascii: "/") {
-                depth -= 1
-                pos += 2
-            } else {
-                pos += 1
-            }
-        }
-    }
-
-    func regexAllowed() -> Bool {
-        guard let prev = prevByte else { return true }
-        let allowedBefore: [UInt8] = [
-            UInt8(ascii: "("), UInt8(ascii: ","), UInt8(ascii: "="), UInt8(ascii: ":"),
-            UInt8(ascii: "["), UInt8(ascii: "!"), UInt8(ascii: "&"), UInt8(ascii: "|"),
-            UInt8(ascii: "?"), UInt8(ascii: ";"), UInt8(ascii: "{"), UInt8(ascii: "}"),
-            UInt8(ascii: "+"), UInt8(ascii: "-"), UInt8(ascii: "*"), UInt8(ascii: "%"),
-            UInt8(ascii: "<"), UInt8(ascii: ">"), UInt8(ascii: "^"), UInt8(ascii: "~"),
-        ]
-        if allowedBefore.contains(prev) { return true }
-        let word = String(decoding: prevWord, as: UTF8.self)
-        return ["return", "typeof", "case", "delete", "void", "in", "of", "yield", "await", "new"].contains(word)
-    }
-
-    func regexEnd() -> Int? {
-        var i = pos + 1
-        var inClass = false
-        while i < source.count {
-            switch source[i] {
-            case 0x0A:
-                return nil
-            case UInt8(ascii: "\\"):
-                i += 2
-            case UInt8(ascii: "["):
-                inClass = true
-                i += 1
-            case UInt8(ascii: "]"):
-                inClass = false
-                i += 1
-            case UInt8(ascii: "/") where !inClass:
-                i += 1
-                while i < source.count && (isAsciiAlphabetic(source[i]) || source[i] == UInt8(ascii: "_")) {
-                    i += 1
-                }
-                return min(i, source.count)
-            default:
-                i += 1
-            }
-        }
-        return nil
-    }
-
-    func stringTokenEnd() -> Int? {
-        switch family {
-        case .python:
-            return pythonStringEnd()
-        case .rust:
-            return rustStringEnd()
-        case .cStyle:
-            switch language {
-            case .cpp:
-                return cppRawStringEnd() ?? cStyleStringEnd(chars: true)
-            case .swift:
-                return swiftStringEnd()
-            case .java:
-                return javaStringEnd()
-            case .c, .blood:
-                return cStyleStringEnd(chars: true)
-            case .typeScript, .tsx:
-                return cStyleStringEnd(chars: false)
-            case .rust, .python:
-                return nil
-            }
-        }
-    }
-
-    func quotedEnd(start: Int, quote: UInt8, multiline: Bool) -> Int {
-        var i = start + 1
-        while i < source.count {
-            let byte = source[i]
-            if byte == UInt8(ascii: "\\") {
-                i += 2
-            } else if byte == quote {
-                return min(i + 1, source.count)
-            } else if byte == 0x0A && !multiline {
-                return i
-            } else {
-                i += 1
-            }
-        }
-        return source.count
-    }
-
-    func charLiteralEnd(start: Int) -> Int? {
-        func at(_ offset: Int) -> UInt8? {
-            let index = start + offset
-            return source.indices.contains(index) ? source[index] : nil
-        }
-        if at(1) == UInt8(ascii: "\\") {
-            if at(2) == UInt8(ascii: "u") && at(3) == UInt8(ascii: "{") {
-                var i = start + 4
-                while i < source.count && source[i] != UInt8(ascii: "}") && source[i] != 0x0A {
-                    i += 1
-                }
-                if at(i - start) == UInt8(ascii: "}"), at(i + 1 - start) == UInt8(ascii: "'") {
-                    return i + 2
-                }
-                return nil
-            }
-            if let c = at(2), c < 0x80, c != UInt8(ascii: "'"), at(3) == UInt8(ascii: "'") {
-                return start + 4
-            }
-            return nil
-        }
-        if let c = at(1), c < 0x80, c != UInt8(ascii: "'"), at(2) == UInt8(ascii: "'") {
-            return start + 3
-        }
-        return nil
-    }
-
-    func rustStringEnd() -> Int? {
-        let byte = source[pos]
-        func at(_ offset: Int) -> UInt8? {
-            let index = pos + offset
-            return source.indices.contains(index) ? source[index] : nil
-        }
-        var rawStart: Int?
-        if byte == UInt8(ascii: "r") {
-            rawStart = pos + 1
-        } else if byte == UInt8(ascii: "b") && at(1) == UInt8(ascii: "r") {
-            rawStart = pos + 2
-        }
-        if var i = rawStart {
-            var hashes = 0
-            while source.indices.contains(i) && source[i] == UInt8(ascii: "#") {
-                hashes += 1
-                i += 1
-            }
-            if source.indices.contains(i) && source[i] == UInt8(ascii: "\"") {
-                var j = i + 1
-                while j < source.count {
-                    if source[j] == UInt8(ascii: "\"") {
-                        let after = Array(source[(j + 1)...].prefix(hashes))
-                        if after.count == hashes && after.allSatisfy({ $0 == UInt8(ascii: "#") }) {
-                            return min(j + 1 + hashes, source.count)
-                        }
-                    }
-                    j += 1
-                }
-                return source.count
-            }
-            if hashes > 0 {
-                return nil
-            }
-        }
-        if byte == UInt8(ascii: "\"") {
-            return quotedEnd(start: pos, quote: byte, multiline: false)
-        }
-        if byte == UInt8(ascii: "'") {
-            return charLiteralEnd(start: pos)
-        }
-        return nil
-    }
-
-    func pythonStringEnd() -> Int? {
-        var i = pos
-        var prefixLen = 0
-        while prefixLen < 2 {
-            guard source.indices.contains(i) else { break }
-            let c = source[i]
-            if c == UInt8(ascii: "r") || c == UInt8(ascii: "R")
-                || c == UInt8(ascii: "b") || c == UInt8(ascii: "B")
-                || c == UInt8(ascii: "f") || c == UInt8(ascii: "F")
-                || c == UInt8(ascii: "u") || c == UInt8(ascii: "U")
-            {
-                i += 1
-                prefixLen += 1
-            } else {
-                break
-            }
-        }
-        guard source.indices.contains(i) else { return nil }
-        let quote = source[i]
-        if quote != UInt8(ascii: "\"") && quote != UInt8(ascii: "'") { return nil }
-        if source.indices.contains(i + 1) && source[i + 1] == quote
-            && source.indices.contains(i + 2) && source[i + 2] == quote
-        {
-            var j = i + 3
-            while j < source.count {
-                if source[j] == UInt8(ascii: "\\") {
-                    j += 2
-                    continue
-                }
-                if source[j] == quote
-                    && source.indices.contains(j + 1) && source[j + 1] == quote
-                    && source.indices.contains(j + 2) && source[j + 2] == quote
-                {
-                    return min(j + 3, source.count)
-                }
-                j += 1
-            }
-            return source.count
-        }
-        return quotedEnd(start: i, quote: quote, multiline: false)
-    }
-
-    func cStyleStringEnd(chars: Bool) -> Int? {
-        var i = pos
-        if chars {
-            if source.indices.contains(i) && source[i] == UInt8(ascii: "u")
-                && source.indices.contains(i + 1) && source[i + 1] == UInt8(ascii: "8")
-            {
-                i += 2
-            } else if source.indices.contains(i),
-                source[i] == UInt8(ascii: "u") || source[i] == UInt8(ascii: "U")
-                    || source[i] == UInt8(ascii: "L")
-            {
-                i += 1
-            }
-        }
-        guard source.indices.contains(i) else { return nil }
-        if source[i] == UInt8(ascii: "\"") {
-            return quotedEnd(start: i, quote: UInt8(ascii: "\""), multiline: false)
-        }
-        if source[i] == UInt8(ascii: "'") {
-            if chars {
-                return charLiteralEnd(start: i)
-            }
-            return quotedEnd(start: i, quote: UInt8(ascii: "'"), multiline: false)
-        }
-        return nil
-    }
-
-    func cppRawStringEnd() -> Int? {
-        var i = pos
-        if source.indices.contains(i) && source[i] == UInt8(ascii: "u")
-            && source.indices.contains(i + 1) && source[i + 1] == UInt8(ascii: "8")
-        {
-            i += 2
-        } else if source.indices.contains(i),
-            source[i] == UInt8(ascii: "u") || source[i] == UInt8(ascii: "U")
-                || source[i] == UInt8(ascii: "L")
-        {
-            i += 1
-        }
-        guard source.indices.contains(i), source[i] == UInt8(ascii: "R"),
-            source.indices.contains(i + 1), source[i + 1] == UInt8(ascii: "\"")
-        else { return nil }
-        var j = i + 2
-        let delimStart = j
-        while j < source.count
-            && source[j] != UInt8(ascii: "(")
-            && source[j] != 0x0A
-            && source[j] != UInt8(ascii: " ")
-            && source[j] != UInt8(ascii: "\"")
-            && j - delimStart <= 16
-        {
-            j += 1
-        }
-        guard source.indices.contains(j), source[j] == UInt8(ascii: "(") else { return nil }
-        let delim = Array(source[delimStart..<j])
-        var k = j + 1
-        while k < source.count {
-            if source[k] == UInt8(ascii: ")") {
-                let end = k + 1
-                if end + delim.count < source.count || end + delim.count == source.count {
-                    let slice = Array(source[end..<min(source.count, end + delim.count)])
-                    if slice == delim && source.indices.contains(end + delim.count)
-                        && source[end + delim.count] == UInt8(ascii: "\"")
-                    {
-                        return end + delim.count + 1
-                    }
-                }
-            }
-            k += 1
-        }
-        return source.count
-    }
-
-    func swiftStringEnd() -> Int? {
-        func at(_ offset: Int) -> UInt8? {
-            let index = pos + offset
-            return source.indices.contains(index) ? source[index] : nil
-        }
-        if at(0) == UInt8(ascii: "\"") && at(1) == UInt8(ascii: "\"") && at(2) == UInt8(ascii: "\"") {
-            var j = pos + 3
-            while j + 2 < source.count {
-                if source[j] == UInt8(ascii: "\"")
-                    && source[j + 1] == UInt8(ascii: "\"")
-                    && source[j + 2] == UInt8(ascii: "\"")
-                {
-                    return j + 3
-                }
-                j += 1
-            }
-            return source.count
-        }
-        if at(0) == UInt8(ascii: "#") {
-            var i = pos
-            var hashes = 0
-            while source.indices.contains(i) && source[i] == UInt8(ascii: "#") {
-                hashes += 1
-                i += 1
-            }
-            if source.indices.contains(i) && source[i] == UInt8(ascii: "\"") {
-                var j = i + 1
-                while j < source.count {
-                    if source[j] == UInt8(ascii: "\"") {
-                        let after = Array(source[(j + 1)...].prefix(hashes))
-                        if after.count == hashes && after.allSatisfy({ $0 == UInt8(ascii: "#") }) {
-                            return min(j + 1 + hashes, source.count)
-                        }
-                    }
-                    j += 1
-                }
-                return source.count
-            }
-            return nil
-        }
-        if at(0) == UInt8(ascii: "\"") {
-            return quotedEnd(start: pos, quote: UInt8(ascii: "\""), multiline: false)
-        }
-        return nil
-    }
-
-    func javaStringEnd() -> Int? {
-        func at(_ offset: Int) -> UInt8? {
-            let index = pos + offset
-            return source.indices.contains(index) ? source[index] : nil
-        }
-        if at(0) == UInt8(ascii: "\"") && at(1) == UInt8(ascii: "\"") && at(2) == UInt8(ascii: "\"") {
-            var j = pos + 3
-            while j < source.count {
-                if source[j] == UInt8(ascii: "\\") {
-                    j += 2
-                } else if source[j] == UInt8(ascii: "\"")
-                    && source.indices.contains(j + 1) && source[j + 1] == UInt8(ascii: "\"")
-                    && source.indices.contains(j + 2) && source[j + 2] == UInt8(ascii: "\"")
-                {
-                    return min(j + 3, source.count)
-                } else {
-                    j += 1
-                }
-            }
-            return source.count
-        }
-        return cStyleStringEnd(chars: true)
-    }
-}
-
-private func isAsciiAlphanumeric(_ byte: UInt8) -> Bool {
-    (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
-        || (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z"))
-        || (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z"))
-}
-
-private func isAsciiAlphabetic(_ byte: UInt8) -> Bool {
-    (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z"))
-        || (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z"))
-}
-
-private func isAsciiWhitespace(_ byte: UInt8) -> Bool {
-    byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0C || byte == 0x0D
-}

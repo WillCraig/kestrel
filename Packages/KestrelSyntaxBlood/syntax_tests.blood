@@ -1,0 +1,351 @@
+namespace kestrel.syntax
+
+fn scan_src(s: str, lang: i64) -> BracketScan {
+    let b: [u8] = s
+    bracket_scan(b, lang, b.len().to_i64())
+}
+
+fn matching_of(scan: BracketScan, byte: i64) -> i64 {
+    for p in scan.pairs {
+        if p.open == byte { return p.close }
+        if p.close == byte { return p.open }
+    }
+    -1
+}
+
+test "nested rust brackets" {
+    let src = "fn f(x: i32) { vec![x, (1 + 2)] }"
+    let scan = scan_src(src, LANG_RUST)
+    assert(scan.pairs.len() == 4)
+    assert(scan.pairs[0].depth == 0)
+    assert(scan.pairs[1].depth == 0)
+    assert(scan.pairs[2].depth == 1)
+    assert(scan.pairs[3].depth == 2)
+    assert(matching_of(scan, 13) == 32)
+}
+
+test "strings chars and comments skipped" {
+    let src = "fn f() { let s = \"}{(\"; let c = '}'; /* { */ } // }\n// tail {"
+    let scan = scan_src(src, LANG_RUST)
+    assert(scan.pairs.len() == 2)
+}
+
+test "python triple strings" {
+    let src = "s = f'''{[( \n still string }])'''\nt = r\"{\"\nx = (1)\n"
+    let scan = scan_src(src, LANG_PYTHON)
+    assert(scan.pairs.len() == 1)
+}
+
+test "typescript templates and regexes" {
+    let src = "const s = `a $${fn({x: 1})} b }`;\nconst r = /[{(]+/g;\nconst d = a / b;\n"
+    let scan = scan_src(src, LANG_TS)
+    assert(matching_of(scan, 18) == 23)
+    for p in scan.pairs {
+        assert(p.open < 43 || p.open > 50)
+    }
+}
+
+fn indent_eq(v: Vec<u8>, s: str) -> bool {
+    let sb: [u8] = s
+    if v.len() != sb.len() { return false }
+    let i: u64 = 0
+    while i < sb.len() {
+        if v[i] != sb[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn suggest_eq(src: str, off: i64, lang: i64, unit: str, expect: str) -> bool {
+    let b: [u8] = src
+    let u: [u8] = unit
+    let got = suggest_indent_blood(b, off, lang, u)
+    indent_eq(got, expect)
+}
+
+fn suggest_end_eq(src: str, lang: i64, unit: str, expect: str) -> bool {
+    let b: [u8] = src
+    suggest_eq(src, b.len().to_i64(), lang, unit, expect)
+}
+
+fn line_eq(src: str, off: i64, lang: i64, unit: str, expect: str) -> bool {
+    let b: [u8] = src
+    let u: [u8] = unit
+    let got = line_indent_blood(b, off, lang, u)
+    indent_eq(got, expect)
+}
+
+fn find_off(src: str, needle: str) -> i64 {
+    let b: [u8] = src
+    let nd: [u8] = needle
+    let i: u64 = 0
+    while i + nd.len() <= b.len() {
+        let hit: bool = true
+        let j: u64 = 0
+        while j < nd.len() {
+            if b[i + j] != nd[j] { hit = false }
+            j += 1
+        }
+        if hit { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+test "indent rust basics" {
+    assert(suggest_end_eq("fn main() {", LANG_RUST, "    ", "    "))
+    assert(suggest_end_eq("fn main() {\n    let x = 1;", LANG_RUST, "    ", "    "))
+    assert(suggest_end_eq("fn main() {\n    if x {\n        y();", LANG_RUST, "    ", "        "))
+    assert(suggest_end_eq("fn main() {\n    if x {", LANG_RUST, "    ", "        "))
+    assert(suggest_end_eq("", LANG_RUST, "    ", ""))
+    assert(suggest_end_eq("let x = 1;", LANG_RUST, "    ", ""))
+    assert(suggest_end_eq("let xs = vec![", LANG_RUST, "    ", "    "))
+    assert(suggest_end_eq("foo(", LANG_RUST, "    ", "    "))
+    assert(suggest_end_eq("fn main() { // start", LANG_RUST, "    ", "    "))
+    assert(suggest_end_eq("let s = \"{\";", LANG_RUST, "    ", ""))
+}
+
+test "indent before closer dedents" {
+    let s1 = "fn main() {}"
+    assert(suggest_eq(s1, find_off(s1, "{") + 1, LANG_RUST, "    ", ""))
+    let s2 = "fn main() {\n}"
+    assert(suggest_eq(s2, find_off(s2, "}"), LANG_RUST, "    ", ""))
+}
+
+test "indent python" {
+    assert(suggest_end_eq("def f():", LANG_PYTHON, "    ", "    "))
+    assert(suggest_end_eq("def f():\n    if x:", LANG_PYTHON, "    ", "        "))
+    assert(suggest_end_eq("def f():\n    pass", LANG_PYTHON, "    ", "    "))
+    assert(suggest_end_eq("if x:\n    y()\nelif z:", LANG_PYTHON, "    ", "    "))
+    assert(suggest_end_eq("x = xs[1:", LANG_PYTHON, "    ", ""))
+    assert(suggest_end_eq("def f():\n    x = xs[1:", LANG_PYTHON, "    ", "    "))
+    assert(suggest_end_eq("x = 1 + \\\n", LANG_PYTHON, "    ", "    "))
+    assert(suggest_end_eq("def f():\n    x = 1 + \\", LANG_PYTHON, "    ", "        "))
+    assert(suggest_end_eq("def f(): # go", LANG_PYTHON, "    ", "    "))
+}
+
+test "indent typescript and custom units" {
+    assert(suggest_eq("function f() {", 14, LANG_TS, "  ", "  "))
+    assert(suggest_eq("function f() {\n  if (x) {", 26, LANG_TS, "  ", "    "))
+    assert(suggest_eq("fn main() {", 11, LANG_RUST, "\t", "\t"))
+    assert(suggest_eq("fn main() {", 11, LANG_RUST, "  ", "  "))
+    let tab_src = "fn main() {\n\tlet x = 1;"
+    assert(suggest_end_eq(tab_src, LANG_RUST, "\t", "\t"))
+}
+
+test "indent line rust and python" {
+    let rust = "fn main() {\n    if x {\n        y();\n    }\n}"
+    assert(line_eq(rust, find_off(rust, "y();"), LANG_RUST, "    ", "        "))
+    assert(line_eq(rust, rust.len().to_i64() - 1, LANG_RUST, "    ", ""))
+    let python = "if x:\n    y()\nelse:\n    z()\n"
+    assert(line_eq(python, find_off(python, "else"), LANG_PYTHON, "    ", ""))
+    assert(line_eq(python, find_off(python, "z()"), LANG_PYTHON, "    ", "    "))
+}
+
+test "indent java arrows and text blocks" {
+    let src = "class A {\n    int f(int x) {\n        switch (x) {\n            case 1 ->\n"
+    assert(suggest_end_eq(src, LANG_JAVA, "    ", "                "))
+    let body = "class A {\n    int f(int x) {\n        switch (x) {\n            case 1 ->\n                return 1;\n            default -> 0;\n        }\n    }\n}"
+    assert(line_eq(body, find_off(body, "return"), LANG_JAVA, "    ", "                "))
+    let src1 = "class A {\n    String s = \"\"\"\n        abc{\n"
+    assert(suggest_end_eq(src1, LANG_JAVA, "    ", "        "))
+    let src5 = "class A {\n    String s = \"\"\"\n        x\n        \"\"\";\n    int y;\n}"
+    assert(line_eq(src5, find_off(src5, "int y"), LANG_JAVA, "    ", "    "))
+}
+
+test "indent tab and space files" {
+    let src = "\tclass Day01 {\n\t\tint solve() {"
+    assert(suggest_end_eq(src, LANG_JAVA, "    ", "\t\t\t"))
+    let src1 = "\tclass Day01 {\n\t\tint x = 1;"
+    assert(suggest_end_eq(src1, LANG_JAVA, "    ", "\t\t"))
+    assert(suggest_end_eq("def f():\n\tif x:", LANG_PYTHON, "    ", "\t\t"))
+    let ssrc = "    class Day01 {\n        int solve() {"
+    assert(suggest_eq(ssrc, ssrc.len().to_i64(), LANG_JAVA, "\t", "            "))
+    assert(suggest_eq("    if (x) {", 14, LANG_TS, "\t", "      "))
+}
+
+test "indent never panics on bad offsets" {
+    assert(suggest_eq("héllo {", 9223372036854775807, LANG_RUST, "    ", "    "))
+    assert(suggest_eq("héllo {", 3, LANG_RUST, "    ", ""))
+    assert(line_eq("héllo {", 9223372036854775807, LANG_RUST, "    ", ""))
+    assert(suggest_eq("", 10, LANG_PYTHON, "    ", ""))
+}
+
+fn scope_at(spans: Vec<BloodSpan>, byte: i64) -> i64 {
+    for sp in spans {
+        if byte >= sp.start && byte < sp.end { return sp.scope }
+    }
+    -1
+}
+
+fn hl_scope(src: str, needle: str) -> i64 {
+    let b: [u8] = src
+    let spans = blood_highlight(b)
+    scope_at(spans, find_off(src, needle))
+}
+
+fn hl_invariants(src: str) -> bool {
+    let b: [u8] = src
+    let spans = blood_highlight(b)
+    let prev_end: i64 = 0
+    for sp in spans {
+        if sp.start < prev_end { return false }
+        if sp.start >= sp.end { return false }
+        if sp.end > b.len().to_i64() { return false }
+        prev_end = sp.end
+    }
+    true
+}
+
+test "blood lexer keywords literals names" {
+    let src = "fn main() { let mut total: i64 = 42; total += 1; } // done\n"
+    assert(hl_scope(src, "fn") == 7)
+    assert(hl_scope(src, "main") == 11)
+    assert(hl_scope(src, "let") == 7)
+    assert(hl_scope(src, "mut") == 7)
+    assert(hl_scope(src, "42") == 4)
+    assert(hl_scope(src, "+=") == 21)
+    assert(hl_scope(src, "done") == 1)
+    assert(hl_scope(src, "total") == 13)
+    assert(hl_invariants(src))
+}
+
+test "blood lexer types calls properties attributes" {
+    let src = "struct Counter { value: i64 }\nlet c = Counter { value: 0 };\nc.value += compute(1);\nstd.text.push_byte(65);\n@derive(Debug)\n"
+    assert(hl_scope(src, "struct") == 7)
+    assert(hl_scope(src, "Counter") == 9)
+    assert(hl_scope(src, "compute") == 12)
+    assert(hl_scope(src, "push_byte") == 12)
+    assert(hl_scope(src, "derive") == 18)
+    assert(hl_scope(src, ".value") == 21)
+    assert(hl_invariants(src))
+}
+
+test "blood lexer strings escapes chars" {
+    let src = "let s = \"a\\nb\"; let c = 'x'; let t = '\\t';\n"
+    let b: [u8] = src
+    let spans = blood_highlight(b)
+    let found: bool = false
+    for sp in spans {
+        if sp.scope == 3 {
+            found = true
+            assert(sp.end - sp.start == 2)
+        }
+    }
+    assert(found)
+    assert(hl_scope(src, "'x'") == 5)
+    assert(hl_scope(src, "'\\t'") == 5)
+    assert(hl_invariants(src))
+}
+
+test "blood lexer numbers" {
+    let src = "let a = 0xFF; let b = 0b1010; let c = 1_000; let d = 1.5e-3f32; let e = 42i64;\n"
+    for needle in ["0xFF", "0b1010", "1_000", "1.5e-3f32", "42i64"] {
+        assert(hl_scope(src, needle) == 4)
+    }
+    assert(hl_invariants(src))
+}
+
+test "blood lexer garbage" {
+    assert(hl_invariants(""))
+    assert(hl_invariants("\"unterminated"))
+    assert(hl_invariants("/* unterminated comment"))
+    assert(hl_invariants("'a"))
+    assert(hl_invariants("fn ((( let = ;;;"))
+    assert(hl_invariants("let café = \"héllo\"; let π = 3.14;\n"))
+    let src = "fn f<'a>(x: &'a str) {}"
+    let b: [u8] = src
+    let spans = blood_highlight(b)
+    for sp in spans {
+        assert(sp.scope != 5)
+    }
+}
+
+test "rust lifetimes and raw strings" {
+    let src = "fn f<'a, 'b>(x: &'a str) -> &'b str { let s = r#\"{(\"#; x }"
+    let scan = scan_src(src, LANG_RUST)
+    assert(scan.pairs.len() == 2)
+}
+
+test "unmatched brackets count for depth" {
+    let scan = scan_src("fn f() { let x = (1;", LANG_RUST)
+    assert(depth_before_events(scan.opens.view_of(), scan.closes.view_of(), 20) == 2)
+    assert(depth_before_events(scan.opens.view_of(), scan.closes.view_of(), 0) == 0)
+}
+
+test "java text blocks" {
+    let src = "class Day01 {\n    String grid() {\n        return \"\"\"\n            {[(\")}\n            say \"hi\" {\n            \"\"\";\n    }\n}\n"
+    let scan = scan_src(src, LANG_JAVA)
+    assert(scan.pairs.len() == 3)
+    assert(depth_before_events(scan.opens.view_of(), scan.closes.view_of(), find_off(src, "say")) == 2)
+    let esc = "class A { String s = \"\"\"x\\\"}((y\"\"\"; void m() {} }"
+    let scan2 = scan_src(esc, LANG_JAVA)
+    assert(scan2.pairs.len() == 3)
+    assert(depth_before_events(scan2.opens.view_of(), scan2.closes.view_of(), find_off(esc, "void m")) == 1)
+}
+
+test "ts single quoted strings" {
+    let src = "const s = '}(((';\nconst t = (1);\nfunction f() { return 'x'; }"
+    for lang in [LANG_TS, LANG_TSX] {
+        let scan = scan_src(src, lang)
+        assert(scan.pairs.len() == 3)
+        assert(depth_before_events(scan.opens.view_of(), scan.closes.view_of(), find_off(src, "const t")) == 0)
+        assert(matching_of(scan, find_off(src, "(1)")) == find_off(src, "(1)") + 2)
+    }
+}
+
+test "cpp raw strings and swift multiline" {
+    let cpp = "auto s = R\"t({[)t\"; auto t = (1);"
+    let scan = scan_src(cpp, LANG_CPP)
+    assert(scan.pairs.len() == 1)
+    let swift = "let s = \"\"\" {[( \"\"\"\nlet t = (1)"
+    let scan2 = scan_src(swift, LANG_SWIFT)
+    assert(scan2.pairs.len() == 1)
+    let csrc = "char c = '{'; int x = (1);"
+    let scan3 = scan_src(csrc, LANG_C)
+    assert(scan3.pairs.len() == 1)
+}
+
+test "garbage never panics and pairs are sane" {
+    let frags: [str] = ["(", ")", "{", "}", "[", "]", "\"", "'", "`", "//x\n", "/*", "*/", "$${", "\\", "a", " ", "\n", "return", "/", "r#\"", "\"\"\"", "'''", "#"]
+    let langs: [i64] = [LANG_SWIFT, LANG_BLOOD, LANG_RUST, LANG_CPP, LANG_C, LANG_PYTHON, LANG_TS, LANG_TSX, LANG_JAVA]
+    let state: u64 = 88172645463325252
+    let found_any: bool = false
+    let trial: u64 = 0
+    while trial < 200 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let lang = langs[(state >> 33) % 9]
+        let src = Vec.with_capacity<u8>(64)
+        let parts: u64 = 0
+        while parts < 24 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let frag: [u8] = frags[(state >> 33) % 23]
+            for b in frag {
+                src.push(b)
+            }
+            parts += 1
+        }
+        let scan = bracket_scan(src.view_of(), lang, src.len().to_i64())
+        let prev_open: i64 = -1
+        for p in scan.pairs {
+            assert(p.open < p.close)
+            assert(p.open > prev_open)
+            prev_open = p.open
+            let ob = src[p.open.to_u64()].to_i64()
+            let cb = src[p.close.to_u64()].to_i64()
+            assert(kind_from_open(ob) == p.kind)
+            assert(kind_from_close(cb) == p.kind)
+            found_any = true
+        }
+        trial += 1
+    }
+    assert(found_any)
+}
+
+test "prefix truncation" {
+    let src = "fn f() { let x = (1;"
+    let b: [u8] = src
+    let scan = bracket_scan(b, LANG_RUST, 8)
+    assert(scan.opens.len() == 2)
+    assert(depth_before_events(scan.opens.view_of(), scan.closes.view_of(), 8) == 1)
+}
