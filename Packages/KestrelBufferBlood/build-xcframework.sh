@@ -10,8 +10,8 @@ XCFRAMEWORK="$REPO/Packages/KestrelEngine/BinaryTargets/KestrelBufferBlood.xcfra
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/kestrel-buffer-blood.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 
-mkdir -p "$TMP/include"
-cat > "$TMP/include/module.modulemap" <<'MM'
+mkdir -p "$TMP/include/KestrelBufferBlood"
+cat > "$TMP/include/KestrelBufferBlood/module.modulemap" <<'MM'
 module KestrelBufferBlood {
     header "kestrel_buffer.h"
     export *
@@ -25,8 +25,9 @@ blood build kestrel.buffer --emit staticlib --opt 3 --target ios-arm64 -o "$TMP/
 blood build kestrel.buffer --emit staticlib --opt 3 --target ios-sim-arm64 -o "$TMP/buffer_iossim.a"
 
 for slice in macos ios iossim; do
-    mkdir -p "$TMP/$slice/include"
-    cp "$TMP/include/kestrel_buffer.h" "$TMP/$slice/include/"
+    mkdir -p "$TMP/$slice/include/KestrelBufferBlood"
+    cp "$TMP/include/kestrel_buffer.h" "$TMP/$slice/include/KestrelBufferBlood/"
+    cp "$TMP/include/KestrelBufferBlood/module.modulemap" "$TMP/$slice/include/KestrelBufferBlood/"
 done
 
 rm -rf "$XCFRAMEWORK"

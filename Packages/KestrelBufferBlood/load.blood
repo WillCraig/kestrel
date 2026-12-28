@@ -56,7 +56,7 @@ fn heuristic_direction(pairs: u64, zeros: u64, opposite_zeros: u64, hits: u64) -
     let perfect = hits == pairs
     if perfect { return (true, pairs < 16) }
     if pairs >= 4 && zeros * 2 >= pairs && zeros > opposite_zeros && hits > 0 {
-        return (true, false)
+        return (true, true)
     }
     (false, false)
 }
