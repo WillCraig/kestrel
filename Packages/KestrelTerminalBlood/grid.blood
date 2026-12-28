@@ -1,0 +1,1106 @@
+namespace kestrel.terminal
+
+// Port of KestrelTerminal Grid.swift: styled cell grid with capped
+// scrollback and resize reflow. State lives in a caller-owned [u64] blob:
+// a 128-word header, then screen rows, alt-screen rows, then scrollback
+// rows. Each row is 1 wrapped-flag word + cols*5 cell words. A cell is
+// scalar, fg, bg, underline-colour, flags (underline ordinal in low bits,
+// attribute bits above). Colour word: kind in bits 0..1 (0 default,
+// 1 indexed, 2 rgb), then index or r/g/b bytes from bit 8.
+
+const HDR_SIZE: u64 = 128
+const H_MAGIC: u64 = 0
+const H_COLS: u64 = 1
+const H_ROWS: u64 = 2
+const H_LIMIT: u64 = 3
+const H_CCOL: u64 = 4
+const H_CROW: u64 = 5
+const P_FG: u64 = 6
+const P_BG: u64 = 7
+const P_ULC: u64 = 8
+const P_FLAGS: u64 = 9
+const S_COL: u64 = 10
+const S_ROW: u64 = 11
+const S_FG: u64 = 12
+const S_BG: u64 = 13
+const S_ULC: u64 = 14
+const S_FLAGS: u64 = 15
+const S_WRAP: u64 = 16
+const H_WRAP: u64 = 17
+const H_AUTOWRAP: u64 = 18
+const H_INSERT: u64 = 19
+const H_NEWLINE: u64 = 20
+const H_CURSOR_VISIBLE: u64 = 21
+const H_IN_ALT: u64 = 22
+const H_SCROLL_TOP: u64 = 23
+const H_SCROLL_BOTTOM: u64 = 24
+const H_SB_LEN: u64 = 25
+const H_ALT_PRESENT: u64 = 26
+const A_COL: u64 = 27
+const A_ROW: u64 = 28
+const A_FG: u64 = 29
+const A_BG: u64 = 30
+const A_ULC: u64 = 31
+const A_FLAGS: u64 = 32
+const A_WRAP: u64 = 33
+const PA_STATE: u64 = 34
+const PA_PARAM: u64 = 35
+const PA_IGNORE: u64 = 36
+const PA_INT_IDX: u64 = 37
+const PA_INT0: u64 = 38
+const PA_INT1: u64 = 39
+const PA_PLEN: u64 = 40
+const PA_PUTF8_LEN: u64 = 41
+const PA_PUTF8: u64 = 42
+const PARAMS_VALUES: u64 = 48
+const PARAMS_SUBPARAMS: u64 = 80
+const BLOB_MAGIC: u64 = 0x4B54524D31
+
+const ST_GROUND: u64 = 0
+const ST_ESCAPE: u64 = 1
+const ST_ESC_INT: u64 = 2
+const ST_CSI_ENTRY: u64 = 3
+const ST_CSI_PARAM: u64 = 4
+const ST_CSI_INT: u64 = 5
+const ST_CSI_IGNORE: u64 = 6
+const ST_DCS_ENTRY: u64 = 7
+const ST_DCS_PARAM: u64 = 8
+const ST_DCS_INT: u64 = 9
+const ST_DCS_PASS: u64 = 10
+const ST_DCS_IGNORE: u64 = 11
+const ST_OSC: u64 = 12
+const ST_SOS: u64 = 13
+
+@derive(Copy)
+pub struct CellWords {
+    pub scalar: u64
+    pub fg: u64
+    pub bg: u64
+    pub ul: u64
+    pub flags: u64
+}
+
+@derive(Copy)
+pub struct StyleWords {
+    pub fg: u64
+    pub bg: u64
+    pub ul: u64
+    pub flags: u64
+}
+
+struct RowLocal {
+    cells: Vec<CellWords>
+    wrapped: bool
+}
+
+struct WrapTrack {
+    has: bool
+    row: u64
+    col: u64
+    pending: bool
+}
+
+fn row_words(cols: u64) -> u64 {
+    1 + cols * 5
+}
+
+fn screen_base() -> u64 {
+    HDR_SIZE
+}
+
+fn alt_base(blob: [u64]) -> u64 {
+    HDR_SIZE + blob[H_ROWS] * row_words(blob[H_COLS])
+}
+
+fn sb_base(blob: [u64]) -> u64 {
+    HDR_SIZE + 2 * blob[H_ROWS] * row_words(blob[H_COLS])
+}
+
+fn used_len(blob: [u64]) -> u64 {
+    sb_base(blob) + blob[H_SB_LEN] * row_words(blob[H_COLS])
+}
+
+fn pen_of(blob: [u64]) -> StyleWords {
+    StyleWords { fg: blob[P_FG], bg: blob[P_BG], ul: blob[P_ULC], flags: blob[P_FLAGS] }
+}
+
+fn set_pen_words(mut blob: [u64], style: StyleWords) {
+    blob[P_FG] = style.fg
+    blob[P_BG] = style.bg
+    blob[P_ULC] = style.ul
+    blob[P_FLAGS] = style.flags
+}
+
+fn default_cell() -> CellWords {
+    CellWords { scalar: 32, fg: 0, bg: 0, ul: 0, flags: 0 }
+}
+
+fn blank_cell(style: StyleWords) -> CellWords {
+    CellWords { scalar: 32, fg: style.fg, bg: style.bg, ul: style.ul, flags: style.flags }
+}
+
+fn cont_cell(style: StyleWords) -> CellWords {
+    CellWords { scalar: 0, fg: style.fg, bg: style.bg, ul: style.ul, flags: style.flags }
+}
+
+fn cell_with(cp: u64, style: StyleWords) -> CellWords {
+    CellWords { scalar: cp, fg: style.fg, bg: style.bg, ul: style.ul, flags: style.flags }
+}
+
+fn style_of(cell: CellWords) -> StyleWords {
+    StyleWords { fg: cell.fg, bg: cell.bg, ul: cell.ul, flags: cell.flags }
+}
+
+fn erase_style(blob: [u64]) -> StyleWords {
+    StyleWords { fg: 0, bg: blob[P_BG], ul: 0, flags: 0 }
+}
+
+fn is_cont(cell: CellWords) -> bool {
+    cell.scalar == 0
+}
+
+fn is_plain_blank(cell: CellWords) -> bool {
+    cell.scalar == 32 && cell.fg == 0 && cell.bg == 0 && cell.ul == 0 && cell.flags == 0
+}
+
+fn get_cell(blob: [u64], row_off: u64, col: u64) -> CellWords {
+    let o = row_off + 1 + col * 5
+    CellWords { scalar: blob[o], fg: blob[o + 1], bg: blob[o + 2], ul: blob[o + 3], flags: blob[o + 4] }
+}
+
+fn set_cell(mut blob: [u64], row_off: u64, col: u64, cell: CellWords) {
+    let o = row_off + 1 + col * 5
+    blob[o] = cell.scalar
+    blob[o + 1] = cell.fg
+    blob[o + 2] = cell.bg
+    blob[o + 3] = cell.ul
+    blob[o + 4] = cell.flags
+}
+
+fn blank_row(mut blob: [u64], row_off: u64, cols: u64, style: StyleWords) {
+    blob[row_off] = 0
+    let cell = blank_cell(style)
+    let c: u64 = 0
+    while c < cols {
+        set_cell(mut blob, row_off, c, cell)
+        c += 1
+    }
+}
+
+fn copy_words(mut blob: [u64], dst: u64, src: u64, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        blob[dst + i] = blob[src + i]
+        i += 1
+    }
+}
+
+fn copy_words_back(mut blob: [u64], dst: u64, src: u64, count: u64) {
+    let i = count
+    while i > 0 {
+        i -= 1
+        blob[dst + i] = blob[src + i]
+    }
+}
+
+fn copy_region(mut blob: [u64], dst: u64, src: u64, count: u64) {
+    if dst <= src {
+        copy_words(mut blob, dst, src, count)
+    } else {
+        copy_words_back(mut blob, dst, src, count)
+    }
+}
+
+fn default_style() -> StyleWords {
+    StyleWords { fg: 0, bg: 0, ul: 0, flags: 0 }
+}
+
+fn color_default() -> u64 {
+    0
+}
+
+fn color_indexed(index: u64) -> u64 {
+    1 | ((index & 255) << 8)
+}
+
+fn color_rgb(r: u64, g: u64, b: u64) -> u64 {
+    2 | ((r & 255) << 8) | ((g & 255) << 16) | ((b & 255) << 24)
+}
+
+fn in_range(cp: u64, lo: u64, hi: u64) -> bool {
+    cp >= lo && cp <= hi
+}
+
+fn char_width(cp: u64) -> u64 {
+    if in_range(cp, 0x0300, 0x036F) || in_range(cp, 0x0483, 0x0489)
+        || in_range(cp, 0x0591, 0x05BD) || cp == 0x05BF
+        || in_range(cp, 0x05C1, 0x05C2) || in_range(cp, 0x05C4, 0x05C7)
+        || in_range(cp, 0x0610, 0x061A) || in_range(cp, 0x064B, 0x065F)
+        || cp == 0x0670 || in_range(cp, 0x06D6, 0x06DC) || cp == 0x0E31
+        || in_range(cp, 0x0E34, 0x0E3A) || in_range(cp, 0x0E47, 0x0E4E)
+        || in_range(cp, 0x1AB0, 0x1AFF) || in_range(cp, 0x1DC0, 0x1DFF)
+        || in_range(cp, 0x20D0, 0x20F0) || in_range(cp, 0xFE00, 0xFE0F)
+        || in_range(cp, 0xFE20, 0xFE2F) || in_range(cp, 0x200C, 0x200D)
+        || in_range(cp, 0xE0100, 0xE01EF)
+    {
+        return 0
+    }
+    if in_range(cp, 0x1100, 0x115F) || in_range(cp, 0x2329, 0x232A)
+        || in_range(cp, 0x2E80, 0x303E) || in_range(cp, 0x3040, 0xA4CF)
+        || in_range(cp, 0xAC00, 0xD7A3) || in_range(cp, 0xF900, 0xFAFF)
+        || in_range(cp, 0xFE10, 0xFE19) || in_range(cp, 0xFE30, 0xFE6F)
+        || in_range(cp, 0xFF00, 0xFF60) || in_range(cp, 0xFFE0, 0xFFE6)
+        || in_range(cp, 0x1F300, 0x1F64F) || in_range(cp, 0x1F680, 0x1F6FF)
+        || in_range(cp, 0x1F900, 0x1F9FF) || in_range(cp, 0x1FA70, 0x1FAFF)
+        || in_range(cp, 0x20000, 0x2FFFD) || in_range(cp, 0x30000, 0x3FFFD)
+    {
+        return 2
+    }
+    1
+}
+
+fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+fn screen_row_off(blob: [u64], row: u64) -> u64 {
+    screen_base() + row * row_words(blob[H_COLS])
+}
+
+fn alt_row_off(blob: [u64], row: u64) -> u64 {
+    alt_base(blob) + row * row_words(blob[H_COLS])
+}
+
+fn sb_row_off(blob: [u64], idx: u64) -> u64 {
+    sb_base(blob) + idx * row_words(blob[H_COLS])
+}
+
+fn cursor_row_off(blob: [u64]) -> u64 {
+    screen_row_off(blob, blob[H_CROW])
+}
+
+fn push_scrollback(mut blob: [u64], removed: Vec<u64>) {
+    let limit = blob[H_LIMIT]
+    if limit == 0 { return }
+    let rw = row_words(blob[H_COLS])
+    let dst = sb_base(blob) + blob[H_SB_LEN] * rw
+    let i: u64 = 0
+    while i < rw {
+        blob[dst + i] = removed[i]
+        i += 1
+    }
+    blob[H_SB_LEN] += 1
+    while blob[H_SB_LEN] > limit {
+        let base = sb_base(blob)
+        copy_words(mut blob, base, base + rw, (blob[H_SB_LEN] - 1) * rw)
+        blob[H_SB_LEN] -= 1
+    }
+}
+
+fn scroll_up_region(mut blob: [u64], n: u64) {
+    let top = blob[H_SCROLL_TOP]
+    let bottom = blob[H_SCROLL_BOTTOM]
+    let height = bottom - top + 1
+    let count = min_u64(n, height)
+    let rw = row_words(blob[H_COLS])
+    let done: u64 = 0
+    while done < count {
+        if top == 0 && bottom == blob[H_ROWS] - 1 && blob[H_IN_ALT] == 0 {
+            let removed = Vec.with_capacity<u64>(rw)
+            let src = screen_row_off(blob, top)
+            let i: u64 = 0
+            while i < rw {
+                removed.push(blob[src + i])
+                i += 1
+            }
+            push_scrollback(mut blob, removed)
+        }
+        if bottom > top {
+            copy_region(
+                mut blob,
+                screen_row_off(blob, top),
+                screen_row_off(blob, top + 1),
+                (bottom - top) * rw
+            )
+        }
+        blank_row(mut blob, screen_row_off(blob, bottom), blob[H_COLS], default_style())
+        done += 1
+    }
+}
+
+fn scroll_down_region(mut blob: [u64], n: u64) {
+    let top = blob[H_SCROLL_TOP]
+    let bottom = blob[H_SCROLL_BOTTOM]
+    let height = bottom - top + 1
+    let count = min_u64(n, height)
+    let rw = row_words(blob[H_COLS])
+    let done: u64 = 0
+    while done < count {
+        if bottom > top {
+            copy_region(
+                mut blob,
+                screen_row_off(blob, top + 1),
+                screen_row_off(blob, top),
+                (bottom - top) * rw
+            )
+        }
+        blank_row(mut blob, screen_row_off(blob, top), blob[H_COLS], default_style())
+        done += 1
+    }
+}
+
+fn linefeed(mut blob: [u64]) {
+    blob[H_WRAP] = 0
+    if blob[H_CROW] == blob[H_SCROLL_BOTTOM] {
+        scroll_up_region(mut blob, 1)
+    } else if blob[H_CROW] < blob[H_ROWS] - 1 {
+        blob[H_CROW] += 1
+    }
+}
+
+fn reverse_index(mut blob: [u64]) {
+    blob[H_WRAP] = 0
+    if blob[H_CROW] == blob[H_SCROLL_TOP] {
+        scroll_down_region(mut blob, 1)
+    } else if blob[H_CROW] > 0 {
+        blob[H_CROW] -= 1
+    }
+}
+
+fn wrap_to_next_line(mut blob: [u64]) {
+    blob[cursor_row_off(blob)] = 1
+    blob[H_WRAP] = 0
+    blob[H_CCOL] = 0
+    if blob[H_CROW] == blob[H_SCROLL_BOTTOM] {
+        scroll_up_region(mut blob, 1)
+    } else if blob[H_CROW] < blob[H_ROWS] - 1 {
+        blob[H_CROW] += 1
+    }
+}
+
+fn print_char(mut blob: [u64], cp: u64) {
+    let cols = blob[H_COLS]
+    let width = char_width(cp)
+    if width == 0 { return }
+    if blob[H_WRAP] != 0 {
+        if blob[H_AUTOWRAP] != 0 {
+            wrap_to_next_line(mut blob)
+        } else {
+            blob[H_WRAP] = 0
+            blob[H_CCOL] = 0
+        }
+    }
+    if width == 2 && cols == 1 { width = 1 }
+    if width == 2 && blob[H_CCOL] == cols - 1 {
+        if blob[H_AUTOWRAP] != 0 {
+            let pen = pen_of(blob)
+            set_cell(mut blob, cursor_row_off(blob), blob[H_CCOL], blank_cell(pen))
+            wrap_to_next_line(mut blob)
+        } else {
+            return
+        }
+    }
+    let pen = pen_of(blob)
+    let row_off = cursor_row_off(blob)
+    let ccol = blob[H_CCOL]
+    if blob[H_INSERT] != 0 {
+        let i = cols
+        while i > ccol {
+            i -= 1
+            if i + width < cols {
+                let cell = get_cell(blob, row_off, i)
+                set_cell(mut blob, row_off, i + width, cell)
+            }
+        }
+        let k: u64 = 0
+        while k < width {
+            set_cell(mut blob, row_off, ccol + k, blank_cell(pen))
+            k += 1
+        }
+    }
+    set_cell(mut blob, row_off, blob[H_CCOL], cell_with(cp, pen))
+    if width == 2 {
+        set_cell(mut blob, row_off, blob[H_CCOL] + 1, cont_cell(pen))
+    }
+    let next = blob[H_CCOL] + width
+    if next >= cols {
+        blob[H_CCOL] = cols - 1
+        if blob[H_AUTOWRAP] != 0 { blob[H_WRAP] = 1 }
+    } else {
+        blob[H_CCOL] = next
+    }
+}
+
+fn move_up(mut blob: [u64], n: u64) {
+    blob[H_WRAP] = 0
+    let amount = max_u64(n, 1)
+    if amount >= blob[H_CROW] {
+        blob[H_CROW] = 0
+    } else {
+        blob[H_CROW] -= amount
+    }
+}
+
+fn move_down(mut blob: [u64], n: u64) {
+    blob[H_WRAP] = 0
+    let amount = max_u64(n, 1)
+    let rows = blob[H_ROWS]
+    if amount >= rows || blob[H_CROW] > rows - 1 - amount {
+        blob[H_CROW] = rows - 1
+    } else {
+        blob[H_CROW] += amount
+    }
+}
+
+fn move_forward(mut blob: [u64], n: u64) {
+    blob[H_WRAP] = 0
+    let amount = max_u64(n, 1)
+    let cols = blob[H_COLS]
+    if amount >= cols || blob[H_CCOL] > cols - 1 - amount {
+        blob[H_CCOL] = cols - 1
+    } else {
+        blob[H_CCOL] += amount
+    }
+}
+
+fn move_back(mut blob: [u64], n: u64) {
+    blob[H_WRAP] = 0
+    let amount = max_u64(n, 1)
+    if amount >= blob[H_CCOL] {
+        blob[H_CCOL] = 0
+    } else {
+        blob[H_CCOL] -= amount
+    }
+}
+
+fn set_cursor(mut blob: [u64], col: u64, row: u64) {
+    blob[H_CCOL] = min_u64(col, blob[H_COLS] - 1)
+    blob[H_CROW] = min_u64(row, blob[H_ROWS] - 1)
+    blob[H_WRAP] = 0
+}
+
+fn erase_line_from_cursor(mut blob: [u64], style: StyleWords) {
+    let row_off = cursor_row_off(blob)
+    let start = if is_cont(get_cell(blob, row_off, blob[H_CCOL])) && blob[H_CCOL] > 0 {
+        blob[H_CCOL] - 1
+    } else {
+        blob[H_CCOL]
+    }
+    let i = start
+    while i < blob[H_COLS] {
+        set_cell(mut blob, row_off, i, blank_cell(style))
+        i += 1
+    }
+}
+
+fn erase_line_to_cursor(mut blob: [u64], style: StyleWords) {
+    let row_off = cursor_row_off(blob)
+    let end = min_u64(blob[H_CCOL] + 1, blob[H_COLS])
+    let i: u64 = 0
+    while i < end {
+        set_cell(mut blob, row_off, i, blank_cell(style))
+        i += 1
+    }
+}
+
+fn blank_screen_row(mut blob: [u64], row: u64, style: StyleWords) {
+    blank_row(mut blob, screen_row_off(blob, row), blob[H_COLS], style)
+}
+
+fn erase_display(mut blob: [u64], mode: u64) {
+    let style = erase_style(blob)
+    let rows = blob[H_ROWS]
+    if mode == 0 {
+        erase_line_from_cursor(mut blob, style)
+        let r = blob[H_CROW] + 1
+        while r < rows {
+            blank_screen_row(mut blob, r, style)
+            r += 1
+        }
+    } else if mode == 1 {
+        erase_line_to_cursor(mut blob, style)
+        let r: u64 = 0
+        while r < blob[H_CROW] {
+            blank_screen_row(mut blob, r, style)
+            r += 1
+        }
+    } else if mode == 2 {
+        let r: u64 = 0
+        while r < rows {
+            blank_screen_row(mut blob, r, style)
+            r += 1
+        }
+    } else if mode == 3 {
+        let r: u64 = 0
+        while r < rows {
+            blank_screen_row(mut blob, r, style)
+            r += 1
+        }
+        blob[H_SB_LEN] = 0
+    }
+}
+
+fn erase_line_mode(mut blob: [u64], mode: u64) {
+    let style = erase_style(blob)
+    if mode == 0 {
+        erase_line_from_cursor(mut blob, style)
+    } else if mode == 1 {
+        erase_line_to_cursor(mut blob, style)
+    } else if mode == 2 {
+        blank_screen_row(mut blob, blob[H_CROW], style)
+    }
+}
+
+fn erase_chars(mut blob: [u64], n: u64) {
+    let style = erase_style(blob)
+    let end = min_u64(blob[H_CCOL] + max_u64(n, 1), blob[H_COLS])
+    let row_off = cursor_row_off(blob)
+    let i = blob[H_CCOL]
+    while i < end {
+        set_cell(mut blob, row_off, i, blank_cell(style))
+        i += 1
+    }
+}
+
+fn delete_chars(mut blob: [u64], n: u64) {
+    let amount = max_u64(n, 1)
+    let erase = blank_cell(erase_style(blob))
+    let cols = blob[H_COLS]
+    let row_off = cursor_row_off(blob)
+    let i = blob[H_CCOL]
+    while i < cols {
+        if amount < cols - i {
+            let cell = get_cell(blob, row_off, i + amount)
+            set_cell(mut blob, row_off, i, cell)
+        } else {
+            set_cell(mut blob, row_off, i, erase)
+        }
+        i += 1
+    }
+}
+
+fn insert_chars(mut blob: [u64], n: u64) {
+    let amount = max_u64(n, 1)
+    let erase = blank_cell(erase_style(blob))
+    let cols = blob[H_COLS]
+    let ccol = blob[H_CCOL]
+    let row_off = cursor_row_off(blob)
+    let i = cols
+    while i > ccol {
+        i -= 1
+        if i >= ccol + amount {
+            let cell = get_cell(blob, row_off, i - amount)
+            set_cell(mut blob, row_off, i, cell)
+        } else {
+            set_cell(mut blob, row_off, i, erase)
+        }
+    }
+}
+
+fn insert_lines(mut blob: [u64], n: u64) {
+    if blob[H_CROW] < blob[H_SCROLL_TOP] || blob[H_CROW] > blob[H_SCROLL_BOTTOM] { return }
+    let amount = max_u64(n, 1)
+    let style = erase_style(blob)
+    let rw = row_words(blob[H_COLS])
+    let done: u64 = 0
+    while done < amount {
+        if blob[H_CROW] <= blob[H_SCROLL_BOTTOM] {
+            if blob[H_SCROLL_BOTTOM] > blob[H_CROW] {
+                copy_region(
+                    mut blob,
+                    screen_row_off(blob, blob[H_CROW] + 1),
+                    screen_row_off(blob, blob[H_CROW]),
+                    (blob[H_SCROLL_BOTTOM] - blob[H_CROW]) * rw
+                )
+            }
+            blank_screen_row(mut blob, blob[H_CROW], style)
+        }
+        done += 1
+    }
+}
+
+fn delete_lines(mut blob: [u64], n: u64) {
+    if blob[H_CROW] < blob[H_SCROLL_TOP] || blob[H_CROW] > blob[H_SCROLL_BOTTOM] { return }
+    let amount = max_u64(n, 1)
+    let style = erase_style(blob)
+    let rw = row_words(blob[H_COLS])
+    let done: u64 = 0
+    while done < amount {
+        if blob[H_CROW] < blob[H_ROWS] {
+            if blob[H_SCROLL_BOTTOM] > blob[H_CROW] {
+                copy_region(
+                    mut blob,
+                    screen_row_off(blob, blob[H_CROW]),
+                    screen_row_off(blob, blob[H_CROW] + 1),
+                    (blob[H_SCROLL_BOTTOM] - blob[H_CROW]) * rw
+                )
+            }
+            blank_screen_row(mut blob, blob[H_SCROLL_BOTTOM], style)
+        }
+        done += 1
+    }
+}
+
+fn save_cursor(mut blob: [u64]) {
+    let pen = pen_of(blob)
+    blob[S_COL] = blob[H_CCOL]
+    blob[S_ROW] = blob[H_CROW]
+    blob[S_FG] = pen.fg
+    blob[S_BG] = pen.bg
+    blob[S_ULC] = pen.ul
+    blob[S_FLAGS] = pen.flags
+    blob[S_WRAP] = blob[H_WRAP]
+}
+
+fn restore_cursor(mut blob: [u64]) {
+    blob[H_CCOL] = min_u64(blob[S_COL], blob[H_COLS] - 1)
+    blob[H_CROW] = min_u64(blob[S_ROW], blob[H_ROWS] - 1)
+    blob[P_FG] = blob[S_FG]
+    blob[P_BG] = blob[S_BG]
+    blob[P_ULC] = blob[S_ULC]
+    blob[P_FLAGS] = blob[S_FLAGS]
+    blob[H_WRAP] = blob[S_WRAP]
+}
+
+fn reset_scroll_region(mut blob: [u64]) {
+    blob[H_SCROLL_TOP] = 0
+    blob[H_SCROLL_BOTTOM] = blob[H_ROWS] - 1
+}
+
+fn set_scroll_region(mut blob: [u64], top: u64, bottom: u64) {
+    let t = min_u64(top, blob[H_ROWS] - 1)
+    let b = min_u64(bottom, blob[H_ROWS] - 1)
+    if t < b {
+        blob[H_SCROLL_TOP] = t
+        blob[H_SCROLL_BOTTOM] = b
+    }
+}
+
+fn copy_saved_to_alt(mut blob: [u64]) {
+    blob[A_COL] = blob[S_COL]
+    blob[A_ROW] = blob[S_ROW]
+    blob[A_FG] = blob[S_FG]
+    blob[A_BG] = blob[S_BG]
+    blob[A_ULC] = blob[S_ULC]
+    blob[A_FLAGS] = blob[S_FLAGS]
+    blob[A_WRAP] = blob[S_WRAP]
+}
+
+fn copy_alt_to_saved(mut blob: [u64]) {
+    blob[S_COL] = blob[A_COL]
+    blob[S_ROW] = blob[A_ROW]
+    blob[S_FG] = blob[A_FG]
+    blob[S_BG] = blob[A_BG]
+    blob[S_ULC] = blob[A_ULC]
+    blob[S_FLAGS] = blob[A_FLAGS]
+    blob[S_WRAP] = blob[A_WRAP]
+}
+
+fn enter_alt(mut blob: [u64], should_save: bool) {
+    if blob[H_IN_ALT] != 0 { return }
+    if should_save { save_cursor(mut blob) }
+    let size = blob[H_ROWS] * row_words(blob[H_COLS])
+    copy_region(mut blob, alt_base(blob), screen_base(), size)
+    copy_saved_to_alt(mut blob)
+    blob[H_ALT_PRESENT] = 1
+    let style = default_style()
+    let r: u64 = 0
+    while r < blob[H_ROWS] {
+        blank_screen_row(mut blob, r, style)
+        r += 1
+    }
+    blob[H_IN_ALT] = 1
+    reset_scroll_region(mut blob)
+    blob[H_CCOL] = 0
+    blob[H_CROW] = 0
+    blob[H_WRAP] = 0
+}
+
+fn exit_alt(mut blob: [u64], should_restore: bool) {
+    if blob[H_IN_ALT] == 0 { return }
+    if blob[H_ALT_PRESENT] != 0 {
+        let size = blob[H_ROWS] * row_words(blob[H_COLS])
+        copy_region(mut blob, screen_base(), alt_base(blob), size)
+        blob[H_ALT_PRESENT] = 0
+        if should_restore {
+            copy_alt_to_saved(mut blob)
+            restore_cursor(mut blob)
+        }
+    } else {
+        let style = default_style()
+        let r: u64 = 0
+        while r < blob[H_ROWS] {
+            blank_screen_row(mut blob, r, style)
+            r += 1
+        }
+    }
+    blob[H_IN_ALT] = 0
+    reset_scroll_region(mut blob)
+    blob[H_CCOL] = min_u64(blob[H_CCOL], blob[H_COLS] - 1)
+    blob[H_CROW] = min_u64(blob[H_CROW], blob[H_ROWS] - 1)
+}
+
+fn reset_grid(mut blob: [u64]) {
+    blob[H_SB_LEN] = 0
+    let style = default_style()
+    let r: u64 = 0
+    while r < blob[H_ROWS] {
+        blank_screen_row(mut blob, r, style)
+        r += 1
+    }
+    blob[H_CCOL] = 0
+    blob[H_CROW] = 0
+    set_pen_words(mut blob, default_style())
+    blob[H_INSERT] = 0
+    blob[H_AUTOWRAP] = 1
+    blob[H_NEWLINE] = 1
+    blob[H_WRAP] = 0
+    blob[H_CURSOR_VISIBLE] = 1
+    blob[H_SCROLL_TOP] = 0
+    blob[H_SCROLL_BOTTOM] = blob[H_ROWS] - 1
+    blob[H_IN_ALT] = 0
+    blob[H_ALT_PRESENT] = 0
+    blob[S_COL] = 0
+    blob[S_ROW] = 0
+    blob[S_FG] = 0
+    blob[S_BG] = 0
+    blob[S_ULC] = 0
+    blob[S_FLAGS] = 0
+    blob[S_WRAP] = 0
+}
+
+fn execute_vt(mut blob: [u64], byte: u64) {
+    if byte == 10 || byte == 11 || byte == 12 {
+        blob[cursor_row_off(blob)] = 0
+        if blob[H_NEWLINE] != 0 { blob[H_CCOL] = 0 }
+        linefeed(mut blob)
+    } else if byte == 13 {
+        blob[H_CCOL] = 0
+        blob[H_WRAP] = 0
+    } else if byte == 9 {
+        blob[H_WRAP] = 0
+        let next = (blob[H_CCOL] / 8 + 1) * 8
+        blob[H_CCOL] = min_u64(next, blob[H_COLS] - 1)
+    } else if byte == 8 {
+        blob[H_WRAP] = 0
+        if blob[H_CCOL] > 0 { blob[H_CCOL] -= 1 }
+    }
+}
+
+fn read_row_local(blob: [u64], row_off: u64) -> RowLocal {
+    let cols = blob[H_COLS]
+    let cells = Vec.with_capacity<CellWords>(cols)
+    let c: u64 = 0
+    while c < cols {
+        cells.push(get_cell(blob, row_off, c))
+        c += 1
+    }
+    RowLocal { cells: cells, wrapped: blob[row_off] != 0 }
+}
+
+fn pad_from(slice: [CellWords], cols: u64) -> RowLocal {
+    let cells = Vec.with_capacity<CellWords>(cols)
+    let take = min_u64(slice.len(), cols)
+    let i: u64 = 0
+    while i < take {
+        cells.push(slice[i])
+        i += 1
+    }
+    while cells.len() < cols {
+        cells.push(default_cell())
+    }
+    RowLocal { cells: cells, wrapped: false }
+}
+
+fn blank_row_local(cols: u64) -> RowLocal {
+    let cells = Vec.with_capacity<CellWords>(cols)
+    let i: u64 = 0
+    while i < cols {
+        cells.push(default_cell())
+        i += 1
+    }
+    RowLocal { cells: cells, wrapped: false }
+}
+
+fn wrap_tracked(
+    cells: [CellWords],
+    cols_raw: u64,
+    has_off: bool,
+    off: u64,
+    mut out: Vec<RowLocal>
+) -> WrapTrack {
+    let cols = max_u64(cols_raw, 1)
+    let start = out.len()
+    let track = WrapTrack { has: false, row: 0, col: 0, pending: false }
+    if cells.len() == 0 {
+        out.push(blank_row_local(cols))
+        if has_off {
+            track = WrapTrack { has: true, row: 0, col: 0, pending: false }
+        }
+        return track
+    }
+    let cur = Vec.with_capacity<CellWords>(cols)
+    let idx: u64 = 0
+    while idx < cells.len() {
+        let cell = cells[idx]
+        if is_cont(cell) {
+            if cur.len() == cols {
+                out.push(pad_from(cur.view_of(), cols))
+                cur.clear()
+            }
+            if has_off && off == idx {
+                track = WrapTrack { has: true, row: out.len() - start, col: cur.len(), pending: false }
+            }
+            cur.push(blank_cell(style_of(cell)))
+            idx += 1
+            continue
+        }
+        let w = max_u64(char_width(cell.scalar), 1)
+        if w == 2 && cols >= 2 && cur.len() == cols - 1 {
+            cur.push(default_cell())
+            out.push(pad_from(cur.view_of(), cols))
+            cur.clear()
+        }
+        if cur.len() == cols {
+            out.push(pad_from(cur.view_of(), cols))
+            cur.clear()
+        }
+        if has_off && off == idx {
+            track = WrapTrack { has: true, row: out.len() - start, col: cur.len(), pending: false }
+        }
+        cur.push(cell)
+        if w == 2 && cols >= 2 {
+            if idx + 1 < cells.len() {
+                let next_cell = cells[idx + 1]
+                if is_cont(next_cell) {
+                    if has_off && off == idx + 1 {
+                        track = WrapTrack { has: true, row: out.len() - start, col: cur.len(), pending: false }
+                    }
+                    cur.push(next_cell)
+                    idx += 1
+                } else {
+                    cur.push(cont_cell(style_of(cell)))
+                }
+            } else {
+                cur.push(cont_cell(style_of(cell)))
+            }
+        }
+        idx += 1
+    }
+    let final_len = cur.len()
+    out.push(pad_from(cur.view_of(), cols))
+    if !track.has && has_off && off >= cells.len() {
+        if final_len >= cols {
+            track = WrapTrack { has: true, row: out.len() - start - 1, col: cols - 1, pending: true }
+        } else {
+            track = WrapTrack { has: true, row: out.len() - start - 1, col: final_len, pending: false }
+        }
+    }
+    let r = start
+    while r < out.len() {
+        out[r].wrapped = r + 1 != out.len()
+        r += 1
+    }
+    track
+}
+
+fn logical_lines(
+    blob: [u64],
+    mode: u64,
+    has_cursor: bool,
+    cursor_global: u64,
+    cursor_col: u64,
+    mut out_lines: Vec<Vec<CellWords>>
+) -> WrapTrack {
+    let cols = blob[H_COLS]
+    let rows_total = if mode == 0 { blob[H_SB_LEN] + blob[H_ROWS] } else { blob[H_ROWS] }
+    let result = WrapTrack { has: false, row: 0, col: 0, pending: false }
+    let i: u64 = 0
+    while i < rows_total {
+        let group_start = i
+        let cur = Vec.new<CellWords>()
+        while i < rows_total {
+            let off = if mode == 0 {
+                if i < blob[H_SB_LEN] { sb_row_off(blob, i) } else { screen_row_off(blob, i - blob[H_SB_LEN]) }
+            } else {
+                alt_row_off(blob, i)
+            }
+            let c: u64 = 0
+            while c < cols {
+                cur.push(get_cell(blob, off, c))
+                c += 1
+            }
+            let wrapped = blob[off] != 0
+            i += 1
+            if !wrapped { break }
+        }
+        let keep = cur.len()
+        while keep > 0 && is_plain_blank(cur[keep - 1]) {
+            keep -= 1
+        }
+        if has_cursor && cursor_global >= group_start && cursor_global < i {
+            let row_in_line = cursor_global - group_start
+            let offset = row_in_line * cols + cursor_col
+            keep = max_u64(keep, offset)
+            result = WrapTrack { has: true, row: out_lines.len(), col: offset, pending: false }
+        }
+        let trimmed = cur.slice(0, min_u64(keep, cur.len()))
+        out_lines.push(trimmed)
+    }
+    result
+}
+
+fn write_row_local(mut blob: [u64], row_off: u64, cols: u64, row: RowLocal) {
+    blob[row_off] = if row.wrapped { 1 } else { 0 }
+    let c: u64 = 0
+    while c < cols {
+        let cell = if c < row.cells.len() { row.cells[c] } else { default_cell() }
+        set_cell(mut blob, row_off, c, cell)
+        c += 1
+    }
+}
+
+fn resize_grid(mut blob: [u64], new_cols_raw: u64, new_rows_raw: u64) -> u64 {
+    let new_cols = max_u64(new_cols_raw, 1)
+    let new_rows = max_u64(new_rows_raw, 1)
+    if new_cols == blob[H_COLS] && new_rows == blob[H_ROWS] { return 0 }
+    let limit = blob[H_LIMIT]
+    let cursor_global = blob[H_SB_LEN] + blob[H_CROW]
+    let lines = Vec.new<Vec<CellWords>>()
+    let cursor_info = logical_lines(blob, 0, true, cursor_global, blob[H_CCOL], mut lines)
+    let rows_out = Vec.new<RowLocal>()
+    let new_cursor_global: u64 = 0
+    let new_cursor_col: u64 = 0
+    let new_cursor_pending: bool = false
+    let li: u64 = 0
+    while li < lines.len() {
+        let start = rows_out.len()
+        if cursor_info.has && li == cursor_info.row {
+            let track = wrap_tracked(lines[li].view_of(), new_cols, true, cursor_info.col, mut rows_out)
+            if track.has {
+                new_cursor_global = start + track.row
+                new_cursor_col = track.col
+                new_cursor_pending = track.pending
+            }
+        } else {
+            wrap_tracked(lines[li].view_of(), new_cols, false, 0, mut rows_out)
+        }
+        li += 1
+    }
+    let total_out = rows_out.len()
+    let screen_start = if total_out > new_rows { total_out - new_rows } else { 0 }
+    let new_sb_count = min_u64(screen_start, limit)
+    let dropped = screen_start - new_sb_count
+    let new_rw = row_words(new_cols)
+    let final_used = HDR_SIZE + 2 * new_rows * new_rw + new_sb_count * new_rw
+    if final_used > blob.len() { return final_used }
+    let alt_lines = Vec.new<Vec<CellWords>>()
+    let alt_present = blob[H_ALT_PRESENT] != 0
+    let alt_old_cursor_row = blob[A_ROW]
+    let alt_old_cursor_col = blob[A_COL]
+    if alt_present {
+        logical_lines(blob, 1, false, 0, 0, mut alt_lines)
+    }
+    let alt_rows = Vec.new<RowLocal>()
+    if alt_present {
+        let ai: u64 = 0
+        while ai < alt_lines.len() {
+            wrap_tracked(alt_lines[ai].view_of(), new_cols, false, 0, mut alt_rows)
+            ai += 1
+        }
+        while alt_rows.len() < new_rows {
+            alt_rows.push(blank_row_local(new_cols))
+        }
+        if alt_rows.len() > new_rows {
+            alt_rows = alt_rows.slice(0, new_rows)
+        }
+    }
+    let new_alt_base = HDR_SIZE + new_rows * new_rw
+    let new_sb_base = HDR_SIZE + 2 * new_rows * new_rw
+    let sb_first = screen_start - new_sb_count
+    let si: u64 = 0
+    while si < new_sb_count {
+        write_row_local(mut blob, new_sb_base + si * new_rw, new_cols, rows_out[sb_first + si])
+        si += 1
+    }
+    let screen_count = total_out - screen_start
+    let wi: u64 = 0
+    while wi < screen_count {
+        write_row_local(mut blob, HDR_SIZE + wi * new_rw, new_cols, rows_out[screen_start + wi])
+        wi += 1
+    }
+    let bi = screen_count
+    while bi < new_rows {
+        write_row_local(mut blob, HDR_SIZE + bi * new_rw, new_cols, blank_row_local(new_cols))
+        bi += 1
+    }
+    if alt_present {
+        let abi: u64 = 0
+        while abi < new_rows {
+            write_row_local(mut blob, new_alt_base + abi * new_rw, new_cols, alt_rows[abi])
+            abi += 1
+        }
+        blob[A_COL] = min_u64(alt_old_cursor_col, new_cols - 1)
+        blob[A_ROW] = min_u64(alt_old_cursor_row, new_rows - 1)
+    }
+    let shifted = if new_cursor_global > dropped { new_cursor_global - dropped } else { 0 }
+    let cursor_row_index = if shifted > new_sb_count { shifted - new_sb_count } else { 0 }
+    blob[H_CROW] = min_u64(cursor_row_index, new_rows - 1)
+    blob[H_CCOL] = min_u64(new_cursor_col, new_cols - 1)
+    blob[H_WRAP] = if new_cursor_pending { 1 } else { 0 }
+    blob[H_COLS] = new_cols
+    blob[H_ROWS] = new_rows
+    blob[H_SB_LEN] = new_sb_count
+    blob[H_SCROLL_TOP] = 0
+    blob[H_SCROLL_BOTTOM] = new_rows - 1
+    0
+}
+
+fn init_grid(mut blob: [u64], cols_raw: u64, rows_raw: u64, limit_raw: u64) -> u64 {
+    let cols = max_u64(cols_raw, 1)
+    let rows = max_u64(rows_raw, 1)
+    let needed = HDR_SIZE + 2 * rows * row_words(cols)
+    if needed > blob.len() { return needed }
+    let i: u64 = 0
+    while i < HDR_SIZE {
+        blob[i] = 0
+        i += 1
+    }
+    blob[H_MAGIC] = BLOB_MAGIC
+    blob[H_COLS] = cols
+    blob[H_ROWS] = rows
+    blob[H_LIMIT] = limit_raw
+    init_parser_words(mut blob)
+    let style = default_style()
+    let r: u64 = 0
+    while r < rows {
+        blank_row(mut blob, screen_row_off(blob, r), cols, style)
+        blank_row(mut blob, alt_row_off(blob, r), cols, style)
+        r += 1
+    }
+    blob[H_AUTOWRAP] = 1
+    blob[H_NEWLINE] = 1
+    blob[H_CURSOR_VISIBLE] = 1
+    blob[H_SCROLL_BOTTOM] = rows - 1
+    needed
+}
+
+fn reset_parser_words(mut blob: [u64]) {
+    blob[PA_STATE] = ST_GROUND
+    blob[PA_PARAM] = 0
+    blob[PA_IGNORE] = 0
+    blob[PA_INT_IDX] = 0
+    blob[PA_INT0] = 0
+    blob[PA_INT1] = 0
+    blob[PA_PLEN] = 0
+    blob[PA_PUTF8_LEN] = 0
+    blob[PA_PUTF8] = 0
+}
+
+fn init_parser_words(mut blob: [u64]) {
+    reset_parser_words(mut blob)
+}

@@ -153,6 +153,7 @@ blood_tests() {
   (cd Packages/KestrelSyntaxBlood && blood test)
   (cd Packages/KestrelGitBlood && blood test)
   (cd Packages/KestrelTasksBlood && blood test)
+  (cd Packages/KestrelTerminalBlood && blood test)
 }
 
 licenses() { say "licenses"; scripts/check-vendored-licenses.sh; }

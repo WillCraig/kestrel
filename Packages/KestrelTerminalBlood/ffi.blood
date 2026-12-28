@@ -1,0 +1,145 @@
+namespace kestrel.terminal
+
+// C ABI for the Swift KestrelTerminal facade.
+//
+// State contract: the caller owns a [u64] word buffer (the blob). Blood
+// reads/writes the whole terminal state in place in that buffer; the
+// caller must pass the buffer's full capacity on every call and resize
+// it when a result reports `needed > 0` (then retry the same call; for
+// feed, retry with the unconsumed tail). Handles are therefore just the
+// Swift-owned buffer — no opaque pointer, no free call, and no lock is
+// ever held across an FFI call by the Swift side (single-owner thread
+// confinement is the caller's responsibility, as with a Swift struct).
+//
+// `used` is the number of leading words in use after a successful call;
+// the caller may truncate its buffer to `used` (keeping capacity
+// headroom is also fine: capacity is `blob.len()` on the next call).
+
+@repr(C)
+@derive(Copy)
+pub struct TermResult {
+    pub consumed: u64
+    pub used: u64
+    pub needed: u64
+}
+
+fn term_init(mut blob: [u64], cols: u64, rows: u64, limit: u64) -> TermResult {
+    let needed = init_grid(mut blob, cols, rows, limit)
+    if needed > blob.len() {
+        TermResult { consumed: 0, used: 0, needed: needed }
+    } else {
+        TermResult { consumed: 0, used: needed, needed: 0 }
+    }
+}
+
+fn term_feed(mut blob: [u64], bytes: [u8]) -> TermResult {
+    let result = parser_feed(mut blob, bytes)
+    TermResult { consumed: result.0, used: used_len(blob), needed: result.1 }
+}
+
+fn term_resize(mut blob: [u64], cols: u64, rows: u64) -> TermResult {
+    let needed = resize_grid(mut blob, cols, rows)
+    if needed > 0 {
+        TermResult { consumed: 0, used: 0, needed: needed }
+    } else {
+        TermResult { consumed: 0, used: used_len(blob), needed: 0 }
+    }
+}
+
+@export("kestrel_terminal_reset")
+pub fn kestrel_terminal_reset(mut blob: [u64], reset_parser: u64) -> TermResult {
+    reset_grid(mut blob)
+    if reset_parser != 0 { reset_parser_words(mut blob) }
+    TermResult { consumed: 0, used: used_len(blob), needed: 0 }
+}
+
+@export("kestrel_terminal_set_cursor")
+pub fn kestrel_terminal_set_cursor(mut blob: [u64], col: u64, row: u64) -> TermResult {
+    set_cursor(mut blob, col, row)
+    TermResult { consumed: 0, used: used_len(blob), needed: 0 }
+}
+
+@export("kestrel_terminal_set_pen")
+pub fn kestrel_terminal_set_pen(mut blob: [u64], fg: u64, bg: u64, ul: u64, flags: u64) -> TermResult {
+    set_pen_words(mut blob, StyleWords { fg: fg, bg: bg, ul: ul, flags: flags })
+    TermResult { consumed: 0, used: used_len(blob), needed: 0 }
+}
+
+@export("kestrel_terminal_set_scrollback_limit")
+pub fn kestrel_terminal_set_scrollback_limit(mut blob: [u64], limit: u64) -> TermResult {
+    blob[H_LIMIT] = limit
+    let rw = row_words(blob[H_COLS])
+    while blob[H_SB_LEN] > limit {
+        let base = sb_base(blob)
+        copy_words(mut blob, base, base + rw, (blob[H_SB_LEN] - 1) * rw)
+        blob[H_SB_LEN] -= 1
+    }
+    TermResult { consumed: 0, used: used_len(blob), needed: 0 }
+}
+
+// Meta words: 0 cols, 1 rows, 2 scrollback_len, 3 cursor_col, 4 cursor_row,
+// 5 cursor_visible, 6 in_alt_screen, 7 scrollback_limit,
+// 8 pen fg, 9 pen bg, 10 pen underline-colour, 11 pen flags.
+fn term_meta(blob: [u64], mut out: [u64]) {
+    if out.len() < 12 { return }
+    out[0] = blob[H_COLS]
+    out[1] = blob[H_ROWS]
+    out[2] = blob[H_SB_LEN]
+    out[3] = blob[H_CCOL]
+    out[4] = blob[H_CROW]
+    out[5] = blob[H_CURSOR_VISIBLE]
+    out[6] = blob[H_IN_ALT]
+    out[7] = blob[H_LIMIT]
+    out[8] = blob[P_FG]
+    out[9] = blob[P_BG]
+    out[10] = blob[P_ULC]
+    out[11] = blob[P_FLAGS]
+}
+
+// Copies one row (kind 0 = scrollback, 1 = screen) into `out`:
+// out[0] is the wrapped flag, then 5 words per cell. Returns 1 on
+// success, 0 when the index is out of range.
+fn term_row_words(blob: [u64], kind: u64, idx: u64, mut out: [u64]) -> i64 {
+    let off = if kind == 0 {
+        if idx >= blob[H_SB_LEN] { return 0 }
+        sb_row_off(blob, idx)
+    } else if kind == 1 {
+        if idx >= blob[H_ROWS] { return 0 }
+        screen_row_off(blob, idx)
+    } else {
+        return 0
+    }
+    let rw = row_words(blob[H_COLS])
+    let count = if rw < out.len() { rw } else { out.len() }
+    let i: u64 = 0
+    while i < count {
+        out[i] = blob[off + i]
+        i += 1
+    }
+    1
+}
+
+@export("kestrel_terminal_init")
+pub fn kestrel_terminal_init(mut blob: [u64], cols: u64, rows: u64, limit: u64) -> TermResult {
+    term_init(mut blob, cols, rows, limit)
+}
+
+@export("kestrel_terminal_feed")
+pub fn kestrel_terminal_feed(mut blob: [u64], bytes: [u8]) -> TermResult {
+    term_feed(mut blob, bytes)
+}
+
+@export("kestrel_terminal_resize")
+pub fn kestrel_terminal_resize(mut blob: [u64], cols: u64, rows: u64) -> TermResult {
+    term_resize(mut blob, cols, rows)
+}
+
+@export("kestrel_terminal_meta")
+pub fn kestrel_terminal_meta(blob: [u64], mut out: [u64]) {
+    term_meta(blob, mut out)
+}
+
+@export("kestrel_terminal_row_words")
+pub fn kestrel_terminal_row_words(blob: [u64], kind: u64, idx: u64, mut out: [u64]) -> i64 {
+    term_row_words(blob, kind, idx, mut out)
+}

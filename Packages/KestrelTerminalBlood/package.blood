@@ -1,0 +1,7 @@
+/// KestrelTerminal VT parser and styled grid rewritten in Blood.
+Package {
+    name: "kestrel.terminal"
+    toolchain: "0.0.24"
+    caps: []
+    ffi: Ffi { symbols: ["kestrel_terminal_*"] }
+}

@@ -1,0 +1,476 @@
+namespace kestrel.terminal
+
+// Port of KestrelTerminal VTParser.swift + UTF8.swift: the vte-style
+// streaming state machine. Parser fields live in the blob header.
+
+const PA_CURSUB: u64 = 43
+const PARAMS_MAX: u64 = 32
+
+fn params_is_full(blob: [u64]) -> bool {
+    blob[PA_PLEN] == PARAMS_MAX
+}
+
+fn params_push_word(mut blob: [u64], item: u64) {
+    let len = blob[PA_PLEN]
+    let cur = blob[PA_CURSUB]
+    let base = len - cur
+    blob[PARAMS_SUBPARAMS + base] = cur + 1
+    blob[PARAMS_VALUES + len] = item
+    blob[PA_CURSUB] = 0
+    blob[PA_PLEN] = len + 1
+}
+
+fn params_extend_word(mut blob: [u64], item: u64) {
+    let len = blob[PA_PLEN]
+    let cur = blob[PA_CURSUB]
+    let base = len - cur
+    blob[PARAMS_SUBPARAMS + base] = cur + 1
+    blob[PARAMS_VALUES + len] = item
+    blob[PA_CURSUB] = cur + 1
+    blob[PA_PLEN] = len + 1
+}
+
+fn reset_params(mut blob: [u64]) {
+    blob[PA_INT_IDX] = 0
+    blob[PA_IGNORE] = 0
+    blob[PA_PARAM] = 0
+    blob[PA_CURSUB] = 0
+    blob[PA_PLEN] = 0
+}
+
+fn action_collect(mut blob: [u64], byte: u64) {
+    if blob[PA_INT_IDX] == 2 {
+        blob[PA_IGNORE] = 1
+    } else {
+        if blob[PA_INT_IDX] == 0 {
+            blob[PA_INT0] = byte
+        } else {
+            blob[PA_INT1] = byte
+        }
+        blob[PA_INT_IDX] += 1
+    }
+}
+
+fn action_subparam(mut blob: [u64]) {
+    if params_is_full(blob) {
+        blob[PA_IGNORE] = 1
+    } else {
+        params_extend_word(mut blob, blob[PA_PARAM])
+        blob[PA_PARAM] = 0
+    }
+}
+
+fn action_param(mut blob: [u64]) {
+    if params_is_full(blob) {
+        blob[PA_IGNORE] = 1
+    } else {
+        params_push_word(mut blob, blob[PA_PARAM])
+        blob[PA_PARAM] = 0
+    }
+}
+
+fn action_param_next(mut blob: [u64], byte: u64) {
+    if params_is_full(blob) {
+        blob[PA_IGNORE] = 1
+    } else {
+        let v = blob[PA_PARAM] * 10 + (byte - 0x30)
+        blob[PA_PARAM] = if v > 65535 { 65535 } else { v }
+    }
+}
+
+fn action_csi_dispatch(mut blob: [u64], byte: u64) {
+    if params_is_full(blob) {
+        blob[PA_IGNORE] = 1
+    } else {
+        params_push_word(mut blob, blob[PA_PARAM])
+    }
+    csi_dispatch(mut blob, blob[PA_IGNORE] != 0, byte)
+    blob[PA_STATE] = ST_GROUND
+}
+
+fn action_hook(mut blob: [u64]) {
+    if params_is_full(blob) {
+        blob[PA_IGNORE] = 1
+    } else {
+        params_push_word(mut blob, blob[PA_PARAM])
+    }
+    blob[PA_STATE] = ST_DCS_PASS
+}
+
+fn do_esc_dispatch(mut blob: [u64], byte: u64) {
+    esc_dispatch(mut blob, blob[PA_IGNORE] != 0, byte)
+    blob[PA_STATE] = ST_GROUND
+}
+
+fn anywhere(mut blob: [u64], byte: u64) {
+    if byte == 0x18 || byte == 0x1A {
+        execute_vt(mut blob, byte)
+        blob[PA_STATE] = ST_GROUND
+    } else if byte == 0x1B {
+        reset_params(mut blob)
+        blob[PA_STATE] = ST_ESCAPE
+    }
+}
+
+fn is_c0_exec(byte: u64) -> bool {
+    byte <= 0x17 || byte == 0x19 || (byte >= 0x1C && byte <= 0x1F)
+}
+
+fn decode_scalar_step(value: u64, length: u64) -> (u64, u64, u64) {
+    if value <= 0x10FFFF && !(value >= 0xD800 && value <= 0xDFFF) {
+        (0, value, length)
+    } else {
+        (1, 0, 1)
+    }
+}
+
+fn decode_utf8(bytes: [u8], at: u64, end: u64) -> (u64, u64, u64) {
+    let b0 = bytes[at].to_u64()
+    if b0 < 0x80 {
+        return decode_scalar_step(b0, 1)
+    }
+    if b0 >= 0xC2 && b0 <= 0xDF {
+        if at + 1 >= end { return (2, 0, 0) }
+        let b1 = bytes[at + 1].to_u64()
+        if b1 & 0xC0 != 0x80 { return (1, 0, 1) }
+        return decode_scalar_step(((b0 & 0x1F) << 6) | (b1 & 0x3F), 2)
+    }
+    if b0 >= 0xE0 && b0 <= 0xEF {
+        if at + 1 >= end { return (2, 0, 0) }
+        let b1 = bytes[at + 1].to_u64()
+        if b0 == 0xE0 {
+            if b1 < 0xA0 || b1 > 0xBF { return (1, 0, 1) }
+        } else if b0 == 0xED {
+            if b1 < 0x80 || b1 > 0x9F { return (1, 0, 1) }
+        } else if b1 & 0xC0 != 0x80 {
+            return (1, 0, 1)
+        }
+        if at + 2 >= end { return (2, 0, 0) }
+        let b2 = bytes[at + 2].to_u64()
+        if b2 & 0xC0 != 0x80 { return (1, 0, 2) }
+        return decode_scalar_step(((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F), 3)
+    }
+    if b0 >= 0xF0 && b0 <= 0xF4 {
+        if at + 1 >= end { return (2, 0, 0) }
+        let b1 = bytes[at + 1].to_u64()
+        if b0 == 0xF0 {
+            if b1 < 0x90 || b1 > 0xBF { return (1, 0, 1) }
+        } else if b0 == 0xF4 {
+            if b1 < 0x80 || b1 > 0x8F { return (1, 0, 1) }
+        } else if b1 & 0xC0 != 0x80 {
+            return (1, 0, 1)
+        }
+        if at + 2 >= end { return (2, 0, 0) }
+        let b2 = bytes[at + 2].to_u64()
+        if b2 & 0xC0 != 0x80 { return (1, 0, 2) }
+        if at + 3 >= end { return (2, 0, 0) }
+        let b3 = bytes[at + 3].to_u64()
+        if b3 & 0xC0 != 0x80 { return (1, 0, 3) }
+        return decode_scalar_step(((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F), 4)
+    }
+    (1, 0, 1)
+}
+
+fn headroom_needed(blob: [u64]) -> u64 {
+    used_len(blob) + (blob[H_ROWS] + 1) * row_words(blob[H_COLS])
+}
+
+fn putf8_byte(blob: [u64], i: u64) -> u64 {
+    (blob[PA_PUTF8] >> (i * 8)) & 255
+}
+
+fn set_putf8(mut blob: [u64], i: u64, v: u64) {
+    let shift = i * 8
+    blob[PA_PUTF8] = (blob[PA_PUTF8] & ~(255 << shift)) | ((v & 255) << shift)
+}
+
+fn advance_partial(mut blob: [u64], bytes: [u8]) -> u64 {
+    let old = blob[PA_PUTF8_LEN]
+    let to_copy = min_u64(bytes.len(), 4 - old)
+    let combined = Vec.with_capacity<u8>(old + to_copy)
+    let i: u64 = 0
+    while i < old {
+        combined.push(putf8_byte(blob, i).to_u8())
+        i += 1
+    }
+    let k: u64 = 0
+    while k < to_copy {
+        combined.push(bytes[k])
+        set_putf8(mut blob, old + k, bytes[k].to_u64())
+        k += 1
+    }
+    let decoded = decode_utf8(combined.view_of(), 0, combined.len())
+    if decoded.0 == 0 {
+        print_char(mut blob, decoded.1)
+        blob[PA_PUTF8_LEN] = 0
+        if decoded.2 > old { decoded.2 - old } else { 0 }
+    } else if decoded.0 == 1 {
+        print_char(mut blob, 0xFFFD)
+        blob[PA_PUTF8_LEN] = 0
+        if decoded.2 > old { decoded.2 - old } else { 0 }
+    } else {
+        blob[PA_PUTF8_LEN] = old + to_copy
+        to_copy
+    }
+}
+
+fn advance_ground(mut blob: [u64], bytes: [u8], from: u64) -> (u64, bool) {
+    let cap = blob.len()
+    let idx_cell = from
+    while idx_cell < bytes.len() {
+        let byte = bytes[idx_cell].to_u64()
+        if byte == 0x1B {
+            blob[PA_STATE] = ST_ESCAPE
+            reset_params(mut blob)
+            return (idx_cell + 1, false)
+        }
+        if headroom_needed(blob) > cap { return (idx_cell, true) }
+        if byte < 0x80 {
+            if byte <= 0x1F {
+                execute_vt(mut blob, byte)
+            } else {
+                print_char(mut blob, byte)
+            }
+            idx_cell += 1
+            continue
+        }
+        let decoded = decode_utf8(bytes, idx_cell, bytes.len())
+        if decoded.0 == 0 {
+            if decoded.1 >= 0x80 && decoded.1 <= 0x9F {
+                execute_vt(mut blob, decoded.1)
+            } else {
+                print_char(mut blob, decoded.1)
+            }
+            idx_cell += decoded.2
+        } else if decoded.0 == 1 {
+            if decoded.2 == 1 && byte <= 0x9F {
+                execute_vt(mut blob, byte)
+            } else {
+                print_char(mut blob, 0xFFFD)
+            }
+            idx_cell += decoded.2
+        } else {
+            let remaining = bytes.len() - idx_cell
+            let k: u64 = 0
+            while k < remaining {
+                set_putf8(mut blob, k, bytes[idx_cell + k].to_u64())
+                k += 1
+            }
+            blob[PA_PUTF8_LEN] = remaining
+            return (bytes.len(), false)
+        }
+    }
+    (bytes.len(), false)
+}
+
+fn change_state(mut blob: [u64], byte: u64) {
+    let state = blob[PA_STATE]
+    if state == ST_CSI_ENTRY {
+        if is_c0_exec(byte) {
+            execute_vt(mut blob, byte)
+        } else if byte >= 0x20 && byte <= 0x2F {
+            action_collect(mut blob, byte)
+            blob[PA_STATE] = ST_CSI_INT
+        } else if byte >= 0x30 && byte <= 0x39 {
+            action_param_next(mut blob, byte)
+            blob[PA_STATE] = ST_CSI_PARAM
+        } else if byte == 0x3A {
+            action_subparam(mut blob)
+            blob[PA_STATE] = ST_CSI_PARAM
+        } else if byte == 0x3B {
+            action_param(mut blob)
+            blob[PA_STATE] = ST_CSI_PARAM
+        } else if byte >= 0x3C && byte <= 0x3F {
+            action_collect(mut blob, byte)
+            blob[PA_STATE] = ST_CSI_PARAM
+        } else if byte >= 0x40 && byte <= 0x7E {
+            action_csi_dispatch(mut blob, byte)
+        } else {
+            anywhere(mut blob, byte)
+        }
+    } else if state == ST_CSI_IGNORE {
+        if is_c0_exec(byte) {
+            execute_vt(mut blob, byte)
+        } else if byte >= 0x20 && byte <= 0x3F {
+        } else if byte >= 0x40 && byte <= 0x7E {
+            blob[PA_STATE] = ST_GROUND
+        } else if byte == 0x7F {
+        } else {
+            anywhere(mut blob, byte)
+        }
+    } else if state == ST_CSI_INT {
+        if is_c0_exec(byte) {
+            execute_vt(mut blob, byte)
+        } else if byte >= 0x20 && byte <= 0x2F {
+            action_collect(mut blob, byte)
+        } else if byte >= 0x30 && byte <= 0x3F {
+            blob[PA_STATE] = ST_CSI_IGNORE
+        } else if byte >= 0x40 && byte <= 0x7E {
+            action_csi_dispatch(mut blob, byte)
+        } else {
+            anywhere(mut blob, byte)
+        }
+    } else if state == ST_CSI_PARAM {
+        if is_c0_exec(byte) {
+            execute_vt(mut blob, byte)
+        } else if byte >= 0x20 && byte <= 0x2F {
+            action_collect(mut blob, byte)
+            blob[PA_STATE] = ST_CSI_INT
+        } else if byte >= 0x30 && byte <= 0x39 {
+            action_param_next(mut blob, byte)
+        } else if byte == 0x3A {
+            action_subparam(mut blob)
+        } else if byte == 0x3B {
+            action_param(mut blob)
+        } else if byte >= 0x3C && byte <= 0x3F {
+            blob[PA_STATE] = ST_CSI_IGNORE
+        } else if byte >= 0x40 && byte <= 0x7E {
+            action_csi_dispatch(mut blob, byte)
+        } else if byte == 0x7F {
+        } else {
+            anywhere(mut blob, byte)
+        }
+    } else if state == ST_DCS_ENTRY {
+        if is_c0_exec(byte) {
+        } else if byte >= 0x20 && byte <= 0x2F {
+            action_collect(mut blob, byte)
+            blob[PA_STATE] = ST_DCS_INT
+        } else if byte >= 0x30 && byte <= 0x39 {
+            action_param_next(mut blob, byte)
+            blob[PA_STATE] = ST_DCS_PARAM
+        } else if byte == 0x3A {
+            action_subparam(mut blob)
+            blob[PA_STATE] = ST_DCS_PARAM
+        } else if byte == 0x3B {
+            action_param(mut blob)
+            blob[PA_STATE] = ST_DCS_PARAM
+        } else if byte >= 0x3C && byte <= 0x3F {
+            action_collect(mut blob, byte)
+            blob[PA_STATE] = ST_DCS_PARAM
+        } else if byte >= 0x40 && byte <= 0x7E {
+            action_hook(mut blob)
+        } else if byte == 0x7F {
+        } else {
+            anywhere(mut blob, byte)
+        }
+    } else if state == ST_DCS_IGNORE {
+        anywhere(mut blob, byte)
+    } else if state == ST_DCS_INT {
+        if is_c0_exec(byte) {
+        } else if byte >= 0x20 && byte <= 0x2F {
+            action_collect(mut blob, byte)
+        } else if byte >= 0x30 && byte <= 0x3F {
+            blob[PA_STATE] = ST_DCS_IGNORE
+        } else if byte >= 0x40 && byte <= 0x7E {
+            action_hook(mut blob)
+        } else if byte == 0x7F {
+        } else {
+            anywhere(mut blob, byte)
+        }
+    } else if state == ST_DCS_PARAM {
+        if is_c0_exec(byte) {
+        } else if byte >= 0x20 && byte <= 0x2F {
+            action_collect(mut blob, byte)
+            blob[PA_STATE] = ST_DCS_INT
+        } else if byte >= 0x30 && byte <= 0x39 {
+            action_param_next(mut blob, byte)
+        } else if byte == 0x3A {
+            action_subparam(mut blob)
+        } else if byte == 0x3B {
+            action_param(mut blob)
+        } else if byte >= 0x3C && byte <= 0x3F {
+            blob[PA_STATE] = ST_DCS_IGNORE
+        } else if byte >= 0x40 && byte <= 0x7E {
+            action_hook(mut blob)
+        } else if byte == 0x7F {
+        } else {
+            anywhere(mut blob, byte)
+        }
+    } else if state == ST_DCS_PASS {
+        if byte == 0x18 || byte == 0x1A {
+            execute_vt(mut blob, byte)
+            blob[PA_STATE] = ST_GROUND
+        } else if byte == 0x1B {
+            reset_params(mut blob)
+            blob[PA_STATE] = ST_ESCAPE
+        } else if byte == 0x9C {
+            blob[PA_STATE] = ST_GROUND
+        }
+    } else if state == ST_ESCAPE {
+        if is_c0_exec(byte) {
+            execute_vt(mut blob, byte)
+        } else if byte >= 0x20 && byte <= 0x2F {
+            action_collect(mut blob, byte)
+            blob[PA_STATE] = ST_ESC_INT
+        } else if byte >= 0x30 && byte <= 0x4F {
+            do_esc_dispatch(mut blob, byte)
+        } else if byte == 0x50 {
+            reset_params(mut blob)
+            blob[PA_STATE] = ST_DCS_ENTRY
+        } else if byte >= 0x51 && byte <= 0x57 {
+            do_esc_dispatch(mut blob, byte)
+        } else if byte == 0x58 {
+            blob[PA_STATE] = ST_SOS
+        } else if byte >= 0x59 && byte <= 0x5A {
+            do_esc_dispatch(mut blob, byte)
+        } else if byte == 0x5B {
+            reset_params(mut blob)
+            blob[PA_STATE] = ST_CSI_ENTRY
+        } else if byte == 0x5C {
+            do_esc_dispatch(mut blob, byte)
+        } else if byte == 0x5D {
+            blob[PA_STATE] = ST_OSC
+        } else if byte >= 0x5E && byte <= 0x5F {
+            blob[PA_STATE] = ST_SOS
+        } else if byte >= 0x60 && byte <= 0x7E {
+            do_esc_dispatch(mut blob, byte)
+        } else if byte == 0x18 || byte == 0x1A {
+            execute_vt(mut blob, byte)
+            blob[PA_STATE] = ST_GROUND
+        }
+    } else if state == ST_ESC_INT {
+        if is_c0_exec(byte) {
+            execute_vt(mut blob, byte)
+        } else if byte >= 0x20 && byte <= 0x2F {
+            action_collect(mut blob, byte)
+        } else if byte >= 0x30 && byte <= 0x7E {
+            do_esc_dispatch(mut blob, byte)
+        } else if byte == 0x7F {
+        } else {
+            anywhere(mut blob, byte)
+        }
+    } else if state == ST_OSC {
+        if byte == 0x07 {
+            blob[PA_STATE] = ST_GROUND
+        } else if byte == 0x18 || byte == 0x1A {
+            execute_vt(mut blob, byte)
+            blob[PA_STATE] = ST_GROUND
+        } else if byte == 0x1B {
+            reset_params(mut blob)
+            blob[PA_STATE] = ST_ESCAPE
+        }
+    } else if state == ST_SOS {
+        anywhere(mut blob, byte)
+    }
+}
+
+fn parser_feed(mut blob: [u64], bytes: [u8]) -> (u64, u64) {
+    let cap = blob.len()
+    let consumed: u64 = 0
+    if blob[PA_PUTF8_LEN] != 0 {
+        if headroom_needed(blob) > cap { return (0, headroom_needed(blob)) }
+        consumed += advance_partial(mut blob, bytes)
+    }
+    while consumed < bytes.len() {
+        if blob[PA_STATE] == ST_GROUND {
+            let advanced = advance_ground(mut blob, bytes, consumed)
+            consumed = advanced.0
+            if advanced.1 { return (consumed, headroom_needed(blob)) }
+        } else {
+            if headroom_needed(blob) > cap { return (consumed, headroom_needed(blob)) }
+            change_state(mut blob, bytes[consumed].to_u64())
+            consumed += 1
+        }
+    }
+    (consumed, 0)
+}
