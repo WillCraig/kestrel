@@ -93,6 +93,7 @@ struct RowLocal {
     wrapped: bool
 }
 
+@derive(Copy)
 struct WrapTrack {
     has: bool
     row: u64

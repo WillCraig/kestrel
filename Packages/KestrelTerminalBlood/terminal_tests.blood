@@ -510,14 +510,18 @@ test "testEverySplitPointMatchesWhole" {
     let whole = new_term(12, 4, 50)
     feed_all(mut whole, bytes)
     let expected = fingerprint(whole.view_of())
+    let failures: u64 = 0
     let cut: u64 = 0
     while cut <= bytes.len() {
         let split = new_term(12, 4, 50)
         feed_all(mut split, bytes[0..cut])
         feed_all(mut split, bytes[cut..bytes.len()])
-        assert(vec_eq_u64(fingerprint(split.view_of()), expected))
+        if !vec_eq_u64(fingerprint(split.view_of()), expected) {
+            failures += 1
+        }
         cut += 1
     }
+    assert(failures == 0)
 }
 
 test "testWideGlyphs" {
