@@ -1667,12 +1667,24 @@ public struct EditorWindowView: View {
                 .accessibilityIdentifier("sidebar.remoteHosts")
                 .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
                 .listRowSeparator(.hidden)
+                // Issue #98/#259: direct scalable Text (not Label),
+                // same sidebar-row shape as Source Control above —
+                // Label rows here fail the strict Dynamic Type audit
+                // ("Open Remote Folder…" was flagged on the direct-
+                // launch audit screen, issue #259).
                 Button {
                     showRemotePicker = true
                 } label: {
-                    Label("Open Remote Folder…", systemImage: "folder.badge.plus")
-                        .font(.subheadline)
-                        .foregroundStyle(.primary)
+                    HStack(spacing: 6) {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.subheadline)
+                            .accessibilityHidden(true)
+                        Text("Open Remote Folder…")
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityLabel("Open Remote Folder…")
+                    }
                 }
                 .accessibilityLabel("Open a folder on a remote host")
                 .accessibilityIdentifier("sidebar.openRemoteFolder")
@@ -1681,9 +1693,16 @@ public struct EditorWindowView: View {
                 Button {
                     openWindow(id: SceneID.editor.rawValue)
                 } label: {
-                    Label("New Editor Window", systemImage: "macwindow.badge.plus")
-                        .font(.subheadline)
-                        .foregroundStyle(.primary)
+                    HStack(spacing: 6) {
+                        Image(systemName: "macwindow.badge.plus")
+                            .font(.subheadline)
+                            .accessibilityHidden(true)
+                        Text("New Editor Window")
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityLabel("New Editor Window")
+                    }
                 }
                 .accessibilityLabel("Open a new editor window")
                 .accessibilityIdentifier("sidebar.newEditorWindow")
@@ -1693,9 +1712,16 @@ public struct EditorWindowView: View {
                     Button {
                         showRemoteSearch = true
                     } label: {
-                        Label("Search on Host…", systemImage: "magnifyingglass")
-                            .font(.subheadline)
-                            .foregroundStyle(.primary)
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.subheadline)
+                                .accessibilityHidden(true)
+                            Text("Search on Host…")
+                                .font(.subheadline)
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityLabel("Search on Host…")
+                        }
                     }
                     .accessibilityLabel("Search files on the remote host")
                     .accessibilityIdentifier("sidebar.remoteSearch")
