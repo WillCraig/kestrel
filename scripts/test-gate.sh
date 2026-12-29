@@ -9,10 +9,11 @@
 #   daemon      swift test for Packages/KestrelRemoteDaemon.
 #   blood       blood test for both Blood packages.
 #   licenses    vendored-source license/provenance check.
+#   file-size   shipping-Swift file-size lint + baseline ratchet (#262).
 #   app         KestrelTests on the gate iPad simulator (test plan, coverage).
 #   ui          KestrelUITests, serial, on a freshly erased gate simulator.
-#   fast        engine + daemon + blood + licenses (no simulator).
-#   all         fast (with engine coverage) + app + ui. Serialized by lock.
+#   fast        engine + daemon + blood + licenses + file-size (no simulator).
+#   all         fast (with engine coverage) + file-size + app + ui. Serialized by lock.
 #
 # Env: KESTREL_GATE_ARTIFACTS  artifact dir (default $TMPDIR/kestrel-gate)
 #      KESTREL_GATE_SIM_NAME   dedicated simulator (never a personal one)
@@ -203,6 +204,11 @@ blood_tests() {
 
 licenses() { say "licenses"; scripts/check-vendored-licenses.sh; }
 
+file_sizes() {
+  say "file-size lint (shipping Swift sources, baseline ratchet)"
+  python3 scripts/check-file-size.py
+}
+
 xcode_test() { # $1=plan $2=result-name $3=erase $4..=extra args
   local plan="$1" name="$2" erase="$3" udid rc t0 sim_seconds test_seconds
   local -a attach_args
@@ -268,10 +274,11 @@ case "$step" in
   daemon) ensure_locked daemon; daemon ;;
   blood) ensure_locked blood; blood_tests ;;
   licenses) licenses ;;
+  file-size) file_sizes ;;
   app) ensure_locked app; app ;;
   ui) ensure_locked ui; ui ;;
-  fast) ensure_locked fast; engine; daemon; blood_tests; licenses ;;
-  all) ensure_locked all; engine_cov; daemon; blood_tests; licenses; app; ui ;;
-  *) echo "usage: $0 [doctor|engine|engine-cov|daemon|blood|licenses|app|ui|fast|all]" >&2; exit 2 ;;
+  fast) ensure_locked fast; engine; daemon; blood_tests; licenses; file_sizes ;;
+  all) ensure_locked all; engine_cov; daemon; blood_tests; licenses; file_sizes; app; ui ;;
+  *) echo "usage: $0 [doctor|engine|engine-cov|daemon|blood|licenses|file-size|app|ui|fast|all]" >&2; exit 2 ;;
 esac
 say "PASS: $step (artifacts in $ART)"

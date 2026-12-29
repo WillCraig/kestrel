@@ -18,7 +18,7 @@ scripts/test-gate.sh doctor   # check the machine, run nothing
 ```
 
 Steps are also runnable one at a time: `engine`, `engine-cov`, `daemon`,
-`blood`, `licenses`, `app`, `ui`. Heavy steps serialize on the Mac-wide
+`blood`, `licenses`, `file-size`, `app`, `ui`. Heavy steps serialize on the Mac-wide
 waiting queue (`scripts/with-apple-job-lock.py`, issue #260): the gate
 re-execs itself under the queue once, so `all` holds one reservation end
 to end and other repos' jobs wait their turn (the older
@@ -58,6 +58,20 @@ branch in `KestrelSearch.FinderIndex.normalize` — `absolute` was computed
 after the loop that read it, so absolute paths climbing to the root were
 rejected instead of clamped. Fixed with a regression test; keep coverage
 builds warning-free for the same reason.
+
+### File-size lint
+
+`file-size` runs `scripts/check-file-size.py` (issue #262): shipping
+Swift files (`Sources/`, `Packages/*/Sources/`) may not exceed 1,000
+lines. Files already over the limit are pinned at their current size
+in `scripts/file-size-baseline.json` and cannot grow; a failure prints
+how to fix it (split a cohesive section into its own file). The
+ratchet only tightens — when a pinned file shrinks under the limit
+its pin goes stale and must be regenerated away. Regenerating is
+deliberate, like the coverage floors:
+`python3 scripts/check-file-size.py --write-baseline`, then review
+the baseline diff in the PR. The lint is part of `fast` and `all`;
+its own tests live in `scripts/tests/test_check_file_size.py`.
 
 ## Fast inner loop: `scripts/dev.sh`, the queue, and compact reports
 
