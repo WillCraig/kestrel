@@ -4477,6 +4477,19 @@ public struct EditorWindowView: View {
                 vimUI.requestVimrcLoad(text: text)
             }
         }
+        #if DEBUG
+        // Issue #259: with --kestrel-uitest-open-scratchpad, land on
+        // the Scratchpad once startup seeding/restore has run (last
+        // priority) by driving the same openScratchpad() path ⌘⇧J
+        // takes, so the settled screen matches the smoke journey's
+        // final screen. DEBUG-only launch seam: compiled out of
+        // release builds, which ignore the argument.
+        if Self.uiTestDirectScratchpadRequested {
+            deferred.register(name: "UITestDirectScratchpad", priority: 40) {
+                self.openScratchpad()
+            }
+        }
+        #endif
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
             LaunchProfiler.shared.markFirstFrame()
             DeferredStartupTasks.shared.runDeferredTasks()
@@ -4512,6 +4525,20 @@ public struct EditorWindowView: View {
     /// reruns). Inert without the launch argument.
     private static var uiTestResetRequested: Bool {
         ProcessInfo.processInfo.arguments.contains("--kestrel-uitest-reset-state")
+    }
+
+    /// `--kestrel-uitest-open-scratchpad` (issue #259): DEBUG-only
+    /// direct-launch seam so UI tests can reach the settled
+    /// Scratchpad screen without driving the whole smoke journey
+    /// first. Compiled out of release builds — the argument string
+    /// does not ship and the check is always false there, so release
+    /// builds ignore the argument entirely.
+    private static var uiTestDirectScratchpadRequested: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.arguments.contains("--kestrel-uitest-open-scratchpad")
+        #else
+        false
+        #endif
     }
 
     /// Deterministic Java fixture seeded into the UI-test workspace
