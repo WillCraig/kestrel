@@ -18,12 +18,14 @@ scripts/test-gate.sh doctor   # check the machine, run nothing
 ```
 
 Steps are also runnable one at a time: `engine`, `engine-cov`, `daemon`,
-`blood`, `licenses`, `app`, `ui`. Heavy steps serialize under
-`/tmp/kestrel-shell-gate.lock` (same lock as the older
-`scripts/swift-rewrite-gate.sh`, which still works but is superseded by
-`test-gate.sh`). Artifacts (xUnit XML, `.xcresult` bundles, coverage JSON)
-land in `$TMPDIR/kestrel-gate` (`KESTREL_GATE_ARTIFACTS` to override), never
-in the repo.
+`blood`, `licenses`, `app`, `ui`. Heavy steps serialize on the Mac-wide
+waiting queue (`scripts/with-apple-job-lock.py`, issue #260): the gate
+re-execs itself under the queue once, so `all` holds one reservation end
+to end and other repos' jobs wait their turn (the older
+`scripts/swift-rewrite-gate.sh` uses the same queue now; it is still
+superseded by `test-gate.sh`). Artifacts (xUnit XML, `.xcresult` bundles,
+coverage JSON, full logs) land in `$TMPDIR/kestrel-gate`
+(`KESTREL_GATE_ARTIFACTS` to override), never in the repo.
 
 ### Simulator discipline
 
@@ -56,6 +58,83 @@ branch in `KestrelSearch.FinderIndex.normalize` — `absolute` was computed
 after the loop that read it, so absolute paths climbing to the root were
 rejected instead of clamped. Fixed with a regression test; keep coverage
 builds warning-free for the same reason.
+
+## Fast inner loop: `scripts/dev.sh`, the queue, and compact reports
+
+`scripts/test-gate.sh` is the strict final gate. While iterating, use
+`scripts/dev.sh` (issue #257): batch related fixes, then run one filtered
+command per area instead of a whole plan.
+
+```sh
+scripts/dev.sh engine KestrelThemeTests          # filtered swift test, no sim
+scripts/dev.sh unit KestrelTests/AccessibilityTests
+scripts/dev.sh ui KestrelUITests/MarksJumpsPanelTests/testJumpListShowsMarkers
+scripts/dev.sh build                             # compile only
+scripts/dev.sh reset                             # explicit: erase gate sim
+scripts/dev.sh --dry-run unit KestrelTests/FooTests/testBar   # print, run nothing
+```
+
+Mechanics:
+
+- **Queue.** All heavy work (including SwiftPM) runs under
+  `scripts/with-apple-job-lock.py`. `dev.sh` and `test-gate.sh` re-exec
+  themselves `--locked` inside it, so fingerprint/xcodegen/build
+  decisions happen inside the lock; nested calls reuse the inherited
+  lock instead of deadlocking. The wrapper prints the current holder
+  and waiting position, forwards signals, and preserves the child's
+  exit code. Queue time is recorded to a timing JSON the report shows.
+- **Build reuse.** `unit`/`ui` run `build-for-testing` once, then
+  `test-without-building` against the `.xctestrun`. Reuse is keyed by a
+  working-tree fingerprint (`scripts/devlib.py`: tracked + untracked,
+  uncommitted included; artifacts excluded), so a second run on
+  unchanged code does not rebuild and any source change does.
+  `xcodegen generate` runs only when `project.yml`, the source file
+  list, or a missing generated project requires it.
+- **Isolation.** Each worktree gets its own DerivedData and artifact
+  dir under `$TMPDIR/kestrel-dev/<worktree-id>/` (SwiftPM gets its own
+  `--scratch-path` too), so concurrent worktrees never overwrite each
+  other's products. The gate simulator stays booted between inner-loop
+  runs with appearance/content size pinned; UI suites reset app state
+  via `--kestrel-uitest-reset-state`. Erasing happens only in
+  `dev.sh reset` and the final UI gate.
+- **Reports.** Full logs are saved next to the artifacts;
+  `scripts/test-report.py` (issue #258) prints counts, the
+  queue/build/simulator/tests time split, and *every* failure with its
+  message — no tail truncation. Screenshot paths are shown only for
+  failing tests (exported `--only-failures` attachments). The strict
+  accessibility audit writes all issues (type, compact/detailed
+  description, element identifier/label/frame, nil-safe) to one JSON
+  attachment via `AccessibilityAuditHelper`; the report prints every
+  issue. Missing/malformed result bundles fall back to the log's build
+  errors and never report success; wrappers pass the original exit code
+  through. Retry policy: a suspected flake gets one rerun of only that
+  test against the same build; the same failure after two fix attempts
+  means stop and inspect the saved artifacts.
+- **Disk.** Guardrails are unchanged: simulator/build commands refuse
+  below 8 GiB free, and heavy work never runs in parallel (queue), per
+  the AGENTS.md 20 GiB rule.
+
+### Adopting the Mac-wide queue in other repos
+
+The queue is Kestrel's `scripts/with-apple-job-lock.py`, protocol-compatible
+with Cadentri's `~/Developer/Cadentri/scripts/with-apple-job-lock.py`:
+
+1. Wrap every heavy Xcode/SwiftPM/simulator command:
+   `python3 <path>/scripts/with-apple-job-lock.py --label <repo>:<job> -- <cmd> …`
+   (invoke by absolute path to a merged checkout, or copy the script in).
+2. Keep the same lock file for every caller —
+   `~/Library/Caches/com.willcsoftware/apple-test.lock` (override
+   `APPLE_TEST_LOCK` only if *all* repos override identically). Never
+   unlink it; a replaced inode breaks mutual exclusion.
+3. Existing Cadentri-script calls already exclude Kestrel jobs through
+   the shared flock. Switching a repo to this script additionally gets
+   FIFO tickets among queue-aware callers (a Cadentri-only job can still
+   occasionally pass a polling ticket — exclusion always holds).
+4. Nesting is free: children inherit `APPLE_TEST_LOCK_FD` and detect the
+   held lock (`--check`); shell nesting needs nothing, Python nesters
+   must `pass_fds` that fd. `--status` prints holder + queue as JSON.
+5. MacType adoption is tracked separately; until it lands, its existing
+   Cadentri-script invocations already interoperate as in step 3.
 
 ## What exists today (audited Dec 2026)
 

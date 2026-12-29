@@ -17,26 +17,49 @@
 # Env: KESTREL_GATE_ARTIFACTS  artifact dir (default $TMPDIR/kestrel-gate)
 #      KESTREL_GATE_SIM_NAME   dedicated simulator (never a personal one)
 #      UPDATE_BASELINE=1       rewrite scripts/coverage-baseline.json
+#      APPLE_TEST_LOCK         Mac-wide queue lock file (issue #260; same
+#                              default as Cadentri/MacType — do not diverge)
+#
+# Heavy steps serialize on the Mac-wide waiting queue
+# (scripts/with-apple-job-lock.py): the gate re-execs itself under the
+# queue once, so `all` and nested steps share one reservation and other
+# repos' heavy jobs wait their turn instead of colliding. Failures are
+# reported by scripts/test-report.py (issue #258) from the full logs and
+# .xcresult bundles saved under $ART.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO"
 ART="${KESTREL_GATE_ARTIFACTS:-${TMPDIR:-/tmp}/kestrel-gate}"
 SIM_NAME="${KESTREL_GATE_SIM_NAME:-Kestrel Gate iPad Air 4}"
-LOCK=/tmp/kestrel-shell-gate.lock
+QUEUE_SCRIPT="$REPO/scripts/with-apple-job-lock.py"
+REPORT_SCRIPT="$REPO/scripts/test-report.py"
+LOCK_TIMING="${APPLE_TEST_LOCK_TIMING_FILE:-$ART/queue-timing.json}"
 mkdir -p "$ART"
 
 say() { printf "\n=== %s ===\n" "$*"; }
 die() { echo "test-gate: $*" >&2; exit 1; }
+now_s() { python3 -c 'import time; print(time.time())'; }
+elapsed_since() { python3 -c 'import sys, time; print(f"{time.time() - float(sys.argv[1]):.3f}")' "$1"; }
 
-LOCKED=0
-run_locked() {
-  [ "$LOCKED" = "1" ] && return 0  # `all` locks once, steps reuse it
-  if ! /usr/bin/shlock -f "$LOCK" -p $$; then
-    die "another heavy gate holds $LOCK; retry later"
+ensure_locked() { # $1 = step name; re-exec under the Mac-wide queue once
+  if python3 "$QUEUE_SCRIPT" --check >/dev/null 2>&1; then
+    return 0 # nested: an outer wrapper (dev.sh / `all`) already holds it
   fi
-  LOCKED=1
-  trap 'rm -f "$LOCK"' EXIT
+  export APPLE_TEST_LOCK_TIMING_FILE="$LOCK_TIMING"
+  echo "test-gate: waiting for the Mac-wide job queue (see: python3 $QUEUE_SCRIPT --status)" >&2
+  exec python3 "$QUEUE_SCRIPT" --label "kestrel-test-gate:$1" \
+    -- bash "$REPO/scripts/test-gate.sh" "$1"
+}
+
+queue_seconds() {
+  python3 -c '
+import json, sys
+try:
+    print(json.load(open(sys.argv[1]))["waited_seconds"])
+except Exception:
+    print(0)
+' "$LOCK_TIMING" 2>/dev/null || echo 0
 }
 
 check_disk() {
@@ -88,8 +111,6 @@ prepare_gate_sim() { # $1=udid $2=erase(0|1)
     --batteryState charged --batteryLevel 100 || true
 }
 
-beautify() { if command -v xcbeautify >/dev/null; then xcbeautify "$@"; else cat; fi; }
-
 # --- steps -------------------------------------------------------------------
 doctor() {
   say "doctor"
@@ -101,32 +122,56 @@ doctor() {
   xcrun mcp-server status 2>&1 | head -2 || true
   existing=$(gate_sim_udid)
   echo "gate simulator: $SIM_NAME -> ${existing:-not created yet (app/ui steps create it)}"
+  python3 "$QUEUE_SCRIPT" --status 2>/dev/null | python3 -c "
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    holder = data.get('holder')
+    if holder:
+        who = f\"{holder.get('label')} pid {holder.get('pid')}\"
+    elif data.get('lock_busy'):
+        who = 'held by a non-queue-aware job (no holder record)'
+    else:
+        who = 'none'
+    print(f\"job queue: holder {who}; waiting {len(data.get('queue') or [])}\")
+except Exception:
+    print('job queue: status unavailable')
+" || echo "job queue: status unavailable"
   xcrun simctl list devices available | grep -E 'iPad' || die "no iPad simulator; run: xcodebuild -downloadPlatform iOS"
   check_disk
   echo "artifacts: $ART"
 }
 
-swift_test_logged() { # $1=log-name; rest: swift test args. Full log kept:
-  log="$ART/$1"; shift  # tail-only output once hid a failing test's name.
-  if swift test "$@" > "$log" 2>&1; then
-    tail -5 "$log"
+swift_test_logged() { # $1=log-name $2=xunit-path; rest: swift test args.
+  # Full log kept on disk; test-report.py prints *every* failure merged
+  # by test (the old tail-30 grep once hid a failing test's name).
+  local log_name="$1" xunit="$2" log rc=0 t0
+  shift 2
+  log="$ART/$log_name"
+  t0=$(now_s)
+  swift test "$@" > "$log" 2>&1 || rc=$?
+  if [ -f "$xunit" ]; then
+    python3 "$REPORT_SCRIPT" swiftpm "$log" --xunit "$xunit" \
+      --phase "queue=$(queue_seconds)" --phase "tests=$(elapsed_since "$t0")" \
+      --exit-code "$rc" || true
   else
-    status=$?
-    echo "--- failures (full log: $log) ---" >&2
-    grep -E "error:|failed|✘" "$log" | tail -30 >&2 || tail -30 "$log" >&2
-    return $status
+    python3 "$REPORT_SCRIPT" swiftpm "$log" \
+      --phase "queue=$(queue_seconds)" --phase "tests=$(elapsed_since "$t0")" \
+      --exit-code "$rc" || true
   fi
+  return "$rc"
 }
 
 engine() {
   say "engine: swift test (KestrelEngine)"
-  swift_test_logged engine.log --package-path Packages/KestrelEngine \
-    --xunit-output "$ART/engine-xunit.xml"
+  swift_test_logged engine.log "$ART/engine-xunit.xml" \
+    --package-path Packages/KestrelEngine --xunit-output "$ART/engine-xunit.xml"
 }
 
 engine_cov() {
   say "engine: swift test with coverage (KestrelEngine)"
-  swift_test_logged engine.log --package-path Packages/KestrelEngine \
+  swift_test_logged engine.log "$ART/engine-xunit.xml" \
+    --package-path Packages/KestrelEngine \
     --enable-code-coverage --xunit-output "$ART/engine-xunit.xml"
   cov_path=$(swift test --package-path Packages/KestrelEngine --show-code-coverage-path)
   say "engine coverage vs baseline"
@@ -139,8 +184,8 @@ engine_cov() {
 
 daemon() {
   say "daemon: swift test (KestrelRemoteDaemon)"
-  swift_test_logged daemon.log --package-path Packages/KestrelRemoteDaemon \
-    --xunit-output "$ART/daemon-xunit.xml"
+  swift_test_logged daemon.log "$ART/daemon-xunit.xml" \
+    --package-path Packages/KestrelRemoteDaemon --xunit-output "$ART/daemon-xunit.xml"
 }
 
 blood_tests() {
@@ -159,22 +204,41 @@ blood_tests() {
 licenses() { say "licenses"; scripts/check-vendored-licenses.sh; }
 
 xcode_test() { # $1=plan $2=result-name $3=erase $4..=extra args
-  plan="$1"; name="$2"; erase="$3"; shift 3
+  local plan="$1" name="$2" erase="$3" udid rc t0 sim_seconds test_seconds
+  local -a attach_args
+  shift 3
   check_disk
   xcodegen generate
+  t0=$(now_s)
   udid=$(ensure_gate_sim)
   prepare_gate_sim "$udid" "$erase"
-  rm -rf "$ART/$name.xcresult"
-  say "xcodebuild test -testPlan $plan on $SIM_NAME ($udid)"
+  sim_seconds=$(elapsed_since "$t0")
+  rm -rf "$ART/$name.xcresult" "$ART/$name-attachments"
+  say "xcodebuild test -testPlan $plan on $SIM_NAME ($udid) (full log: $ART/$name.log)"
+  t0=$(now_s)
+  rc=0
   xcodebuild test -project Kestrel.xcodeproj -scheme Kestrel \
     -testPlan "$plan" \
     -destination "platform=iOS Simulator,id=$udid" -configuration Debug \
     -resultBundlePath "$ART/$name.xcresult" \
-    ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO "$@" 2>&1 | beautify
+    ARCHS=arm64 ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO "$@" \
+    >"$ART/$name.log" 2>&1 || rc=$?
+  test_seconds=$(elapsed_since "$t0")
+  attach_args=()
+  if [ -d "$ART/$name.xcresult" ] && \
+     xcrun xcresulttool export attachments --path "$ART/$name.xcresult" \
+       --output-path "$ART/$name-attachments" --only-failures \
+       >"$ART/$name-export.log" 2>&1; then
+    attach_args=(--attachments-dir "$ART/$name-attachments")
+  fi
+  python3 "$REPORT_SCRIPT" xcresult "$ART/$name.xcresult" --log "$ART/$name.log" \
+    ${attach_args[@]+"${attach_args[@]}"} \
+    --phase "queue=$(queue_seconds)" --phase "simulator=$sim_seconds" \
+    --phase "build+tests=$test_seconds" --exit-code "$rc" || true
+  return "$rc"
 }
 
 app() {
-  run_locked
   xcode_test Kestrel-Unit app-unit 0
   say "app coverage vs baseline (Kestrel.app)"
   xcrun xccov view --report --json "$ART/app-unit.xcresult" > "$ART/app-xccov.json"
@@ -186,7 +250,6 @@ app() {
 }
 
 ui() {
-  run_locked
   # UI smoke only: retry a failed test once. XCUITest on a loaded Mac
   # intermittently stalls a launch (observed Dec 2026: different test
   # each time, always green alone). Retries are recorded as flaky in
@@ -200,15 +263,15 @@ ui() {
 step="${1:-all}"
 case "$step" in
   doctor) doctor ;;
-  engine) engine ;;
-  engine-cov) engine_cov ;;
-  daemon) daemon ;;
-  blood) blood_tests ;;
+  engine) ensure_locked engine; engine ;;
+  engine-cov) ensure_locked engine-cov; engine_cov ;;
+  daemon) ensure_locked daemon; daemon ;;
+  blood) ensure_locked blood; blood_tests ;;
   licenses) licenses ;;
-  app) app ;;
-  ui) ui ;;
-  fast) engine; daemon; blood_tests; licenses ;;
-  all) run_locked; engine_cov; daemon; blood_tests; licenses; app; ui ;;
+  app) ensure_locked app; app ;;
+  ui) ensure_locked ui; ui ;;
+  fast) ensure_locked fast; engine; daemon; blood_tests; licenses ;;
+  all) ensure_locked all; engine_cov; daemon; blood_tests; licenses; app; ui ;;
   *) echo "usage: $0 [doctor|engine|engine-cov|daemon|blood|licenses|app|ui|fast|all]" >&2; exit 2 ;;
 esac
 say "PASS: $step (artifacts in $ART)"
