@@ -56,16 +56,42 @@ jobs:
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=YES \
             CODE_SIGNING_ALLOWED=NO
-      - name: Run unit tests (iPad simulator)
+      - name: Run unit tests (iPad Air (4th generation) simulator)
         run: |
-          # First available iPad simulator on the runner, by UDID:
-          # simulator names vary between Xcode versions bundled in
-          # the macos-latest image, UDIDs do not. The app is
-          # iPad-only (TARGETED_DEVICE_FAMILY 2).
-          SIM_UDID=$(xcrun simctl list devices available \
-            | grep -E 'iPad' \
-            | grep -oE '[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}' \
-            | head -n 1)
+          # Pin the iPad Air (4th generation) device type on the newest
+          # installed iOS runtime; never float to whichever iPad is listed
+          # first. The app is iPad-only (TARGETED_DEVICE_FAMILY 2).
+          # Creating kestrel-unit-air when the runner image ships no such
+          # device is intentional: CI runners are ephemeral and never touch
+          # the shared standard pair or the local gate device (issue #268).
+          SIM_UDID=$(python3 - <<'PY'
+          import json, re, subprocess
+
+          def simctl_json(*args):
+              return json.loads(subprocess.check_output(["xcrun", "simctl", *args, "--json"]))
+
+          devices = simctl_json("list", "devices", "available")["devices"]
+          ios_runtimes = [key for key in devices if "CoreSimulator.SimRuntime.iOS-" in key]
+
+          def version_key(identifier):
+              parts = tuple(int(part) for part in re.findall(r"\d+", identifier.split("SimRuntime.iOS-")[-1]))
+              return (parts + (0, 0))[:2]
+
+          runtime = max(ios_runtimes, key=version_key)
+          udid = next((d["udid"] for d in devices[runtime]
+                       if d.get("deviceTypeIdentifier") == "com.apple.CoreSimulator.SimDeviceType.iPad-Air--4th-generation-"
+                       or d.get("name") == "iPad Air (4th generation)"), None)
+          if udid is None:
+              runtimes = simctl_json("list", "runtimes")["runtimes"]
+              runtime_identifier = next(r["identifier"] for r in runtimes
+                                        if r["identifier"] == runtime and r.get("isAvailable", True))
+              udid = subprocess.check_output(
+                  ["xcrun", "simctl", "create", "kestrel-unit-air",
+                   "iPad Air (4th generation)", runtime_identifier],
+                  text=True).strip()
+          print(udid)
+          PY
+          )
           test -n "$SIM_UDID"
           xcrun simctl list devices available | grep -F "$SIM_UDID"
           xcodebuild test \
@@ -83,7 +109,10 @@ jobs:
       # simulator (820x1180pt) instead of the first iPad listed —
       # at 13-inch width the toolbar overflow bug was invisible.
       # Prefer an existing Air (4th gen); create a dedicated one
-      # when the runner image does not ship it.
+      # when the runner image does not ship it. This CI-device creation
+      # is intentional: runners are ephemeral, so kestrel-ui-air never
+      # collides with the local gate device or the shared standard pair
+      # (issue #268).
       - name: Run UI smoke test (iPad Air (4th generation) simulator)
         run: |
           SIM_NAME="iPad Air (4th generation)"
