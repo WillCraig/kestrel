@@ -31,12 +31,21 @@ coverage JSON, full logs) land in `$TMPDIR/kestrel-gate`
 
 The app and UI steps use a **dedicated simulator**, `Kestrel Gate iPad Air
 4` (820×1180pt, the width that hid the issue #96 toolbar bug), created on
-first use. The gate never touches anyone's personal simulators. Before UI
-tests it erases that simulator, boots it headlessly, and pins appearance
-(light) and the status bar (9:41, full battery/wifi) so screenshots and
-accessibility state are deterministic. UI tests run through the
-`Kestrel-UI` test plan, serially (`-parallel-testing-enabled NO`), and unit
-tests through `Kestrel-Unit` (see `TestPlans/`).
+first use. Keeping this device separate from the shared standard pair is
+intentional (issue #268): the gate erases and hard-boots it, so folding it
+into a shared device would fight other projects. The gate never touches
+anyone's personal simulators. Before UI tests it erases that simulator,
+boots it headlessly, and pins appearance (light) and the status bar (9:41,
+full battery/wifi) so screenshots and accessibility state are
+deterministic. UI tests run through the `Kestrel-UI` test plan, serially
+(`-parallel-testing-enabled NO`), and unit tests through `Kestrel-Unit`
+(see `TestPlans/`).
+
+CI unit tests pin the iPad Air (4th generation) device type on the newest
+installed iOS runtime instead of floating to the first available iPad. CI
+device creation (`kestrel-unit-air` for unit tests, `kestrel-ui-air` for
+the UI smoke test) is intentionally ephemeral to the runner image and
+never touches the local gate device or the shared standard pair.
 
 ### Coverage ratchet
 

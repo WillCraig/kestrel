@@ -44,6 +44,10 @@ set -uo pipefail
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO" || exit 1
+# Kestrel's gate intentionally keeps its own dedicated "Kestrel Gate iPad Air 4"
+# simulator (never renamed to or shared with the standard pair): the gate
+# erases and hard-boots it for deterministic UI runs (docs/testing.md,
+# issue #268). Leave this device out of shared-simulator cleanup.
 SIM_NAME="${KESTREL_GATE_SIM_NAME:-Kestrel Gate iPad Air 4}"
 QUEUE="$REPO/scripts/with-apple-job-lock.py"
 REPORT="$REPO/scripts/test-report.py"
