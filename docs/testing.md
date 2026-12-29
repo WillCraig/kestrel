@@ -128,6 +128,89 @@ Mechanics:
   below 8 GiB free, and heavy work never runs in parallel (queue), per
   the AGENTS.md 20 GiB rule.
 
+### Contrast, snapshot, preview, and final-gate layers (issue #261)
+
+Four visual layers, fastest first. Reach for the cheapest one that
+can catch the regression you are worried about; the strict gate
+stays the authority for shipping.
+
+- **Contrast tests** (`KestrelThemeTests/ContrastAuditTests`,
+  `scripts/dev.sh engine KestrelThemeTests`, no simulator): use
+  whenever a theme color changes. The suite enumerates *every*
+  foreground/background pair the built-in themes can paint —
+  editor text, current-line and gutter surfaces, selection,
+  line numbers, every scope color, caret and diff markers — at
+  WCAG AA 4.5:1 for text and 3:1 for non-text indicators
+  (caret/diff gutter markers, WCAG 1.4.11), and prints every
+  failing pair with its measured ratio. Kestrel Day and Kestrel
+  Night High Contrast must pass everything. Kestrel Night is
+  deliberately dim: 15 pairs (the `#6272a4` comment/line-number
+  gray, and several hues on the `#44475a` current-line highlight)
+  sit below AA and are pinned in `nightKnownFailures` with their
+  ratios. The pin is a ratchet, not an excuse — a new failure (or
+  a pinned pair drifting/fixing) fails the suite. Never loosen a
+  threshold or drop a pair to get green: fix the theme, or re-pin
+  with the new ratio and say why in the PR.
+- **Snapshot tests** (`KestrelTests/EditorChromeSnapshotTests`,
+  `scripts/dev.sh unit KestrelTests/EditorChromeSnapshotTests`):
+  use for chrome layout/appearance changes (tab bar, status line,
+  Quick Open, command palette). Point-Free
+  `swift-snapshot-testing` (test-only dependency, `project.yml`
+  `SnapshotTesting` package, from 1.18.0) hosts each component in
+  a `UIHostingController` at **820pt and 1180pt**, light and dark,
+  at `large` and `accessibility1` Dynamic Type — 32 combinations.
+  Fixtures include the PR #256 accessibility lessons (icon-only
+  labelled close/new buttons, a long tab title that truncates at
+  standard sizes and wraps at accessibility sizes, a dirty tab,
+  status-line text with Vim pill/problems/Ln·Col). Reference
+  images live next to the tests in
+  `Tests/KestrelTests/__Snapshots__/EditorChromeSnapshotTests/`
+  (named `<test>.<width>-<scheme>-<type>.png`, excluded from the
+  test bundle; they are read/written in place). To record or
+  update them:
+
+  ```sh
+  SNAPSHOT_TESTING_RECORD=all scripts/dev.sh unit KestrelTests/EditorChromeSnapshotTests
+  ```
+
+  The recording run *fails* with "Automatically recorded" — that
+  is the library's first-run behaviour, not a regression. Then:
+  review every changed PNG yourself, commit only the reference
+  images (never failure diffs or `.xcresult` bundles), and delete
+  references for combinations that no longer exist. A plain
+  re-run must pass unchanged; if it does not, the harness (host
+  sizing, focus/caret, async layout) is non-deterministic — fix
+  that, not the reference. Two harness facts learned the hard
+  way: snapshot through the library's SwiftUI strategy (fixed
+  layout + trait overrides), not a hand-hosted `UIView` — the
+  latter shifts `List` rows sideways and clips icons/badges; and
+  heights hug content (palettes keep the real 440pt sheet detent)
+  so images stay small (@2x, component-sized, 32 files ≈ 3.3 MiB
+  at introduction). The whole editor is deliberately *not*
+  snapshotted: UIKit/Metal content does not render reliably
+  offscreen, and `ImageRenderer` has the same problem — the
+  editor canvas stays covered by the UI gate below.
+- **Previews** (eyeballing only, never a gate): the four
+  components above carry `#Preview` blocks (both gate widths,
+  appearance and Dynamic Type variants via environment
+  overrides). Render them quickly with the registered Xcode MCP
+  server (`xcode` in `opencode.jsonc`, `xcrun mcpbridge`): open
+  the workspace, call `RenderPreview` on the component's file,
+  and use the Xcode 27 preview *variants* it reports back —
+  appearance (light/dark), orientation, and type size — to flip
+  the same axes the snapshot matrix covers, without booting the
+  app. `ENABLE_PREVIEWS: YES` is set on the app target
+  (`project.yml`); keep it. A preview that looks wrong is a
+  lead, not a verdict — confirm with snapshots (layout) and the
+  UI gate (truth).
+- **Final UI gate** (`scripts/test-gate.sh all`, incl. the strict
+  accessibility audit): the authority. Snapshots and previews
+  catch *local* regressions fast (seconds, in-process, no
+  simulator archaeology); only the XCUITest audit sees the real
+  window, real trait propagation, VoiceOver element tree and
+  clipped-element detection. Nothing here weakens or replaces
+  it — every accessibility audit category still runs.
+
 ### Adopting the Mac-wide queue in other repos
 
 The queue is Kestrel's `scripts/with-apple-job-lock.py`, protocol-compatible
@@ -170,8 +253,12 @@ preserve:
 Known gaps (for example `docs/archive` aside — this list is the live one):
 
 1. Cross-module integration is thin (3 tests; one is a link smoke check).
-2. UI coverage is 8 tests for a 56k-line app shell; no screenshot/snapshot
-   regression beyond the strict accessibility audit in the smoke test.
+2. UI coverage is 8 tests for a 56k-line app shell; the editor chrome
+   (tab bar, status line, palettes) now has in-process snapshot
+   regression coverage (issue #261) plus previews, but the Metal
+   editor canvas itself is still covered only by the strict
+   accessibility audit in the smoke test — offscreen rendering of
+   UIKit/Metal content is not reliable enough to snapshot.
 3. Light relative coverage in `KestrelVim`, `KestrelTerminal`,
    `KestrelSSH`, `KestrelRemote` (see the per-module baseline).
 4. No mutation testing, no randomized test-order/parallel runs to shake
@@ -248,11 +335,16 @@ Test-only tools are allowed; new *runtime* SPM dependencies still are not
   flake hunting: `xcodebuild test -testIterations` / plan repetitions.
 - **`xccov` / `llvm-cov`** ✓ used by the ratchet. For humans,
   MobileBuildMCP's file-level coverage is friendlier.
-- **swift-snapshot-testing** (Point-Free) — test-only SPM dependency,
-  approved but not yet added. Phase 2: snapshot the Metal editor's
-  rendered frames and key SwiftUI panels at the Air-4 size in both
-  appearances, PNGs reviewed in PRs. This is the snapshot layer XCUITest
-  screenshots can't be (fast, in-process, no simulator).
+- **swift-snapshot-testing** (Point-Free) ✓ added (issue #261) —
+  test-only SPM dependency (`SnapshotTesting` in `project.yml`,
+  from 1.18.0), linked only into `KestrelTests`. Snapshots the
+  SwiftUI editor chrome (tab bar, status line, Quick Open, command
+  palette) at both gate widths in light/dark at standard and
+  accessibility Dynamic Type sizes, PNGs reviewed in PRs. It does
+  *not* snapshot the Metal editor canvas (offscreen UIKit/Metal
+  rendering is unreliable; `ImageRenderer` likewise) — that stays
+  with the accessibility audit. See "Contrast, snapshot, preview,
+  and final-gate layers" above for recording.
 - **Mutation testing** — no maintained Swift mutator worth gating on
   today; revisit yearly. The property/parity suites are our substitute.
 
@@ -268,8 +360,10 @@ rewrites of three fixed-sleep recovery-debounce tests that flaked under
 parallel simulator load (fixed sleeps are now a documented anti-pattern:
 poll with a deadline).
 
-**Phase 2 — visual and framework depth.** Add swift-snapshot-testing
-(test-only) for editor frames and panels; write new engine tests in Swift
+**Phase 2 — visual and framework depth.** swift-snapshot-testing
+(test-only) landed for the SwiftUI chrome in issue #261 (editor
+frames remain audit-covered — offscreen Metal rendering is not
+snapshot-safe); write new engine tests in Swift
 Testing and migrate the loop-heavy suites opportunistically; grow
 `KestrelIntegrationTests` with real cross-module journeys (open → edit →
 undo → save → search across Buffer/Editor/Search/Project); add a dark-

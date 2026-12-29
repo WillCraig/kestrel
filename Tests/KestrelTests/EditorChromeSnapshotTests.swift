@@ -32,15 +32,16 @@ import XCTest
 /// button, Ln/Col).
 ///
 /// Recording/updating references: run the suite once with
-/// `SNAPSHOT_TESTING_RECORD=all` in the environment (or pass
-/// `record: .all` to `assertSnapshot` temporarily), review the
-/// PNGs under `__Snapshots__/EditorChromeSnapshotTests/`, then
-/// commit only the reference images — never failure diffs. See
-/// docs/testing.md, "Snapshot tests".
+/// `SNAPSHOT_TESTING_RECORD=all` in the environment (see the
+/// `recording` switch below), review the PNGs under
+/// `__Snapshots__/EditorChromeSnapshotTests/`, then commit only
+/// the reference images — never failure diffs. See
+/// docs/testing.md, "Contrast, snapshot, preview, and final-gate
+/// layers".
 @MainActor
 final class EditorChromeSnapshotTests: XCTestCase {
 
-    /// Recording switch (docs/testing.md, "Snapshot tests"): set
+    /// Recording switch (docs/testing.md, "Snapshot tests" layer): set
     /// `SNAPSHOT_TESTING_RECORD=all` in the environment of the
     /// test run to (re)record reference images from the current
     /// rendering. Unset/`missing` asserts against the committed

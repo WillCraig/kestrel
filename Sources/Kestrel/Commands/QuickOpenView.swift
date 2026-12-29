@@ -158,6 +158,9 @@ public struct QuickOpenView: View {
         }
     }
 
+    // Xcode previews (issue #261): quick visual checks via the
+    // Xcode MCP preview tool (see docs/testing.md). The snapshot
+    // suite in EditorChromeSnapshotTests is the gated version.
     @ViewBuilder
     private func sourceBadge(for item: QuickOpenItem) -> some View {
         switch item.source {
@@ -173,4 +176,45 @@ public struct QuickOpenView: View {
             EmptyView()
         }
     }
+}
+
+// MARK: - Previews (issue #261)
+
+private enum QuickOpenPreviewData {
+    static var recents: [RecentFile] {
+        [
+            RecentFile(path: "/workspace/advent-of-code/day-01/solution.py",
+                       lastOpenedAt: Date(timeIntervalSince1970: 0)),
+            RecentFile(path: "/workspace/notes.md",
+                       lastOpenedAt: Date(timeIntervalSince1970: 1)),
+        ]
+    }
+
+    static var documents: [EditorDocument] {
+        [EditorDocument(path: "advent-of-code/day-01/solution.py", text: "")]
+    }
+
+    static var workspaceFiles: [URL] {
+        [
+            URL(fileURLWithPath: "/workspace/src/EditorWindowView.swift"),
+            URL(fileURLWithPath: "/workspace/README.md"),
+        ]
+    }
+
+    static func make() -> QuickOpenView {
+        QuickOpenView(
+            recents: recents, openDocuments: documents,
+            workspaceFiles: workspaceFiles, onPick: { _ in }, onDismiss: {})
+    }
+}
+
+#Preview("820pt · dark", traits: .fixedLayout(width: 820, height: 440)) {
+    QuickOpenPreviewData.make()
+        .environment(\.colorScheme, .dark)
+}
+
+#Preview("1180pt · light · accessibility", traits: .fixedLayout(width: 1180, height: 440)) {
+    QuickOpenPreviewData.make()
+        .environment(\.colorScheme, .light)
+        .environment(\.dynamicTypeSize, .accessibility1)
 }

@@ -677,3 +677,33 @@ struct CommandPaletteView: View {
         onDismiss()
     }
 }
+
+// MARK: - Previews (issue #261)
+
+private enum CommandPalettePreviewData {
+    static var commands: [PaletteCommand] {
+        [
+            PaletteCommand(id: "build", title: "Java: Build (Gradle)",
+                           subtitle: "./gradlew build", systemImage: "hammer.fill",
+                           action: {}),
+            PaletteCommand(id: "run-file", title: "Run Current File",
+                           subtitle: "python3 day-01/solution.py",
+                           systemImage: "play.fill", action: {}),
+            PaletteCommand(id: "settings", title: "Open Settings",
+                           systemImage: "gearshape", action: {}),
+        ]
+    }
+}
+
+#Preview("820pt · light", traits: .fixedLayout(width: 820, height: 440)) {
+    CommandPaletteView(
+        commands: CommandPalettePreviewData.commands, onDismiss: {})
+        .environment(\.colorScheme, .light)
+}
+
+#Preview("1180pt · dark · accessibility", traits: .fixedLayout(width: 1180, height: 440)) {
+    CommandPaletteView(
+        commands: CommandPalettePreviewData.commands, onDismiss: {})
+        .environment(\.colorScheme, .dark)
+        .environment(\.dynamicTypeSize, .accessibility1)
+}

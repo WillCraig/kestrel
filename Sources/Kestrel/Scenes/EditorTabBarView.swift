@@ -172,3 +172,39 @@ private struct TabBarDropDelegate: DropDelegate {
     func dropExited(info: DropInfo) {}
     func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .copy) }
 }
+
+// MARK: - Previews (issue #261)
+
+/// Preview host: the sample-project model gives three real tabs
+/// ("solution.py" selected, with its close ×) at both gate widths.
+/// Quick visual checks via the Xcode MCP preview tool — see
+/// docs/testing.md; the gated version is EditorChromeSnapshotTests.
+private struct EditorTabBarPreview: View {
+    @StateObject private var model = EditorWindowModel()
+    var isLightTheme: Bool
+
+    var body: some View {
+        EditorTabBarView(
+            model: model,
+            panelBackground: SidebarChrome.panelBackground(
+                isLightTheme: isLightTheme, increasedContrast: false),
+            isLightTheme: isLightTheme,
+            editorBackground: Color(editorRGBA: isLightTheme
+                ? EditorFrameBuilder.Theme.kestrelDay.background
+                : EditorFrameBuilder.Theme.kestrelNight.background),
+            onCloseTab: { _ in },
+            onOpenInNewWindow: { _ in },
+            onNewScratchFile: {})
+    }
+}
+
+#Preview("820pt · dark · accessibility", traits: .fixedLayout(width: 820, height: 160)) {
+    EditorTabBarPreview(isLightTheme: false)
+        .environment(\.colorScheme, .dark)
+        .environment(\.dynamicTypeSize, .accessibility1)
+}
+
+#Preview("1180pt · light", traits: .fixedLayout(width: 1180, height: 48)) {
+    EditorTabBarPreview(isLightTheme: true)
+        .environment(\.colorScheme, .light)
+}
