@@ -368,7 +368,14 @@ public struct EditorWindowView: View {
                     sidebarVisible: sidebarVisible,
                     visibleActions: toolbarVisibleActions,
                     overflowActions: toolbarOverflowActions)
-                tabBar
+                EditorTabBarView(
+                    model: model,
+                    panelBackground: panelBackground,
+                    isLightTheme: isLightEditorTheme,
+                    editorBackground: Color(editorRGBA: resolvedEditorTheme.background),
+                    onCloseTab: { path in requestCloseTab(path: path) },
+                    onOpenInNewWindow: openFileInNewWindow,
+                    onNewScratchFile: { newScratchFile() })
                 Divider()
                 HStack(spacing: 0) {
                     if sidebarVisible, mode == .regular || mode == .externalLarge {
@@ -386,7 +393,23 @@ public struct EditorWindowView: View {
                         }
                     if inspectorVisible, mode == .regular || mode == .externalLarge {
                         Divider()
-                        inspector(mode: mode)
+                        EditorInspectorView(
+                            model: model,
+                            sourceControl: sourceControl,
+                            remoteSession: remoteSession,
+                            vimUI: vimUI,
+                            panelBackground: panelBackground,
+                            onRequestCompletions: requestCompletions,
+                            onRequestHover: requestHover,
+                            onGoToDefinition: goToDefinition,
+                            onRequestReferences: requestReferences,
+                            onRequestRename: requestRename,
+                            onSelectDiagnostic: jumpToRemoteDiagnostic,
+                            onLoadVimrc: { showVimrcPicker = true },
+                            onResetVimrc: {
+                                vimrcStore.clearBookmark()
+                                vimUI.requestVimrcReset()
+                            })
                             .frame(width: mode.inspectorWidth)
                     }
                 }
@@ -450,7 +473,15 @@ public struct EditorWindowView: View {
                     }
                     .frame(height: 328)
                 }
-                statusBar(mode: mode)
+                EditorStatusBarView(
+                    mode: mode,
+                    model: model,
+                    vimUI: vimUI,
+                    sourceControl: sourceControl,
+                    taskRunner: taskRunner,
+                    panelBackground: panelBackground,
+                    vimModeColor: vimModeColor,
+                    onShowProblems: { showBottomPanel(.run) })
             }
             .background(chromeBackground)
             .onDrop(
@@ -1484,261 +1515,42 @@ public struct EditorWindowView: View {
 
     // MARK: - Panes
 
+    /// The sidebar chrome (issue #262): `EditorSidebarView` owns the
+    /// list; this only wires the window's models/state/actions into it.
     private var sidebar: some View {
-        List(selection: Binding(
-            get: { model.selectedFileID },
-            set: { if let id = $0 { model.select(path: id) } }
-        )) {
-            // Pinned Scratchpad (issue #73): above everything else in
-            // the sidebar, with its "+" for a promptless new file.
-            ScratchpadPinSection(
-                isCurrentWorkspace: isScratchpadWorkspaceCurrent,
-                isLocalOnly: scratchpadIsLocalOnly,
-                onOpenScratchpad: openScratchpad,
-                onNewScratchFile: { newScratchFile() }
-            )
-            if remoteSession.openWorkspace != nil {
-                RemoteTreeSection(
-                    session: remoteSession,
-                    selectedPath: model.selectedFileID,
-                    onOpenOther: { showRemotePicker = true },
-                    onSelectFile: openRemoteFile,
-                    onSearch: { showRemoteSearch = true }
-                )
-            } else if workspaceSession.openWorkspace != nil {
-                WorkspaceTreeSection(
-                    session: workspaceSession,
-                    store: treeStore,
-                    onOpenFolder: { showFolderPicker = true },
-                    onRequestCloseWorkspace: requestCloseWorkspace,
-                    onSelectFile: openWorkspaceFile,
-                    onNewFile: { directory in
-                        pendingCreation = FileCreationRequest(directory: directory, isFolder: false)
-                    },
-                    onNewFolder: { directory in
-                        pendingCreation = FileCreationRequest(directory: directory, isFolder: true)
-                    },
-                    onRename: performRenameEntry,
-                    onRequestDelete: requestDeleteEntry,
-                    scratchpadRoot: scratchpadRoot,
-                    onNewScratchFile: { newScratchFile() },
-                    onOpenAsWorkspace: { url in requestOpenFolder(url) }
-                )
-            } else {
-                WorkspaceEmptySection(
-                    session: workspaceSession,
-                    onOpenFolder: { showFolderPicker = true },
-                    onClone: { showCloneRepository = true }
-                )
-                RecentWorkspacesSection(session: workspaceSession, onOpenRecent: requestOpenRecent)
-            }
-            // Every open document, starter samples included —
-            // the title must not claim they're all Advent of Code
-            // (issue #83).
-            // Issue #116: sidebar section headers are ordinary header
-            // rows (native List section headers fail the strict
-            // Dynamic Type audit at iPad Air width).
-            Section {
-                SidebarSectionHeaderRow(title: "Open Documents")
-                ForEach(model.documents) { document in
-                    let title = model.tabDisplayName(forPath: document.path)
-                    let isSelected = document.id == model.selectedFileID
-                    // Hidden icon + direct Text (issue #98 shape),
-                    // single-line middle truncation: a wrapped
-                    // disambiguated path at the list's bottom edge
-                    // audits as contrast-clipped in full-plan runs.
-                    HStack(spacing: 6) {
-                        Image(systemName: document.reference.symbolName)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .accessibilityHidden(true)
-                        Text(title)
-                            .font(.subheadline)
-                            .foregroundStyle(SidebarChrome.foreground(
-                                isLightTheme: isLightEditorTheme,
-                                increasedContrast: colorSchemeContrast == .increased))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .fixedSize(horizontal: false, vertical: true)
-                            // Issue #84: a bare filename is not a
-                            // human-readable label ("solution.py"
-                            // fails the audit); spell the action
-                            // out like the file-tree rows do.
-                            .accessibilityLabel(
-                                document.isDirty
-                                    ? "Open file \(title), unsaved changes"
-                                    : "Open file \(title)")
-                    }
-                    .tag(document.id)
-                    .draggable(document.reference)
-                    .contextMenu {
-                        Button {
-                            openFileInNewWindow(document.reference)
-                        } label: {
-                            Label("Open in New Window", systemImage: "macwindow.badge.plus")
-                        }
-                        Button {
-                            model.select(path: document.path)
-                        } label: {
-                            Label("Open Here", systemImage: "doc")
-                        }
-                    }
-                    .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(
-                        isSelected ? Color.primary.opacity(0.12) : panelBackground)
-                }
-            }
-            Section {
-                SidebarSectionHeaderRow(title: "Development")
-                // Additive change for issue #12: source-control panel
-                // (Sources/Kestrel/SourceControl/) driven by the open
-                // workspace folder.
-                NavigationLink {
-                    SourceControlPanel(
-                        model: sourceControl,
-                        workspaceRoot: workspaceSession.openWorkspace?.url,
-                        onOpenFolder: { showFolderPicker = true },
-                        onClone: { showCloneRepository = true },
-                        onShowCredentials: { showGitCredentials = true }
-                    )
-                } label: {
-                    // Issue #98: a `Label` inside a sidebar List
-                    // NavigationLink left the StaticText partially
-                    // unsupported in the strict Dynamic Type audit
-                    // ("Source Control" when the row is on screen);
-                    // the hidden icon + directly-styled Text with an
-                    // explicit label is the passing sidebar-row shape
-                    // (see DirectoryRow).
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.subheadline)
-                            .accessibilityHidden(true)
-                        Text("Source Control")
-                            .font(.subheadline)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityLabel("Source Control")
-                    }
-                }
-                .badge(sourceControl.changeCount)
-                .accessibilityIdentifier("sidebar.sourceControl")
-                .accessibilityLabel("Source Control, \(sourceControl.changeCount) changes")
-                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
-                .listRowSeparator(.hidden)
-                Button {
-                    showGitCredentials = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "key")
-                            .font(.subheadline)
-                            .accessibilityHidden(true)
-                        Text("Credentials & SSH Keys")
-                            .font(.subheadline)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityLabel("Credentials and SSH keys")
-                    }
-                }
-                .accessibilityIdentifier("sidebar.gitCredentials")
-                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
-                .listRowSeparator(.hidden)
-            }
-            // Issue #84: Remote Hosts gets its own section — as the
-            // second NavigationLink in one section its text stayed
-            // on a non-scaling font in the accessibility audit
-            // (whichever link sits second fails), so each link is
-            // now first in its section.
-            Section {
-                NavigationLink {
-                    RemoteHostsView()
-                        .environmentObject(remoteStore)
-                } label: {
-                    // Issue #98: direct scalable text (not Label), same
-                    // sidebar-row shape as Source Control above.
-                    HStack(spacing: 6) {
-                        Image(systemName: "server.rack")
-                            .font(.subheadline)
-                            .accessibilityHidden(true)
-                        Text("Remote Hosts")
-                            .font(.subheadline)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityLabel("Remote Hosts")
-                    }
-                }
-                .accessibilityIdentifier("sidebar.remoteHosts")
-                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
-                .listRowSeparator(.hidden)
-                // Issue #98/#259: direct scalable Text (not Label),
-                // same sidebar-row shape as Source Control above —
-                // Label rows here fail the strict Dynamic Type audit
-                // ("Open Remote Folder…" was flagged on the direct-
-                // launch audit screen, issue #259).
-                Button {
-                    showRemotePicker = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "folder.badge.plus")
-                            .font(.subheadline)
-                            .accessibilityHidden(true)
-                        Text("Open Remote Folder…")
-                            .font(.subheadline)
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityLabel("Open Remote Folder…")
-                    }
-                }
-                .accessibilityLabel("Open a folder on a remote host")
-                .accessibilityIdentifier("sidebar.openRemoteFolder")
-                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
-                .listRowSeparator(.hidden)
-                Button {
-                    openWindow(id: SceneID.editor.rawValue)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "macwindow.badge.plus")
-                            .font(.subheadline)
-                            .accessibilityHidden(true)
-                        Text("New Editor Window")
-                            .font(.subheadline)
-                            .foregroundStyle(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityLabel("New Editor Window")
-                    }
-                }
-                .accessibilityLabel("Open a new editor window")
-                .accessibilityIdentifier("sidebar.newEditorWindow")
-                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
-                .listRowSeparator(.hidden)
-                if remoteSession.isConnected {
-                    Button {
-                        showRemoteSearch = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "magnifyingglass")
-                                .font(.subheadline)
-                                .accessibilityHidden(true)
-                            Text("Search on Host…")
-                                .font(.subheadline)
-                                .foregroundStyle(.primary)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .accessibilityLabel("Search on Host…")
-                        }
-                    }
-                    .accessibilityLabel("Search files on the remote host")
-                    .accessibilityIdentifier("sidebar.remoteSearch")
-                    .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
-                    .listRowSeparator(.hidden)
-                }
-            }
-        }
-        // Plain, not .sidebar (desktop-chrome pass): the sidebar
-        // style renders sections as rounded inset cards with
-        // tall rows — the "pilled" iPad look. Plain list rows are
-        // flush full-width with per-row insets/separators below,
-        // like a Zed project panel.
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .background(panelBackground)
-        .accessibilityLabel("Files")
+        EditorSidebarView(
+            model: model,
+            remoteSession: remoteSession,
+            workspaceSession: workspaceSession,
+            treeStore: treeStore,
+            sourceControl: sourceControl,
+            remoteStore: remoteStore,
+            isScratchpadWorkspaceCurrent: isScratchpadWorkspaceCurrent,
+            isLocalOnly: scratchpadIsLocalOnly,
+            scratchpadRoot: scratchpadRoot,
+            panelBackground: panelBackground,
+            isLightTheme: isLightEditorTheme,
+            onOpenScratchpad: openScratchpad,
+            onNewScratchFile: { newScratchFile() },
+            onOpenRemotePicker: { showRemotePicker = true },
+            onOpenRemoteFile: openRemoteFile,
+            onOpenRemoteSearch: { showRemoteSearch = true },
+            onOpenFolder: { showFolderPicker = true },
+            onRequestCloseWorkspace: requestCloseWorkspace,
+            onSelectFile: openWorkspaceFile,
+            onNewFile: { directory in
+                pendingCreation = FileCreationRequest(directory: directory, isFolder: false)
+            },
+            onNewFolder: { directory in
+                pendingCreation = FileCreationRequest(directory: directory, isFolder: true)
+            },
+            onRename: { url, name in performRenameEntry(url, to: name) },
+            onRequestDelete: requestDeleteEntry,
+            onCloneRepository: { showCloneRepository = true },
+            onOpenRecent: requestOpenRecent,
+            onOpenAsWorkspace: { url in requestOpenFolder(url) },
+            onShowGitCredentials: { showGitCredentials = true },
+            onOpenInNewWindow: openFileInNewWindow)
     }
 
     /// Hit size for title-bar icon buttons: desktop-dense
@@ -1995,141 +1807,6 @@ public struct EditorWindowView: View {
         .accessibilityIdentifier("bottomDock.tab.\(title.lowercased())")
     }
 
-    /// Flush rectangular tabs (desktop-chrome pass), Zed-style:
-    /// square tabs attached to the editor — the active tab takes
-    /// the editor canvas colour and merges into it, inactive
-    /// tabs sit on the panel surface. Dense (36pt) at standard
-    /// Dynamic Type sizes, full 44pt at accessibility sizes
-    /// (the issue-#5 hit-target contract, scaled like the
-    /// inspector rows). The close × lives on the active tab
-    /// (dirty budgets ask first); inactive dirty tabs show the
-    /// unsaved-changes dot (issue #50). Shrink-to-fit, no
-    /// horizontal scroll (sidebar pass): tabs compress and
-    /// truncate instead of sliding off-edge — a tab half-clipped
-    /// at a scroll edge audits as contrast-failed, and every
-    /// tab stays reachable at any count.
-    private var tabBar: some View {
-        let tabHeight: CGFloat = dynamicTypeSize.isAccessibilitySize ? 44 : 36
-        let editorBackground = Color(editorRGBA: resolvedEditorTheme.background)
-        return HStack(spacing: 0) {
-                    ForEach(model.documents) { document in
-                        let isSelected = document.id == model.selectedFileID
-                        let title = model.tabDisplayName(forPath: document.path)
-                        HStack(spacing: 6) {
-                            Button {
-                                model.select(path: document.path)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: document.reference.symbolName)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .accessibilityHidden(true)
-                                    // Middle-truncate at standard
-                                    // sizes so compressed tabs stay
-                                    // one line; wrap at accessibility
-                                    // sizes (the tab grows, never clips).
-                                    Text(title)
-                                        .font(.callout)
-                                        .foregroundStyle(SidebarChrome.foreground(
-                                            isLightTheme: isLightEditorTheme,
-                                            increasedContrast: colorSchemeContrast == .increased))
-                                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 99 : 1)
-                                        .truncationMode(.middle)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                // minHeight (not fixed height): the
-                                // tap target fills the tab at
-                                // standard sizes and grows with
-                                // wrapped accessibility-size titles.
-                                .frame(minHeight: tabHeight)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            // Label on the button itself, not the
-                            // tab HStack: a container-level label
-                            // over the two tab buttons emits a
-                            // zero-frame null element the audit
-                            // flags (issue #98 pattern).
-                            .accessibilityLabel(
-                                document.isDirty
-                                    ? "\(title) tab, unsaved changes"
-                                    : "\(title) tab")
-                            .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-                            if isSelected {
-                                Button {
-                                    requestCloseTab(path: document.path)
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.caption2.weight(.semibold))
-                                        .frame(
-                                            width: dynamicTypeSize.isAccessibilitySize ? 28 : 20,
-                                            height: dynamicTypeSize.isAccessibilitySize ? 28 : 20)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(.secondary)
-                                .accessibilityLabel("Close \(title)")
-                                .accessibilityIdentifier("tab.close")
-                            } else if document.isDirty {
-                                Circle()
-                                    .fill(Color.orange)
-                                    .frame(width: 7, height: 7)
-                                    .accessibilityHidden(true)
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        // minHeight, not height: at accessibility
-                        // sizes the title wraps/grows and the tab
-                        // (and bar) must grow with it, never clip
-                        // (the smoke test's accessibility audit).
-                        .frame(minHeight: tabHeight)
-                        .frame(maxWidth: 220)
-                        .foregroundStyle(.primary)
-                        .background(isSelected ? editorBackground : panelBackground)
-                        .overlay(alignment: .top) {
-                            Rectangle()
-                                .fill(isSelected ? Color.accentColor : Color.clear)
-                                .frame(height: 2)
-                                .accessibilityHidden(true)
-                        }
-                        .overlay(alignment: .trailing) {
-                            Rectangle()
-                                .fill(Color.primary.opacity(0.08))
-                                .frame(width: 1)
-                                .accessibilityHidden(true)
-                        }
-                        .draggable(document.reference)
-                        .id(document.id)
-                        .contextMenu {
-                            Button {
-                                openFileInNewWindow(document.reference)
-                            } label: {
-                                Label("Open in New Window", systemImage: "macwindow.badge.plus")
-                            }
-                            Button(role: .destructive) {
-                                requestCloseTab(path: document.path)
-                            } label: {
-                                Label("Close Tab", systemImage: "xmark")
-                            }
-                        }
-                    }
-                    Button {
-                        newScratchFile()
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.callout)
-                            .frame(width: 32, height: tabHeight)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                    .accessibilityLabel("New scratch file")
-                    .accessibilityIdentifier("tabBar.newScratchFile")
-                }
-        .background(panelBackground)
-        .onDrop(of: [.data, .plainText], delegate: TabBarDropDelegate(model: model))
-        .accessibilityLabel("Open files. Drag a tab out of the bar to open it in a new window.")
-    }
 
     @ViewBuilder
     private var editorPane: some View {
@@ -2384,249 +2061,7 @@ public struct EditorWindowView: View {
         }
     }
 
-    private func inspector(mode: AdaptiveLayoutMode) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Inspector")
-                .font(.caption.weight(.semibold))
-                .textCase(.uppercase)
-                .foregroundStyle(.secondary)
-            if let document = model.selectedDocument {
-                inspectorRow("File", document.path)
-                inspectorRow(document.isPreviewOnly ? "Lines (preview)" : "Lines",
-                               "\(document.text.components(separatedBy: "\n").count)")
-                inspectorRow("Characters", "\(document.text.count)")
-                inspectorRow("State", document.isDirty ? "Edited" : "Unchanged")
-                if document.fileBytes > 0 {
-                    inspectorRow("File size",
-                                   LargeFileAssessment.formattedBytes(document.fileBytes))
-                    if document.degradation != .none {
-                        inspectorRow("Editor mode", document.degradation.displayName)
-                    }
-                }
-            }
-            if let branchName = sourceControl.currentBranch?.name {
-                inspectorRow("Branch", branchName)
-            }
-            if let document = model.selectedDocument,
-               document.isRemote,
-               let lsp = remoteSession.lspSession {
-                Divider()
-                RemoteDiagnosticsSection(
-                    lsp: lsp,
-                    documentPath: document.path,
-                    onRequestCompletions: requestCompletions,
-                    onRequestHover: requestHover,
-                    onGoToDefinition: goToDefinition,
-                    onRequestReferences: requestReferences,
-                    onRequestRename: requestRename,
-                    onSelectDiagnostic: jumpToRemoteDiagnostic)
-            }
-            Divider()
-            // Vim settings (issue #16): the toggle persists through
-            // `VimUIState` (default ON); the vimrc actions load a
-            // user file from Files (security-scoped bookmark) or
-            // reset to Will's shipped ideavimrc.
-            Text("Vim")
-                .font(.caption.weight(.semibold))
-                .textCase(.uppercase)
-                .foregroundStyle(.secondary)
-            Toggle("Vim Mode", isOn: $vimUI.isEnabled)
-                .accessibilityLabel("Vim mode")
-                .accessibilityHint("Routes keyboard input through the Vim engine")
-            if vimUI.isEnabled {
-                if !vimUI.modeIndicatorText.isEmpty {
-                    inspectorRow("Mode", vimUI.modeIndicatorText)
-                }
-                Button {
-                    showVimrcPicker = true
-                } label: {
-                    Label("Load vimrc from Files…", systemImage: "doc.badge.plus")
-                }
-                .accessibilityHint("Choose your ideavimrc; it reloads on change")
-                Button {
-                    vimrcStore.clearBookmark()
-                    vimUI.requestVimrcReset()
-                } label: {
-                    Label("Reset to Will's defaults", systemImage: "arrow.counterclockwise")
-                }
-                .accessibilityHint("Reloads the shipped ideavimrc and forgets your file")
-                if !vimUI.vimrcWarnings.isEmpty {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Label("vimrc parsed with warnings", systemImage: "exclamationmark.triangle")
-                            .font(.caption.weight(.semibold))
-                        ForEach(Array(vimUI.vimrcWarnings.enumerated()), id: \.offset) { _, warning in
-                            Text(warning.displayText)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityLabel(
-                        "vimrc warnings: \(vimUI.vimrcWarnings.map(\.displayText).joined(separator: ", "))")
-                }
-            }
-            Spacer()
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(panelBackground)
-        .accessibilityLabel("Inspector")
-    }
 
-    /// One inspector label/value row (issue #5). At accessibility
-    /// Dynamic Type sizes a side-by-side `LabeledContent` in the
-    /// fixed-width inspector clips its value, so the row reflows
-    /// to title-over-value and the value wraps freely — scaling
-    /// the type must never mean truncating the text it labels.
-    @ViewBuilder
-    private func inspectorRow(_ title: String, _ value: String) -> some View {
-        if dynamicTypeSize.isAccessibilitySize {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).foregroundStyle(.secondary)
-                Text(value)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        } else {
-            LabeledContent(title, value: value)
-        }
-    }
-
-    @ViewBuilder
-    private func statusBar(mode: AdaptiveLayoutMode) -> some View {
-        if dynamicTypeSize.isAccessibilitySize {
-            accessibilityStatusBar(mode: mode)
-        } else {
-            statusLine
-        }
-    }
-
-    /// Single-row status line (desktop-chrome pass): a status
-    /// line, not a second toolbar — Vim mode pill leading,
-    /// then the current file (name only; the full path stays
-    /// the accessibility label), branch, and the problems
-    /// count, with Ln/Col trailing. The debug-only layout-mode
-    /// text and the wrapping full path are gone at standard
-    /// sizes; accessibility sizes keep the two-row layout
-    /// below (issue #84). No soft-wrap micro-indicator here:
-    /// a custom-labelled text wider than its frame is what
-    /// the accessibility audit flags as clipped (verified by
-    /// bisection) — wrap state lives in Settings.
-    private var statusLine: some View {
-        VStack(spacing: 0) {
-            Divider()
-            HStack(spacing: 10) {
-                if vimUI.isEnabled {
-                    VimModeIndicatorView(
-                        indicatorText: vimUI.modeIndicatorText,
-                        showcmdText: vimUI.showcmdText,
-                        searchCountText: vimUI.searchCountText,
-                        modeColor: vimModeColor)
-                }
-                if let document = model.selectedDocument {
-                    HStack(spacing: 5) {
-                        if document.isDirty {
-                            Circle()
-                                .fill(Color.orange)
-                                .frame(width: 7, height: 7)
-                                .accessibilityHidden(true)
-                        }
-                        Text(document.displayName)
-                            .font(.caption.weight(.medium))
-                            .lineLimit(1)
-                            .accessibilityLabel("Current file path: \(document.path)")
-                        if case .remote(_, let hostName) = document.origin {
-                            Label(hostName, systemImage: "server.rack")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-                if let branchName = sourceControl.currentBranch?.name {
-                    Label(branchName, systemImage: "arrow.triangle.branch")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .accessibilityLabel("Branch \(branchName)")
-                }
-                if !taskRunner.problems.isEmpty {
-                    Button {
-                        showBottomPanel(.run)
-                    } label: {
-                        Label("\(taskRunner.problems.count) problems",
-                              systemImage: "exclamationmark.circle")
-                            .font(.caption)
-                            .lineLimit(1)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(Color.orange)
-                    .accessibilityLabel("\(taskRunner.problems.count) problems from the last task run. Show run panel.")
-                    .accessibilityIdentifier("statusBar.problems")
-                }
-                Spacer(minLength: 8)
-                Text("Ln \(model.cursorLine), Col \(model.cursorColumn)")
-                    .font(.caption.monospaced())
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 12)
-            .frame(minHeight: 26)
-            .background(panelBackground)
-        }
-    }
-
-    /// Two-row status bar at accessibility Dynamic Type sizes
-    /// (issue #84): the old single-row bar truncated the path
-    /// and squeezed the Vim/cursor/mode items at larger sizes
-    /// (the audit's clipped element). The path gets its own
-    /// wrapping row; cursor and layout mode share the second
-    /// row, which always fits because its items are short.
-    @ViewBuilder
-    private func accessibilityStatusBar(mode: AdaptiveLayoutMode) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .firstTextBaseline, spacing: 14) {
-                if vimUI.isEnabled {
-                    VimModeIndicatorView(
-                        indicatorText: vimUI.modeIndicatorText,
-                        showcmdText: vimUI.showcmdText,
-                        searchCountText: vimUI.searchCountText,
-                        modeColor: vimModeColor)
-                }
-                if let document = model.selectedDocument {
-                    Text(document.path)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityLabel("Current file path: \(document.path)")
-                    if case .remote(_, let hostName) = document.origin {
-                        Label(hostName, systemImage: "server.rack")
-                            .foregroundStyle(.secondary)
-                    }
-                    if document.isDirty {
-                        Text("Edited").foregroundStyle(.secondary)
-                    }
-                }
-            }
-            HStack(spacing: 14) {
-                if !taskRunner.problems.isEmpty {
-                    Button {
-                        showBottomPanel(.run)
-                    } label: {
-                        Label("\(taskRunner.problems.count) problems",
-                              systemImage: "exclamationmark.circle")
-                    }
-                    .accessibilityLabel("\(taskRunner.problems.count) problems from the last task run. Show run panel.")
-                    .accessibilityIdentifier("statusBar.problems")
-                }
-                Spacer()
-                Text("Ln \(model.cursorLine), Col \(model.cursorColumn)")
-                Text(mode.rawValue)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .font(.caption)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 5)
-        .background(Color.white.opacity(0.05))
-    }
 
     // MARK: - Run actions (issue #25)
 
@@ -5594,26 +5029,6 @@ public struct EditorWindowView: View {
     }
 }
 
-/// Drop handling for the tab bar: a drop that lands *inside* the bar just
-/// selects the file in the current window.
-private struct TabBarDropDelegate: DropDelegate {
-    let model: EditorWindowModel
-
-    func performDrop(info: DropInfo) -> Bool {
-        guard let provider = info.itemProviders(for: [UTType.data.identifier, UTType.plainText.identifier]).first else {
-            return false
-        }
-        provider.loadDataRepresentation(forTypeIdentifier: UTType.data.identifier) { data, _ in
-            guard let data, let file = FileDropPolicy.fileReference(fromDraggedData: data) else { return }
-            DispatchQueue.main.async { model.open(file) }
-        }
-        return true
-    }
-
-    func dropEntered(info: DropInfo) {}
-    func dropExited(info: DropInfo) {}
-    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .copy) }
-}
 
 /// Drop handling for the rest of the window: a dragged tab released outside
 /// the tab bar opens in a new window; files dropped from the Files app are
