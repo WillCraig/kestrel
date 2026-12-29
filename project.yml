@@ -12,6 +12,11 @@ settings:
 packages:
   KestrelEngine:
     path: Packages/KestrelEngine
+  # Point-Free snapshot testing (issue #261): test-only, linked
+  # solely into KestrelTests. Never a runtime dependency of the app.
+  SnapshotTesting:
+    url: https://github.com/pointfreeco/swift-snapshot-testing.git
+    from: 1.18.0
 
 targets:
   Kestrel:
@@ -132,12 +137,18 @@ targets:
       - path: Tests/KestrelTests
         excludes:
           - Fixtures/**
+          # swift-snapshot-testing reference images (issue #261):
+          # read/written in place by file path at test time, not
+          # copied into the test bundle.
+          - __Snapshots__/**
     dependencies:
       - target: Kestrel
       - package: KestrelEngine
         product: KestrelGit
       - package: KestrelEngine
         product: KestrelTerminal
+      - package: SnapshotTesting
+        product: SnapshotTesting
     # Real-git fixture repositories (issue #12 source-control tests);
     # `.git` dirs are stored as `dotgit` so the outer repo tracks
     # them. Copied as a tree (XcodeGen resources flatten same-named
