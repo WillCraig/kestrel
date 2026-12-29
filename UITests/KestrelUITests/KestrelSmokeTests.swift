@@ -236,19 +236,17 @@ final class KestrelSmokeTests: XCTestCase {
             .firstMatch
         XCTAssertTrue(
             wait(scratchpadListingSettled, timeout: 15),
-            "Scratchpad root listing should finish loading before the audit")
+            "Scratchpad root listing should finish loading")
         attach("07-scratchpad")
 
-        // Issue #2 acceptance, enforced strictly since issue #84:
-        // the full accessibility audit on the final screen (iOS
-        // 17+) with no category let through — sidebar text scales
-        // with Dynamic Type, nothing clips at larger sizes,
-        // filename/path labels are human-readable sentences, and
-        // sidebar action text passes contrast. The shared helper
-        // (issue #258) collects every issue into one JSON attachment
-        // while keeping the audit strict, so one run reports all
-        // issues instead of failing on the first printed line.
-        try performStrictAccessibilityAudit(on: app)
+        // Issue #259: the strict accessibility audit of this final
+        // settled Scratchpad screen now lives in
+        // DirectScratchpadAccessibilityTests, which reaches the same
+        // screen by direct launch (in the same Kestrel-UI plan, so
+        // the full gate still audits it). Keeping it here too would
+        // run a redundant duplicate audit on every final gate run;
+        // the settled waits above stay so this journey still proves
+        // the switch lands on the loaded Scratchpad listing.
     }
 
     // MARK: - Helpers
