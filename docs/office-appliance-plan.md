@@ -406,9 +406,19 @@ committed): daemon behind `socat TCP-LISTEN:7899,bind=127.0.0.1` with
 `KESTREL_REMOTE_TOKEN` + `--require-token --root <spike-root>`; the app-driven
 fs/exec leg ran against a second tokenless listener on 127.0.0.1:7900.
 
-- [ ] P1 auto-pair implemented, reviewed, integrated, gate green.
-- [ ] P2 completion popup implemented, reviewed, integrated, gate green.
-- [ ] P2-stretch decision recorded (done/skipped + why).
+- [x] P1 auto-pair implemented, reviewed, integrated, gate green.
+      Implementer 2817f80c (worktree) + coordinator patch → 4907a4cd; review
+      fixes → 2260f2d4. Gates: AutoPairTests 31/31, ThemeFont 37/37,
+      VimUITests 87/87, EditorTextInput 23/23, engine KestrelSyntaxTests 129/129,
+      build green.
+- [x] P2 completion popup implemented, reviewed, integrated, gate green.
+      Implementer 13a9d560 (worktree) + coordinator patches + merge-conflict
+      resolution → 8c63f77b; review fixes + adjudicated spec amendments →
+      c1887af2. Gates: CompletionPopupTests 19/19, RemoteWorkspaceTests 11/11,
+      VimUITests 87/87, EditorTextInput 23/23, build green.
+- [x] P2-stretch decision recorded: **SKIPPED** — Format Document is off the
+      office-loop critical path and the remaining push budget belongs to
+      P3/P4/P5 (plan guidance: any doubt → skip).
 - [ ] P3A DAP deleted; greps clean; build green.
 - [ ] P3B Git deleted; greps clean; build green.
 - [ ] P3C transport deleted per P0.2 decision; greps clean; build green.
