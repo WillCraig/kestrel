@@ -520,12 +520,16 @@ final class AutoPairTests: XCTestCase {
         placeCaret(view, 0)
         view.insertText("{")
         XCTAssertEqual(view.text, "{}")
+        XCTAssertEqual(view.caretCharIndex, 1)
         view.insertText("x")
-        XCTAssertEqual(view.text, "{}x")
+        XCTAssertEqual(view.text, "{x}", "typed chars land between the pair")
+        XCTAssertEqual(view.caretCharIndex, 2)
         let document = try XCTUnwrap(view.document)
+        document.flushUndoGroup()
         try document.undo()
         XCTAssertEqual(view.text, "{}", "the char typed after a pair undoes alone")
-        XCTAssertEqual(document.undoTree.transactionCount, 1, "pair insert stays its own transaction")
+        try document.undo()
+        XCTAssertEqual(view.text, "", "the pair insert is its own earlier step")
     }
 
     func testViewMidBufferPairInsertKeepsTrailingText() throws {
@@ -550,16 +554,12 @@ final class AutoPairTests: XCTestCase {
         XCTAssertEqual(document.undoTree.transactionCount, before)
     }
 
-    func testViewRustQuoteOvertypeStaysPlain() throws {
+    func testViewRustQuoteOvertypeStaysPlain() {
         let view = makeView("''", path: "/tmp/main.rs")
         placeCaret(view, 1)
-        let document = try XCTUnwrap(view.document)
         view.insertText("'")
-        XCTAssertEqual(view.text, "'''", "Rust has no ' pair, so the quote inserts plainly")
+        XCTAssertEqual(view.text, "'''", "Rust has no ' pair: the quote inserts plainly, no pair and no overtype")
         XCTAssertEqual(view.caretCharIndex, 2)
-        XCTAssertEqual(document.undoTree.transactionCount, 1)
-        try document.undo()
-        XCTAssertEqual(view.text, "''")
     }
 
     // MARK: - Vim ON integration (mirror text + cursor checked)

@@ -101,7 +101,9 @@ final class CompletionPopupController {
     var onUnavailable: (() -> Void)?
     /// Host apply hook for an accepted completion: scalar range in the
     /// document's replaceRange units and the expanded replacement.
-    var onReplaceText: ((Range<Int>, String) -> Void)?
+    /// Returns whether the replace actually applied; `false` (or no
+    /// hook) rolls the controller back to document truth.
+    var onReplaceText: ((Range<Int>, String) -> Bool)?
 
     private(set) var presentation = CompletionPopupSnapshot()
     private(set) var planner: CompletionTriggerPlanner
@@ -299,9 +301,11 @@ final class CompletionPopupController {
             caretCharacterIndex: document.caretCharacterIndex,
             insertionText: rawInsertion)
 
-        // Compute the expected post-edit snapshot so the synchronous
-        // document-change callback that follows replaceRange is a
-        // no-op rather than a new typing trigger.
+        // Compute the expected post-edit snapshot; it is committed to
+        // the controller state only after the host confirms the
+        // replaceRange actually applied (a failed accept must leave the
+        // snapshot aligned with document truth so the next edit
+        // classifies correctly — review S4, office-appliance P2).
         let characters = Array(document.text)
         let lower = plan.characterRange.lowerBound
         let upper = plan.characterRange.upperBound
@@ -311,13 +315,16 @@ final class CompletionPopupController {
         var updated = document
         updated.text = newText
         updated.caretCharacterIndex = newCaret
+
+        guard onReplaceText?(plan.scalarRange, plan.replacement) == true else {
+            return false
+        }
         document = updated
         hasDocumentSnapshot = true
 
         cancelDebounce()
         planner.reset()
         dismissSession()
-        onReplaceText?(plan.scalarRange, plan.replacement)
         return true
     }
 

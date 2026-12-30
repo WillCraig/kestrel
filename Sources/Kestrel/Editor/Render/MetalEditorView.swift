@@ -2744,6 +2744,11 @@ extension MetalEditorView {
     /// Applies a pointer/momentum scroll offset and redraws.
     func applyPointerScrollOffset(_ offset: CGPoint) {
         scrollOffset = pointerClampedScrollOffset(offset)
+        // The completion popup is caret-anchored on screen: reposition
+        // (or hide, when the caret left the viewport) on every scroll
+        // mutation, not just the clamp/pan paths (review blocker,
+        // office-appliance P2).
+        refreshCompletionPopup()
         requestRedraw(.full)
     }
 

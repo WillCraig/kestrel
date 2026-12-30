@@ -91,9 +91,16 @@ extension MetalEditorView {
             self?.refreshCompletionPopup()
         }
         completionPopupController.onReplaceText = { [weak self] range, replacement in
-            guard let self, let document = self.document, !document.isPreviewOnly else { return }
-            _ = try? CompletionAcceptPlanner.apply(
-                scalarRange: range, replacement: replacement, to: document)
+            guard let self, let document = self.document, !document.isPreviewOnly else {
+                return false
+            }
+            do {
+                _ = try CompletionAcceptPlanner.apply(
+                    scalarRange: range, replacement: replacement, to: document)
+                return true
+            } catch {
+                return false
+            }
         }
         completionPopupView.onPick = { [weak self] index in
             guard let self else { return }

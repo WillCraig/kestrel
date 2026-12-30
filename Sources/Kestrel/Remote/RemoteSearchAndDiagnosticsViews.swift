@@ -409,4 +409,3 @@ struct RemoteRenameSheet: View {
         if errorMessage == nil { dismiss() }
     }
 }
-

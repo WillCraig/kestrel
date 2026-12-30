@@ -351,8 +351,13 @@ final class CompletionPopupTests: XCTestCase {
             scheduler: { delay, work in scheduler.schedule(delay: delay, work: work) })
         controller.backend = backend
         controller.onReplaceText = { range, replacement in
-            _ = try? CompletionAcceptPlanner.apply(
-                scalarRange: range, replacement: replacement, to: document)
+            do {
+                _ = try CompletionAcceptPlanner.apply(
+                    scalarRange: range, replacement: replacement, to: document)
+                return true
+            } catch {
+                return false
+            }
         }
         controller.seedDocument(
             text: document.text, caretCharacterIndex: caretScalar,
@@ -386,6 +391,61 @@ final class CompletionPopupTests: XCTestCase {
         // Exactly one undo step restores the pre-accept text.
         _ = try document.undo()
         XCTAssertEqual(document.text, preAcceptText)
+    }
+
+    func testAcceptAfterTypedBufferIsSeparateUndoStepFromTyping() async throws {
+        // Review S5 (office-appliance P2): type `pri` through the
+        // document edit path (a groupable typing group, like real
+        // keystrokes), then accept — the accept must land as its own
+        // undo step: one undo restores the typed `pri`, a second
+        // removes the typing itself.
+        let document = NativeEditorDocument(
+            path: "/remote/ws/b.py", text: "value =  + other", baseline: .currentText)
+        try document.setCursor(at: ("value = " as NSString).length)
+        for scalar in "pri".unicodeScalars {
+            let caret = document.primarySelectionRange?.lowerBound ?? 0
+            _ = try document.replaceRange(
+                caret..<caret, with: String(scalar), groupableTyping: true)
+        }
+        XCTAssertEqual(document.text, "value = pri + other")
+
+        let backend = FakeCompletionBackend()
+        backend.fixedItems = [
+            completionItem("print", insertText: "print(${1:value})", detail: "builtin")
+        ]
+        let scheduler = ManualDebounceScheduler()
+        let clock = TestClock()
+        let controller = CompletionPopupController(
+            debounceMilliseconds: 300,
+            now: { clock.now },
+            scheduler: { delay, work in scheduler.schedule(delay: delay, work: work) })
+        controller.backend = backend
+        controller.onReplaceText = { range, replacement in
+            do {
+                _ = try CompletionAcceptPlanner.apply(
+                    scalarRange: range, replacement: replacement, to: document)
+                return true
+            } catch {
+                return false
+            }
+        }
+        controller.seedDocument(
+            text: document.text,
+            caretCharacterIndex: document.primarySelectionRange?.lowerBound ?? 0,
+            path: document.path, isRemote: true, isPreview: false)
+        controller.manualTrigger(
+            text: document.text,
+            caretCharacterIndex: document.primarySelectionRange?.lowerBound ?? 0,
+            path: document.path, isRemote: true, isPreview: false)
+        await expectEventually { controller.presentation.isVisible }
+
+        let preAcceptText = document.text
+        XCTAssertTrue(controller.acceptSelected())
+        XCTAssertEqual(document.text, "value = print(value) + other")
+        _ = try document.undo()
+        XCTAssertEqual(document.text, preAcceptText, "one undo restores the typed buffer")
+        _ = try document.undo()
+        XCTAssertEqual(document.text, "value =  + other", "a second undo removes the typing group")
     }
 
     // MARK: - Controller lifecycle

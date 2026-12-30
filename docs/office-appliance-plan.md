@@ -233,6 +233,32 @@ real Format Document. Add `textDocument/formatting` request in
 by rename), wire `editor.formatDocument`/`lsp.format`, delete the
 "not available yet" default for it. Any doubt → skip, note in PR.
 
+### P2 review adjudications (coordinator, 2026-12-30 — spec amendments)
+
+The independent P2 review (APPROVE-WITH-FIXES) flagged two deviations from
+the written spec; the coordinator ruled them improvements and amends the
+spec here so plan and code agree:
+
+1. **Non-identifier printable characters dismiss the popup** (spec §5.2/5.4
+   said "refilter"). Typing a space or punctuation ends the word being
+   completed — dismissing is the correct behavior; identifier characters and
+   Backspace still refilter locally. AMENDED: identifier chars + Backspace
+   refilter; other printable characters dismiss.
+2. **After an explicit Esc dismissal, auto-trigger stays suppressed** until
+   the next trigger character (`.` etc.), a new word start, or manual invoke
+   (spec §5.1 said auto-trigger on every identifier char). The user said "go
+   away" — re-popping on the very next keystroke would be hostile. AMENDED
+   as described.
+3. **Latest-wins in-flight semantics** accepted (a superseded request is not
+   cancelled but its response is discarded by generation — pinned by test);
+   noted instead of the literal "one in-flight request max".
+
+P2 review fixes applied by the coordinator: the popup now follows/hides on
+pointer + momentum + smooth-scroll movement (applyPointerScrollOffset refresh
+— was the review's blocker), a failed accept rolls the controller's document
+snapshot back (onReplaceText returns success), and the typed-buffer accept
+undo-separation is pinned by test.
+
 ## 6. Phase 3 — deletions (strictly sequential; one implementer; coordinator-only Package.swift/project.yml edits)
 
 After EACH sub-phase: code search shows no stale references, `scripts/dev.sh build`,
