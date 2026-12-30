@@ -2,11 +2,12 @@
 
 > **STATUS: PENDING.** No agent may ever mark this passed. This is the human
 > gate (issue #190): run it on the real iPad against the real Mac before the
-> office-appliance rescope is considered proven. Record pass/fail per line,
-> with a photo/screenshot where handy, and post the result on the PR.
+> office-appliance rescope is considered proven end-to-end. Record pass/fail
+> per line, with a photo/screenshot where handy, and post the result on
+> [issue #190](https://github.com/WillCraig/kestrel/issues/190).
 >
-> Companion doc: `docs/office-appliance-plan.md` (the plan). The PR that ships
-> the rescope links this file.
+> Companion doc: `docs/office-appliance-plan.md` (the plan). The rescope
+> shipped in PR #270 (merged 2026-12-30); this checklist is what remains.
 
 ## One-time Mac setup (do this before the first run)
 
@@ -28,7 +29,7 @@
 
    Generate `<token>` in the app (Remote Hosts) so it is stored in the iPad's
    Keychain, and put the same value in the daemon's environment.
-   A launchd example lives in the README once P4 lands.
+   A launchd example lives in the README under Remote workspaces.
 5. **A workspace to edit**: an Advent of Code Gradle project
    (`gradlew` + `build.gradle` at the root, `…/dayNN/DayNN.java`) plus at
    least one standalone Python file (`day01.py`) in the same root.
@@ -124,4 +125,5 @@
 | 8 Terminal git | | |
 | 9 Reconnect | | |
 
-Anything failing here goes back on the PR as a blocker before merge.
+Anything failing here becomes a fix (small ones in follow-up PRs) or a new
+issue; track overall progress on #190.

@@ -339,7 +339,7 @@ mocks, no new whole-document `setText` hacks, formatting changed lines only.
 - [x] Office loop proveable in simulator per phase gates; human checklist PENDING honestly
 - [x] Auto-pair works Vim on/off; completion popup replaces sheet UX (functional chain proven on sim; pixels pending hardware — see P5 compositing note)
 - [x] DAP gone; Git gone; exactly one transport; greps clean; build green
-- [x] Full gate counts in PR; one PR open (#270), branch pushed, NOT merged
+- [x] Full gate counts in PR; [#270](https://github.com/WillCraig/kestrel/pull/270) merged to `main` @ 3eb59b1c (2026-12-30)
 - [x] README matches shipped code; frozen issues closed with rationale; #190 open
 
 ## Phase status (coordinator log — update every phase)
@@ -469,7 +469,7 @@ fs/exec leg ran against a second tokenless listener on 127.0.0.1:7900.
       orphaned SSH Keychain identities (one-time cleanup),
       KeychainRemoteTokenStore round-trip test gap (pre-existing),
       Port/Username copy-vs-validation mismatch (cosmetic).
-- [x] P5 gates run with counts; screenshots captured; PR open, NOT merged.
+- [x] P5 gates run with counts; screenshots captured; PR #270 merged (human checklist still pending — #190).
       `scripts/test-gate.sh all` **PASS**: app unit test plan **1055/1055**,
       coverage ratchet PASS, UI test plan **8/8**; full engine suite
       **19/19 bundles, 2,090 XCTest tests, 0 failures** (exit 0); daemon

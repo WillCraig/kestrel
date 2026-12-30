@@ -28,8 +28,8 @@ tests required, no Zed code (ideas yes, source no — see
   `scripts/check-vendored-licenses.sh`). No new third-party Swift/SPM
   runtime dependencies, no libgit2 or other GPL/LGPL code.
 - **Shell code belongs in `Sources/Kestrel`**: UIKit/Metal views, input and
-  text-input protocols, scenes/windows, sidebar/inspector/find/tasks/
-  source-control/settings UI, accessibility, performance plumbing, and
+  text-input protocols, scenes/windows, sidebar/inspector/find/tasks/terminal/
+  remote/settings UI, accessibility, performance plumbing, and
   platform APIs (Files, Keychain, pasteboard, iCloud). Engine-facing
   adapters live in their feature folders under `Sources/Kestrel/` (e.g.
   `Search/EditorFindEngine`, `Tasks/RemoteTaskRunner`,

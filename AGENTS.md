@@ -1,6 +1,11 @@
 # kestrel — agent instructions
 
-See README.md for the project.
+See README.md for the project. Kestrel is scoped as a **personal office
+appliance** (iPad editor + Mac host over Tailscale; in-app Git/DAP/SSH are
+gone). Rescope plan: `docs/office-appliance-plan.md`. Real-device proof is
+**issue #190** / `docs/office-loop-checklist.md` (agents do not mark it
+passed). `docs/remote-security-design.md` is historical (pre-rescope Rust
+era); current transport/security copy lives in README.
 
 ## Testing map (fast loop)
 
