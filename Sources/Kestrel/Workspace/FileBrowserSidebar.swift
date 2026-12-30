@@ -592,7 +592,7 @@ struct RecentWorkspacesSection: View {
 
 /// Sidebar section header rendered as an ordinary first list row
 /// (issue #116). SwiftUI's native sidebar `Section` header text
-/// (`workspace.displayName`, "Open Documents", "Development") fails the
+/// (`workspace.displayName`, "Open Documents", "Remote Hosts") fails the
 /// strict Dynamic Type accessibility audit at iPad Air width ("font
 /// sizes are partially unsupported") even with an explicit scalable
 /// font in the header slot. An ordinary row passes that audit when the

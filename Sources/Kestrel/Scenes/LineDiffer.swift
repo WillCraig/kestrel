@@ -43,7 +43,12 @@ enum LineDiffer {
         var start = text.startIndex
         var index = text.startIndex
         while index < text.endIndex {
-            if text[index] == "\n" {
+            // A line ends at "\n" or the CRLF cluster "\r\n" — one
+            // Character in Swift, so comparing against "\n" alone would
+            // never match a CRLF file and return it as a single line
+            // (P3B review blocker).
+            let character = text[index]
+            if character == "\n" || character == "\r\n" {
                 let end = text.index(after: index)
                 lines.append(String(text[start..<end]))
                 start = end
@@ -104,8 +109,10 @@ enum LineDiffer {
     }
 
     /// Display hunks with `context` unchanged lines around each change;
-    /// change runs whose context windows overlap merge into one hunk.
+    /// change runs whose context windows overlap or touch
+    /// (`gap <= 2 * context`) merge into one hunk.
     static func displayHunks(old: String, new: String, context: Int = 3) -> [DiffHunk] {
+        let context = max(0, context)
         let oldLines = splitLines(old)
         let newLines = splitLines(new)
         let ops = self.ops(oldLines: oldLines, newLines: newLines)
@@ -137,23 +144,41 @@ enum LineDiffer {
         return merged.map { run in
             let start = max(0, run.lowerBound - context)
             let end = min(ops.count, run.upperBound + context)
+            // Lines consumed before this window begins: equals and
+            // removals advance the old side, equals and insertions the
+            // new side. Without this cursor a context-0 hunk that
+            // begins with a change would anchor its empty side at 0
+            // instead of at the insertion/deletion point
+            // (P3B review blocker).
+            var oldBefore = 0
+            var newBefore = 0
+            for op in ops[..<start] {
+                switch op {
+                case .equal: oldBefore += 1; newBefore += 1
+                case .delete: oldBefore += 1
+                case .insert: newBefore += 1
+                }
+            }
             return makeHunk(
                 ops: Array(ops[start..<end]),
                 oldLines: oldLines,
-                newLines: newLines)
+                newLines: newLines,
+                initialOld: oldBefore,
+                initialNew: newBefore)
         }
     }
 
     private static func makeHunk(
-        ops: [Op], oldLines: [String], newLines: [String]
+        ops: [Op], oldLines: [String], newLines: [String],
+        initialOld: Int, initialNew: Int
     ) -> DiffHunk {
         var lines: [DiffLine] = []
         var oldStart: Int?
         var oldEnd = 0
         var newStart: Int?
         var newEnd = 0
-        var insertionOld = 0
-        var insertionNew = 0
+        var insertionOld = initialOld
+        var insertionNew = initialNew
         var sawChange = false
 
         for op in ops {

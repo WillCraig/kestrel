@@ -131,7 +131,6 @@ targets:
     sources:
       - path: Tests/KestrelTests
         excludes:
-          - Fixtures/**
           # swift-snapshot-testing reference images (issue #261):
           # read/written in place by file path at test time, not
           # copied into the test bundle.

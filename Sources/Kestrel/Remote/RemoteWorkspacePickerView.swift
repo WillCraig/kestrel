@@ -46,7 +46,7 @@ struct RemoteWorkspacePickerView: View {
                         ContentUnavailableView(
                             "No Remote Hosts",
                             systemImage: "server.rack",
-                            description: Text("Add a Mac or Linux host in Remote Hosts (sidebar → Development) first, then open one of its folders here."))
+                            description: Text("Add a Mac or Linux host in Remote Hosts in the sidebar first, then open one of its folders here."))
                     }
                 } else {
                     hostSection

@@ -27,7 +27,7 @@ struct EditorStatusBarView: View {
     /// Single-row status line (desktop-chrome pass): a status
     /// line, not a second toolbar — Vim mode pill leading,
     /// then the current file (name only; the full path stays
-    /// the accessibility label), branch, and the problems
+    /// the accessibility label) and the problems
     /// count, with Ln/Col trailing. The debug-only layout-mode
     /// text and the wrapping full path are gone at standard
     /// sizes; accessibility sizes keep the two-row layout

@@ -2017,7 +2017,7 @@ public struct EditorWindowView: View {
         showBottomPanel(.run)
         guard let host = selectedHost else {
             taskRunner.failToStart(
-                message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
+                message: "No remote host configured. Add one under Sidebar → Remote Hosts, then run again.")
             return
         }
         taskRunner.run(
@@ -2119,7 +2119,7 @@ public struct EditorWindowView: View {
         showBottomPanel(.run)
         guard let host = selectedHost else {
             taskRunner.failToStart(
-                message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
+                message: "No remote host configured. Add one under Sidebar → Remote Hosts, then run again.")
             return
         }
         let steps = expandedTasks(
@@ -2153,7 +2153,7 @@ public struct EditorWindowView: View {
         showBottomPanel(.run)
         guard let host = selectedHost else {
             taskRunner.failToStart(
-                message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
+                message: "No remote host configured. Add one under Sidebar → Remote Hosts, then run again.")
             return
         }
         let resolved: (plan: RunPlanConfig, root: String, file: String)
@@ -2233,7 +2233,7 @@ public struct EditorWindowView: View {
         showBottomPanel(.run)
         guard let host = selectedHost else {
             taskRunner.failToStart(
-                message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
+                message: "No remote host configured. Add one under Sidebar → Remote Hosts, then run again.")
             return
         }
         _ = taskRunner.rerunLast(transport: makeExecTransport(host: host))
