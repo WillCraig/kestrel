@@ -106,6 +106,24 @@ final class BehaviourTests: XCTestCase {
         XCTAssertEqual(back, v2)
     }
 
+    // office-appliance P3A: capabilities JSON from an older daemon may still
+    // carry a "dap" key (the removed Debug Adapter capability). Decoding must
+    // ignore unknown keys rather than fail — old-daemon pong frames degrade
+    // to "no DAP", never to a decode error.
+    func testCapabilitiesJsonWithLegacyDapKeyDecodesAndIgnoresIt() throws {
+        let legacy: Capabilities = try decodeJSON(
+            #"{"exec":true,"pty":true,"lsp":true,"fs_read":true,"fs_write":true,"fs_watch":true,"search":true,"fs_mutate":true,"dap":true}"#
+        )
+        XCTAssertEqual(legacy, Capabilities.all())
+        let wire = encodeJSON(legacy)
+        XCTAssertFalse(wire.contains(#""dap""#), "the encoder must not emit the removed capability: \(wire)")
+        let minimalLegacy: Capabilities = try decodeJSON(
+            #"{"exec":false,"pty":false,"lsp":false,"fs_read":true,"fs_write":false,"fs_watch":false,"search":false,"dap":false}"#
+        )
+        XCTAssertTrue(minimalLegacy.fsRead)
+        XCTAssertFalse(minimalLegacy.fsMutate)
+    }
+
     // Port of behaviour.rs::v2_fs_mutations_are_gated_by_protocol_and_capability
     func testV2FsMutationsAreGatedByProtocolAndCapability() throws {
         let v2Cases: [Request] = [

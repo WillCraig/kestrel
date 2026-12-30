@@ -18,12 +18,11 @@
   "Packages/KestrelEngine/Sources/KestrelVim/Operator.swift": 1091,
   "Packages/KestrelEngine/Sources/KestrelVim/State.swift": 3349,
   "Packages/KestrelEngine/Sources/KestrelVim/State2.swift": 2636,
-  "Sources/Kestrel/Debug/RemoteDapSession.swift": 1279,
   "Sources/Kestrel/Editor/Native/NativeEditorDocument.swift": 1361,
   "Sources/Kestrel/Editor/Render/EditorFrameBuilder.swift": 1202,
-  "Sources/Kestrel/Editor/Render/MetalEditorView.swift": 2763,
+  "Sources/Kestrel/Editor/Render/MetalEditorView.swift": 2800,
   "Sources/Kestrel/Remote/SSHRemoteFrameChannel.swift": 1081,
   "Sources/Kestrel/Scenes/EditorWindowModel.swift": 1888,
-  "Sources/Kestrel/Scenes/EditorWindowView.swift": 5072,
+  "Sources/Kestrel/Scenes/EditorWindowView.swift": 4790,
   "Sources/Kestrel/Workspace/FileBrowserSidebar.swift": 1220
 }

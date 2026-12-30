@@ -2391,7 +2391,7 @@ public struct EditorWindowView: View {
         revealRequest = EditorRevealRequest(line: line, column: column)
     }
 
-    /// Opens a host path in the remote workspace (if not already    /// Opens a host path in the remote workspace (if not already
+    /// Opens a host path in the remote workspace (if not already
     /// open) and reports whether it now has a document. Used by
     /// problem and diagnostic jumps.
     private func openRemoteDocument(_ path: String) async -> Bool {
