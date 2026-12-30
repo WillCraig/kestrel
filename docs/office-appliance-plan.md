@@ -458,5 +458,15 @@ fs/exec leg ran against a second tokenless listener on 127.0.0.1:7900.
       Settings/Scenes/Tasks consumers; the live path is proven on
       iPad-Air-4-class simulator hardware (P0.2 spike), but the extraction is
       real budget this push should not spend. Follow-up noted for the PR.
-- [ ] P4 README verified claim-by-claim; issues closed; #190 commented.
+- [x] P4 README verified claim-by-claim; issues closed; #190 commented.
+      Frozen+closed with rationale: #224-233, #235-242, #243, #263. #190
+      open, commented with the checklist + plan links. README/CONTRIBUTING
+      rewritten (ad324d26): every sentence grep-verified — Vim section
+      corrected to the landed EditorVimSession cutover (the stale
+      "migration in progress" limit is gone), DAP/Git/SSH sections deleted,
+      TCP+token-over-Tailscale setup documented (launchd example, host
+      prerequisites), Known limits rewritten. Follow-ups noted for the PR:
+      orphaned SSH Keychain identities (one-time cleanup),
+      KeychainRemoteTokenStore round-trip test gap (pre-existing),
+      Port/Username copy-vs-validation mismatch (cosmetic).
 - [ ] P5 gates run with counts; screenshots captured; PR open, NOT merged.
