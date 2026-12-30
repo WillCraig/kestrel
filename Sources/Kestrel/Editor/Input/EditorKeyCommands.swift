@@ -38,6 +38,9 @@ public enum EditorKeyAction: String, CaseIterable {
     /// persisted settings. ⌘+/⌘− step by a point from the size on
     /// screen; ⌘0 returns to Dynamic Type.
     case increaseFontSize, decreaseFontSize, resetFontSize
+    /// Manual completion popup invoke (Ctrl+Space), office-appliance
+    /// phase 2. Works in both keymaps, including Vim insert mode.
+    case showCompletions
 }
 
 /// Modifier set mirroring `kestrel-commands`' `Modifiers` in
@@ -120,6 +123,7 @@ public struct EditorKeystroke: Hashable {
         case "backspace": return "\u{7F}"
         case "pageup": return "\u{F72C}"
         case "pagedown": return "\u{F72D}"
+        case "space": return " "
         // "-" cannot be written as a keystroke token ("cmd--"
         // splits into empty components), so the table spells it
         // "minus" (issue #45).
@@ -219,6 +223,8 @@ public enum EditorKeyCommands {
         RawBinding(keystroke: "ctrl-shift-g", action: .previousDiagnostic, title: "Previous Diagnostic"),
         RawBinding(keystroke: "ctrl-down", action: .nextSymbol, title: "Next Symbol"),
         RawBinding(keystroke: "ctrl-up", action: .previousSymbol, title: "Previous Symbol"),
+        // Manual completion popup (office-appliance phase 2).
+        RawBinding(keystroke: "ctrl-space", action: .showCompletions, title: "Show Completions"),
         // Find and project search (issue #37).
         RawBinding(keystroke: "cmd-f", action: .find, title: "Find"),
         RawBinding(keystroke: "cmd-g", action: .findNext, title: "Find Next"),

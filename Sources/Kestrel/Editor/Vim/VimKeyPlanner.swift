@@ -44,6 +44,9 @@ public enum VimRouteAction: Equatable {
     case completeCmdline
     /// Swallow the event, optionally explaining why in the output.
     case ignore(message: String?)
+    /// The completion popup wins this key: navigate, accept, or
+    /// dismiss only the popup (never feed the Vim engine).
+    case completionPopup(CompletionPopupKeyAction)
 }
 
 /// Routing inputs snapshot at event time.
@@ -58,10 +61,17 @@ public struct VimRouteContext: Equatable {
     /// Buffered mapping-prefix keys (Insert `jj`): while a mapping is
     /// pending the key must reach the engine so it can resolve it.
     public var pendingKeys: String
+    /// The caret completion popup is visible and owns its keys first.
+    public var popupVisible: Bool
 
     public init(
-        vimEnabled: Bool, mode: VimMode, hasMarkedText: Bool, cmdline: VimCmdline?,
-        autoPair: AutoPairContext? = nil, pendingKeys: String = ""
+        vimEnabled: Bool,
+        mode: VimMode,
+        hasMarkedText: Bool,
+        cmdline: VimCmdline?,
+        autoPair: AutoPairContext? = nil,
+        pendingKeys: String = "",
+        popupVisible: Bool = false
     ) {
         self.vimEnabled = vimEnabled
         self.mode = mode
@@ -69,11 +79,15 @@ public struct VimRouteContext: Equatable {
         self.cmdline = cmdline
         self.autoPair = autoPair
         self.pendingKeys = pendingKeys
+        self.popupVisible = popupVisible
     }
 
     public init(
-        vimEnabled: Bool, snapshot: VimSnapshot?, hasMarkedText: Bool,
-        autoPair: AutoPairContext? = nil
+        vimEnabled: Bool,
+        snapshot: VimSnapshot?,
+        hasMarkedText: Bool,
+        autoPair: AutoPairContext? = nil,
+        popupVisible: Bool = false
     ) {
         self.vimEnabled = vimEnabled
         self.mode = snapshot?.mode ?? .normal
@@ -81,6 +95,7 @@ public struct VimRouteContext: Equatable {
         self.cmdline = snapshot?.cmdline
         self.autoPair = autoPair
         self.pendingKeys = snapshot?.pendingKeys ?? ""
+        self.popupVisible = popupVisible
     }
 }
 
@@ -98,6 +113,10 @@ public enum VimKeyPlanner {
     /// Routes `insertText(_:)` (hardware typing, software keyboard,
     /// dictation). IME compositions never reach the engine.
     public static func routeInsertText(_ text: String, context: VimRouteContext) -> VimRouteAction {
+        if let popupKey = CompletionPopupKeyPlanner.insertText(
+            text, popupVisible: context.popupVisible && !context.hasMarkedText) {
+            return .completionPopup(popupKey)
+        }
         guard context.vimEnabled, !context.hasMarkedText else { return .fallThrough }
         if text == "\u{1B}" { return .feed([.esc]) }
         if text == "\n" || text == "\r" || text == "\r\n" { return .feed([.enter]) }
@@ -163,6 +182,13 @@ public enum VimKeyPlanner {
         isCommand: Bool,
         context: VimRouteContext
     ) -> VimRouteAction {
+        if !isCommand, !context.hasMarkedText,
+           let popupKey = CompletionPopupKeyPlanner.escapePress(
+               charactersIgnoringModifiers: charactersIgnoringModifiers,
+               isControl: isControl,
+               popupVisible: context.popupVisible) {
+            return .completionPopup(popupKey)
+        }
         guard context.vimEnabled, !isCommand, !context.hasMarkedText else {
             return .fallThrough
         }
@@ -181,6 +207,11 @@ public enum VimKeyPlanner {
         modifiers: EditorKeyModifiers,
         context: VimRouteContext
     ) -> VimRouteAction {
+        if !context.hasMarkedText, !modifiers.contains(.command),
+           let popupKey = CompletionPopupKeyPlanner.keyCommand(
+               action, popupVisible: context.popupVisible) {
+            return .completionPopup(popupKey)
+        }
         guard context.vimEnabled, !context.hasMarkedText else { return .fallThrough }
         guard !modifiers.contains(.command) else { return .fallThrough }
 
@@ -277,6 +308,11 @@ public enum VimKeyPlanner {
         case .toggleTerminal:
             // ⌘` (issue #192) is Cmd-modified too: the host owns
             // the terminal pane toggle.
+            return .fallThrough
+        case .showCompletions:
+            // Ctrl+Space is the app's manual completion invoke and
+            // works in every Vim mode (Insert included): hand it to
+            // the plain dispatch, which calls the popup controller.
             return .fallThrough
         }
     }

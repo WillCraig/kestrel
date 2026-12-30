@@ -9,7 +9,6 @@ struct EditorInspectorView: View {
     @ObservedObject var remoteSession: RemoteWorkspaceSession
     @ObservedObject var vimUI: VimUIState
     var panelBackground: Color
-    var onRequestCompletions: () -> Void
     var onRequestHover: () -> Void
     var onGoToDefinition: () -> Void
     var onRequestReferences: () -> Void
@@ -50,7 +49,6 @@ struct EditorInspectorView: View {
                 RemoteDiagnosticsSection(
                     lsp: lsp,
                     documentPath: document.path,
-                    onRequestCompletions: onRequestCompletions,
                     onRequestHover: onRequestHover,
                     onGoToDefinition: onGoToDefinition,
                     onRequestReferences: onRequestReferences,

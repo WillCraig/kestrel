@@ -308,8 +308,6 @@ public struct EditorWindowView: View {
     @State private var showFolderPicker = false
     @State private var showRemotePicker = false
     @State private var showRemoteSearch = false
-    @State private var showCompletions = false
-    @State private var completionItems: [RemoteCompletionItem] = []
     @State private var hoverCard: RemoteHoverInfo?
     @State private var hoverCardAnchor: CGPoint = .zero
     @State private var referenceItems: [RemoteReferenceItem] = []
@@ -324,6 +322,7 @@ public struct EditorWindowView: View {
     // view, and the picked-vimrc store.
     @StateObject private var vimUI = VimUIState()
     @State private var metalEditorRef = MetalEditorViewRef()
+    @State private var completionBackend = RemoteLspCompletionBackend()
     @State private var showVimrcPicker = false
     private let vimrcStore = VimrcStore()
     @Environment(\.dismiss) private var dismissWindow
@@ -399,7 +398,6 @@ public struct EditorWindowView: View {
                             remoteSession: remoteSession,
                             vimUI: vimUI,
                             panelBackground: panelBackground,
-                            onRequestCompletions: requestCompletions,
                             onRequestHover: requestHover,
                             onGoToDefinition: goToDefinition,
                             onRequestReferences: requestReferences,
@@ -689,11 +687,6 @@ public struct EditorWindowView: View {
         .sheet(isPresented: $showRemoteSearch) {
             RemoteSearchView(session: remoteSession) { hit in
                 openRemoteFile(hit.path)
-            }
-        }
-        .sheet(isPresented: $showCompletions) {
-            RemoteCompletionSheet(items: completionItems) { item in
-                insertCompletion(item)
             }
         }
         .sheet(isPresented: $showReferences) {
@@ -2005,6 +1998,7 @@ public struct EditorWindowView: View {
                 )
                 .accessibilityLabel("\(document.displayName) editor")
                 .accessibilityIdentifier("editor")
+                .onAppear { configureCompletionController() }
             } else {
                 let nativeDocument = model.nativeDocument(forPath: document.path)
                 TextEditor(text: Binding(
@@ -4337,36 +4331,25 @@ public struct EditorWindowView: View {
         }
     }
 
-    private func requestCompletions() {
-        guard let document = model.selectedDocument, document.isRemote,
-              let lsp = remoteSession.lspSession else { return }
-        let path = document.path
-        // Editor coordinates are 1-based characters; LSP wants
-        // 0-based line/character. (UTF-16 vs character units differ
-        // only outside the BMP; code at the caret is fine.)
-        let line = max(0, model.cursorLine - 1)
-        let character = max(0, model.cursorColumn - 1)
-        Task {
-            do {
-                completionItems = try await lsp.completion(
-                    path: path, line: line, character: character)
-            } catch {
-                completionItems = []
-                workspaceSession.errorMessage = "Couldn't get completions. \(error.localizedDescription)"
-            }
-            showCompletions = true
+    /// Wires the floating completion popup's controller to the remote
+    /// LSP session on the live editor view. The completion path is
+    /// as-you-type and asynchronous: no server/not-ready/error is a
+    /// silent no-op for auto-trigger, manual invokes may surface the
+    /// existing workspace error message.
+    private func configureCompletionController() {
+        guard let view = metalEditorRef.view else { return }
+        let session = remoteSession
+        completionBackend.lspProvider = { [weak session] in session?.lspSession }
+        let controller = view.completionPopupController
+        controller.backend = completionBackend
+        let workspace = workspaceSession
+        controller.onError = { [weak workspace] error in
+            workspace?.errorMessage = "Couldn't get completions. \(error.localizedDescription)"
         }
-    }
-
-    private func insertCompletion(_ item: RemoteCompletionItem) {
-        guard let document = model.selectedDocument,
-              document.isRemote, !document.isPreviewOnly else { return }
-        let newText = RemoteCompletionInserter.inserting(
-            item.insertionText, into: document.text,
-            atLine: model.cursorLine, column: model.cursorColumn)
-        if let native = model.nativeDocument(forPath: document.path),
-           !native.isPreviewOnly {
-            _ = try? native.setText(newText)
+        controller.onUnavailable = { [weak workspace, weak session] in
+            guard let workspace, workspace.errorMessage == nil else { return }
+            workspace.errorMessage = session?.errorMessage
+                ?? "No language server is running for this file."
         }
     }
 

@@ -343,17 +343,6 @@ final class RemoteHelpersTests: XCTestCase {
         XCTAssertEqual(SnippetExpander.expandedText("plainLabel"), "plainLabel")
     }
 
-    func testCompletionInserterOffsets() {
-        let text = "ab\ncd\nef"
-        XCTAssertEqual(RemoteCompletionInserter.inserting("X", into: text, atLine: 1, column: 1),
-                       "Xab\ncd\nef")
-        XCTAssertEqual(RemoteCompletionInserter.inserting("X", into: text, atLine: 2, column: 2),
-                       "ab\ncXd\nef")
-        XCTAssertEqual(RemoteCompletionInserter.inserting("X", into: text, atLine: 3, column: 99),
-                       "ab\ncd\nefX")
-        XCTAssertEqual(RemoteCompletionInserter.characterOffset(line: 2, column: 1, in: text), 3)
-    }
-
     func testLanguageServerSuggestions() {
         XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/Day01.java")?.program, "jdtls")
         XCTAssertEqual(RemoteLspConfiguration.languageID(forRemotePath: "/w/Day01.java"), "java")
@@ -366,17 +355,14 @@ final class RemoteHelpersTests: XCTestCase {
         XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/app.tsx")?.languageID, "typescriptreact")
         XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/app.js")?.languageID, "javascript")
         XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/app.jsx")?.languageID, "javascriptreact")
-        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.swift")?.program, "sourcekit-lsp")
-        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.swift")?.languageID, "swift")
-        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.rs")?.program, "rust-analyzer")
-        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.rs")?.languageID, "rust")
-        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.c")?.program, "clangd")
-        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.c")?.languageID, "c")
-        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.cpp")?.program, "clangd")
-        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.cpp")?.languageID, "cpp")
-        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.hpp")?.languageID, "cpp")
-        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.go")?.program, "gopls")
-        XCTAssertEqual(RemoteLspConfiguration.server(forRemotePath: "/w/main.go")?.languageID, "go")
+        // Office-appliance phase 2 trims the server registry to the
+        // office set: the Swift/Rust/C/C++/Go servers are gone.
+        for path in ["/w/main.swift", "/w/main.rs", "/w/main.c", "/w/main.h",
+                     "/w/main.cpp", "/w/main.cc", "/w/main.cxx", "/w/main.hpp",
+                     "/w/main.hh", "/w/main.go"] {
+            XCTAssertNil(RemoteLspConfiguration.server(forRemotePath: path), path)
+            XCTAssertEqual(RemoteLspConfiguration.languageID(forRemotePath: path), "plaintext", path)
+        }
         XCTAssertNil(RemoteLspConfiguration.server(forRemotePath: "/w/input.txt"))
         XCTAssertEqual(RemoteLspConfiguration.languageID(forRemotePath: "/w/input.txt"), "plaintext")
     }

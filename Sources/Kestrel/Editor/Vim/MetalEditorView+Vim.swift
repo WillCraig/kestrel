@@ -251,7 +251,8 @@ extension MetalEditorView {
         VimRouteContext(
             vimEnabled: vimEnabled,
             snapshot: vimController?.lastSnapshot,
-            hasMarkedText: isMarkedTextComposing)
+            hasMarkedText: isMarkedTextComposing,
+            popupVisible: hasVisibleCompletionPopup)
     }
 
     // MARK: - Auto-pair (office-appliance P1)
@@ -339,14 +340,24 @@ extension MetalEditorView {
     }
 
     /// `insertText` interception. True when Vim consumed the event.
+    /// The completion popup wins Enter/Tab/Esc even when Vim is off;
+    /// printable characters fall through to the normal typing path
+    /// (Vim insert or plain) and the popup refilters on document change.
+    /// Auto-pair inputs are attached only while Vim is on: the plain
+    /// path consults the same planner separately after this returns
+    /// false, so Vim-off keystrokes must not pay the text scan twice.
     func handleVimInsertTextIfNeeded(_ textToInsert: String) -> Bool {
-        guard vimEnabled, vimController != nil, !isMarkedTextComposing else {
-            return false
-        }
+        guard !isMarkedTextComposing else { return false }
         var context = vimRouteContext()
-        context.autoPair = autoPairContextIfEnabled()
-        return executeVimRoute(VimKeyPlanner.routeInsertText(
-            textToInsert, context: context))
+        if vimEnabled {
+            context.autoPair = autoPairContextIfEnabled()
+        }
+        let action = VimKeyPlanner.routeInsertText(textToInsert, context: context)
+        if case .completionPopup = action {
+            return executeVimRoute(action)
+        }
+        guard vimEnabled, vimController != nil else { return false }
+        return executeVimRoute(action)
     }
 
     /// `deleteBackward` interception.
@@ -360,21 +371,28 @@ extension MetalEditorView {
     }
 
     /// Hardware-key press interception (Esc family only; see
-    /// `VimKeyPlanner.routePress`).
+    /// `VimKeyPlanner.routePress`). Esc dismisses a visible completion
+    /// popup first — in Vim insert mode too, leaving the mode unchanged
+    /// — even when Vim is off.
     func handleVimPress(_ press: UIPress) -> Bool {
-        guard vimEnabled, vimController != nil else { return false }
         let characters = press.key?.charactersIgnoringModifiers ?? ""
         let isControl = press.key?.modifierFlags.contains(.control) ?? false
         if isMarkedTextComposing {
+            guard vimEnabled, vimController != nil else { return false }
             // Swallow Esc-family presses while composing so the IME
             // keeps its marked span; never feed Vim mid-composition.
             return characters == "\u{1B}" || (isControl && characters == "[")
         }
-        return executeVimRoute(VimKeyPlanner.routePress(
+        let action = VimKeyPlanner.routePress(
             charactersIgnoringModifiers: characters,
             isControl: isControl,
             isCommand: press.key?.modifierFlags.contains(.command) ?? false,
-            context: vimRouteContext()))
+            context: vimRouteContext())
+        if case .completionPopup = action {
+            return executeVimRoute(action)
+        }
+        guard vimEnabled, vimController != nil else { return false }
+        return executeVimRoute(action)
     }
 
     /// `handleEditorKeyCommand` interception. True when Vim
@@ -429,6 +447,9 @@ extension MetalEditorView {
             if let message {
                 onVimEffects?([.message(message)], vimController?.lastSnapshot)
             }
+            return true
+        case .completionPopup(let key):
+            performCompletionPopupKey(key)
             return true
         }
     }

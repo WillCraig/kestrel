@@ -190,48 +190,12 @@ enum RemoteLspConfiguration {
         case "tsx": return Server(program: "typescript-language-server", args: ["--stdio"], languageID: "typescriptreact")
         case "js": return Server(program: "typescript-language-server", args: ["--stdio"], languageID: "javascript")
         case "jsx": return Server(program: "typescript-language-server", args: ["--stdio"], languageID: "javascriptreact")
-        case "swift": return Server(program: "sourcekit-lsp", args: [], languageID: "swift")
-        case "rs": return Server(program: "rust-analyzer", args: [], languageID: "rust")
-        case "c", "h": return Server(program: "clangd", args: [], languageID: "c")
-        case "cpp", "cc", "cxx", "hpp", "hh": return Server(program: "clangd", args: [], languageID: "cpp")
-        case "go": return Server(program: "gopls", args: [], languageID: "go")
         default: return nil
         }
     }
 
     static func languageID(forRemotePath path: String) -> String {
         server(forRemotePath: path)?.languageID ?? "plaintext"
-    }
-}
-
-/// Character-offset insertion used to apply a completion at the caret.
-/// Line/column are the window model's 1-based character coordinates
-/// (line 1, column 1 = caret before the first character).
-enum RemoteCompletionInserter {
-    static func characterOffset(line: Int, column: Int, in text: String) -> Int {
-        let targetLine = max(0, line - 1)
-        let targetColumn = max(0, column - 1)
-        var currentLine = 0
-        var currentColumn = 0
-        var offset = 0
-        for character in text {
-            if currentLine == targetLine && currentColumn >= targetColumn { break }
-            offset += 1
-            if character == "\n" {
-                currentLine += 1
-                currentColumn = 0
-            } else {
-                currentColumn += 1
-            }
-        }
-        return offset
-    }
-
-    static func inserting(_ insertion: String, into text: String, atLine line: Int, column: Int) -> String {
-        let offset = characterOffset(line: line, column: column, in: text)
-        let index = text.index(text.startIndex, offsetBy: offset,
-                               limitedBy: text.endIndex) ?? text.endIndex
-        return text[..<index] + insertion + text[index...]
     }
 }
 

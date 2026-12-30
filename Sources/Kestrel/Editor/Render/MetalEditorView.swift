@@ -425,6 +425,7 @@ public final class MetalEditorView: UIView {
             // recomputed under the new theme (issue #45).
             geometryAdapter.invalidateLayoutCaches()
             requestRedraw(.full)
+            refreshCompletionPopup()
         }
     }
 
@@ -526,6 +527,7 @@ public final class MetalEditorView: UIView {
         geometryAdapter.invalidateLayoutCaches()
         clampScrollOffset()
         refreshTouchOverlays()
+        refreshCompletionPopup()
         // Issue #41: char advance/line height just changed, so
         // the Vim page/wrap sizes must be recomputed now (the
         // bounds may be unchanged, so layoutSubviews may not
@@ -615,6 +617,10 @@ public final class MetalEditorView: UIView {
     let selectionStartHandleView = SelectionHandleView(kind: .start)
     let selectionEndHandleView = SelectionHandleView(kind: .end)
     let pencilHoverPreviewView = PencilHoverPreviewView()
+    /// Caret completion popup overlay + coordination logic
+    /// (office-appliance phase 2).
+    let completionPopupView = CompletionPopupView()
+    let completionPopupController = CompletionPopupController()
     var touchPressState = TouchPressState()
     var tapSequenceTracker = TapSequenceTracker()
     var loupeTimer: Timer?
@@ -669,6 +675,7 @@ public final class MetalEditorView: UIView {
         }
         installTouchSupport()
         installPointerSupport()
+        installCompletionPopupOverlay()
         NotificationCenter.default.addObserver(
             self, selector: #selector(contentSizeCategoryChanged),
             name: UIContentSizeCategory.didChangeNotification, object: nil)
@@ -747,6 +754,10 @@ public final class MetalEditorView: UIView {
             }
             restoreVimPreservedSelection(preservedSelection)
             seedObservedDocumentState()
+            completionPopupController.seedDocument(
+                text: text, caretCharacterIndex: caretCharIndex,
+                path: newDocument.path, isRemote: newDocument.isRemote,
+                isPreview: newDocument.isPreviewOnly)
             updateAccessibility()
             accessibilityCustomActions = makeEditorAccessibilityActions()
             refreshTouchOverlays()
@@ -832,6 +843,8 @@ public final class MetalEditorView: UIView {
         smoothScrollAnimation = nil
         cancelMomentum()
         scrollOffset = .zero
+        completionPopupController.reset()
+        completionPopupView.hide()
     }
 
     func clearVimTransientState() {
@@ -1128,6 +1141,14 @@ public final class MetalEditorView: UIView {
         lastObservedSelectionAnchor = selection?.anchor
         lastObservedSelectionHead = selection?.head
 
+        if bufferChanged || selectionChanged {
+            completionPopupController.documentDidChange(
+                text: text, caretCharacterIndex: caretCharIndex,
+                path: document.path, isRemote: document.isRemote,
+                isPreview: document.isPreviewOnly)
+            refreshCompletionPopup()
+        }
+
         guard viewMutationDepth == 0 else { return }
 
         if bufferChanged || foldChanged || wrapChanged {
@@ -1256,6 +1277,7 @@ public final class MetalEditorView: UIView {
         }
         clampScrollOffset()
         refreshTouchOverlays()
+        refreshCompletionPopup()
         // Issue #41: keep the Vim engine's page/wrap sizes
         // matched to the viewport (no-op when Vim is off).
         syncVimViewportIfNeeded()
@@ -1723,6 +1745,7 @@ public final class MetalEditorView: UIView {
         let maxY = max(0, content.height - bounds.height)
         scrollOffset = CGPoint(x: min(max(scrollOffset.x, 0), maxX),
                                y: min(max(scrollOffset.y, 0), maxY))
+        refreshCompletionPopup()
     }
 
     @objc private func handleScrollPan(_ gesture: UIPanGestureRecognizer) {
