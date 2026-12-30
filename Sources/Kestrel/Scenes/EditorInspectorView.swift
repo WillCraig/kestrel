@@ -1,11 +1,10 @@
 import SwiftUI
 
-/// Editor inspector chrome (issue #262): the selected-file / branch /
+/// Editor inspector chrome (issue #262): the selected-file /
 /// diagnostics / Vim panel extracted from `EditorWindowView`. The old
 /// `inspector(mode:)` never read its mode, so it is not an input here.
 struct EditorInspectorView: View {
     @ObservedObject var model: EditorWindowModel
-    @ObservedObject var sourceControl: SourceControlModel
     @ObservedObject var remoteSession: RemoteWorkspaceSession
     @ObservedObject var vimUI: VimUIState
     var panelBackground: Color
@@ -38,9 +37,6 @@ struct EditorInspectorView: View {
                         inspectorRow("Editor mode", document.degradation.displayName)
                     }
                 }
-            }
-            if let branchName = sourceControl.currentBranch?.name {
-                inspectorRow("Branch", branchName)
             }
             if let document = model.selectedDocument,
                document.isRemote,

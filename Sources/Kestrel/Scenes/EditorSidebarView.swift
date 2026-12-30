@@ -9,7 +9,6 @@ struct EditorSidebarView: View {
     @ObservedObject var remoteSession: RemoteWorkspaceSession
     @ObservedObject var workspaceSession: WorkspaceSession
     @ObservedObject var treeStore: WorkspaceTreeStore
-    @ObservedObject var sourceControl: SourceControlModel
     @ObservedObject var remoteStore: RemoteHostStore
     var isScratchpadWorkspaceCurrent: Bool
     var isLocalOnly: Bool
@@ -28,10 +27,8 @@ struct EditorSidebarView: View {
     var onNewFolder: (URL) -> Void
     var onRename: (URL, String) -> Void
     var onRequestDelete: (URL) -> Void
-    var onCloneRepository: () -> Void
     var onOpenRecent: (RecentWorkspace) -> Void
     var onOpenAsWorkspace: (URL) -> Void
-    var onShowGitCredentials: () -> Void
     var onOpenInNewWindow: (FileReference) -> Void
 
     @Environment(\.openWindow) private var openWindow
@@ -80,8 +77,7 @@ struct EditorSidebarView: View {
             } else {
                 WorkspaceEmptySection(
                     session: workspaceSession,
-                    onOpenFolder: onOpenFolder,
-                    onClone: onCloneRepository
+                    onOpenFolder: onOpenFolder
                 )
                 RecentWorkspacesSection(session: workspaceSession, onOpenRecent: onOpenRecent)
             }
@@ -142,59 +138,6 @@ struct EditorSidebarView: View {
                         isSelected ? Color.primary.opacity(0.12) : panelBackground)
                 }
             }
-            Section {
-                SidebarSectionHeaderRow(title: "Development")
-                // Additive change for issue #12: source-control panel
-                // (Sources/Kestrel/SourceControl/) driven by the open
-                // workspace folder.
-                NavigationLink {
-                    SourceControlPanel(
-                        model: sourceControl,
-                        workspaceRoot: workspaceSession.openWorkspace?.url,
-                        onOpenFolder: onOpenFolder,
-                        onClone: onCloneRepository,
-                        onShowCredentials: onShowGitCredentials
-                    )
-                } label: {
-                    // Issue #98: a `Label` inside a sidebar List
-                    // NavigationLink left the StaticText partially
-                    // unsupported in the strict Dynamic Type audit
-                    // ("Source Control" when the row is on screen);
-                    // the hidden icon + directly-styled Text with an
-                    // explicit label is the passing sidebar-row shape
-                    // (see DirectoryRow).
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.triangle.branch")
-                            .font(.subheadline)
-                            .accessibilityHidden(true)
-                        Text("Source Control")
-                            .font(.subheadline)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityLabel("Source Control")
-                    }
-                }
-                .badge(sourceControl.changeCount)
-                .accessibilityIdentifier("sidebar.sourceControl")
-                .accessibilityLabel("Source Control, \(sourceControl.changeCount) changes")
-                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
-                .listRowSeparator(.hidden)
-                Button {
-                    onShowGitCredentials()
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "key")
-                            .font(.subheadline)
-                            .accessibilityHidden(true)
-                        Text("Credentials & SSH Keys")
-                            .font(.subheadline)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityLabel("Credentials and SSH keys")
-                    }
-                }
-                .accessibilityIdentifier("sidebar.gitCredentials")
-                .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
-                .listRowSeparator(.hidden)
-            }
             // Issue #84: Remote Hosts gets its own section — as the
             // second NavigationLink in one section its text stayed
             // on a non-scaling font in the accessibility audit
@@ -205,8 +148,8 @@ struct EditorSidebarView: View {
                     RemoteHostsView()
                         .environmentObject(remoteStore)
                 } label: {
-                    // Issue #98: direct scalable text (not Label), same
-                    // sidebar-row shape as Source Control above.
+                    // Issue #98: direct scalable text (not Label), the
+                    // passing sidebar-row shape (see DirectoryRow).
                     HStack(spacing: 6) {
                         Image(systemName: "server.rack")
                             .font(.subheadline)
@@ -221,7 +164,7 @@ struct EditorSidebarView: View {
                 .listRowInsets(EdgeInsets(top: 2, leading: 12, bottom: 2, trailing: 8))
                 .listRowSeparator(.hidden)
                 // Issue #98/#259: direct scalable Text (not Label),
-                // same sidebar-row shape as Source Control above —
+                // the passing sidebar-row shape —
                 // Label rows here fail the strict Dynamic Type audit
                 // ("Open Remote Folder…" was flagged on the direct-
                 // launch audit screen, issue #259).

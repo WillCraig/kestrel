@@ -8,7 +8,6 @@ struct EditorStatusBarView: View {
     var mode: AdaptiveLayoutMode
     @ObservedObject var model: EditorWindowModel
     @ObservedObject var vimUI: VimUIState
-    @ObservedObject var sourceControl: SourceControlModel
     @ObservedObject var taskRunner: TaskRunViewModel
     var panelBackground: Color
     var vimModeColor: Color
@@ -66,13 +65,6 @@ struct EditorStatusBarView: View {
                                 .lineLimit(1)
                         }
                     }
-                }
-                if let branchName = sourceControl.currentBranch?.name {
-                    Label(branchName, systemImage: "arrow.triangle.branch")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .accessibilityLabel("Branch \(branchName)")
                 }
                 if !taskRunner.problems.isEmpty {
                     Button {
@@ -156,7 +148,7 @@ struct EditorStatusBarView: View {
 
 // MARK: - Previews (issue #261)
 
-/// Preview host with the default models (no branch/problems
+/// Preview host with the default models (no problems
 /// fixtures — the gated snapshot suite drives those). Quick
 /// visual checks via the Xcode MCP preview tool; see
 /// docs/testing.md.
@@ -164,7 +156,6 @@ private struct EditorStatusBarPreview: View {
     @StateObject private var model = EditorWindowModel()
     @StateObject private var vimUI = VimUIState(
         defaults: UserDefaults(suiteName: "kestrel.preview.statusbar") ?? .standard)
-    @StateObject private var sourceControl = SourceControlModel()
     @StateObject private var taskRunner = TaskRunViewModel()
     var isLightTheme: Bool
 
@@ -173,7 +164,6 @@ private struct EditorStatusBarPreview: View {
             mode: .regular,
             model: model,
             vimUI: vimUI,
-            sourceControl: sourceControl,
             taskRunner: taskRunner,
             panelBackground: SidebarChrome.panelBackground(
                 isLightTheme: isLightTheme, increasedContrast: false),

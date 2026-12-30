@@ -160,13 +160,7 @@ public struct EditorWindowView: View {
     }
 
     @StateObject private var remoteStore = RemoteHostStore(deferLoadUntilNeeded: true)
-    // Additive change for issue #12: the source-control model lives
-    // with the window so the sidebar badge and panel share state.
-    @StateObject private var sourceControl = SourceControlModel()
-    @StateObject private var cloneModel = RepositoryCloneModel()
     @StateObject private var remoteSession = RemoteWorkspaceSession()
-    @State private var showCloneRepository = false
-    @State private var showGitCredentials = false
     /// First-use SSH host-key trust prompts for task runs started
     /// from this window (workspace connects present from the picker,
     /// which owns its own coordinator).
@@ -389,7 +383,6 @@ public struct EditorWindowView: View {
                         Divider()
                         EditorInspectorView(
                             model: model,
-                            sourceControl: sourceControl,
                             remoteSession: remoteSession,
                             vimUI: vimUI,
                             panelBackground: panelBackground,
@@ -468,7 +461,6 @@ public struct EditorWindowView: View {
                     mode: mode,
                     model: model,
                     vimUI: vimUI,
-                    sourceControl: sourceControl,
                     taskRunner: taskRunner,
                     panelBackground: panelBackground,
                     vimModeColor: vimModeColor,
@@ -495,7 +487,7 @@ public struct EditorWindowView: View {
             // leading sidebar toggle, the centered search pill
             // and the tiered primary actions (issue #96 policy
             // unchanged), Zed-style. The NavigationStack stays
-            // for sidebar pushes (Source Control, Remote Hosts),
+            // for sidebar pushes (Remote Hosts),
             // which show their own bar with a back button.
             // Tab keyboard shortcuts (issue #32) still live in
             // `tabShortcutButtons` (background, below), never in
@@ -624,25 +616,6 @@ public struct EditorWindowView: View {
                 },
                 onCancel: { showFolderPicker = false }
             )
-        }
-        .sheet(isPresented: $showCloneRepository) {
-            CloneRepositoryView(model: cloneModel) { destination in
-                requestOpenFolder(destination)
-            }
-        }
-        .sheet(isPresented: $showGitCredentials, onDismiss: {
-            attachSourceControlRemote()
-        }) {
-            NavigationStack {
-                GitCredentialsView()
-                    .environmentObject(remoteStore)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Done") { showGitCredentials = false }
-                                .accessibilityIdentifier("gitCredentials.done")
-                        }
-                    }
-            }
         }
         .sheet(isPresented: $showRemotePicker) {
             RemoteWorkspacePickerView(
@@ -1007,21 +980,6 @@ public struct EditorWindowView: View {
             }
         }
         .remoteHostKeyPromptSheet(coordinator: hostKeyPrompts)
-        .onAppear {
-            // S9 source-control cutover: wire the app's Keychain SSH
-            // identities, known-hosts pins and host-key prompt into the
-            // pure-Swift git transport.
-            attachSourceControlRemote()
-        }
-        // Load the repository status as soon as a workspace opens so
-        // the sidebar's Source Control badge is truthful before the
-        // panel is ever visited (it used to read 0 until refreshed).
-        .task(id: workspaceSession.openWorkspace?.url) {
-            await sourceControl.load(root: workspaceSession.openWorkspace?.url)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .gitCredentialsChanged)) { _ in
-            attachSourceControlRemote()
-        }
         .onChange(of: workspaceSession.openWorkspace?.url) { _, newURL in
             refreshAvailableTasks()
             // Issue #43: a new folder starts with an empty tree and
@@ -1455,7 +1413,6 @@ public struct EditorWindowView: View {
             remoteSession: remoteSession,
             workspaceSession: workspaceSession,
             treeStore: treeStore,
-            sourceControl: sourceControl,
             remoteStore: remoteStore,
             isScratchpadWorkspaceCurrent: isScratchpadWorkspaceCurrent,
             isLocalOnly: scratchpadIsLocalOnly,
@@ -1478,10 +1435,8 @@ public struct EditorWindowView: View {
             },
             onRename: { url, name in performRenameEntry(url, to: name) },
             onRequestDelete: requestDeleteEntry,
-            onCloneRepository: { showCloneRepository = true },
             onOpenRecent: requestOpenRecent,
             onOpenAsWorkspace: { url in requestOpenFolder(url) },
-            onShowGitCredentials: { showGitCredentials = true },
             onOpenInNewWindow: openFileInNewWindow)
     }
 
@@ -2779,20 +2734,8 @@ public struct EditorWindowView: View {
             // disk prompts reload / keep mine / view diff instead
             // of waiting silently for the next save attempt.
             presentExternalConflictsIfNeeded()
-            refreshSourceControlIfReady()
         }
         updateDirectoryWatch()
-    }
-
-    /// Re-scans git status after a file-system mutation so the
-    /// sidebar badge keeps up with saves and external changes. Only
-    /// refreshes an already-loaded repository; the workspace-change
-    /// `.task(id:)` owns the initial load.
-    private func refreshSourceControlIfReady() {
-        guard sourceControl.loadState == .ready, !sourceControl.isWorking else { return }
-        Task { @MainActor in
-            await sourceControl.refresh()
-        }
     }
 
     /// Creates the named file/folder, refreshes the parent listing,
@@ -2807,7 +2750,6 @@ public struct EditorWindowView: View {
             treeStore.expand(directory)
             treeStore.reload(directory)
             refreshWorkspaceFileCache()
-            refreshSourceControlIfReady()
             if isFolder {
                 EditorAccessibilityAnnouncer.announce("Created folder \(url.lastPathComponent).")
             } else {
@@ -2845,7 +2787,6 @@ public struct EditorWindowView: View {
             }
             treeStore.reload(url.deletingLastPathComponent())
             refreshWorkspaceFileCache()
-            refreshSourceControlIfReady()
             EditorAccessibilityAnnouncer.announce("Renamed to \(newURL.lastPathComponent).")
         } catch {
             workspaceSession.errorMessage = error.localizedDescription
@@ -2887,7 +2828,6 @@ public struct EditorWindowView: View {
             treeStore.removeState(under: url)
             treeStore.reload(url.deletingLastPathComponent())
             refreshWorkspaceFileCache()
-            refreshSourceControlIfReady()
             EditorAccessibilityAnnouncer.announce("Deleted \(url.lastPathComponent).")
         } catch {
             workspaceSession.errorMessage = error.localizedDescription
@@ -3217,23 +3157,6 @@ public struct EditorWindowView: View {
         }
     }
 
-    /// Wires the window's remote/Keychain stores into source control and the
-    /// clone model, honoring the user's chosen SSH key for git (if any).
-    private func attachSourceControlRemote() {
-        remoteStore.ensureLoaded()
-        let preferred = UserDefaults.standard
-            .string(forKey: SourceControlSSHAuthProvider.gitSSHKeyDefaultsKey)
-            .flatMap { $0.isEmpty ? nil : UUID(uuidString: $0) }
-        sourceControl.attach(
-            remoteStore: remoteStore,
-            promptCoordinator: hostKeyPrompts,
-            preferredKeyID: preferred)
-        cloneModel.attach(
-            remoteStore: remoteStore,
-            promptCoordinator: hostKeyPrompts,
-            preferredKeyID: preferred)
-    }
-
     /// Opens a picked folder, prompting first when the current
     /// folder holds unsaved edits.
     private func requestOpenFolder(_ url: URL) {
@@ -3305,7 +3228,6 @@ public struct EditorWindowView: View {
                 allSaved = false
             }
         }
-        if allSaved { refreshSourceControlIfReady() }
         return allSaved
     }
 
@@ -3914,7 +3836,6 @@ public struct EditorWindowView: View {
             // beyond the dirty marker clearing — announce it so
             // VoiceOver users get the same confirmation.
             EditorAccessibilityAnnouncer.announce("Saved \(selected.displayName).")
-            refreshSourceControlIfReady()
             return true
         }
         // Issue #73: a refused save over an unresolved iCloud
@@ -3942,7 +3863,6 @@ public struct EditorWindowView: View {
         guard let selected = model.selectedDocument else { return }
         if await model.saveDocumentAsync(forPath: selected.path) {
             EditorAccessibilityAnnouncer.announce("Saved \(selected.displayName).")
-            if !selected.isRemote { refreshSourceControlIfReady() }
             if selected.isRemote, let lsp = remoteSession.lspSession, lsp.isReady,
                let freshText = model.document(forPath: selected.path)?.text {
                 try? await lsp.didChange(path: selected.path, text: freshText)
