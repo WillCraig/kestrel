@@ -440,8 +440,23 @@ fs/exec leg ran against a second tokenless listener on 127.0.0.1:7900.
       ChromeSnapshot 4/4, RemoteTests 151/151, ProjectTests 83/83, file-size
       + grep gates clean. Tracked for later: Frameworks/KestrelCore.xcframework
       headers still export kestrel_git C API (legacy binary, out of scope).
-- [ ] P3C transport deleted per P0.2 decision; greps clean; build green.
-- [ ] P3D decision recorded (delete/freeze).
-- [ ] P3E decision recorded (delete/defer).
+- [x] P3C transport deleted per P0.2 decision; greps clean; build green.
+      99cd2408: KestrelSSH engine (6,448 lines), app SSH surface (keys,
+      known-hosts, prompts, key UI), host-store key machinery, RemoteHost.keyID
+      all gone; factory relocated TCP-only; token machinery intact with
+      distinct auth-failure reporting; coordinator manifests + EditorWindowView
+      wiring folded in (builds standalone). Gates: build green, RemoteWorkspace
+      10/10, RemoteTests 11/11, RemoteTaskRunner 26/26, LaunchPerf 19/19,
+      engine RemoteTests 128, RemoteProto 31/31, daemon 7/7, file-size + SSH
+      grep gates clean. Old persisted hosts with keyID still decode (pinned).
+- [x] P3D decision recorded: **FREEZE the project-search panel** (and the
+      ⌘⇧F wiring) — high coupling, works today, off the office-loop critical
+      path; in-file find and the KestrelSearch engine (⌘P) stay as-is.
+- [x] P3E decision recorded: **DEFER the legacy render deletion**
+      (EditorFrameBuilder/DisplayListCodec/MetalDisplayListRenderer, 2,146
+      lines) — it sits behind a Theme/splitLines extraction refactor touching
+      Settings/Scenes/Tasks consumers; the live path is proven on
+      iPad-Air-4-class simulator hardware (P0.2 spike), but the extraction is
+      real budget this push should not spend. Follow-up noted for the PR.
 - [ ] P4 README verified claim-by-claim; issues closed; #190 commented.
 - [ ] P5 gates run with counts; screenshots captured; PR open, NOT merged.
