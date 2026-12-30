@@ -1,0 +1,334 @@
+# Kestrel office-appliance plan
+
+- Branch: `harness/office-appliance` (from `origin/main` @ `396bf1c9`, 2026-12-30)
+- Coordinator: GLM 5.3 (T3 Code session); implementers: DeepSeek delegates.
+- One branch, one major push, one PR. Will reviews; the PR is NOT self-merged.
+- Status lives in "Phase status" at the bottom; keep it updated every phase so a
+  fresh session can resume from this file + `git log` alone.
+
+## 0. Mission (one paragraph)
+
+Kestrel stops trying to be a general developer editor. It becomes a personal
+office appliance: Will opens his iPad in the office, connects over Tailscale
+to his Mac host daemon, edits Advent of Code / LeetCode files with (mostly)
+Vim, gets LSP suggestions, presses ⌘R, reads output, done. Everything that
+does not serve that loop is deleted or frozen. Success = that loop is proven
+in the simulator by agents and on the real iPad by Will (human gate, §7).
+
+## 1. Rules that bind every agent
+
+- Branch: `harness/office-appliance`, created from `origin/main` in your
+  assigned worktree. Never work on `main`. Record starting HEAD SHA.
+- Read `AGENTS.md` and `README.md` first. Testing map (from AGENTS.md):
+  engine `scripts/dev.sh engine <filter>` (no sim); app unit
+  `scripts/dev.sh unit <filter>` (one test, gate iPad); UI
+  `scripts/dev.sh ui <filter>`; compile-only `scripts/dev.sh build`;
+  final gate `scripts/test-gate.sh all`. Heavy jobs are serialized Mac-wide
+  via `scripts/with-apple-job-lock.py` — one at a time, never parallel UI
+  tests. Batch related fixes before retesting. Format only changed lines.
+  Flake rule: rerun only that test once on same build; same failure ×2 → stop,
+  inspect artifacts, coordinator reassesses.
+- Check disk first (`df`). Under 20 GiB free: clean your own artifacts or stop
+  and report.
+- Commit per sub-phase (bisectable history; deletions are their own commits).
+  Push after every phase commit — WIP pushes are expected. Suggested subjects:
+  `feat(editor): auto-pair brackets (office-appliance P1)`,
+  `feat(lsp): caret completion popup (office-appliance P2)`,
+  `chore(ipad): remove DAP/debug (office-appliance P3A)`, etc. Body line:
+  `Phase N of docs/office-appliance-plan.md.`
+- Never commit secrets/tokens/Keychain exports, generated
+  `Kestrel.xcodeproj`/`Info.plist` (gitignored; run `xcodegen generate` if
+  `project.yml` changes), `.build/`, DerivedData. No new dependencies without
+  coordinator approval; permissive licenses only (`LICENSING.md`).
+- NO Zed code, ever — no copying/translating/paraphrasing Zed source, tests,
+  or query files. Ideas only.
+- Coordinator-only files (implementers propose changes, coordinator applies):
+  `Packages/KestrelEngine/Package.swift`, `project.yml`, `README.md`,
+  `Sources/Kestrel/Scenes/EditorWindowView.swift`,
+  `Sources/Kestrel/Editor/Render/MetalEditorView.swift`.
+- An implementer is never "done" without gate output. Return format per packet:
+  summary, files touched, tests run with counts, known risks, grep evidence.
+- Stop-and-report triggers (do not improvise): inventory mismatch >20%;
+  same gate failure ×2; a deletion touches consumers you cannot explain;
+  transport spike (§3.2) fails for a security reason; scope wants to grow.
+
+## 2. Baseline inventory (verified 2026-12-30 on main 396bf1c9 — re-verify, don't trust blindly)
+
+Total ~143k lines Swift. Relevant sizes (prod lines / files):
+
+- Keep core: Editor app 18,750/44 · KestrelEditor 8,839 · KestrelBuffer 1,362 ·
+  KestrelText 2,969 · KestrelSyntax 3,353 · KestrelTheme 1,075 ·
+  KestrelVim 15,162/20 (FREEZE feature work) · KestrelLsp 7,523 ·
+  Remote app 7,968/22 · KestrelRemote (daemon+client pure) 7,010 ·
+  KestrelRemoteProto 2,124 · Tasks app 4,740 + KestrelTasks 2,841 (narrow, §2) ·
+  Terminal app 1,165 + KestrelTerminal 1,139 (FREEZE, escape hatch) ·
+  Scratchpad 938 · Workspace 2,370 · Search app 2,093 (in-file find KEPT;
+  project-search panel is P3D-optional; KestrelSearch engine 1,866 KEPT — ⌘P needs it) ·
+  Accessibility 1,365 + Perf 728 (FREEZE, too small to risk deleting) ·
+  Settings 660 + KestrelSettings 2,481 (FREEZE) · Commands 633 + KestrelCommands 2,388.
+- Delete: Debug app 4,093/10 + engine `Dap.swift`/`DaemonDap.swift`
+  (in `KestrelRemote/`) + DAP in proto `Messages.swift`/`Handshake.swift` (P3A) ·
+  SourceControl app 3,072/11 + KestrelGit engine 15,517/29 (P3B) ·
+  KestrelSSH engine 6,448/15 + SSH UI in Remote (P3C, transport decision) ·
+  legacy render `EditorFrameBuilder.swift` 1,202 + `DisplayListCodec.swift` 523 +
+  `MetalDisplayListRenderer.swift` 421 (P3E optional — `Theme`/`splitLines`
+  types from EditorFrameBuilder are used in Settings/Scenes/Tasks, extract first).
+- Split panes DO NOT EXIST. Nothing to delete; do not build.
+- Open issues: #190 (real iPad check — stays open as human gate) · Blood ports
+  #224–233, #243 · concurrency/SwiftUI refactors #235–242 · cache #263 (all
+  freeze/close in P4). Issues #182–185 are CLOSED (2025-12-25); README "Known
+  limits" text calling them in-progress is stale — fix in P4 by verifying each
+  claim against code, not by copying this plan.
+
+Already-built plumbing to REUSE (do not reinvent):
+
+- LSP session: `RemoteLspSession.completion()`
+  (`Sources/Kestrel/Remote/RemoteLspSession.swift:386`), server map Java→`jdtls`,
+  Py→`pyright-langserver`, TS/JS→`typescript-language-server`
+  (`RemoteLspSession.swift:184-198`), `didChange` sync on edit
+  (`EditorWindowView.swift:4336`), `SnippetExpander` plain-text expansion
+  (`RemoteLspSession.swift:118`), engine fuzzy `refilter`
+  (`Packages/KestrelEngine/Sources/KestrelLsp/Completion.swift:1032`).
+  Current UX is deficient: inspector button
+  (`RemoteSearchAndDiagnosticsViews.swift:179`) → modal sheet (`:422`) →
+  accept does whole-document `setText` (`EditorWindowView.swift:4361-4370`).
+  P2 replaces exactly this.
+- Auto-pair table: `KestrelSyntax/EditConfig.autoCloseFor`
+  (`Packages/KestrelEngine/Sources/KestrelSyntax/EditConfig.swift:40`) — engine
+  only, ZERO app callers. Reuse as the pair table source.
+- Insertion paths: plain typing `MetalEditorView.insertText`
+  (`Sources/Kestrel/Editor/Render/MetalEditorView.swift:2368`); Vim insert is
+  intercepted FIRST at `handleVimInsertTextIfNeeded`
+  (`Sources/Kestrel/Editor/Vim/MetalEditorView+Vim.swift:255`) and Vim is ON by
+  default — any P1 design covering only the first path is wrong.
+- Format is a facade: commands registered (`KestrelCommands/Registry.swift:183,356`)
+  but handler falls to default "not available in the iPad shell yet"
+  (`EditorWindowView.swift:4999-5000`); no `textDocument/formatting` anywhere.
+- Daemon is a 90-line `main.swift` over `KestrelRemote.DaemonServer`
+  (`Packages/KestrelRemoteDaemon/Sources/kestrel-remote/main.swift`).
+
+## 3. Phase 0 — baseline, spikes, human checklist (no feature code)
+
+P0.1 Baseline: clean tree proof, branch created, run and RECORD counts:
+engine `swift test --package-path Packages/KestrelEngine`, daemon tests
+`--package-path Packages/KestrelRemoteDaemon`, `scripts/dev.sh build`.
+These counts go in the PR body later. Baseline failures (if any) are listed,
+not silently absorbed.
+
+P0.2 Transport spike (decides P3C; coordinator owns the call, do not poll
+Will): Test TCP+token over Tailscale end-to-end: confirm Tailscale on the Mac
+(`tailscale status`, `tailscale ip -4`), run daemon behind socat bound ONLY to
+the tailnet IP with `--require-token` (ephemeral test token via environment,
+never committed, never on a LAN/`0.0.0.0` bind), connect the simulator app via
+existing `TCPRemoteFrameChannel`, prove handshake + one fs round-trip + one
+exec (`echo`). PASS → P3C deletes SSH. FAIL for a concrete technical reason →
+document reason in PR, P3C deletes TCP/token paths instead. Either way exactly
+ONE transport survives.
+
+P0.3 Write `docs/office-loop-checklist.md` (in-branch): the human-verifiable
+office script for Will's iPad Air 4 — cold start, Tailscale connect, open AoC
+Gradle project + one Python file, auto-pair check (Vim on/off), completion
+check (pyright + jdtls), ⌘R on a DayNN + a single file, save/reopen, host git
+via terminal. Agents must NEVER claim this passed; it is pending at PR time.
+
+Gate: baseline counts recorded + transport decision written down + checklist
+committed.
+
+## 4. Phase 1 — auto-pair brackets/quotes (S/M; implementer A)
+
+Behavior spec (all required):
+
+- Pairs `() [] {}` and quotes `"" ''`, sourced from `EditConfig.autoCloseFor`
+  (or a planner table test-proven equal to it — no divergent second table).
+- Trigger: single-character typed insertion, empty selection, caret only,
+  NOT during IME marked-text composition, NOT column selection, NOT paste/
+  dictation/multi-char (those pass through unchanged). Setting
+  `autoPairBrackets` in EditorSettings, default ON, persisted.
+- Open char → insert pair, caret between. Close char when next char is that
+  same closer → overtype (caret moves, no edit, no undo entry). Quote typed
+  when next char is alphanumeric → insert single (apostrophe guard).
+- Backspace with caret between an EMPTY pair → delete both chars, one undo step.
+- Non-empty selection: Phase-1 behavior = unchanged (no wrap-surround).
+- Enter between pair: unchanged (no triple-line expansion).
+
+Implementation constraints:
+
+- Pure `AutoPairPlanner` under `Sources/Kestrel/Editor/Input/` (follow the
+  existing pure-planner pattern of Touch/Pointer planners): input
+  (typed char, selection, char-before, char-after, composing flag) →
+  decision (insertPair / overtype / deletePair / plain).
+- Wire BELOW both insertion paths (§2): trace the Vim apply path
+  (`executeVimRoute` → VimBridge/EditorVimSession → document mutation) and the
+  plain path (`applyEdit`, `MetalEditorView.swift:2257`) to the shared choke
+  point (`document.replaceRange` family). If truly no single choke point,
+  consult the planner at both sites with the same pure function and prove
+  Vim mirror text lands correctly (closing char present, caret between).
+  Getting this wrong in Vim-on default mode is the #1 risk — test both modes.
+
+Tests: planner table tests (pair, overtype, quote-guard, pair-backspace,
+mid-word quote, composing bypass, selection bypass); document integration
+(insert `{` → `{}` caret between; overtype adds nothing; undo is one step);
+Vim-insert integration if harness allows, else unit-level route test + manual
+simulator screenshot in gate evidence.
+Acceptance: grep shows app caller(s) of the planner/table; Vim ON and OFF
+both verified; full unit gate green.
+
+## 5. Phase 2 — LSP completion popup (M/L; implementer B)
+
+Replace the sheet UX (§2) with as-you-type suggestions for REMOTE docs only.
+Typing must never block on LSP: no server / not ready / error → silent no-op
+(manual invocation may surface the existing errorMessage).
+
+1. Trigger: pure `CompletionTriggerPlanner` state machine. Auto-trigger
+   (debounced ~300 ms after a `didChange` sync) when last inserted char is an
+   identifier char or `.` (plus server `completionProvider.triggerCharacters`
+   IF already captured in capabilities — do not build capability parsing for
+   this alone). Manual trigger: pick ONE keybinding free in both keymaps
+   (check `EditorKeyCommands` + Vim letter commands; Ctrl+Space is the first
+   candidate — coordinator records the choice in the keymap table and PR).
+   Ensure `didChange` for current text is sent/awaited before requesting
+   (reuse `didChangeIfOpen`, `RemoteLspSession.swift:525`).
+2. Request lifecycle: generation counter; stale responses discarded; reuse
+   `RemoteLspSession.completion()`; keep the UTF-16-vs-character caveat at
+   `EditorWindowView.swift:4344-4346` in mind (BMP-only code at caret is fine).
+3. UI: caret-anchored floating popup rendered in the Metal editor overlay
+   layer (follow `TouchOverlayViews` pattern), NOT a SwiftUI sheet. Label +
+   detail rows, selection highlight, clamp to editor bounds, flip above caret
+   near bottom. Position from engine caret geometry; if geometry unknown,
+   hide popup rather than misplace it.
+4. Key routing (popup visible ⇒ popup wins, in Vim insert mode too):
+   ↑/↓ navigate; Enter or Tab accepts; Esc dismisses ONLY the popup (Vim stays
+   in insert); ←/→ and all other keys fall through to existing routing.
+   Printable chars/backspace refilter LOCALLY via engine
+   `CompletionSession.refilter` (`Completion.swift:1032`) against the current
+   word; re-query server only on new trigger char or manual invoke.
+   Implement routing in the planner layer (extend `VimKeyPlanner` /
+   route context), with unit tests for precedence.
+5. Accept: replace ONLY the current identifier word range via
+   `replaceRange` (delete the whole-document `setText` accept path at
+   `EditorWindowView.swift:4364-4370`), insert `SnippetExpander` plain text
+   (tabstop navigation is out of scope), one undo step, caret after insertion,
+   popup dismissed, then normal `didChange` sync.
+6. Server registry trim: `RemoteLspConfiguration.server(forRemotePath:)`
+   keeps java/py/ts/tsx/js/jsx; remove swift/rs/c/cpp/go entries. Host
+   prerequisites documented in P4: `pyright-langserver`, `jdtls`,
+   `typescript-language-server` on the Mac.
+7. Delete the old sheet + inspector button path
+   (`RemoteCompletionSheet`, `RemoteDiagnosticsSection` completion button,
+   `insertCompletion` setText route) once popup accept works — no dead UX.
+
+Tests: trigger planner (debounce inputs are time-free/planner-level),
+word-range extraction, accept-replaces-word-only (fake session), stale
+generation discard, key-routing precedence incl. Esc-in-Vim-insert,
+refilter while typing. UI evidence: simulator screenshot of popup on a remote
+Python file with pyright (or scripted fake session if host server unavailable —
+say which in PR).
+Acceptance: type `Pri…` in remote py → popup → keep typing filters → Enter
+accepts word-only replacement → Esc dismisses popup only. `jdtls` smoke noted
+(slow startup expected; do not block P2 on Gradle indexing).
+
+P2-stretch (ONLY if P1+P2 green and coordinator judges it ≤½ day):
+real Format Document. Add `textDocument/formatting` request in
+`RemoteLspSession` (reuse raw request + `WorkspaceEdit` applier already used
+by rename), wire `editor.formatDocument`/`lsp.format`, delete the
+"not available yet" default for it. Any doubt → skip, note in PR.
+
+## 6. Phase 3 — deletions (strictly sequential; one implementer; coordinator-only Package.swift/project.yml edits)
+
+After EACH sub-phase: code search shows no stale references, `scripts/dev.sh build`,
+affected unit tests, commit. Deleting is not done when files are gone; it is
+done when the app builds and the office loop (simulator) still works.
+
+P3A DAP: delete `Sources/Kestrel/Debug/`; engine `KestrelRemote/Dap.swift` +
+`DaemonDap.swift` and their `DaemonServer`/`Remote.swift` handling; proto
+DAP cases in `Messages.swift`/`Handshake.swift` (app+daemon ship together —
+paired versions only); Run Panel Debug tab + Start Debugging command +
+breakpoint keybinding/store refs (`RunPanelView.swift`, keymaps, settings);
+tests (`RemoteDapSessionTests`, `DebugTabUITests`, daemon DAP tests).
+Grep gate: no `RemoteDapSession|BreakpointStore|DebugPanelView` remains.
+
+P3B Git: delete `Sources/Kestrel/SourceControl/` and engine `KestrelGit`
+(+ `CKestrelGitBlood` if it is Git's C shim — verify), remove from
+`Package.swift` and every dependent target; sidebar Source Control item +
+status-bar branch display and their tests. Replacement documented in P4:
+host git through the kept terminal pane.
+
+P3C Transport (per P0.2 decision): if TCP won — delete `KestrelSSH` module,
+`SSHRemoteFrameChannel`, `SSHIdentity`, `RemoteKnownHostsStore`,
+`RemoteHostKeyPromptCoordinator`, `SSHKeysView`, `Ed25519OpenSSH`, SSH fields
+in RemoteHost UI; simplify RemoteConnectionTester to the TCP handshake.
+Invariant: daemon instructions bind socat to tailnet IP only + `--require-token`.
+If SSH won — delete `TCPRemoteFrameChannel` + token store/UI/test paths instead.
+
+P3D (optional, coordinator call): project-search panel + ⌘⇧F wiring
+(keep in-file find; keep `KestrelSearch` engine for ⌘P). High coupling → freeze instead.
+
+P3E (optional stretch): legacy render path (§2). Extract `Theme`/`splitLines`
+to a small shared type first (Settings/Scenes/Tasks consumers), then delete
+the three files. Only if P0/gate screenshots prove the live path on device
+class hardware; otherwise defer with a note — do not spend the push's budget here.
+
+## 7. Phase 4 — freeze, docs, issue hygiene (coordinator, with implementer draft)
+
+- `gh issue close` with comment "Frozen: Kestrel rescoped to a personal office
+  appliance (AoC/LeetCode over Tailscale). Reopen if scope changes." for
+  #224–233, #235–243, #263. #190 stays OPEN, commented with a link to
+  `docs/office-loop-checklist.md` and this PR.
+- README rewrite, verified claim-by-claim against final code (grep every
+  feature sentence): delete DAP/Git/SSH-or-TCP sections per actual P3 outcome;
+  add scope statement, Tailscale setup (socat bound to tailnet IP, token,
+  launchd example), host prerequisites (daemon binary, pyright/jdtls),
+  completion and auto-pair usage. Fix stale #182–185 "in progress" limits.
+  Anything removed but still documented = P4 not done.
+
+## 8. Phase 5 — final verification and PR (coordinator runs; author never self-approves)
+
+8.1 Gates, sequential under the job lock, counts recorded: full engine tests,
+daemon tests, `scripts/dev.sh unit` (full), `scripts/dev.sh build`,
+`scripts/dev.sh ui` smoke (serial), `scripts/test-gate.sh all` (strict final).
+8.2 Simulator evidence screenshots into `docs/screenshots/office-appliance/`:
+auto-pair (Vim on + off), completion popup accept, ⌘R run output on a sample
+Day file, reconnect. Screenshots must not contain tokens/host secrets.
+8.3 One PR to `main` (do NOT self-merge — thousands of deleted lines need
+Will's review). Body MUST contain: before/after prod+test line counts
+(`git diff --stat origin/main...HEAD` summarized), per-phase commits, transport
+decision + spike evidence, gate counts, P3D/P3E/P2-stretch outcomes (done or
+deferred + why), and the pending human checklist. Link #190 (do not close it).
+8.4 This plan file lives at `docs/office-appliance-plan.md` on the branch from
+the first commit; coordinator keeps its checkboxes updated per phase so a
+fresh session can resume from plan + `git log` alone.
+
+## 9. Task packet template (coordinator → each DeepSeek implementer)
+
+Phase/goal · exact files (from §2 inventory, re-verified) · behavior spec
+section · tests to add/run with expected counts · forbidden files/changes ·
+commit subject · return format (§1). Parallel only P1 ∥ P2 (coordinator
+integrates; `EditorWindowView.swift`/`MetalEditorView.swift` changes merge
+through coordinator). Everything else sequential. Reviewer pass per phase:
+reuse of existing helpers, no Zed-derived code, tests assert behavior not
+mocks, no new whole-document `setText` hacks, formatting changed lines only.
+
+## 10. Definition of done (whole push)
+
+- [ ] Office loop proveable in simulator per phase gates; human checklist PENDING honestly
+- [ ] Auto-pair works Vim on/off; completion popup replaces sheet UX
+- [ ] DAP gone; Git gone; exactly one transport; greps clean; build green
+- [ ] Full gate counts in PR; one PR open, branch pushed, NOT merged
+- [ ] README matches shipped code; frozen issues closed with rationale; #190 open
+
+## Phase status (coordinator log — update every phase)
+
+- [x] Branch `harness/office-appliance` created from `origin/main` @ 396bf1c9; clean tree verified.
+- [ ] P0.1 baseline counts recorded (engine / daemon / app build).
+- [ ] P0.2 transport spike run; decision written down.
+- [ ] P0.3 `docs/office-loop-checklist.md` committed.
+- [ ] P1 auto-pair implemented, reviewed, integrated, gate green.
+- [ ] P2 completion popup implemented, reviewed, integrated, gate green.
+- [ ] P2-stretch decision recorded (done/skipped + why).
+- [ ] P3A DAP deleted; greps clean; build green.
+- [ ] P3B Git deleted; greps clean; build green.
+- [ ] P3C transport deleted per P0.2 decision; greps clean; build green.
+- [ ] P3D decision recorded (delete/freeze).
+- [ ] P3E decision recorded (delete/defer).
+- [ ] P4 README verified claim-by-claim; issues closed; #190 commented.
+- [ ] P5 gates run with counts; screenshots captured; PR open, NOT merged.
