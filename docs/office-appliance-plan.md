@@ -419,7 +419,15 @@ fs/exec leg ran against a second tokenless listener on 127.0.0.1:7900.
 - [x] P2-stretch decision recorded: **SKIPPED** — Format Document is off the
       office-loop critical path and the remaining push budget belongs to
       P3/P4/P5 (plan guidance: any doubt → skip).
-- [ ] P3A DAP deleted; greps clean; build green.
+- [x] P3A DAP deleted; greps clean; build green.
+      dd61df8e (−8,704 lines: app Debug/, engine Dap/DaemonDap, proto cases,
+      Run Panel Debug tab, gutter/⌥⌘B/palette/demo-seam wiring, all tests) +
+      ab190b61 (review follow-ups: dead Debug Which-Key group + 9 engine
+      stubs removed, stale file-size pin fixed + baseline regenerated,
+      legacy dap-key decode pinned). Gates: build green, RemoteWorkspace 10/10,
+      RemoteProto 31/31, RemoteTests 151/151, daemon 7/7, Vim 423/423,
+      Commands 103/103, grep gate zero. Frozen (verified inert): gutter
+      breakpoint rendering plumbing; README's debugging section is P4's.
 - [ ] P3B Git deleted; greps clean; build green.
 - [ ] P3C transport deleted per P0.2 decision; greps clean; build green.
 - [ ] P3D decision recorded (delete/freeze).
