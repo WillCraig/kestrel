@@ -336,11 +336,11 @@ mocks, no new whole-document `setText` hacks, formatting changed lines only.
 
 ## 10. Definition of done (whole push)
 
-- [ ] Office loop proveable in simulator per phase gates; human checklist PENDING honestly
-- [ ] Auto-pair works Vim on/off; completion popup replaces sheet UX
-- [ ] DAP gone; Git gone; exactly one transport; greps clean; build green
-- [ ] Full gate counts in PR; one PR open, branch pushed, NOT merged
-- [ ] README matches shipped code; frozen issues closed with rationale; #190 open
+- [x] Office loop proveable in simulator per phase gates; human checklist PENDING honestly
+- [x] Auto-pair works Vim on/off; completion popup replaces sheet UX (functional chain proven on sim; pixels pending hardware — see P5 compositing note)
+- [x] DAP gone; Git gone; exactly one transport; greps clean; build green
+- [x] Full gate counts in PR; one PR open (#270), branch pushed, NOT merged
+- [x] README matches shipped code; frozen issues closed with rationale; #190 open
 
 ## Phase status (coordinator log — update every phase)
 
