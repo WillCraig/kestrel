@@ -428,7 +428,18 @@ fs/exec leg ran against a second tokenless listener on 127.0.0.1:7900.
       RemoteProto 31/31, RemoteTests 151/151, daemon 7/7, Vim 423/423,
       Commands 103/103, grep gate zero. Frozen (verified inert): gutter
       breakpoint rendering plumbing; README's debugging section is P4's.
-- [ ] P3B Git deleted; greps clean; build green.
+- [x] P3B Git deleted; greps clean; build green.
+      c0367279 (SourceControl app + KestrelGit engine −18.6k lines, app
+      consumers, coordinator manifest edits folded so it builds standalone,
+      LineDiffer replaced by a self-contained CollectionDifference
+      implementation) + 4456cdb8 (KestrelGitBlood binary + CKestrelGitBlood
+      shim + Packages/KestrelGitBlood source + gate/coverage/baseline lines)
+      + da6ef87e/42b2c4d4 (review fixes: CRLF splitting, context-0 empty-side
+      anchors, right-to-left reconstruction tests, stale Development copy).
+      Gates: build green, RemoteWorkspace 10/10, LineDiffer 12/12,
+      ChromeSnapshot 4/4, RemoteTests 151/151, ProjectTests 83/83, file-size
+      + grep gates clean. Tracked for later: Frameworks/KestrelCore.xcframework
+      headers still export kestrel_git C API (legacy binary, out of scope).
 - [ ] P3C transport deleted per P0.2 decision; greps clean; build green.
 - [ ] P3D decision recorded (delete/freeze).
 - [ ] P3E decision recorded (delete/defer).
