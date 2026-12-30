@@ -334,8 +334,52 @@ mocks, no new whole-document `setText` hacks, formatting changed lines only.
 | `scripts/dev.sh build` (app, gate iPad sim) | **build OK · exit 0 · 45.2 s · 34 GiB free** |
 
 Baseline failures on main: **none**.
-- [ ] P0.2 transport spike run; decision written down.
-- [ ] P0.3 `docs/office-loop-checklist.md` committed.
+- [x] P0.2 transport spike run; decision written down. **DECISION: TCP+token
+      survives; P3C deletes the SSH surface.** See "P0.2 record" below.
+- [x] P0.3 `docs/office-loop-checklist.md` committed.
+
+### P0.2 record (2026-12-30) — transport spike + decision
+
+**Decision: TCP+token over the tailnet is the one transport. P3C deletes
+`KestrelSSH` + the app's SSH surface.** Evidence, all produced 2026-12-30 on
+this Mac with the real daemon (`kestrel-remote 0.1.0`, built from
+`Packages/KestrelRemoteDaemon`):
+
+| Claim | Evidence |
+|---|---|
+| App-side TCP handshake | The simulator app's Remote Hosts → **Test** against a loopback daemon connected over `TCPRemoteFrameChannel` and completed the framed exchange: with `--require-token` it rendered the daemon's verdict ("The daemon at 127.0.0.1:7899 **answered** but refused this session's token"); without the token requirement it reported **"Connected to kestrel-remote, kestrel-remote 0.1.0 at 127.0.0.1:7900 over plaintext TCP. Enabled: Remote terminal, Remote language server, Remote file reading, Remote file writing, Remote file watching, Remote project search, Remote file mutation, Remote debugging (DAP)."** |
+| Token gate + authenticated handshake | A direct framed client (4-byte BE length + JSON `hello` with `auth_token`) against the token daemon: correct token → `pong`, protocol v2, all capabilities; wrong/missing token → `forbidden` ("authentication required: missing or incorrect daemon token"). Daemon stderr shows each forked instance enforcing `--require-token`. |
+| fs round-trip via the app | Open Remote Folder → the sidebar listed the host tree (`fs_list`); `day01.py` opened with its content rendered in the editor (`fs_read`); the run-task picker listed `echo-spike` from the host's `.kestrel/tasks.json`. Screenshot: `docs/screenshots/office-appliance/p02-spike-remote-file-open.png`. |
+| exec via the app | Run → echo-spike ran **on the host** through the daemon's exec channel: run panel shows "exit 0 , 195ms • 1 line", Output `kestrel-spike-exec-ok`, Problems (0). Screenshot: `docs/screenshots/office-appliance/p02-spike-exec-output.png`. |
+
+Environment gaps, honestly recorded (neither is a transport or app defect):
+
+1. **Tailscale is not installed on this Mac** (no app, no CLI, no tailnet
+   interface). The spike ran against socat bound to **127.0.0.1 only** — the
+   README's documented safe pattern. Tailnet-IP binding is the same mechanics
+   one interface over; the tailnet leg is on the human checklist
+   (`docs/office-loop-checklist.md` §2).
+2. **The token-authenticated session was not driven through the app UI**
+   because the app's Keychain (`KeychainRemoteTokenStore`) cannot write in the
+   unsigned simulator builds this repo's gates produce (`CODE_SIGNING_ALLOWED=NO`
+   → `SecItemAdd` fails, so `setDaemonToken` throws and the host's token never
+   stores). Properly signed sim builds currently fail on this machine at the
+   SwiftPM resource-bundle codesign step ("bundle format unrecognized" on
+   `KestrelEngine_*` bundles — reproducible, including a manual `codesign` on a
+   structurally valid bundle), and ad-hoc signatures with injected
+   keychain entitlements are refused at exec by this iOS 27.3 sim. On a real
+   device the Keychain path is the production path (covered by the human
+   checklist / #190). The token gate itself is proven end-to-end by the direct
+   client + the app's Test showing the daemon refusing tokenless sessions.
+3. fs **write** through the app UI was not exercised (simulator
+   keyboard/HID synthesis limitations in the drive tooling); the app's
+   `RemoteWorkspaceTests` and the daemon's own tests pin the fs_write path.
+
+Spike fixtures (ephemeral, loopback-only, token via environment, never
+committed): daemon behind `socat TCP-LISTEN:7899,bind=127.0.0.1` with
+`KESTREL_REMOTE_TOKEN` + `--require-token --root <spike-root>`; the app-driven
+fs/exec leg ran against a second tokenless listener on 127.0.0.1:7900.
+
 - [ ] P1 auto-pair implemented, reviewed, integrated, gate green.
 - [ ] P2 completion popup implemented, reviewed, integrated, gate green.
 - [ ] P2-stretch decision recorded (done/skipped + why).
