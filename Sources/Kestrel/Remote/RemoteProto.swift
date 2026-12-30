@@ -33,10 +33,6 @@ struct RemoteCapabilities: Codable, Equatable {
     /// negotiates it; mutation gestures gate on it via
     /// `RemoteDaemonClient` when they land.
     var fsMutate = false
-    /// Debug Adapter Protocol session channel (issue #194). Missing on
-    /// old daemons decodes as false; the debugger then reports the
-    /// host daemon as too old before spawning anything.
-    var dap = false
 
     enum CodingKeys: String, CodingKey {
         case exec, pty, lsp
@@ -45,7 +41,6 @@ struct RemoteCapabilities: Codable, Equatable {
         case fsWatch = "fs_watch"
         case search
         case fsMutate = "fs_mutate"
-        case dap
     }
 
     /// Every capability this client knows how to use.
@@ -57,7 +52,7 @@ struct RemoteCapabilities: Codable, Equatable {
     static var workspace: RemoteCapabilities {
         RemoteCapabilities(exec: false, pty: true, lsp: true,
                            fsRead: true, fsWrite: true, fsWatch: true, search: true,
-                           fsMutate: true, dap: true)
+                           fsMutate: true)
     }
 
     /// Capabilities enabled for one feature, for gating error messages.
@@ -71,7 +66,6 @@ struct RemoteCapabilities: Codable, Equatable {
         case .fsWatch: return fsWatch
         case .search: return search
         case .fsMutate: return fsMutate
-        case .dap: return dap
         }
     }
 }
@@ -84,7 +78,6 @@ enum RemoteCapability: String, CaseIterable {
     case fsWatch = "fs_watch"
     case search
     case fsMutate = "fs_mutate"
-    case dap
 
     var displayName: String {
         switch self {
@@ -96,7 +89,6 @@ enum RemoteCapability: String, CaseIterable {
         case .fsWatch: return "Remote file watching"
         case .search: return "Remote project search"
         case .fsMutate: return "Remote file mutation (copy/move/delete)"
-        case .dap: return "Remote debugging (DAP)"
         }
     }
 }

@@ -64,61 +64,6 @@ final class RemoteWorkspaceTests: XCTestCase {
         XCTAssertEqual((caps["pty"] as? NSNumber)?.boolValue, true)
     }
 
-    // Issue #194: DAP frame builders + workspace capability + event routing.
-    func testDapFramesCapabilityAndPendingRouting() throws {
-        XCTAssertTrue(RemoteCapabilities.workspace.dap)
-        XCTAssertTrue(RemoteCapabilities.workspace.isEnabled(.dap))
-        let workspace = RemoteWorkspaceFrames()
-        let hello = try workspace.hello(version: "0.1.0", capabilitiesJSON: nil)
-        let helloJSON = try self.json(of: hello.frame)
-        let caps = try XCTUnwrap(helloJSON["capabilities"] as? [String: Any])
-        XCTAssertEqual((caps["dap"] as? NSNumber)?.boolValue, true)
-
-        let spawn = try workspace.dapSpawn(
-            program: "lldb-dap", args: ["--stdio"], cwd: "/remote/ws",
-            env: ["LLDB_LOG": "1"])
-        let spawnJSON = try self.json(of: spawn.frame)
-        XCTAssertEqual(spawnJSON["type"] as? String, "dap_spawn")
-        XCTAssertEqual(spawnJSON["program"] as? String, "lldb-dap")
-        XCTAssertEqual(spawnJSON["args"] as? [String], ["--stdio"])
-        XCTAssertEqual(spawnJSON["cwd"] as? String, "/remote/ws")
-        let env = try XCTUnwrap(spawnJSON["env"] as? [[String: Any]])
-        XCTAssertEqual(env.first?["key"] as? String, "LLDB_LOG")
-        XCTAssertEqual(env.first?["value"] as? String, "1")
-
-        let data = try workspace.dapData(sessionID: spawn.id, data: "dap-bytes")
-        let dataJSON = try self.json(of: data)
-        XCTAssertEqual(dataJSON["type"] as? String, "dap_data")
-        XCTAssertEqual((dataJSON["id"] as? NSNumber)?.uint64Value, spawn.id)
-        XCTAssertEqual(dataJSON["data"] as? String, "dap-bytes")
-        let close = try workspace.dapClose(sessionID: spawn.id)
-        XCTAssertEqual(try self.json(of: close)["type"] as? String, "dap_close")
-        XCTAssertThrowsError(try workspace.dapData(sessionID: 987_654, data: "x"))
-
-        // Feed daemon frames: spawned + chunks queue typed events while the
-        // session stays pending until its terminal exit.
-        let spawnedFrame = RemoteProtoFrame.encode(json: ["type": "dap_spawned", "id": spawn.id])
-        XCTAssertEqual(try workspace.feed(frame: spawnedFrame), [.dapSpawned(id: spawn.id)])
-        XCTAssertEqual(try workspace.status().dapIDs, [spawn.id])
-        let chunkFrame = RemoteProtoFrame.encode(json: [
-            "type": "dap_data", "id": spawn.id, "data": "chunk",
-        ])
-        XCTAssertEqual(
-            try workspace.feed(frame: chunkFrame), [.dapData(id: spawn.id, data: "chunk")])
-        let stderrFrame = RemoteProtoFrame.encode(json: [
-            "type": "dap_stderr", "id": spawn.id, "data": "adapter log\n",
-        ])
-        XCTAssertEqual(
-            try workspace.feed(frame: stderrFrame),
-            [.dapStderr(id: spawn.id, data: "adapter log\n")])
-        let exitFrame = RemoteProtoFrame.encode(json: [
-            "type": "exit", "id": spawn.id, "code": 0,
-        ])
-        XCTAssertEqual(try workspace.feed(frame: exitFrame), [.exit(id: spawn.id, code: 0)])
-        XCTAssertTrue(try workspace.status().dapIDs.isEmpty)
-        XCTAssertThrowsError(try workspace.dapClose(sessionID: spawn.id))
-    }
-
     func testHelloWithAuthTokenSendsTokenAndOmitsWhenAbsent() throws {
         let workspace = RemoteWorkspaceFrames()
         // No token: field absent (byte-identical to the plain hello).
@@ -391,12 +336,6 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
     /// Set false to stand in for an older `kestrel-remote` (issue #192
     /// "host daemon too old" path).
     let supportsPty: Bool
-    /// Whether the fake daemon advertises/serves the `dap` capability
-    /// (issue #194). False stands in for an older `kestrel-remote`.
-    let supportsDap: Bool
-    /// When true the fake adapter reports two threads, two stack frames
-    /// on thread 1, and per-frame scopes (phase 2 picker/selection tests).
-    let dapMultiThread: Bool
     private let queue = DispatchQueue(label: "com.willcraig.kestrel.fakeDaemonChannel")
     private var files: [String: String]
     private var dirs: Set<String>
@@ -412,33 +351,13 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
     private var ptyInputs: [String] = []
     private var ptyResizes: [RecordedPtyResize] = []
     private var ptyCloseCount = 0
-    private var dapBuffers: [UInt64: Data] = [:]
-    private var dapNextSeq: [UInt64: Int] = [:]
-    private var dapCommands: [String] = []
-    private var dapLaunchArgs: [[String: Any]] = []
-    private var dapBreakpoints: [String: [Int]] = [:]
-    private var dapBreakpointPayloads: [String: [[String: Any]]] = [:]
-    private var dapStackLine = 7
-    private var dapDisconnectCount = 0
-    private var dapLastSessionID: UInt64?
-    private var dapEvaluateArguments: [[String: Any]] = []
-    private var dapExtraCapabilities: [String: Any] = [:]
-    /// Responses the app sent back to adapter→client requests.
-    private var dapClientResponses: [[String: Any]] = []
-    private var dapRestartArgs: [[String: Any]] = []
-    private var dapRestartFrameArgs: [[String: Any]] = []
 
     init(root: String, files: [String: String], dirs: Set<String>,
-         lspCapabilities: [String: Any]? = nil, supportsPty: Bool = true,
-         supportsDap: Bool = true, dapMultiThread: Bool = false,
-         dapExtraCapabilities: [String: Any] = [:]) {
+         lspCapabilities: [String: Any]? = nil, supportsPty: Bool = true) {
         self.root = root
         self.files = files
         self.dirs = dirs
         self.supportsPty = supportsPty
-        self.supportsDap = supportsDap
-        self.dapMultiThread = dapMultiThread
-        self.dapExtraCapabilities = dapExtraCapabilities
         let defaultCapabilities: [String: Any] = [
             "textDocumentSync": 1,
             "completionProvider": [String: Any](),
@@ -505,85 +424,6 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
         queue.sync { ptySessions[id] }
     }
 
-    func dapCommandsReceived() -> [String] {
-        queue.sync { dapCommands }
-    }
-
-    func dapBreakpointsReceived() -> [String: [Int]] {
-        queue.sync { dapBreakpoints }
-    }
-
-    func dapLaunchArgumentsReceived() -> [[String: Any]] {
-        queue.sync { dapLaunchArgs }
-    }
-
-    func dapDisconnectsReceived() -> Int {
-        queue.sync { dapDisconnectCount }
-    }
-
-    func dapEvaluateArgumentsReceived() -> [[String: Any]] {
-        queue.sync { dapEvaluateArguments }
-    }
-
-    /// Full breakpoint objects sent by the app in each `setBreakpoints`
-    /// request (phase 3: condition/hitCondition/logMessage assertions).
-    func dapBreakpointPayloadsReceived() -> [String: [[String: Any]]] {
-        queue.sync { dapBreakpointPayloads }
-    }
-
-    /// Responses the app wrote back for adapter→client requests.
-    func dapResponsesReceived() -> [[String: Any]] {
-        queue.sync { dapClientResponses }
-    }
-
-    func dapRestartArgumentsReceived() -> [[String: Any]] {
-        queue.sync { dapRestartArgs }
-    }
-
-    func dapRestartFrameArgumentsReceived() -> [[String: Any]] {
-        queue.sync { dapRestartFrameArgs }
-    }
-
-    /// Sends an adapter→client request (e.g. `source`, `runInTerminal`)
-    /// mid-session on the live DAP buffer (phase 3).
-    func emitDapAdapterRequest(command: String, arguments: [String: Any] = [:]) {
-        queue.async { [weak self] in
-            guard let self, let id = self.dapLastSessionID else { return }
-            self.sendDapMessage(sessionID: id, [
-                "type": "request", "command": command, "arguments": arguments,
-            ])
-        }
-    }
-
-    /// Emits a daemon-level `dap_stderr` frame (adapter process stderr),
-    /// as the real daemon does for adapter diagnostics.
-    func emitDapAdapterStderr(_ text: String) {
-        queue.async { [weak self] in
-            guard let self, let id = dapLastSessionID else { return }
-            send(["type": "dap_stderr", "id": id, "data": text])
-        }
-    }
-
-    /// Emits a DAP `output` event directly (debuggee/adapter output).
-    func emitDapOutput(category: String, output: String) {
-        queue.async { [weak self] in
-            guard let self, let id = dapLastSessionID else { return }
-            sendDapEvent(sessionID: id, name: "output", body: [
-                "category": category, "output": output,
-            ])
-        }
-    }
-
-    /// Emits a DAP `stopped` event directly (e.g. an exception stop).
-    func emitDapStopped(reason: String, threadID: Int = 1) {
-        queue.async { [weak self] in
-            guard let self, let id = dapLastSessionID else { return }
-            sendDapEvent(sessionID: id, name: "stopped", body: [
-                "reason": reason, "threadId": threadID, "allThreadsStopped": true,
-            ])
-        }
-    }
-
     // MARK: Frame handling
 
     private func handle(_ json: [String: Any]) {
@@ -617,7 +457,6 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
                     "fs_read": asked("fs_read"), "fs_write": asked("fs_write"),
                     "fs_watch": asked("fs_watch"), "search": asked("search"),
                     "fs_mutate": asked("fs_mutate"),
-                    "dap": supportsDap && asked("dap"),
                   ]])
         case "cancel":
             let target = (json["target"] as? NSNumber)?.uint64Value ?? 0
@@ -629,9 +468,8 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
             lspBuffers.removeValue(forKey: target)
             let wasPty = ptySessions.removeValue(forKey: target) != nil
             if wasPty { ptyCloseCount += 1 }
-            let wasDap = dapBuffers.removeValue(forKey: target) != nil
             send(["type": "ack", "id": id])
-            if wasWatching || wasSearching || wasLsp || wasPty || wasDap {
+            if wasWatching || wasSearching || wasLsp || wasPty {
                 sendError(id: target, code: "cancelled", message: "cancelled by client")
             }
         case "pty_open":
@@ -746,293 +584,8 @@ final class ScriptedDaemonChannel: RemoteFrameChannel {
         case "lsp_close":
             lspBuffers.removeValue(forKey: id)
             send(["type": "exit", "id": id, "code": 0])
-        case "dap_spawn":
-            guard supportsDap else {
-                sendError(id: id, code: "not_implemented", message: "dap not supported")
-                return
-            }
-            dapBuffers[id] = Data()
-            dapNextSeq[id] = 1
-            dapLastSessionID = id
-            send(["type": "dap_spawned", "id": id])
-        case "dap_data":
-            guard dapBuffers[id] != nil else { return }
-            dapBuffers[id]?.append(Data(string("data").utf8))
-            drainDap(id: id)
-        case "dap_close":
-            guard dapBuffers.removeValue(forKey: id) != nil else { return }
-            send(["type": "exit", "id": id, "code": 0])
         default:
             break
-        }
-    }
-
-    // MARK: Fake DAP adapter (issue #194)
-
-    private func drainDap(id: UInt64) {
-        while let message = nextDapMessage(id: id) {
-            handleDapMessage(sessionID: id, message: message)
-        }
-    }
-
-    private func nextDapMessage(id: UInt64) -> [String: Any]? {
-        guard var buffer = dapBuffers[id] else { return nil }
-        let marker = Data([13, 10, 13, 10])
-        guard let range = buffer.range(of: marker) else { return nil }
-        let header = String(data: buffer.subdata(in: 0..<range.lowerBound), encoding: .ascii) ?? ""
-        var length: Int?
-        for line in header.components(separatedBy: "\r\n") {
-            let parts = line.split(separator: ":", maxSplits: 1)
-            if parts.count == 2,
-               parts[0].trimmingCharacters(in: .whitespaces).lowercased() == "content-length" {
-                length = Int(parts[1].trimmingCharacters(in: .whitespaces))
-            }
-        }
-        guard let length, buffer.count >= range.upperBound + length else { return nil }
-        let body = buffer.subdata(in: range.upperBound..<(range.upperBound + length))
-        buffer.removeSubrange(0..<(range.upperBound + length))
-        dapBuffers[id] = buffer
-        return try? JSONSerialization.jsonObject(with: body) as? [String: Any]
-    }
-
-    private func sendDapMessage(sessionID: UInt64, _ raw: [String: Any]) {
-        var payload = raw
-        let seq = dapNextSeq[sessionID] ?? 1
-        dapNextSeq[sessionID] = seq + 1
-        payload["seq"] = seq
-        let data = try! JSONSerialization.data(withJSONObject: payload)
-        let frame = "Content-Length: \(data.count)\r\n\r\n" + String(decoding: data, as: UTF8.self)
-        send(["type": "dap_data", "id": sessionID, "data": frame])
-    }
-
-    private func sendDapResponse(
-        sessionID: UInt64, request: [String: Any], success: Bool = true,
-        body: [String: Any]? = nil, message: String? = nil
-    ) {
-        var payload: [String: Any] = [
-            "type": "response",
-            "request_seq": (request["seq"] as? NSNumber)?.intValue ?? 0,
-            "command": request["command"] as? String ?? "",
-            "success": success,
-        ]
-        if let body { payload["body"] = body }
-        if let message { payload["message"] = message }
-        sendDapMessage(sessionID: sessionID, payload)
-    }
-
-    private func sendDapEvent(
-        sessionID: UInt64, name: String, body: [String: Any]? = nil
-    ) {
-        var payload: [String: Any] = ["type": "event", "event": name]
-        if let body { payload["body"] = body }
-        sendDapMessage(sessionID: sessionID, payload)
-    }
-
-    private func handleDapMessage(sessionID: UInt64, message: [String: Any]) {
-        // Adapter→client requests are answered by the app with a DAP
-        // response; record it instead of treating it as a client request.
-        if (message["type"] as? String) == "response" {
-            dapClientResponses.append(message)
-            return
-        }
-        guard (message["type"] as? String) == "request" else { return }
-        let command = message["command"] as? String ?? ""
-        dapCommands.append(command)
-        let arguments = message["arguments"] as? [String: Any] ?? [:]
-        switch command {
-        case "initialize":
-            var capabilities: [String: Any] = [
-                "supportsConfigurationDoneRequest": true,
-                "supportsConditionalBreakpoints": true,
-                "supportsTerminateRequest": true,
-                "supportsExceptionInfoRequest": true,
-            ]
-            for (key, value) in dapExtraCapabilities { capabilities[key] = value }
-            sendDapResponse(sessionID: sessionID, request: message, body: capabilities)
-            sendDapEvent(sessionID: sessionID, name: "initialized")
-        case "launch", "attach":
-            dapLaunchArgs.append(arguments)
-            sendDapResponse(sessionID: sessionID, request: message)
-        case "setBreakpoints":
-            let source = arguments["source"] as? [String: Any] ?? [:]
-            let path = source["path"] as? String ?? ""
-            let breakpoints = arguments["breakpoints"] as? [[String: Any]] ?? []
-            let lines = breakpoints.compactMap { ($0["line"] as? NSNumber)?.intValue }
-            dapBreakpoints[path] = lines
-            dapBreakpointPayloads[path] = breakpoints
-            if let first = lines.first { dapStackLine = first }
-            sendDapResponse(sessionID: sessionID, request: message, body: [
-                "breakpoints": lines.enumerated().map { index, line in
-                    ["id": index + 1, "verified": true, "line": line] as [String: Any]
-                },
-            ])
-        case "configurationDone":
-            sendDapResponse(sessionID: sessionID, request: message)
-            let hasBreakpoints = dapBreakpoints.values.contains { !$0.isEmpty }
-            sendDapEvent(sessionID: sessionID, name: "stopped", body: [
-                "reason": hasBreakpoints ? "breakpoint" : "entry",
-                "threadId": 1,
-                "allThreadsStopped": true,
-            ])
-        case "threads":
-            let threadList: [[String: Any]] = dapMultiThread
-                ? [["id": 1, "name": "main"], ["id": 2, "name": "worker"]]
-                : [["id": 1, "name": "main"]]
-            sendDapResponse(sessionID: sessionID, request: message, body: [
-                "threads": threadList,
-            ])
-        case "stackTrace":
-            let path = dapBreakpoints.keys.sorted().first {
-                !(dapBreakpoints[$0] ?? []).isEmpty
-            } ?? root + "/src/main.swift"
-            let threadID = (arguments["threadId"] as? NSNumber)?.intValue ?? 1
-            let source: [String: Any] = [
-                "name": (path as NSString).lastPathComponent,
-                "path": path,
-            ]
-            var stackFrames: [[String: Any]] = [[
-                "id": threadID == 2 ? 200 : 100,
-                "name": threadID == 2 ? "workerLoop" : "main",
-                "source": source,
-                "line": threadID == 2 ? 20 : dapStackLine,
-                "column": 1,
-            ]]
-            if dapMultiThread, threadID != 2 {
-                stackFrames.append([
-                    "id": 101,
-                    "name": "helper",
-                    "source": source,
-                    "line": 11,
-                    "column": 1,
-                ])
-            }
-            sendDapResponse(sessionID: sessionID, request: message, body: [
-                "stackFrames": stackFrames,
-                "totalFrames": stackFrames.count,
-            ])
-        case "scopes":
-            let frameID = (arguments["frameId"] as? NSNumber)?.intValue ?? 0
-            if frameID == 101 {
-                sendDapResponse(sessionID: sessionID, request: message, body: [
-                    "scopes": [
-                        ["name": "HelperLocals", "variablesReference": 1010, "expensive": false],
-                    ],
-                ])
-            } else if frameID == 200 {
-                sendDapResponse(sessionID: sessionID, request: message, body: [
-                    "scopes": [
-                        ["name": "WorkerLocals", "variablesReference": 2000, "expensive": false],
-                    ],
-                ])
-            } else {
-                sendDapResponse(sessionID: sessionID, request: message, body: [
-                    "scopes": [
-                        ["name": "Locals", "variablesReference": 1000, "expensive": false],
-                        ["name": "Globals", "variablesReference": 0, "expensive": false],
-                    ],
-                ])
-            }
-        case "variables":
-            let reference = (arguments["variablesReference"] as? NSNumber)?.intValue ?? 0
-            if reference == 1000 {
-                sendDapResponse(sessionID: sessionID, request: message, body: [
-                    "variables": [
-                        ["name": "x", "value": "42", "type": "int", "variablesReference": 0],
-                        ["name": "obj", "value": "Object", "type": "Obj", "variablesReference": 1001],
-                    ],
-                ])
-            } else if reference == 1001 {
-                sendDapResponse(sessionID: sessionID, request: message, body: [
-                    "variables": [
-                        ["name": "field", "value": "hello", "type": "String", "variablesReference": 0],
-                    ],
-                ])
-            } else if reference == 1010 {
-                sendDapResponse(sessionID: sessionID, request: message, body: [
-                    "variables": [
-                        ["name": "helperValue", "value": "99", "type": "int", "variablesReference": 0],
-                    ],
-                ])
-            } else if reference == 2000 {
-                sendDapResponse(sessionID: sessionID, request: message, body: [
-                    "variables": [
-                        ["name": "job", "value": "render", "type": "String", "variablesReference": 0],
-                    ],
-                ])
-            } else {
-                sendDapResponse(
-                    sessionID: sessionID, request: message, success: false,
-                    message: "unknown variablesReference")
-            }
-        case "exceptionInfo":
-            sendDapResponse(sessionID: sessionID, request: message, body: [
-                "exceptionId": "TestException",
-                "description": "test exception description",
-                "breakMode": "always",
-                "details": ["message": "boom at line 7"],
-            ])
-        case "evaluate":
-            dapEvaluateArguments.append(arguments)
-            let expression = arguments["expression"] as? String ?? ""
-            if expression == "missing" {
-                sendDapResponse(
-                    sessionID: sessionID, request: message, success: false,
-                    message: "no variable named missing")
-            } else if expression == "counter" {
-                sendDapResponse(sessionID: sessionID, request: message, body: [
-                    "result": "\(dapStackLine)", "type": "int", "variablesReference": 0,
-                ])
-            } else if expression == "x + 1" || expression == "a + b" {
-                sendDapResponse(sessionID: sessionID, request: message, body: [
-                    "result": "43", "type": "int", "variablesReference": 0,
-                ])
-            } else {
-                sendDapResponse(sessionID: sessionID, request: message, body: [
-                    "result": "ok", "type": "String", "variablesReference": 0,
-                ])
-            }
-        case "continue":
-            sendDapResponse(sessionID: sessionID, request: message, body: [
-                "allThreadsContinued": true,
-            ])
-            sendDapEvent(sessionID: sessionID, name: "output", body: [
-                "category": "stdout", "output": "debuggee stdout\n",
-            ])
-            sendDapEvent(sessionID: sessionID, name: "output", body: [
-                "category": "stderr", "output": "debuggee stderr\n",
-            ])
-            sendDapEvent(sessionID: sessionID, name: "exited", body: ["exitCode": 0])
-            sendDapEvent(sessionID: sessionID, name: "terminated")
-        case "next", "stepIn", "stepOut":
-            dapStackLine += 1
-            sendDapResponse(sessionID: sessionID, request: message)
-            sendDapEvent(sessionID: sessionID, name: "stopped", body: [
-                "reason": "step", "threadId": 1, "allThreadsStopped": true,
-            ])
-        case "pause":
-            sendDapResponse(sessionID: sessionID, request: message)
-            sendDapEvent(sessionID: sessionID, name: "stopped", body: [
-                "reason": "pause", "threadId": 1, "allThreadsStopped": true,
-            ])
-        case "restart":
-            dapRestartArgs.append(arguments)
-            sendDapResponse(sessionID: sessionID, request: message)
-            sendDapEvent(sessionID: sessionID, name: "stopped", body: [
-                "reason": "entry", "threadId": 1, "allThreadsStopped": true,
-            ])
-        case "restartFrame":
-            dapRestartFrameArgs.append(arguments)
-            sendDapResponse(sessionID: sessionID, request: message)
-            sendDapEvent(sessionID: sessionID, name: "stopped", body: [
-                "reason": "restart", "threadId": 1, "allThreadsStopped": true,
-            ])
-        case "disconnect":
-            dapDisconnectCount += 1
-            sendDapResponse(sessionID: sessionID, request: message)
-        default:
-            sendDapResponse(
-                sessionID: sessionID, request: message, success: false,
-                message: "unsupported command \(command)")
         }
     }
 
@@ -1999,7 +1552,6 @@ final class SynchronousSearchChannel: RemoteFrameChannel {
                     "fs_read": asked("fs_read"), "fs_write": asked("fs_write"),
                     "fs_watch": asked("fs_watch"), "search": asked("search"),
                     "fs_mutate": asked("fs_mutate"),
-                    "dap": asked("dap"),
                   ]])
         case "search":
             send(["type": "search_result", "id": id,

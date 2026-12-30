@@ -7,8 +7,7 @@ final class GoldenTests: XCTestCase {
     private static func allCaps() -> Capabilities {
         Capabilities(
             exec: true, pty: true, lsp: true, fsRead: true,
-            fsWrite: true, fsWatch: true, search: true, fsMutate: true,
-            dap: true
+            fsWrite: true, fsWatch: true, search: true, fsMutate: true
         )
     }
 
@@ -58,14 +57,6 @@ final class GoldenTests: XCTestCase {
             ),
             ("lsp_data_req", .lspData(id: 21, data: "Content-Length: 2\r\n\r\n{}")),
             ("lsp_close", .lspClose(id: 21)),
-            // DAP debug adapter channel (issue #194).
-            (
-                "dap_spawn",
-                .dapSpawn(
-                    id: 51, program: "lldb-dap", args: [], cwd: "/work/app", env: [])
-            ),
-            ("dap_data_req", .dapData(id: 51, data: "Content-Length: 2\r\n\r\n{}")),
-            ("dap_close", .dapClose(id: 51)),
             (
                 "fs_read",
                 .fsRead(
@@ -137,9 +128,6 @@ final class GoldenTests: XCTestCase {
             ("pty_output", .ptyOutput(id: 11, data: "$ ls\r\n")),
             ("lsp_spawned", .lspSpawned(id: 21)),
             ("lsp_data_resp", .lspData(id: 21, data: "Content-Length: 2\r\n\r\n{}")),
-            ("dap_spawned", .dapSpawned(id: 51)),
-            ("dap_data_resp", .dapData(id: 51, data: "Content-Length: 2\r\n\r\n{}")),
-            ("dap_stderr_resp", .dapStderr(id: 51, data: "warning: adapter log\n")),
             (
                 "fs_read_result",
                 .fsReadResult(

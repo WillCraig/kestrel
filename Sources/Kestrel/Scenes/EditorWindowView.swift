@@ -176,11 +176,6 @@ public struct EditorWindowView: View {
     /// streaming, problems, rerun-last.
     @StateObject private var taskRunner = TaskRunViewModel()
     @State private var showRunPanel = false
-    /// Debugger state (issue #194): persisted breakpoints, live DAP
-    /// session, launch configurations from the remote workspace.
-    @StateObject private var debug = DebugWorkspaceModel()
-    @State private var showDebugConfigPicker = false
-    @State private var debugBreakpointSyncTask: Task<Void, Never>?
     /// Interactive remote terminal pane (issue #192): hosted by the
     /// window, wired to the connected remote workspace's daemon client.
     @StateObject private var terminalModel = RemoteTerminalModel()
@@ -443,9 +438,7 @@ public struct EditorWindowView: View {
                                 hosts: remoteStore.hosts,
                                 selectedHostID: selectedRemoteHostID,
                                 remoteFolder: $remoteFolder,
-                                debug: debug,
                                 onJumpToProblem: jumpToProblem,
-                                onJumpToDebugLocation: revealDebugLocation,
                                 onClose: { showRunPanel = false },
                                 onConfigureHosts: { showRemoteHosts = true }
                             )
@@ -523,11 +516,6 @@ public struct EditorWindowView: View {
                 scheduleDeferredStartupIfNeeded()
                 wireRemoteSession()
                 wireDirectoryWatcher()
-                #if DEBUG
-                if ProcessInfo.processInfo.arguments.contains("--kestrel-uitest-debug-demo") {
-                    debug.installUITestDemoSession()
-                }
-                #endif
                 // Issue #73: resolve the Scratchpad once so the pin,
                 // autosave, and recency ordering know its root; an
                 // autosave refused over an external edit surfaces
@@ -578,36 +566,23 @@ public struct EditorWindowView: View {
                 caretCharIndex = 0
                 findReplaceRequest = nil
                 if showFindBar { bindFindModelToSelectedDocument() }
-                if let path = model.selectedDocument?.path {
-                    debug.resendBreakpoints(forPath: path)
-                }
             }
-            .onChange(of: model.selectedDocument?.text) { oldText, newText in
+            .onChange(of: model.selectedDocument?.text) { _, _ in
                 // Attached document observers refresh matches and
                 // highlights synchronously on every edit/replace/undo
                 // (issue #182); only the snapshot fallback needs the
                 // debounced path.
                 if showFindBar, !findModel.isAttached { scheduleFindModelRefresh() }
-                if let oldText, let newText, let path = model.selectedDocument?.path {
-                    debug.documentTextDidChange(
-                        path: path, oldText: oldText, newText: newText)
-                }
-                scheduleDebugBreakpointResync()
             }
-            .onChange(of: model.documents) { _, documents in
+            .onChange(of: model.documents) { _, _ in
                 persist()
                 scheduleRemoteLspSync()
-                debug.syncDocumentTexts(documents)
             }
             .onChange(of: showTerminalPane) { _, visible in
                 if visible { syncTerminal() }
             }
-            .onChange(of: remoteSession.connectionState) { _, newState in
+            .onChange(of: remoteSession.connectionState) { _, _ in
                 syncTerminal()
-                if case .connected = newState {} else { debug.connectionLost() }
-            }
-            .onChange(of: debug.stoppedLocation) { _, location in
-                if let location { revealDebugLocation(location) }
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background || phase == .inactive {
@@ -705,17 +680,6 @@ public struct EditorWindowView: View {
             allowsMultipleSelection: false
         ) { result in
             handleVimrcPick(result)
-        }
-        .sheet(isPresented: $showDebugConfigPicker) {
-            DebugConfigPickerView(
-                configurations: debug.launchConfigurations,
-                errorMessage: debug.launchConfigError,
-                explanation: LaunchConfiguration.builtInExplanation,
-                onStart: { configuration in
-                    startDebug(with: configuration)
-                },
-                onCancel: { showDebugConfigPicker = false }
-            )
         }
         .sheet(isPresented: $showTaskPicker) {
             TaskPickerView(
@@ -1198,14 +1162,6 @@ public struct EditorWindowView: View {
             .hidden()
             .accessibilityHidden(true)
             Button {
-                toggleBreakpointAtCaret()
-            } label: {
-                Label("Toggle Breakpoint", systemImage: "smallcircle.filled.circle")
-            }
-            .keyboardShortcut("b", modifiers: [.command, .option])
-            .hidden()
-            .accessibilityHidden(true)
-            Button {
                 requestHover()
             } label: {
                 Label("Show Hover", systemImage: "text.bubble")
@@ -1371,23 +1327,6 @@ public struct EditorWindowView: View {
             }
             .keyboardShortcut("r", modifiers: [.command, .shift])
             .disabled(!taskRunner.canRerunLast)
-            Divider()
-            Button {
-                startDebuggingFlow()
-            } label: {
-                Label("Start Debugging…", systemImage: "ladybug")
-            }
-            Button {
-                Task { await debug.stopDebugging() }
-            } label: {
-                Label("Stop Debugging", systemImage: "stop.fill")
-            }
-            .disabled(!debug.isActive)
-            Button {
-                toggleBreakpointAtCaret()
-            } label: {
-                Label("Toggle Breakpoint", systemImage: "smallcircle.filled.circle")
-            }
             Divider()
             Button {
                 refreshAvailableTasks()
@@ -1873,34 +1812,6 @@ public struct EditorWindowView: View {
                 .accessibilityIdentifier("remote.lsp.notice")
                 Divider()
             }
-            if debug.isActive {
-                DebugToolbarView(model: debug)
-                Divider()
-            }
-            if let notice = debug.notice {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                        .accessibilityHidden(true)
-                    Text(notice)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
-                    Button {
-                        debug.clearNotice()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss debugger message")
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .accessibilityIdentifier("debug.notice")
-                Divider()
-            }
             editorContent
                 .overlay(alignment: .topLeading) {
                     if let hoverCard {
@@ -1978,10 +1889,6 @@ public struct EditorWindowView: View {
                     findHighlights: showFindBar ? findModel.highlightRanges : [],
                     problemUnderlines: problemMarkers.underlines,
                     problemDiagnostics: taskRunner.isRunning ? [] : problemMarkers.diagnostics,
-                    breakpointLines: debugBreakpointLines(for: document),
-                    onGutterTap: { line in
-                        toggleBreakpointAtZeroBasedLine(line)
-                    },
                     pendingFindReplace: findReplaceRequest,
                     onFindKeyCommand: handleFindKeyCommand,
                     fontSize: editorSettings.fontSize.map { CGFloat($0) },
@@ -2484,100 +2391,6 @@ public struct EditorWindowView: View {
         revealRequest = EditorRevealRequest(line: line, column: column)
     }
 
-    // MARK: - Debugger (issue #194)
-
-    /// 0-based logical lines with breakpoints for the shown document
-    /// (the frame builder/overlay speaks 0-based lines; the store keeps
-    /// 1-based editor lines).
-    private func debugBreakpointLines(for document: EditorDocument) -> [Int] {
-        debug.breakpointLines(forPath: document.path)
-            .map { $0 - 1 }
-            .filter { $0 >= 0 }
-            .sorted()
-    }
-
-    private func toggleBreakpointAtZeroBasedLine(_ line: Int) {
-        guard let document = model.selectedDocument else { return }
-        toggleBreakpoint(path: document.path, line: line + 1)
-    }
-
-    private func toggleBreakpointAtCaret() {
-        guard let document = model.selectedDocument else { return }
-        toggleBreakpoint(path: document.path, line: max(1, model.cursorLine))
-    }
-
-    private func toggleBreakpoint(path: String, line: Int) {
-        let nowSet = debug.toggleBreakpoint(path: path, line: line)
-        UIAccessibility.post(
-            notification: .announcement,
-            argument: nowSet
-                ? "Breakpoint set at line \(line)" : "Breakpoint removed at line \(line)")
-    }
-
-    /// Opens the launch-configuration picker. Configurations come from the
-    /// remote workspace's `.kestrel/launch.json` (read via the daemon)
-    /// plus the built-in lldb-dap default; nothing is read from local disk.
-    private func startDebuggingFlow() {
-        guard remoteSession.openWorkspace != nil else {
-            debug.report(
-                "Connect to a remote host and open a workspace folder to debug. "
-                + "Debug adapters run on the remote host.")
-            return
-        }
-        Task { @MainActor in
-            await debug.refreshLaunchConfigurations(using: remoteSession)
-            showDebugConfigPicker = true
-        }
-    }
-
-    private func startDebug(with configuration: LaunchConfiguration) {
-        showDebugConfigPicker = false
-        let activeFile: String? = {
-            guard let document = model.selectedDocument, document.isRemote,
-                  !document.isPreviewOnly else { return nil }
-            return document.path
-        }()
-        Task { @MainActor in
-            await debug.startDebugging(
-                configuration: configuration,
-                remoteSession: remoteSession,
-                activeFile: activeFile)
-        }
-    }
-
-    /// Debounced breakpoint resync after edits (issue #194): line moves
-    /// are anchored synchronously via `DebugWorkspaceModel.documentTextDidChange`
-    /// (phase 2) and resent there; this also re-syncs the settled lines for
-    /// the adapter once typing pauses.
-    private func scheduleDebugBreakpointResync() {
-        guard debug.isActive, let path = model.selectedDocument?.path else { return }
-        debugBreakpointSyncTask?.cancel()
-        debugBreakpointSyncTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            guard !Task.isCancelled else { return }
-            debug.resendBreakpoints(forPath: path)
-        }
-    }
-
-    /// Reveals a stopped/stack location: opens the host file through the
-    /// remote workspace session (never local disk) and moves the caret so
-    /// the current-line highlight lands on the stopped line.
-    private func revealDebugLocation(_ location: DebugLocation) {
-        Task { @MainActor in
-            guard await openRemoteDocument(location.path) else {
-                workspaceSession.errorMessage =
-                    "Can't open “\(ShortHostPath.name(location.path))” from the debugger. "
-                    + "It may be outside the open remote workspace."
-                return
-            }
-            model.select(path: location.path)
-            model.cursorLine = location.line
-            model.cursorColumn = location.column ?? 1
-            revealRequest = EditorRevealRequest(
-                line: location.line, column: location.column ?? 1)
-        }
-    }
-
     /// Opens a host path in the remote workspace (if not already    /// Opens a host path in the remote workspace (if not already
     /// open) and reports whether it now has a document. Used by
     /// problem and diagnostic jumps.
@@ -2868,80 +2681,6 @@ public struct EditorWindowView: View {
             shortcutDisplay: "⌃⌘N",
             category: "Language Server",
             action: { requestRename() }))
-        registry.register(EditorCommand(
-            id: "toggle-breakpoint",
-            title: "Toggle Breakpoint",
-            subtitle: model.selectedDocument.map {
-                "\(($0.path as NSString).lastPathComponent):\(max(1, model.cursorLine))"
-            },
-            systemImage: "smallcircle.filled.circle",
-            shortcutDisplay: "⌥⌘B",
-            category: "Debug",
-            action: { toggleBreakpointAtCaret() }))
-        registry.register(EditorCommand(
-            id: "start-debugging",
-            title: "Start Debugging…",
-            subtitle: "Run a launch configuration on the remote host",
-            systemImage: "ladybug",
-            category: "Debug",
-            action: { startDebuggingFlow() }))
-        if debug.isActive {
-            registry.register(EditorCommand(
-                id: "debug-continue",
-                title: "Debug: Continue",
-                subtitle: debug.statusText,
-                systemImage: "play.fill",
-                category: "Debug",
-                action: { Task { await debug.perform(.continueExecution) } }))
-            registry.register(EditorCommand(
-                id: "debug-step-over",
-                title: "Debug: Step Over",
-                systemImage: "arrow.right",
-                category: "Debug",
-                action: { Task { await debug.perform(.stepOver) } }))
-            registry.register(EditorCommand(
-                id: "debug-step-in",
-                title: "Debug: Step In",
-                systemImage: "arrow.down.right",
-                category: "Debug",
-                action: { Task { await debug.perform(.stepIn) } }))
-            registry.register(EditorCommand(
-                id: "debug-step-out",
-                title: "Debug: Step Out",
-                systemImage: "arrow.up.left",
-                category: "Debug",
-                action: { Task { await debug.perform(.stepOut) } }))
-            registry.register(EditorCommand(
-                id: "debug-pause",
-                title: "Debug: Pause",
-                systemImage: "pause.fill",
-                category: "Debug",
-                action: { Task { await debug.perform(.pause) } }))
-            if debug.session?.canRestart == true {
-                registry.register(EditorCommand(
-                    id: "debug-restart",
-                    title: "Debug: Restart",
-                    subtitle: "Ask the adapter to restart the debuggee",
-                    systemImage: "arrow.clockwise",
-                    category: "Debug",
-                    action: { Task { await debug.restart() } }))
-            }
-            if debug.session?.canRestartFrame == true {
-                registry.register(EditorCommand(
-                    id: "debug-restart-frame",
-                    title: "Debug: Restart Frame",
-                    subtitle: "Restart the selected stack frame",
-                    systemImage: "arrow.uturn.backward",
-                    category: "Debug",
-                    action: { Task { await debug.restartFrame() } }))
-            }
-            registry.register(EditorCommand(
-                id: "stop-debugging",
-                title: "Stop Debugging",
-                systemImage: "stop.fill",
-                category: "Debug",
-                action: { Task { await debug.stopDebugging() } }))
-        }
         return registry.search("").map { command in
             PaletteCommand(
                 id: command.id,
@@ -4176,8 +3915,6 @@ public struct EditorWindowView: View {
             // VoiceOver users get the same confirmation.
             EditorAccessibilityAnnouncer.announce("Saved \(selected.displayName).")
             refreshSourceControlIfReady()
-            debugBreakpointSyncTask?.cancel()
-            debug.resendBreakpoints(forPath: selected.path)
             return true
         }
         // Issue #73: a refused save over an unresolved iCloud
@@ -4206,8 +3943,6 @@ public struct EditorWindowView: View {
         if await model.saveDocumentAsync(forPath: selected.path) {
             EditorAccessibilityAnnouncer.announce("Saved \(selected.displayName).")
             if !selected.isRemote { refreshSourceControlIfReady() }
-            debugBreakpointSyncTask?.cancel()
-            debug.resendBreakpoints(forPath: selected.path)
             if selected.isRemote, let lsp = remoteSession.lspSession, lsp.isReady,
                let freshText = model.document(forPath: selected.path)?.text {
                 try? await lsp.didChange(path: selected.path, text: freshText)

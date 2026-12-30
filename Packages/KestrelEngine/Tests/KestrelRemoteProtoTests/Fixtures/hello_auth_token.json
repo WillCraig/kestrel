@@ -11,8 +11,7 @@
     "fs_write": true,
     "fs_watch": true,
     "search": true,
-    "fs_mutate": true,
-    "dap": true
+    "fs_mutate": true
   },
   "auth_token": "test-token-0123456789"
 }

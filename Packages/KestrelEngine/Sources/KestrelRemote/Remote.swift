@@ -161,8 +161,7 @@ func gatedPathForbidden(_ req: Request, roots: RootSet) -> ForbiddenPath? {
         paths.append(root)
     case .exec(_, _, _, let cwd, _, _, _),
         .ptyOpen(_, _, _, let cwd, _, _, _),
-        .lspSpawn(_, _, _, let cwd, _),
-        .dapSpawn(_, _, _, let cwd, _):
+        .lspSpawn(_, _, _, let cwd, _):
         if let cwd { paths.append(cwd) }
     default:
         break
