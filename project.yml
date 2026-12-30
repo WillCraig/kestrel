@@ -109,11 +109,6 @@ targets:
       # parser + styled grid/scrollback, rendered by the terminal pane.
       - package: KestrelEngine
         product: KestrelTerminal
-      # Pure-Swift git engine (S9 source-control cutover, D5): status,
-      # index, diff, commit and fetch/pull/push transports with no
-      # process spawning or libgit2.
-      - package: KestrelEngine
-        product: KestrelGit
       # App Intents (issue #72): linking the framework is what makes
       # the build's App Intents metadata extraction discover
       # `KestrelShortcuts` for Shortcuts / Siri / Spotlight.
@@ -144,27 +139,9 @@ targets:
     dependencies:
       - target: Kestrel
       - package: KestrelEngine
-        product: KestrelGit
-      - package: KestrelEngine
         product: KestrelTerminal
       - package: SnapshotTesting
         product: SnapshotTesting
-    # Real-git fixture repositories (issue #12 source-control tests);
-    # `.git` dirs are stored as `dotgit` so the outer repo tracks
-    # them. Copied as a tree (XcodeGen resources flatten same-named
-    # files from the loose/packed variants).
-    postBuildScripts:
-      - name: Copy SourceControl Test Fixtures
-        basedOnDependencyAnalysis: false
-        script: |
-          set -euo pipefail
-          # The unit-test bundle is built inside the host app
-          # (Kestrel.app/PlugIns), so target the bundle that is
-          # actually signed and installed, not BUILT_PRODUCTS_DIR.
-          DEST="$CODESIGNING_FOLDER_PATH/Fixtures"
-          rm -rf "$DEST"
-          mkdir -p "$DEST"
-          cp -R "$SRCROOT/Tests/KestrelTests/Fixtures/." "$DEST/"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.willcraig.kestrel.tests

@@ -1,9 +1,0 @@
-/// KestrelGit diff core (imara-diff Histogram + Myers fallback + postprocess,
-/// resync scan and hunk generation) plus .gitignore pattern matching,
-/// rewritten in Blood with a stateless C ABI for the Swift KestrelGit module.
-Package {
-    name: "kestrel.git"
-    toolchain: "0.0.24"
-    caps: []
-    ffi: Ffi { symbols: ["kestrel_git_*"] }
-}

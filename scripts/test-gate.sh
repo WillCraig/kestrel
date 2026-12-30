@@ -201,7 +201,6 @@ blood_tests() {
   (cd Packages/KestrelFindBlood && blood test)
   (cd Packages/KestrelBufferBlood && blood test)
   (cd Packages/KestrelSyntaxBlood && blood test)
-  (cd Packages/KestrelGitBlood && blood test)
   (cd Packages/KestrelTasksBlood && blood test)
   (cd Packages/KestrelTerminalBlood && blood test)
 }
