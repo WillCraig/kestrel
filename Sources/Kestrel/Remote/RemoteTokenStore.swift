@@ -1,10 +1,10 @@
 import Foundation
 import Security
 
-/// Storage for per-host daemon tokens (the interim `--require-token`
-/// shared secret, `docs/remote-security-design.md` §3.1).
+/// Storage for per-host daemon tokens (the `--require-token` shared
+/// secret, `docs/remote-security-design.md` §3.1).
 ///
-/// The token is a secret, so — unlike host/key metadata — it never
+/// The token is a secret, so — unlike host metadata — it never
 /// touches `UserDefaults` and is never part of the Codable
 /// `RemoteHost` record: it lives only in the Keychain, keyed by host
 /// UUID, under its own service. Production uses the iOS Keychain;
@@ -20,6 +20,18 @@ protocol RemoteTokenStoring: AnyObject, Sendable {
     func loadToken(id: UUID) throws -> String?
     /// Deletes the daemon token for a host, if present.
     func deleteToken(id: UUID) throws
+}
+
+/// Errors from the daemon-token key store.
+enum RemoteTokenStoreError: Error, LocalizedError {
+    case keychain(OSStatus)
+
+    var errorDescription: String? {
+        switch self {
+        case .keychain(let status):
+            return "Keychain error (\(status)). The daemon token was not saved."
+        }
+    }
 }
 
 /// Token shape rules shared by the store, the host form, and tests.
@@ -53,7 +65,7 @@ enum RemoteDaemonToken {
         var bytes = [UInt8](repeating: 0, count: generatedByteCount)
         let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
         guard status == errSecSuccess else {
-            throw SSHKeyStoreError.keychain(status)
+            throw RemoteTokenStoreError.keychain(status)
         }
         return Data(bytes).base64EncodedString()
     }
@@ -62,8 +74,7 @@ enum RemoteDaemonToken {
 /// Keychain-backed `RemoteTokenStoring`.
 ///
 /// Items use `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` and are
-/// explicitly non-synchronizable, exactly like the SSH identities
-/// (`KeychainSSHKeyStore`): a per-host daemon token never enters
+/// explicitly non-synchronizable: a per-host daemon token never enters
 /// iCloud Keychain sync and never leaves this iPad.
 final class KeychainRemoteTokenStore: RemoteTokenStoring {
     private let service: String
@@ -77,8 +88,7 @@ final class KeychainRemoteTokenStore: RemoteTokenStoring {
         var query = baseQuery(id: id)
         query[kSecValueData as String] = data
         query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        // Deliberately no kSecAttrSynchronizable (see
-        // `KeychainSSHKeyStore.savePrivateKey`). Omitted means false,
+        // Deliberately no kSecAttrSynchronizable: omitted means false,
         // so daemon tokens stay off iCloud Keychain even with the
         // Scratchpad CloudDocuments entitlement. Naming the attribute
         // fails with errSecMissingEntitlement until the signed profile
@@ -89,10 +99,13 @@ final class KeychainRemoteTokenStore: RemoteTokenStoring {
                 kSecValueData as String: data,
                 kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
             ]
-            let updateStatus = SecItemUpdate(baseQuery(id: id) as CFDictionary, update as CFDictionary)
-            guard updateStatus == errSecSuccess else { throw SSHKeyStoreError.keychain(updateStatus) }
+            let updateStatus = SecItemUpdate(
+                baseQuery(id: id) as CFDictionary, update as CFDictionary)
+            guard updateStatus == errSecSuccess else {
+                throw RemoteTokenStoreError.keychain(updateStatus)
+            }
         } else if status != errSecSuccess {
-            throw SSHKeyStoreError.keychain(status)
+            throw RemoteTokenStoreError.keychain(status)
         }
     }
 
@@ -103,9 +116,9 @@ final class KeychainRemoteTokenStore: RemoteTokenStoring {
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess else { throw SSHKeyStoreError.keychain(status) }
+        guard status == errSecSuccess else { throw RemoteTokenStoreError.keychain(status) }
         guard let data = item as? Data, let token = String(data: data, encoding: .utf8) else {
-            throw SSHKeyStoreError.keychain(errSecDecode)
+            throw RemoteTokenStoreError.keychain(errSecDecode)
         }
         return token
     }
@@ -113,7 +126,7 @@ final class KeychainRemoteTokenStore: RemoteTokenStoring {
     func deleteToken(id: UUID) throws {
         let status = SecItemDelete(baseQuery(id: id) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw SSHKeyStoreError.keychain(status)
+            throw RemoteTokenStoreError.keychain(status)
         }
     }
 

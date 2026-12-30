@@ -61,14 +61,12 @@ final class RemoteWorkspaceSession: ObservableObject {
     private var lspStartFailed = false
 
     /// Builds the frame channel for a connect attempt. Tests inject
-    /// a scripted daemon channel; production derives the transport
-    /// from the host (SSH when a key is configured, plaintext TCP
-    /// otherwise) via `RemoteFrameChannelFactory`.
+    /// a scripted daemon channel; production connects to the host's
+    /// TCP daemon endpoint via `RemoteFrameChannelFactory`.
     typealias ChannelFactory = (RemoteHost, Int) -> RemoteFrameChannel
 
-    /// Legacy TCP-only factory, kept for callers that explicitly
-    /// want the daemon endpoint. Production connects go through
-    /// `RemoteFrameChannelFactory.makeChannel` (see `connect`).
+    /// TCP-only factory for the daemon endpoint. Production connects
+    /// go through `RemoteFrameChannelFactory.makeChannel` (see `connect`).
     static func defaultChannelFactory(host: RemoteHost, daemonPort: Int) -> RemoteFrameChannel {
         TCPRemoteFrameChannel(host: host.host, port: daemonPort)
     }
@@ -84,15 +82,11 @@ final class RemoteWorkspaceSession: ObservableObject {
     /// success the session is ready for `openFolder(at:)`.
     ///
     /// Transport: an injected `channelFactory` wins (tests); otherwise
-    /// the transport is derived from the host via
-    /// `RemoteFrameChannelFactory` using `channelContext` (SSH when
-    /// the host has a key — `daemonPort` then applies to nothing and
-    /// is ignored; plaintext TCP when it does not). A keyed host
-    /// without a context fails visibly as SSH, never over TCP.
+    /// `RemoteFrameChannelFactory` dials the host's TCP daemon endpoint
+    /// (`daemonPort` overrides the host's saved daemon port).
     func connect(host: RemoteHost,
                  daemonPort: Int? = nil,
                  authToken: String? = nil,
-                 channelContext: RemoteFrameChannelContext? = nil,
                  channelFactory: ChannelFactory? = nil) async {
         disconnect()
         connectionState = .connecting
@@ -104,8 +98,7 @@ final class RemoteWorkspaceSession: ObservableObject {
             let makeChannel = channelFactory ?? { pendingHost, pendingPort in
                 RemoteFrameChannelFactory.makeChannel(
                     host: pendingHost,
-                    daemonPortOverride: pendingPort,
-                    context: channelContext)
+                    daemonPortOverride: pendingPort)
             }
             try await client.connect(channel: makeChannel(host, port), authToken: authToken)
             pendingHost = host

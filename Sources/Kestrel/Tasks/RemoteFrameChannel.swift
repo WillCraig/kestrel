@@ -12,16 +12,15 @@ import Foundation
 /// - outbound: `sendFrame` takes one complete protocol frame
 ///   (4-byte big-endian length prefix + JSON payload) and sends it
 ///   verbatim;
-/// - inbound: `onData` delivers arbitrarily chunked bytes (SSH
-///   packet and TCP boundaries never align with frame boundaries);
+/// - inbound: `onData` delivers arbitrarily chunked bytes (TCP
+///   segment boundaries never align with frame boundaries);
 ///   the transport re-splits them with `FrameSplitter`;
 /// - `onClose` reports the channel going away (`nil` reason = clean
 ///   EOF).
 ///
 /// The live carrier is `TCPRemoteFrameChannel` (issue #24) to the
 /// host's daemon endpoint, shared with the remote workspace
-/// client; an SSH-carried channel drops in behind this same seam
-/// later. Until a provider returns a channel,
+/// client. Until a provider returns a channel,
 /// `RemoteExecTransportBridge` reports the run as `unavailable` instead of
 /// faking output. `FakeDaemonChannel` below speaks the genuine wire
 /// format for tests and previews.

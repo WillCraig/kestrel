@@ -2269,7 +2269,7 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
                                   roots: [root])
         // Unreachable: peer closes immediately, handshake fails.
         let unreachableTester = LiveRemoteConnectionTester { _ in ImmediateCloseChannel() }
-        let unreachable = await unreachableTester.test(host: deadHost, key: nil)
+        let unreachable = await unreachableTester.test(host: deadHost)
         guard case .unreachable = unreachable else {
             return XCTFail("expected unreachable, got \(unreachable)")
         }
@@ -2277,7 +2277,7 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
         // Connected: fake daemon answers the real handshake.
         let fake = ScriptedDaemonChannel(root: root, files: [:], dirs: [root])
         let liveTester = LiveRemoteConnectionTester { _ in fake }
-        let connected = await liveTester.test(host: deadHost, key: nil)
+        let connected = await liveTester.test(host: deadHost)
         guard case .connected(let detail) = connected else {
             return XCTFail("expected connected, got \(connected)")
         }
@@ -2298,7 +2298,7 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
         let tester = LiveRemoteConnectionTester(
             authTokenProvider: { _ in "wrong-token-0123456789" },
             channelFactory: { _ in fake })
-        let refused = await tester.test(host: host, key: nil)
+        let refused = await tester.test(host: host)
         guard case .authFailed(let detail) = refused else {
             return XCTFail("expected authFailed, got \(refused)")
         }
@@ -2331,6 +2331,58 @@ final class RemoteWorkspaceSessionTests: XCTestCase {
         } catch {
             XCTFail("expected RemoteClientError, got \(error)")
         }
+    }
+}
+
+// MARK: - TCP-only factory + legacy host persistence
+
+final class RemoteFrameChannelFactoryTests: XCTestCase {
+    func testFactoryAlwaysDerivesTCPChannel() {
+        let host = RemoteHost(
+            name: "Office Mac", host: "mac.local", username: "will",
+            roots: ["/work"], daemonPort: 7900)
+        let channel = RemoteFrameChannelFactory.makeChannel(host: host)
+        XCTAssertTrue(channel is TCPRemoteFrameChannel)
+        channel.close()
+
+        let overridden = RemoteFrameChannelFactory.makeChannel(
+            host: host, daemonPortOverride: 7901)
+        XCTAssertTrue(overridden is TCPRemoteFrameChannel)
+        overridden.close()
+    }
+
+    func testLegacyHostsJSONStillDecodes() throws {
+        // A pre-P3C persisted blob (which carried keyID) must keep
+        // loading: Codable ignores the removed key.
+        let legacy = """
+        [{"id":"11111111-1111-1111-1111-111111111111","name":"AoC","host":"mac.local",\
+        "port":22,"username":"will","roots":["/work"],"daemonPort":7899,\
+        "keyID":"22222222-2222-2222-2222-222222222222","createdAt":780000000}]
+        """
+        let hosts = try JSONDecoder().decode([RemoteHost].self, from: Data(legacy.utf8))
+        XCTAssertEqual(hosts.count, 1)
+        XCTAssertEqual(hosts.first?.host, "mac.local")
+        XCTAssertEqual(hosts.first?.username, "will")
+        XCTAssertEqual(hosts.first?.roots, ["/work"])
+        XCTAssertEqual(hosts.first?.effectiveDaemonPort, 7899)
+    }
+
+    /// Regression (#98): an early connect failure reported before the
+    /// consumer installs `onClose` must be replayed once to the late
+    /// handler.
+    func testEarlyConnectFailureCloseIsDeliveredToLateHandler() {
+        let queue = DispatchQueue(label: "test.TCPRemoteFrameChannel.earlyClose")
+        let channel = TCPRemoteFrameChannel(host: "127.0.0.1", port: 70_000, queue: queue)
+        queue.sync {}
+        var delivered: [String?] = []
+        channel.onClose = { delivered.append($0) }
+        queue.sync {}
+        XCTAssertEqual(delivered.count, 1)
+        XCTAssertTrue((delivered.first ?? nil)?.contains("out of range") == true,
+                      delivered.first.flatMap { $0 } ?? "")
+        channel.close()
+        queue.sync {}
+        XCTAssertEqual(delivered.count, 1)
     }
 }
 

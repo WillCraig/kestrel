@@ -253,24 +253,22 @@ final class LaunchPerformanceTests: XCTestCase {
         let suiteName = "com.willcraig.kestrel.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
-        let fakeKeys = InMemorySSHKeyStore()
+        let fakeTokens = InMemoryTokenStore()
 
-        let seeding = RemoteHostStore(defaults: defaults, keyStore: fakeKeys)
-        let key = try seeding.generateKey(label: "lazy-test")
+        let seeding = RemoteHostStore(defaults: defaults, tokenStore: fakeTokens)
         try seeding.saveHost(RemoteHost(
             name: "AoC Mac", host: "macbook.local", username: "will",
-            roots: ["/tmp/aoc"], keyID: key.id))
+            roots: ["/tmp/aoc"], daemonPort: 7899))
 
         let deferred = RemoteHostStore(
-            defaults: defaults, keyStore: fakeKeys, deferLoadUntilNeeded: true)
+            defaults: defaults, tokenStore: fakeTokens, deferLoadUntilNeeded: true)
         XCTAssertFalse(deferred.isLoaded)
         XCTAssertTrue(deferred.hosts.isEmpty, "persisted JSON not decoded before first frame path")
-        XCTAssertTrue(deferred.keys.isEmpty)
 
         deferred.ensureLoaded()
         XCTAssertTrue(deferred.isLoaded)
         XCTAssertEqual(deferred.hosts.map(\.name), ["AoC Mac"])
-        XCTAssertEqual(deferred.keys.map(\.id), [key.id])
+        XCTAssertEqual(deferred.hosts.map(\.effectiveDaemonPort), [7899])
 
         deferred.ensureLoaded()
         XCTAssertEqual(deferred.hosts.count, 1, "ensureLoaded is idempotent")

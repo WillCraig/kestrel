@@ -456,7 +456,7 @@ final class RemoteTaskRunnerTests: XCTestCase {
 
     @MainActor
     func testLiveRunWithChunkedFrames() async {
-        // Daemon bytes arriving a few at a time (SSH/TCP boundaries)
+        // Daemon bytes arriving a few at a time (TCP boundaries)
         // must re-frame into the same run.
         let fake = FakeDaemonChannel()
         fake.chunkSize = 3

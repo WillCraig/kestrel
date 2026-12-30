@@ -103,8 +103,6 @@ targets:
         product: KestrelLsp
       - package: KestrelEngine
         product: KestrelRemote
-      - package: KestrelEngine
-        product: KestrelSSH
       # Interactive remote terminal (issue #192): KestrelTerminal VT
       # parser + styled grid/scrollback, rendered by the terminal pane.
       - package: KestrelEngine

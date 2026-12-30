@@ -161,10 +161,6 @@ public struct EditorWindowView: View {
 
     @StateObject private var remoteStore = RemoteHostStore(deferLoadUntilNeeded: true)
     @StateObject private var remoteSession = RemoteWorkspaceSession()
-    /// First-use SSH host-key trust prompts for task runs started
-    /// from this window (workspace connects present from the picker,
-    /// which owns its own coordinator).
-    @StateObject private var hostKeyPrompts = RemoteHostKeyPromptCoordinator()
     @StateObject private var workspaceSession = WorkspaceSession()
     /// Run/build/test state for this window (issue #25): output
     /// streaming, problems, rerun-last.
@@ -979,7 +975,6 @@ public struct EditorWindowView: View {
                     }
             }
         }
-        .remoteHostKeyPromptSheet(coordinator: hostKeyPrompts)
         .onChange(of: workspaceSession.openWorkspace?.url) { _, newURL in
             refreshAvailableTasks()
             // Issue #43: a new folder starts with an empty tree and
@@ -2133,8 +2128,7 @@ public struct EditorWindowView: View {
         // pre-expanded step starts through the core's
         // `start_plan` export (stdin + deadline on the wire),
         // streams output and core-matched problems back, and
-        // the view model sequences compile → run. Until the SSH
-        // channel (#24) vends a channel, the transport's
+        // the view model sequences compile → run; the transport's
         // unavailable message names the exact step command that
         // would run.
         let context = makeTaskContext()
@@ -2241,11 +2235,8 @@ public struct EditorWindowView: View {
 
     /// Live task transport for `host` (issue #30): drives the core
     /// task runner over a `RemoteFrameChannel` to the host's
-    /// `kestrel-remote` daemon. `remoteFrameChannel(for:)` vends
-    /// the derived carrier (issue #24; wave 2B: SSH for keyed
-    /// hosts); a host whose daemon endpoint
-    /// is unreachable finishes runs with an honest `unavailable`
-    /// naming the exact command.
+    /// `kestrel-remote` daemon over TCP; an unreachable endpoint
+    /// finishes runs with an honest `unavailable` naming the command.
     private func makeExecTransport(host: RemoteHost) -> RemoteExecTransport {
         RemoteExecTransportBridge(
             host: host,
@@ -2253,19 +2244,9 @@ public struct EditorWindowView: View {
             channelProvider: remoteFrameChannel(for:))
     }
 
-    /// Frame channel factory for task runs: one channel per run,
-    /// transport derived from the host (wave 2B — SSH when the host
-    /// has a key, plaintext TCP when explicitly configured without
-    /// one). The transport treats a channel that never connects as
-    /// `unavailable` with the reason attached; an SSH failure reads
-    /// as an SSH failure, never a TCP retry.
+    /// Frame channel factory for task runs: one TCP channel per run.
     private func remoteFrameChannel(for host: RemoteHost) -> RemoteFrameChannel? {
-        RemoteFrameChannelFactory.makeChannel(
-            host: host,
-            context: RemoteFrameChannelContext(
-                knownHosts: remoteStore.knownHostsStore,
-                promptCoordinator: hostKeyPrompts,
-                pemProvider: { remoteStore.sshPrivateKeyPEM(for: $0) }))
+        RemoteFrameChannelFactory.makeChannel(host: host)
     }
 
     /// Editor markers for the runner's current problems in

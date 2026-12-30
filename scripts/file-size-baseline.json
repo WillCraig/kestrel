@@ -8,7 +8,6 @@
   "Packages/KestrelEngine/Sources/KestrelLsp/Navigation.swift": 1338,
   "Packages/KestrelEngine/Sources/KestrelProject/Fs.swift": 1094,
   "Packages/KestrelEngine/Sources/KestrelRemote/DaemonFs.swift": 1320,
-  "Packages/KestrelEngine/Sources/KestrelSSH/SSHConnection.swift": 1525,
   "Packages/KestrelEngine/Sources/KestrelText/Layout.swift": 1251,
   "Packages/KestrelEngine/Sources/KestrelVim/Ex.swift": 1722,
   "Packages/KestrelEngine/Sources/KestrelVim/Motion.swift": 1053,
@@ -18,7 +17,6 @@
   "Sources/Kestrel/Editor/Native/NativeEditorDocument.swift": 1361,
   "Sources/Kestrel/Editor/Render/EditorFrameBuilder.swift": 1202,
   "Sources/Kestrel/Editor/Render/MetalEditorView.swift": 2800,
-  "Sources/Kestrel/Remote/SSHRemoteFrameChannel.swift": 1081,
   "Sources/Kestrel/Scenes/EditorWindowModel.swift": 1888,
   "Sources/Kestrel/Scenes/EditorWindowView.swift": 4790,
   "Sources/Kestrel/Workspace/FileBrowserSidebar.swift": 1220

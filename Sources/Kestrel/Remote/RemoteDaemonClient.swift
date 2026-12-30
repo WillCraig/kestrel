@@ -167,10 +167,9 @@ final class RemoteChannelEventPump: @unchecked Sendable {
 /// the (not thread-safe) core handle.
 actor RemoteDaemonClient {
     /// Port a directly reachable daemon endpoint listens on by default.
-    /// Interim carrier only: today that endpoint is a host-side socat
-    /// forwarder (see the loopback-by-default guidance in Remote Hosts /
-    /// the README — never bind it on all interfaces without
-    /// `--require-token`); SSH-carried sessions ignore it.
+    /// Expose the endpoint on the tailnet (or loopback via a forward you
+    /// control) — never bind it on all interfaces without
+    /// `--require-token`.
     static let defaultPort = 7899
 
     private var channel: RemoteFrameChannel?
