@@ -51,9 +51,10 @@ final class LineDifferTests: XCTestCase {
     }
 
     func testHunkHeaderUsesUnifiedDiffShape() {
-        let hunks = LineDiffer.displayHunks(old: "a\nb\nc\nd\n", new: "a\nb\nX\nc\nd\n", context: 0)
+        let hunks = LineDiffer.displayHunks(old: "a\nb\nc\nd\n", new: "a\nb\nZ\nd\n", context: 0)
         XCTAssertEqual(hunks.count, 1)
         XCTAssertEqual(hunks[0].header, "@@ -3,1 +3,1 @@")
+        XCTAssertEqual(hunks[0].lines.map(\.kind), [.removed, .added])
     }
 
     func testReconstructionAppliesHunksToOldText() {
