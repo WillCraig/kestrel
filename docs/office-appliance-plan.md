@@ -319,7 +319,21 @@ mocks, no new whole-document `setText` hacks, formatting changed lines only.
 ## Phase status (coordinator log — update every phase)
 
 - [x] Branch `harness/office-appliance` created from `origin/main` @ 396bf1c9; clean tree verified.
-- [ ] P0.1 baseline counts recorded (engine / daemon / app build).
+- [x] P0.1 baseline counts recorded (engine / daemon / app build). See "P0.1 record" below.
+- [x] P0.1 baseline — inventory re-verified against §2: exact match (Debug 4,093/10 ·
+      SourceControl 3,072/11 · KestrelGit 15,517/29 · KestrelSSH 6,448/15 ·
+      legacy render 1,202+523+421 · CKestrelGitBlood confirmed as Git's Blood
+      C shim). No mismatch trigger.
+
+### P0.1 record (2026-12-30, base = origin/main @ 396bf1c9)
+
+| Gate | Result |
+|---|---|
+| `swift test --package-path Packages/KestrelEngine` | **21/21 bundles passed · 2,586 tests · 0 failures · exit 0** |
+| `swift test --package-path Packages/KestrelRemoteDaemon` | **1 bundle passed · 10 tests · 0 failures · exit 0** |
+| `scripts/dev.sh build` (app, gate iPad sim) | **build OK · exit 0 · 45.2 s · 34 GiB free** |
+
+Baseline failures on main: **none**.
 - [ ] P0.2 transport spike run; decision written down.
 - [ ] P0.3 `docs/office-loop-checklist.md` committed.
 - [ ] P1 auto-pair implemented, reviewed, integrated, gate green.
