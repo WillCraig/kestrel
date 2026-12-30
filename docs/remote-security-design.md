@@ -1,5 +1,15 @@
 # Remote security design: SSH carrier + interim token floor
 
+> **Superseded (2026-12-30).** This document describes the pre-rescope Rust
+> `kestrel-core` era (SSH carrier + plaintext TCP + interim token floor). The
+> **shipped** office-appliance model is pure Swift: **TCP + daemon token only**
+> (no SSH transport, no in-app Git). Read [README.md](../README.md) ("Remote
+> workspaces", security posture) and
+> [office-appliance-plan.md](office-appliance-plan.md) (P3C) for what is on
+> `main` today. Token-handshake ideas in §3.1 informed the Swift daemon, but
+> file paths, crates, and SSH-carrier plans below are historical — do not
+> implement from this doc without re-verifying against the Swift tree.
+
 Design only — no implementation in this change. Wave 2 implements from this
 document slice by slice (§5).
 

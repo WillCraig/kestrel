@@ -8,7 +8,7 @@ result rather than being interrupted mid-operation.
 ## One token in Swift
 
 `KestrelSupport.CancellationToken` is the single implementation used by
-`KestrelSearch`, `KestrelGit`, `KestrelSyntax`, and future Blood wrappers
+`KestrelSearch`, `KestrelSyntax`, and future Blood wrappers
 (the old per-module types remain as `public typealias` re-exports so
 module-qualified references keep compiling).
 

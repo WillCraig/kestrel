@@ -2,7 +2,7 @@ import Foundation
 import Security
 
 /// Storage for per-host daemon tokens (the `--require-token` shared
-/// secret, `docs/remote-security-design.md` §3.1).
+/// secret; see README "Remote workspaces" / security posture).
 ///
 /// The token is a secret, so — unlike host metadata — it never
 /// touches `UserDefaults` and is never part of the Codable
