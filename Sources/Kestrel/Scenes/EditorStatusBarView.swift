@@ -153,3 +153,43 @@ struct EditorStatusBarView: View {
         .background(Color.white.opacity(0.05))
     }
 }
+
+// MARK: - Previews (issue #261)
+
+/// Preview host with the default models (no branch/problems
+/// fixtures — the gated snapshot suite drives those). Quick
+/// visual checks via the Xcode MCP preview tool; see
+/// docs/testing.md.
+private struct EditorStatusBarPreview: View {
+    @StateObject private var model = EditorWindowModel()
+    @StateObject private var vimUI = VimUIState(
+        defaults: UserDefaults(suiteName: "kestrel.preview.statusbar") ?? .standard)
+    @StateObject private var sourceControl = SourceControlModel()
+    @StateObject private var taskRunner = TaskRunViewModel()
+    var isLightTheme: Bool
+
+    var body: some View {
+        EditorStatusBarView(
+            mode: .regular,
+            model: model,
+            vimUI: vimUI,
+            sourceControl: sourceControl,
+            taskRunner: taskRunner,
+            panelBackground: SidebarChrome.panelBackground(
+                isLightTheme: isLightTheme, increasedContrast: false),
+            vimModeColor: Color(editorRGBA: EditorFrameBuilder.Theme.kestrelNight
+                .vimPalette.color(for: .normal)),
+            onShowProblems: {})
+    }
+}
+
+#Preview("820pt · dark", traits: .fixedLayout(width: 820, height: 32)) {
+    EditorStatusBarPreview(isLightTheme: false)
+        .environment(\.colorScheme, .dark)
+}
+
+#Preview("1180pt · light · accessibility", traits: .fixedLayout(width: 1180, height: 96)) {
+    EditorStatusBarPreview(isLightTheme: true)
+        .environment(\.colorScheme, .light)
+        .environment(\.dynamicTypeSize, .accessibility1)
+}
