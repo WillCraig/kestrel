@@ -469,4 +469,20 @@ fs/exec leg ran against a second tokenless listener on 127.0.0.1:7900.
       orphaned SSH Keychain identities (one-time cleanup),
       KeychainRemoteTokenStore round-trip test gap (pre-existing),
       Port/Username copy-vs-validation mismatch (cosmetic).
-- [ ] P5 gates run with counts; screenshots captured; PR open, NOT merged.
+- [x] P5 gates run with counts; screenshots captured; PR open, NOT merged.
+      `scripts/test-gate.sh all` **PASS**: app unit test plan **1055/1055**,
+      coverage ratchet PASS, UI test plan **8/8**; full engine suite
+      **19/19 bundles, 2,090 XCTest tests, 0 failures** (exit 0); daemon
+      package **7/7**; `scripts/dev.sh build` green. (`scripts/dev.sh
+      unit`/`ui` with no filter is a usage error — the full suites ran
+      inside the strict gate.) Evidence in `docs/screenshots/office-appliance/`:
+      auto-pair (Vim on + off), ⌘R run output (exit 0 · 74 ms, output 6),
+      disconnect → reconnect, completion popup against live pyright.
+      **Simulator compositing finding (documented honestly):** this iOS 27.3
+      simulator does not composite UIKit subviews over CAMetalLayer — proven
+      with a minimal control app (blue box subview over a metal-backed view:
+      a11y-exposed, zero pixels). It hides the P2 completion popup AND the
+      pre-existing touch selection handles on the simulator; on-device pixel
+      verification is the human checklist's job (#190 §5). The popup's full
+      functional chain (trigger → pyright via the daemon → rows → a11y →
+      accept) is proven here.
