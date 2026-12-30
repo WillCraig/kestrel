@@ -18,6 +18,14 @@ extension MetalEditorView {
         // Cmd bindings fall through to the dispatch below.
         if handleVimKeyCommandIfNeeded(sender) { return }
         guard let binding = EditorKeyCommands.binding(for: sender) else { return }
+        // Popup-wins precedence (shared with VimKeyPlanner): while the
+        // completion popup is visible Up/Down navigate it; every other
+        // binding falls through to its normal dispatch.
+        if let popupKey = CompletionPopupKeyPlanner.keyCommand(
+            binding.action, popupVisible: hasVisibleCompletionPopup) {
+            performCompletionPopupKey(popupKey)
+            return
+        }
         // A hardware-keyboard command ends any IME composition first
         // (committing its text as one undo step); the text itself is
         // unchanged, so the caret math below stays valid.
@@ -63,7 +71,85 @@ extension MetalEditorView {
             // #45); the view forwards the action with the size on
             // screen so ⌘+/⌘− step from what the user sees.
             onFontKeyCommand?(binding.action, currentEditorPointSize)
+        case .showCompletions:
+            triggerManualCompletions()
         }
+    }
+
+    // MARK: - Completion popup glue (office-appliance phase 2)
+
+    var hasVisibleCompletionPopup: Bool {
+        completionPopupView.isShowingPopup
+            && completionPopupController.presentation.isVisible
+    }
+
+    /// Installs the floating popup overlay above the editor's other
+    /// overlays and wires the controller's presentation/accept hooks
+    /// into this view's attached document.
+    func installCompletionPopupOverlay() {
+        completionPopupController.onChange = { [weak self] in
+            self?.refreshCompletionPopup()
+        }
+        completionPopupController.onReplaceText = { [weak self] range, replacement in
+            guard let self, let document = self.document, !document.isPreviewOnly else {
+                return false
+            }
+            do {
+                _ = try CompletionAcceptPlanner.apply(
+                    scalarRange: range, replacement: replacement, to: document)
+                return true
+            } catch {
+                return false
+            }
+        }
+        completionPopupView.onPick = { [weak self] index in
+            guard let self else { return }
+            completionPopupController.select(index: index)
+            _ = completionPopupController.acceptSelected()
+            refreshCompletionPopup()
+        }
+        completionPopupView.isHidden = true
+        addSubview(completionPopupView)
+    }
+
+    /// Re-reads the controller presentation and reposition the popup
+    /// from the engine caret geometry; hides when the caret rect is
+    /// unavailable instead of misplacing the popup.
+    func refreshCompletionPopup() {
+        guard completionPopupController.presentation.isVisible else {
+            completionPopupView.hide()
+            return
+        }
+        completionPopupView.show(
+            snapshot: completionPopupController.presentation,
+            caretRect: caretRectInBounds(),
+            editorBounds: bounds,
+            theme: theme)
+    }
+
+    func performCompletionPopupKey(_ key: CompletionPopupKeyAction) {
+        switch key {
+        case .moveUp:
+            completionPopupController.moveSelection(by: -1)
+        case .moveDown:
+            completionPopupController.moveSelection(by: 1)
+        case .accept:
+            _ = completionPopupController.acceptSelected()
+        case .dismiss:
+            completionPopupController.dismissByUser()
+        }
+        refreshCompletionPopup()
+    }
+
+    func triggerManualCompletions() {
+        guard let document else { return }
+        completionPopupController.manualTrigger(
+            text: document.text,
+            caretCharacterIndex: caretCharIndex,
+            path: document.path,
+            isRemote: document.isRemote,
+            isPreview: document.isPreviewOnly)
+        refreshCompletionPopup()
     }
 
     /// Moves the caret by one viewport of lines, keeping the display

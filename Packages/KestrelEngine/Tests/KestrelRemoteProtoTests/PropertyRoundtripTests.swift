@@ -50,8 +50,7 @@ final class PropertyRoundtripTests: XCTestCase {
             fsWrite: rng.bool(),
             fsWatch: rng.bool(),
             search: rng.bool(),
-            fsMutate: rng.bool(),
-            dap: rng.bool()
+            fsMutate: rng.bool()
         )
     }
 
@@ -129,7 +128,7 @@ final class PropertyRoundtripTests: XCTestCase {
     }
 
     private func genRequest(_ rng: inout SplitMix64) -> Request {
-        switch Int(rng.next() % 23) {
+        switch Int(rng.next() % 20) {
         case 0:
             return .hello(
                 id: rng.next(),
@@ -220,18 +219,6 @@ final class PropertyRoundtripTests: XCTestCase {
                 id: rng.next(), path: genText(&rng), all: rng.bool())
         case 18:
             return .fsRemove(id: rng.next(), path: genText(&rng))
-        case 19:
-            return .dapSpawn(
-                id: rng.next(),
-                program: genText(&rng),
-                args: genStringVec(&rng, maxCount: 3),
-                cwd: genOptText(&rng),
-                env: genEnv(&rng)
-            )
-        case 20:
-            return .dapData(id: rng.next(), data: genText(&rng))
-        case 21:
-            return .dapClose(id: rng.next())
         default:
             return .search(
                 id: rng.next(),
@@ -246,7 +233,7 @@ final class PropertyRoundtripTests: XCTestCase {
     }
 
     private func genResponse(_ rng: inout SplitMix64) -> Response {
-        switch Int(rng.next() % 17) {
+        switch Int(rng.next() % 14) {
         case 0:
             return .pong(
                 id: rng.next(),
@@ -296,12 +283,6 @@ final class PropertyRoundtripTests: XCTestCase {
             return .fsStatResult(id: rng.next(), stat: genFsStat(&rng))
         case 12:
             return .fsWatchEvent(id: rng.next(), event: genWatchEvent(&rng))
-        case 14:
-            return .dapSpawned(id: rng.next())
-        case 15:
-            return .dapData(id: rng.next(), data: genText(&rng))
-        case 16:
-            return .dapStderr(id: rng.next(), data: genText(&rng))
         default:
             return .searchResult(id: rng.next(), hit: genSearchHit(&rng))
         }

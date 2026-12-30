@@ -456,17 +456,8 @@ public func actionToCommand(_ action: String) -> ActionMap? {
     case "VcsShowPrevChangeMarker": return mapped("git.previousHunk", "Previous Hunk", "git")
     case "Debug", "Run": return mapped("task.run", "Run", "task")
     case "ChooseDebugConfiguration", "ChooseRunConfiguration": return mapped("task.choose", "Choose Configuration", "task")
-    case "Resume": return stubbed("debug.resume", "Resume Debugger", "debug")
-    case "ToggleLineBreakpoint": return stubbed("debug.toggleBreakpoint", "Toggle Breakpoint", "debug")
-    case "EditBreakpoint": return stubbed("debug.editBreakpoint", "Edit Breakpoint", "debug")
-    case "RunToCursor": return stubbed("debug.runToCursor", "Run to Cursor", "debug")
-    case "StepInto": return stubbed("debug.stepInto", "Step Into", "debug")
-    case "StepOut": return stubbed("debug.stepOut", "Step Out", "debug")
-    case "StepOver": return stubbed("debug.stepOver", "Step Over", "debug")
-    case "Pause": return stubbed("debug.pause", "Pause Debugger", "debug")
     case "Stop": return mapped("task.cancel", "Cancel Task", "task")
     case "ActivateDebugToolWindow": return mapped("task.toggleOutput", "Toggle Run Output", "task")
-    case "EvaluateExpression": return stubbed("debug.evaluate", "Evaluate Expression", "debug")
     case "RunClass": return mapped("task.runContext", "Run Context", "task")
     case "copilot.chat.show": return stubbed("ai.chat", "Copilot Chat", "ai")
     case "copilot.chat.inline": return stubbed("ai.inlineChat", "Copilot Inline Chat", "ai")
@@ -500,9 +491,8 @@ public func knownActions() -> [String] {
         "MaximizeEditorInSplit", "ActivateVersionControlToolWindow",
         "ActivateCommitToolWindow", "Vcs.Show.Log", "Vcs.ShowTabbedFileHistory",
         "Annotate", "Compare.SameVersion", "VcsShowNextChangeMarker",
-        "VcsShowPrevChangeMarker", "Debug", "ChooseDebugConfiguration", "Resume",
-        "ToggleLineBreakpoint", "EditBreakpoint", "RunToCursor", "StepInto", "StepOut",
-        "StepOver", "Pause", "Stop", "ActivateDebugToolWindow", "EvaluateExpression",
+        "VcsShowPrevChangeMarker", "Debug", "ChooseDebugConfiguration",
+        "Stop", "ActivateDebugToolWindow",
         "Run", "RunClass", "ChooseRunConfiguration", "copilot.chat.show",
         "copilot.chat.inline", "copilot.openStatus", "copilot.settings",
         "InsertInlineCompletionAction", "InsertInlineCompletionWordAction",

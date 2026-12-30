@@ -6,8 +6,8 @@ Metal) lives in `Sources/Kestrel/`, the engine lives in the Swift package
 `KestrelTheme`, `KestrelRender`, `KestrelEditor`, `KestrelSyntax`,
 `KestrelVim`, `KestrelCommands`, `KestrelSettings`, `KestrelSearch`,
 `KestrelProject`, `KestrelRegex`, `KestrelLsp`, `KestrelRemoteProto`,
-`KestrelSSH`, `KestrelRemote`, `KestrelTasks`, `KestrelGit`,
-`KestrelTerminal`), and the macOS host daemon `kestrel-remote` lives in
+`KestrelRemote`, `KestrelTasks`, `KestrelTerminal`), and the macOS host
+daemon `kestrel-remote` lives in
 `Packages/KestrelRemoteDaemon/`. The app links the engine modules directly
 through SwiftPM.
 

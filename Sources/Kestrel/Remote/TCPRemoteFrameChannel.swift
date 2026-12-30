@@ -2,12 +2,10 @@ import Foundation
 import Network
 
 /// Live `RemoteFrameChannel` (the #34 seam) over a TCP connection
-/// to a `kestrel-remote` daemon endpoint: on the LAN directly, or —
-/// the intended setup — an SSH-forwarded stdio endpoint. Note the
-/// forward must be run by *another machine you control* (`ssh -L …
-/// <host>` from that machine, with the host-side socat bound to
-/// loopback): this iPad cannot run `ssh` and cannot forward to
-/// itself. Both frame consumers in the app share this one carrier:
+/// to a `kestrel-remote` daemon endpoint — the one transport: the
+/// host daemon bound to the tailnet address (or loopback via a forward
+/// you control) with the daemon token in the Hello. Both frame
+/// consumers in the app share this one carrier:
 ///
 /// - `RemoteDaemonClient` (issue #24) drives the core remote
 ///   workspace (`RemoteWorkspaceFrames`) over it;

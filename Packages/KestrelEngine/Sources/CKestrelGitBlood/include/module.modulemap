@@ -1,4 +1,0 @@
-module CKestrelGitBlood {
-    header "kestrel_git.h"
-    export *
-}

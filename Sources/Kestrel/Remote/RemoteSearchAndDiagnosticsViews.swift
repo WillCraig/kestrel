@@ -106,7 +106,6 @@ struct RemoteSearchView: View {
 struct RemoteDiagnosticsSection: View {
     @ObservedObject var lsp: RemoteLspSession
     var documentPath: String
-    var onRequestCompletions: () -> Void
     /// Issue #193 navigation entry points: hover, go-to-definition,
     /// references, and rename. Each button disables itself when the
     /// server didn't advertise the provider.
@@ -176,12 +175,6 @@ struct RemoteDiagnosticsSection: View {
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("remote.lsp.capabilities")
             }
-            Button(action: onRequestCompletions) {
-                Label("Insert Completion…", systemImage: "textformat")
-            }
-            .disabled(!lsp.isReady)
-            .accessibilityLabel("Request completions from the language server at the cursor")
-            .accessibilityIdentifier("remote.diagnostics.completions")
             if let onRequestHover {
                 Button(action: onRequestHover) {
                     Label("Hover at Cursor", systemImage: "text.bubble")
@@ -414,54 +407,5 @@ struct RemoteRenameSheet: View {
         errorMessage = await onRename(name)
         isSubmitting = false
         if errorMessage == nil { dismiss() }
-    }
-}
-
-/// Completion candidates returned by the host language server; picking
-/// one inserts its (snippet-expanded) text at the editor caret.
-struct RemoteCompletionSheet: View {
-    var items: [RemoteCompletionItem]
-    var onPick: (RemoteCompletionItem) -> Void
-
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            List {
-                if items.isEmpty {
-                    ContentUnavailableView(
-                        "No Completions",
-                        systemImage: "textformat",
-                        description: Text("The language server returned no suggestions at the cursor."))
-                } else {
-                    ForEach(items) { item in
-                        Button {
-                            onPick(item)
-                            dismiss()
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.label)
-                                    .font(.body)
-                                    .foregroundStyle(.primary)
-                                if let detail = item.detail, !detail.isEmpty {
-                                    Text(detail)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
-                                }
-                            }
-                        }
-                        .accessibilityLabel("Insert \(item.label)")
-                        .accessibilityIdentifier("remote.completion.item")
-                    }
-                }
-            }
-            .navigationTitle("Completions")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-            }
-        }
     }
 }

@@ -425,6 +425,7 @@ public final class MetalEditorView: UIView {
             // recomputed under the new theme (issue #45).
             geometryAdapter.invalidateLayoutCaches()
             requestRedraw(.full)
+            refreshCompletionPopup()
         }
     }
 
@@ -526,6 +527,7 @@ public final class MetalEditorView: UIView {
         geometryAdapter.invalidateLayoutCaches()
         clampScrollOffset()
         refreshTouchOverlays()
+        refreshCompletionPopup()
         // Issue #41: char advance/line height just changed, so
         // the Vim page/wrap sizes must be recomputed now (the
         // bounds may be unchanged, so layoutSubviews may not
@@ -615,6 +617,10 @@ public final class MetalEditorView: UIView {
     let selectionStartHandleView = SelectionHandleView(kind: .start)
     let selectionEndHandleView = SelectionHandleView(kind: .end)
     let pencilHoverPreviewView = PencilHoverPreviewView()
+    /// Caret completion popup overlay + coordination logic
+    /// (office-appliance phase 2).
+    let completionPopupView = CompletionPopupView()
+    let completionPopupController = CompletionPopupController()
     var touchPressState = TouchPressState()
     var tapSequenceTracker = TapSequenceTracker()
     var loupeTimer: Timer?
@@ -669,6 +675,7 @@ public final class MetalEditorView: UIView {
         }
         installTouchSupport()
         installPointerSupport()
+        installCompletionPopupOverlay()
         NotificationCenter.default.addObserver(
             self, selector: #selector(contentSizeCategoryChanged),
             name: UIContentSizeCategory.didChangeNotification, object: nil)
@@ -747,6 +754,10 @@ public final class MetalEditorView: UIView {
             }
             restoreVimPreservedSelection(preservedSelection)
             seedObservedDocumentState()
+            completionPopupController.seedDocument(
+                text: text, caretCharacterIndex: caretCharIndex,
+                path: newDocument.path, isRemote: newDocument.isRemote,
+                isPreview: newDocument.isPreviewOnly)
             updateAccessibility()
             accessibilityCustomActions = makeEditorAccessibilityActions()
             refreshTouchOverlays()
@@ -832,6 +843,8 @@ public final class MetalEditorView: UIView {
         smoothScrollAnimation = nil
         cancelMomentum()
         scrollOffset = .zero
+        completionPopupController.reset()
+        completionPopupView.hide()
     }
 
     func clearVimTransientState() {
@@ -1128,6 +1141,14 @@ public final class MetalEditorView: UIView {
         lastObservedSelectionAnchor = selection?.anchor
         lastObservedSelectionHead = selection?.head
 
+        if bufferChanged || selectionChanged {
+            completionPopupController.documentDidChange(
+                text: text, caretCharacterIndex: caretCharIndex,
+                path: document.path, isRemote: document.isRemote,
+                isPreview: document.isPreviewOnly)
+            refreshCompletionPopup()
+        }
+
         guard viewMutationDepth == 0 else { return }
 
         if bufferChanged || foldChanged || wrapChanged {
@@ -1256,6 +1277,7 @@ public final class MetalEditorView: UIView {
         }
         clampScrollOffset()
         refreshTouchOverlays()
+        refreshCompletionPopup()
         // Issue #41: keep the Vim engine's page/wrap sizes
         // matched to the viewport (no-op when Vim is off).
         syncVimViewportIfNeeded()
@@ -1723,6 +1745,7 @@ public final class MetalEditorView: UIView {
         let maxY = max(0, content.height - bounds.height)
         scrollOffset = CGPoint(x: min(max(scrollOffset.x, 0), maxX),
                                y: min(max(scrollOffset.y, 0), maxY))
+        refreshCompletionPopup()
     }
 
     @objc private func handleScrollPan(_ gesture: UIPanGestureRecognizer) {
@@ -2254,8 +2277,9 @@ public final class MetalEditorView: UIView {
     /// (`applyReplaceRange`), damages only the changed lines, and
     /// notifies. Undo is the document Editor's single undo tree; the
     /// view never keeps a local snapshot stack.
-    private func applyEdit(
-        range: Range<Int>, insertion: String, groupableTyping: Bool = false
+    func applyEdit(
+        range: Range<Int>, insertion: String, groupableTyping: Bool = false,
+        caretScalarOffset: Int? = nil
     ) {
         guard let document, !document.isPreviewOnly else { return }
         let oldText = text
@@ -2264,7 +2288,9 @@ public final class MetalEditorView: UIView {
         let lower = max(0, min(range.lowerBound, oldText.count))
         let upper = max(lower, min(range.upperBound, oldText.count))
         let scalarRange = scalarRange(forCharRange: lower..<upper)
-        let scalarCaret = scalarRange.lowerBound + insertion.unicodeScalars.count
+        let insertedScalars = insertion.unicodeScalars.count
+        let scalarCaret = scalarRange.lowerBound
+            + max(0, min(caretScalarOffset ?? insertedScalars, insertedScalars))
         let selectionAfter = SelectionSet([
             Selection(anchor: scalarCaret, head: scalarCaret)])
         notifyTextInputDelegateTextWillChange()
@@ -2369,12 +2395,16 @@ public final class MetalEditorView: UIView {
         // Issue #16 (additive): with Vim on (and no IME composition
         // active), typed text goes to the core engine instead.
         if handleVimInsertTextIfNeeded(textToInsert) { return }
+        let insertion = textToInsert.replacingOccurrences(of: "\r\n", with: "\n")
+        // Auto-pair decision is taken before any composition commit so a
+        // character arriving mid-composition never pairs (office-appliance P1).
+        let autoPair = autoPairInsertionDecision(insertion)
         // Dictation/typed text arriving mid-composition commits the
         // composition first, so the insertion never lands inside the
         // marked span (issue #4).
         commitMarkedTextIfNeeded()
-        let insertion = textToInsert.replacingOccurrences(of: "\r\n", with: "\n")
         if insertTextIntoColumnSelection(insertion) { return }
+        if performAutoPairDecision(autoPair) { return }
         applyEdit(
             range: selectedRange, insertion: insertion,
             groupableTyping: insertion.unicodeScalars.count == 1)
@@ -2383,8 +2413,10 @@ public final class MetalEditorView: UIView {
     public func deleteBackward() {
         // Issue #16 (additive): Backspace is an engine key in Vim.
         if handleVimDeleteBackwardIfNeeded() { return }
+        let autoPair = autoPairBackspaceDecision()
         commitMarkedTextIfNeeded()
         if deleteColumnSelection() { return }
+        if performAutoPairDecision(autoPair) { return }
         let range = selectedRange
         if !range.isEmpty {
             applyEdit(range: range, insertion: "", groupableTyping: range.count == 1)
@@ -2712,6 +2744,11 @@ extension MetalEditorView {
     /// Applies a pointer/momentum scroll offset and redraws.
     func applyPointerScrollOffset(_ offset: CGPoint) {
         scrollOffset = pointerClampedScrollOffset(offset)
+        // The completion popup is caret-anchored on screen: reposition
+        // (or hide, when the caret left the viewport) on every scroll
+        // mutation, not just the clamp/pan paths (review blocker,
+        // office-appliance P2).
+        refreshCompletionPopup()
         requestRedraw(.full)
     }
 

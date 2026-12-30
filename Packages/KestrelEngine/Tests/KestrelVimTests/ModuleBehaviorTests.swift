@@ -210,13 +210,13 @@ final class KeymapModuleTests: XCTestCase {
         XCTAssertEqual(actionToCommand("SaveAll")?.commandID, "editor.saveAll")
         XCTAssertTrue(actionToCommand("Annotate")?.stub == true)
         XCTAssertTrue(actionToCommand("copilot.chat.show")?.stub == true)
-        XCTAssertTrue(actionToCommand("Resume")?.stub == true)
+        XCTAssertNil(actionToCommand("Resume"), "debugger actions are gone (office-appliance P3A)")
         XCTAssertFalse(actionToCommand("Stop")?.stub == true)
         XCTAssertNil(actionToCommand("NoSuchAction"))
         let ids = ideavimCommandSpecs().map { $0.id }
         for expected in [
             "editor.saveAll", "finder.show", "buffer.close", "git.toggleBlame",
-            "debug.resume", "ai.chat", "completion.accept", "window.splitBelow",
+            "ai.chat", "completion.accept", "window.splitBelow",
             "vim.listMappings",
         ] {
             XCTAssertTrue(ids.contains(expected), "\(expected) missing")
@@ -248,14 +248,14 @@ final class ConfigModuleTests: XCTestCase {
         XCTAssertEqual(cfg.normalTimeout, false)
         XCTAssertEqual(cfg.handlers.count, 10)
         let descCount = cfg.globals.keys.filter { $0.hasPrefix("WhichKeyDesc_") }.count
-        XCTAssertEqual(descCount, 100)
+        XCTAssertEqual(descCount, 91)
     }
 
     // core/crates/vim/src/config.rs::tests::shipped_mappings_cover_leader_table
     func testShippedMappingsCoverLeaderTable() {
         let cfg = VimConfig.shipped()
         let seqs = cfg.mappings.leaderSequences()
-        XCTAssertEqual(seqs.count, 87, "leader sequences: \(seqs.count)")
+        XCTAssertEqual(seqs.count, 78, "leader sequences: \(seqs.count)")
         for seq in seqs {
             XCTAssertTrue(
                 cfg.whichKey.hasDescription(seq),

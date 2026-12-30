@@ -204,7 +204,6 @@ final class EditorChromeSnapshotTests: XCTestCase {
         model.cursorColumn = 34
 
         let vimUI = makeVimUIState()
-        let sourceControl = SourceControlModel()
         let taskRunner = try await makeTaskRunnerWithProblems()
 
         for combo in combos {
@@ -216,7 +215,6 @@ final class EditorChromeSnapshotTests: XCTestCase {
                     mode: .regular,
                     model: model,
                     vimUI: vimUI,
-                    sourceControl: sourceControl,
                     taskRunner: taskRunner,
                     panelBackground: SidebarChrome.panelBackground(
                         isLightTheme: combo.isLight, increasedContrast: false),

@@ -61,14 +61,12 @@ final class RemoteWorkspaceSession: ObservableObject {
     private var lspStartFailed = false
 
     /// Builds the frame channel for a connect attempt. Tests inject
-    /// a scripted daemon channel; production derives the transport
-    /// from the host (SSH when a key is configured, plaintext TCP
-    /// otherwise) via `RemoteFrameChannelFactory`.
+    /// a scripted daemon channel; production connects to the host's
+    /// TCP daemon endpoint via `RemoteFrameChannelFactory`.
     typealias ChannelFactory = (RemoteHost, Int) -> RemoteFrameChannel
 
-    /// Legacy TCP-only factory, kept for callers that explicitly
-    /// want the daemon endpoint. Production connects go through
-    /// `RemoteFrameChannelFactory.makeChannel` (see `connect`).
+    /// TCP-only factory for the daemon endpoint. Production connects
+    /// go through `RemoteFrameChannelFactory.makeChannel` (see `connect`).
     static func defaultChannelFactory(host: RemoteHost, daemonPort: Int) -> RemoteFrameChannel {
         TCPRemoteFrameChannel(host: host.host, port: daemonPort)
     }
@@ -84,15 +82,11 @@ final class RemoteWorkspaceSession: ObservableObject {
     /// success the session is ready for `openFolder(at:)`.
     ///
     /// Transport: an injected `channelFactory` wins (tests); otherwise
-    /// the transport is derived from the host via
-    /// `RemoteFrameChannelFactory` using `channelContext` (SSH when
-    /// the host has a key — `daemonPort` then applies to nothing and
-    /// is ignored; plaintext TCP when it does not). A keyed host
-    /// without a context fails visibly as SSH, never over TCP.
+    /// `RemoteFrameChannelFactory` dials the host's TCP daemon endpoint
+    /// (`daemonPort` overrides the host's saved daemon port).
     func connect(host: RemoteHost,
                  daemonPort: Int? = nil,
                  authToken: String? = nil,
-                 channelContext: RemoteFrameChannelContext? = nil,
                  channelFactory: ChannelFactory? = nil) async {
         disconnect()
         connectionState = .connecting
@@ -104,8 +98,7 @@ final class RemoteWorkspaceSession: ObservableObject {
             let makeChannel = channelFactory ?? { pendingHost, pendingPort in
                 RemoteFrameChannelFactory.makeChannel(
                     host: pendingHost,
-                    daemonPortOverride: pendingPort,
-                    context: channelContext)
+                    daemonPortOverride: pendingPort)
             }
             try await client.connect(channel: makeChannel(host, port), authToken: authToken)
             pendingHost = host
@@ -647,40 +640,6 @@ final class RemoteWorkspaceSession: ObservableObject {
         let names = ((try? await client.listDirectory(path: workspace.rootPath)) ?? [])
             .map(\.name)
         return (tasksFile(for: detectProjectKinds(paths: names)).tasks, nil)
-    }
-
-    /// Discovers debug launch configurations for the open remote
-    /// workspace (issue #194): `.kestrel/launch.json` read through the
-    /// daemon (never local disk) plus the built-in lldb-dap default.
-    /// A missing file is normal (built-ins only); a malformed file or a
-    /// daemon read failure returns the built-ins with an explicit error
-    /// message for the picker.
-    func discoverLaunchConfigurations() async
-        -> (configs: [LaunchConfiguration], error: String?)
-    {
-        let builtIns = LaunchConfiguration.builtInConfigurations
-        guard let client, let workspace = openWorkspace else {
-            return (builtIns, nil)
-        }
-        let launchPath = Self.joined(workspace.rootPath, ".kestrel/launch.json")
-        do {
-            let data = try await client.readFile(path: launchPath).data
-            let parsed = try LaunchConfiguration.parse(data)
-            return (parsed + builtIns, nil)
-        } catch let error as LaunchConfigError {
-            return (builtIns, error.localizedDescription)
-        } catch let error as RemoteClientError {
-            if case .daemon(let code, _) = error, code == .notFound {
-                return (builtIns, nil)
-            }
-            return (
-                builtIns,
-                "Couldn't read `.kestrel/launch.json`: \(error.localizedDescription)")
-        } catch {
-            return (
-                builtIns,
-                "Couldn't read `.kestrel/launch.json`: \(error.localizedDescription)")
-        }
     }
 
     /// Resolves the ⌘R "run what I'm looking at" plan for a file in

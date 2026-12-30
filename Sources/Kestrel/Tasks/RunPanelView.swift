@@ -12,9 +12,6 @@ struct RunPanelView: View {
     /// app storage by the window so it persists across launches.
     @Binding var remoteFolder: String
     var onJumpToProblem: (TaskProblem) -> Void
-    /// Active debug session model for the Debug tab (issue #194).
-    @ObservedObject var debug: DebugWorkspaceModel
-    var onJumpToDebugLocation: (DebugLocation) -> Void
     var onClose: () -> Void
     /// Opens Remote Hosts settings (shown when no host exists).
     var onConfigureHosts: () -> Void
@@ -27,7 +24,6 @@ struct RunPanelView: View {
     private enum PanelTab: String, CaseIterable {
         case output = "Output"
         case problems = "Problems"
-        case debug = "Debug"
     }
 
     init(
@@ -35,9 +31,7 @@ struct RunPanelView: View {
         hosts: [RemoteHost],
         selectedHostID: Binding<UUID?>,
         remoteFolder: Binding<String>,
-        debug: DebugWorkspaceModel,
         onJumpToProblem: @escaping (TaskProblem) -> Void,
-        onJumpToDebugLocation: @escaping (DebugLocation) -> Void,
         onClose: @escaping () -> Void,
         onConfigureHosts: @escaping () -> Void
     ) {
@@ -45,9 +39,7 @@ struct RunPanelView: View {
         self.hosts = hosts
         _selectedHostID = selectedHostID
         _remoteFolder = remoteFolder
-        self.debug = debug
         self.onJumpToProblem = onJumpToProblem
-        self.onJumpToDebugLocation = onJumpToDebugLocation
         self.onClose = onClose
         self.onConfigureHosts = onConfigureHosts
     }
@@ -63,7 +55,6 @@ struct RunPanelView: View {
             Picker("Run panel", selection: $selectedTab) {
                 Text("Output").tag(PanelTab.output)
                 Text("Problems (\(runner.problems.count))").tag(PanelTab.problems)
-                Text("Debug").tag(PanelTab.debug)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -138,8 +129,6 @@ struct RunPanelView: View {
             outputTab
         case .problems:
             problemsTab
-        case .debug:
-            DebugPanelView(model: debug, onJumpToLocation: onJumpToDebugLocation)
         }
     }
 

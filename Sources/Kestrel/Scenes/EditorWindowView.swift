@@ -160,27 +160,12 @@ public struct EditorWindowView: View {
     }
 
     @StateObject private var remoteStore = RemoteHostStore(deferLoadUntilNeeded: true)
-    // Additive change for issue #12: the source-control model lives
-    // with the window so the sidebar badge and panel share state.
-    @StateObject private var sourceControl = SourceControlModel()
-    @StateObject private var cloneModel = RepositoryCloneModel()
     @StateObject private var remoteSession = RemoteWorkspaceSession()
-    @State private var showCloneRepository = false
-    @State private var showGitCredentials = false
-    /// First-use SSH host-key trust prompts for task runs started
-    /// from this window (workspace connects present from the picker,
-    /// which owns its own coordinator).
-    @StateObject private var hostKeyPrompts = RemoteHostKeyPromptCoordinator()
     @StateObject private var workspaceSession = WorkspaceSession()
     /// Run/build/test state for this window (issue #25): output
     /// streaming, problems, rerun-last.
     @StateObject private var taskRunner = TaskRunViewModel()
     @State private var showRunPanel = false
-    /// Debugger state (issue #194): persisted breakpoints, live DAP
-    /// session, launch configurations from the remote workspace.
-    @StateObject private var debug = DebugWorkspaceModel()
-    @State private var showDebugConfigPicker = false
-    @State private var debugBreakpointSyncTask: Task<Void, Never>?
     /// Interactive remote terminal pane (issue #192): hosted by the
     /// window, wired to the connected remote workspace's daemon client.
     @StateObject private var terminalModel = RemoteTerminalModel()
@@ -308,8 +293,6 @@ public struct EditorWindowView: View {
     @State private var showFolderPicker = false
     @State private var showRemotePicker = false
     @State private var showRemoteSearch = false
-    @State private var showCompletions = false
-    @State private var completionItems: [RemoteCompletionItem] = []
     @State private var hoverCard: RemoteHoverInfo?
     @State private var hoverCardAnchor: CGPoint = .zero
     @State private var referenceItems: [RemoteReferenceItem] = []
@@ -324,6 +307,7 @@ public struct EditorWindowView: View {
     // view, and the picked-vimrc store.
     @StateObject private var vimUI = VimUIState()
     @State private var metalEditorRef = MetalEditorViewRef()
+    @State private var completionBackend = RemoteLspCompletionBackend()
     @State private var showVimrcPicker = false
     private let vimrcStore = VimrcStore()
     @Environment(\.dismiss) private var dismissWindow
@@ -395,11 +379,9 @@ public struct EditorWindowView: View {
                         Divider()
                         EditorInspectorView(
                             model: model,
-                            sourceControl: sourceControl,
                             remoteSession: remoteSession,
                             vimUI: vimUI,
                             panelBackground: panelBackground,
-                            onRequestCompletions: requestCompletions,
                             onRequestHover: requestHover,
                             onGoToDefinition: goToDefinition,
                             onRequestReferences: requestReferences,
@@ -445,9 +427,7 @@ public struct EditorWindowView: View {
                                 hosts: remoteStore.hosts,
                                 selectedHostID: selectedRemoteHostID,
                                 remoteFolder: $remoteFolder,
-                                debug: debug,
                                 onJumpToProblem: jumpToProblem,
-                                onJumpToDebugLocation: revealDebugLocation,
                                 onClose: { showRunPanel = false },
                                 onConfigureHosts: { showRemoteHosts = true }
                             )
@@ -477,7 +457,6 @@ public struct EditorWindowView: View {
                     mode: mode,
                     model: model,
                     vimUI: vimUI,
-                    sourceControl: sourceControl,
                     taskRunner: taskRunner,
                     panelBackground: panelBackground,
                     vimModeColor: vimModeColor,
@@ -504,7 +483,7 @@ public struct EditorWindowView: View {
             // leading sidebar toggle, the centered search pill
             // and the tiered primary actions (issue #96 policy
             // unchanged), Zed-style. The NavigationStack stays
-            // for sidebar pushes (Source Control, Remote Hosts),
+            // for sidebar pushes (Remote Hosts),
             // which show their own bar with a back button.
             // Tab keyboard shortcuts (issue #32) still live in
             // `tabShortcutButtons` (background, below), never in
@@ -525,11 +504,6 @@ public struct EditorWindowView: View {
                 scheduleDeferredStartupIfNeeded()
                 wireRemoteSession()
                 wireDirectoryWatcher()
-                #if DEBUG
-                if ProcessInfo.processInfo.arguments.contains("--kestrel-uitest-debug-demo") {
-                    debug.installUITestDemoSession()
-                }
-                #endif
                 // Issue #73: resolve the Scratchpad once so the pin,
                 // autosave, and recency ordering know its root; an
                 // autosave refused over an external edit surfaces
@@ -580,36 +554,23 @@ public struct EditorWindowView: View {
                 caretCharIndex = 0
                 findReplaceRequest = nil
                 if showFindBar { bindFindModelToSelectedDocument() }
-                if let path = model.selectedDocument?.path {
-                    debug.resendBreakpoints(forPath: path)
-                }
             }
-            .onChange(of: model.selectedDocument?.text) { oldText, newText in
+            .onChange(of: model.selectedDocument?.text) { _, _ in
                 // Attached document observers refresh matches and
                 // highlights synchronously on every edit/replace/undo
                 // (issue #182); only the snapshot fallback needs the
                 // debounced path.
                 if showFindBar, !findModel.isAttached { scheduleFindModelRefresh() }
-                if let oldText, let newText, let path = model.selectedDocument?.path {
-                    debug.documentTextDidChange(
-                        path: path, oldText: oldText, newText: newText)
-                }
-                scheduleDebugBreakpointResync()
             }
-            .onChange(of: model.documents) { _, documents in
+            .onChange(of: model.documents) { _, _ in
                 persist()
                 scheduleRemoteLspSync()
-                debug.syncDocumentTexts(documents)
             }
             .onChange(of: showTerminalPane) { _, visible in
                 if visible { syncTerminal() }
             }
-            .onChange(of: remoteSession.connectionState) { _, newState in
+            .onChange(of: remoteSession.connectionState) { _, _ in
                 syncTerminal()
-                if case .connected = newState {} else { debug.connectionLost() }
-            }
-            .onChange(of: debug.stoppedLocation) { _, location in
-                if let location { revealDebugLocation(location) }
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .background || phase == .inactive {
@@ -652,25 +613,6 @@ public struct EditorWindowView: View {
                 onCancel: { showFolderPicker = false }
             )
         }
-        .sheet(isPresented: $showCloneRepository) {
-            CloneRepositoryView(model: cloneModel) { destination in
-                requestOpenFolder(destination)
-            }
-        }
-        .sheet(isPresented: $showGitCredentials, onDismiss: {
-            attachSourceControlRemote()
-        }) {
-            NavigationStack {
-                GitCredentialsView()
-                    .environmentObject(remoteStore)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Done") { showGitCredentials = false }
-                                .accessibilityIdentifier("gitCredentials.done")
-                        }
-                    }
-            }
-        }
         .sheet(isPresented: $showRemotePicker) {
             RemoteWorkspacePickerView(
                 session: remoteSession,
@@ -691,11 +633,6 @@ public struct EditorWindowView: View {
                 openRemoteFile(hit.path)
             }
         }
-        .sheet(isPresented: $showCompletions) {
-            RemoteCompletionSheet(items: completionItems) { item in
-                insertCompletion(item)
-            }
-        }
         .sheet(isPresented: $showReferences) {
             RemoteReferencesView(symbol: referenceSymbol, items: referenceItems) { item in
                 jumpToRemoteReference(item)
@@ -712,17 +649,6 @@ public struct EditorWindowView: View {
             allowsMultipleSelection: false
         ) { result in
             handleVimrcPick(result)
-        }
-        .sheet(isPresented: $showDebugConfigPicker) {
-            DebugConfigPickerView(
-                configurations: debug.launchConfigurations,
-                errorMessage: debug.launchConfigError,
-                explanation: LaunchConfiguration.builtInExplanation,
-                onStart: { configuration in
-                    startDebug(with: configuration)
-                },
-                onCancel: { showDebugConfigPicker = false }
-            )
         }
         .sheet(isPresented: $showTaskPicker) {
             TaskPickerView(
@@ -1049,22 +975,6 @@ public struct EditorWindowView: View {
                     }
             }
         }
-        .remoteHostKeyPromptSheet(coordinator: hostKeyPrompts)
-        .onAppear {
-            // S9 source-control cutover: wire the app's Keychain SSH
-            // identities, known-hosts pins and host-key prompt into the
-            // pure-Swift git transport.
-            attachSourceControlRemote()
-        }
-        // Load the repository status as soon as a workspace opens so
-        // the sidebar's Source Control badge is truthful before the
-        // panel is ever visited (it used to read 0 until refreshed).
-        .task(id: workspaceSession.openWorkspace?.url) {
-            await sourceControl.load(root: workspaceSession.openWorkspace?.url)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .gitCredentialsChanged)) { _ in
-            attachSourceControlRemote()
-        }
         .onChange(of: workspaceSession.openWorkspace?.url) { _, newURL in
             refreshAvailableTasks()
             // Issue #43: a new folder starts with an empty tree and
@@ -1202,14 +1112,6 @@ public struct EditorWindowView: View {
                 Label("Toggle Terminal", systemImage: "apple.terminal")
             }
             .keyboardShortcut("\\", modifiers: .command)
-            .hidden()
-            .accessibilityHidden(true)
-            Button {
-                toggleBreakpointAtCaret()
-            } label: {
-                Label("Toggle Breakpoint", systemImage: "smallcircle.filled.circle")
-            }
-            .keyboardShortcut("b", modifiers: [.command, .option])
             .hidden()
             .accessibilityHidden(true)
             Button {
@@ -1380,23 +1282,6 @@ public struct EditorWindowView: View {
             .disabled(!taskRunner.canRerunLast)
             Divider()
             Button {
-                startDebuggingFlow()
-            } label: {
-                Label("Start Debugging…", systemImage: "ladybug")
-            }
-            Button {
-                Task { await debug.stopDebugging() }
-            } label: {
-                Label("Stop Debugging", systemImage: "stop.fill")
-            }
-            .disabled(!debug.isActive)
-            Button {
-                toggleBreakpointAtCaret()
-            } label: {
-                Label("Toggle Breakpoint", systemImage: "smallcircle.filled.circle")
-            }
-            Divider()
-            Button {
                 refreshAvailableTasks()
                 showTaskPicker = true
             } label: {
@@ -1523,7 +1408,6 @@ public struct EditorWindowView: View {
             remoteSession: remoteSession,
             workspaceSession: workspaceSession,
             treeStore: treeStore,
-            sourceControl: sourceControl,
             remoteStore: remoteStore,
             isScratchpadWorkspaceCurrent: isScratchpadWorkspaceCurrent,
             isLocalOnly: scratchpadIsLocalOnly,
@@ -1546,10 +1430,8 @@ public struct EditorWindowView: View {
             },
             onRename: { url, name in performRenameEntry(url, to: name) },
             onRequestDelete: requestDeleteEntry,
-            onCloneRepository: { showCloneRepository = true },
             onOpenRecent: requestOpenRecent,
             onOpenAsWorkspace: { url in requestOpenFolder(url) },
-            onShowGitCredentials: { showGitCredentials = true },
             onOpenInNewWindow: openFileInNewWindow)
     }
 
@@ -1880,34 +1762,6 @@ public struct EditorWindowView: View {
                 .accessibilityIdentifier("remote.lsp.notice")
                 Divider()
             }
-            if debug.isActive {
-                DebugToolbarView(model: debug)
-                Divider()
-            }
-            if let notice = debug.notice {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                        .accessibilityHidden(true)
-                    Text(notice)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 8)
-                    Button {
-                        debug.clearNotice()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss debugger message")
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .accessibilityIdentifier("debug.notice")
-                Divider()
-            }
             editorContent
                 .overlay(alignment: .topLeading) {
                     if let hoverCard {
@@ -1985,10 +1839,6 @@ public struct EditorWindowView: View {
                     findHighlights: showFindBar ? findModel.highlightRanges : [],
                     problemUnderlines: problemMarkers.underlines,
                     problemDiagnostics: taskRunner.isRunning ? [] : problemMarkers.diagnostics,
-                    breakpointLines: debugBreakpointLines(for: document),
-                    onGutterTap: { line in
-                        toggleBreakpointAtZeroBasedLine(line)
-                    },
                     pendingFindReplace: findReplaceRequest,
                     onFindKeyCommand: handleFindKeyCommand,
                     fontSize: editorSettings.fontSize.map { CGFloat($0) },
@@ -2005,6 +1855,7 @@ public struct EditorWindowView: View {
                 )
                 .accessibilityLabel("\(document.displayName) editor")
                 .accessibilityIdentifier("editor")
+                .onAppear { configureCompletionController() }
             } else {
                 let nativeDocument = model.nativeDocument(forPath: document.path)
                 TextEditor(text: Binding(
@@ -2161,7 +2012,7 @@ public struct EditorWindowView: View {
         showBottomPanel(.run)
         guard let host = selectedHost else {
             taskRunner.failToStart(
-                message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
+                message: "No remote host configured. Add one under Sidebar → Remote Hosts, then run again.")
             return
         }
         taskRunner.run(
@@ -2263,7 +2114,7 @@ public struct EditorWindowView: View {
         showBottomPanel(.run)
         guard let host = selectedHost else {
             taskRunner.failToStart(
-                message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
+                message: "No remote host configured. Add one under Sidebar → Remote Hosts, then run again.")
             return
         }
         let steps = expandedTasks(
@@ -2277,8 +2128,7 @@ public struct EditorWindowView: View {
         // pre-expanded step starts through the core's
         // `start_plan` export (stdin + deadline on the wire),
         // streams output and core-matched problems back, and
-        // the view model sequences compile → run. Until the SSH
-        // channel (#24) vends a channel, the transport's
+        // the view model sequences compile → run; the transport's
         // unavailable message names the exact step command that
         // would run.
         let context = makeTaskContext()
@@ -2297,7 +2147,7 @@ public struct EditorWindowView: View {
         showBottomPanel(.run)
         guard let host = selectedHost else {
             taskRunner.failToStart(
-                message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
+                message: "No remote host configured. Add one under Sidebar → Remote Hosts, then run again.")
             return
         }
         let resolved: (plan: RunPlanConfig, root: String, file: String)
@@ -2377,7 +2227,7 @@ public struct EditorWindowView: View {
         showBottomPanel(.run)
         guard let host = selectedHost else {
             taskRunner.failToStart(
-                message: "No remote host configured. Add one under Sidebar → Development → Remote Hosts, then run again.")
+                message: "No remote host configured. Add one under Sidebar → Remote Hosts, then run again.")
             return
         }
         _ = taskRunner.rerunLast(transport: makeExecTransport(host: host))
@@ -2385,11 +2235,8 @@ public struct EditorWindowView: View {
 
     /// Live task transport for `host` (issue #30): drives the core
     /// task runner over a `RemoteFrameChannel` to the host's
-    /// `kestrel-remote` daemon. `remoteFrameChannel(for:)` vends
-    /// the derived carrier (issue #24; wave 2B: SSH for keyed
-    /// hosts); a host whose daemon endpoint
-    /// is unreachable finishes runs with an honest `unavailable`
-    /// naming the exact command.
+    /// `kestrel-remote` daemon over TCP; an unreachable endpoint
+    /// finishes runs with an honest `unavailable` naming the command.
     private func makeExecTransport(host: RemoteHost) -> RemoteExecTransport {
         RemoteExecTransportBridge(
             host: host,
@@ -2397,19 +2244,9 @@ public struct EditorWindowView: View {
             channelProvider: remoteFrameChannel(for:))
     }
 
-    /// Frame channel factory for task runs: one channel per run,
-    /// transport derived from the host (wave 2B — SSH when the host
-    /// has a key, plaintext TCP when explicitly configured without
-    /// one). The transport treats a channel that never connects as
-    /// `unavailable` with the reason attached; an SSH failure reads
-    /// as an SSH failure, never a TCP retry.
+    /// Frame channel factory for task runs: one TCP channel per run.
     private func remoteFrameChannel(for host: RemoteHost) -> RemoteFrameChannel? {
-        RemoteFrameChannelFactory.makeChannel(
-            host: host,
-            context: RemoteFrameChannelContext(
-                knownHosts: remoteStore.knownHostsStore,
-                promptCoordinator: hostKeyPrompts,
-                pemProvider: { remoteStore.sshPrivateKeyPEM(for: $0) }))
+        RemoteFrameChannelFactory.makeChannel(host: host)
     }
 
     /// Editor markers for the runner's current problems in
@@ -2490,101 +2327,7 @@ public struct EditorWindowView: View {
         revealRequest = EditorRevealRequest(line: line, column: column)
     }
 
-    // MARK: - Debugger (issue #194)
-
-    /// 0-based logical lines with breakpoints for the shown document
-    /// (the frame builder/overlay speaks 0-based lines; the store keeps
-    /// 1-based editor lines).
-    private func debugBreakpointLines(for document: EditorDocument) -> [Int] {
-        debug.breakpointLines(forPath: document.path)
-            .map { $0 - 1 }
-            .filter { $0 >= 0 }
-            .sorted()
-    }
-
-    private func toggleBreakpointAtZeroBasedLine(_ line: Int) {
-        guard let document = model.selectedDocument else { return }
-        toggleBreakpoint(path: document.path, line: line + 1)
-    }
-
-    private func toggleBreakpointAtCaret() {
-        guard let document = model.selectedDocument else { return }
-        toggleBreakpoint(path: document.path, line: max(1, model.cursorLine))
-    }
-
-    private func toggleBreakpoint(path: String, line: Int) {
-        let nowSet = debug.toggleBreakpoint(path: path, line: line)
-        UIAccessibility.post(
-            notification: .announcement,
-            argument: nowSet
-                ? "Breakpoint set at line \(line)" : "Breakpoint removed at line \(line)")
-    }
-
-    /// Opens the launch-configuration picker. Configurations come from the
-    /// remote workspace's `.kestrel/launch.json` (read via the daemon)
-    /// plus the built-in lldb-dap default; nothing is read from local disk.
-    private func startDebuggingFlow() {
-        guard remoteSession.openWorkspace != nil else {
-            debug.report(
-                "Connect to a remote host and open a workspace folder to debug. "
-                + "Debug adapters run on the remote host.")
-            return
-        }
-        Task { @MainActor in
-            await debug.refreshLaunchConfigurations(using: remoteSession)
-            showDebugConfigPicker = true
-        }
-    }
-
-    private func startDebug(with configuration: LaunchConfiguration) {
-        showDebugConfigPicker = false
-        let activeFile: String? = {
-            guard let document = model.selectedDocument, document.isRemote,
-                  !document.isPreviewOnly else { return nil }
-            return document.path
-        }()
-        Task { @MainActor in
-            await debug.startDebugging(
-                configuration: configuration,
-                remoteSession: remoteSession,
-                activeFile: activeFile)
-        }
-    }
-
-    /// Debounced breakpoint resync after edits (issue #194): line moves
-    /// are anchored synchronously via `DebugWorkspaceModel.documentTextDidChange`
-    /// (phase 2) and resent there; this also re-syncs the settled lines for
-    /// the adapter once typing pauses.
-    private func scheduleDebugBreakpointResync() {
-        guard debug.isActive, let path = model.selectedDocument?.path else { return }
-        debugBreakpointSyncTask?.cancel()
-        debugBreakpointSyncTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            guard !Task.isCancelled else { return }
-            debug.resendBreakpoints(forPath: path)
-        }
-    }
-
-    /// Reveals a stopped/stack location: opens the host file through the
-    /// remote workspace session (never local disk) and moves the caret so
-    /// the current-line highlight lands on the stopped line.
-    private func revealDebugLocation(_ location: DebugLocation) {
-        Task { @MainActor in
-            guard await openRemoteDocument(location.path) else {
-                workspaceSession.errorMessage =
-                    "Can't open “\(ShortHostPath.name(location.path))” from the debugger. "
-                    + "It may be outside the open remote workspace."
-                return
-            }
-            model.select(path: location.path)
-            model.cursorLine = location.line
-            model.cursorColumn = location.column ?? 1
-            revealRequest = EditorRevealRequest(
-                line: location.line, column: location.column ?? 1)
-        }
-    }
-
-    /// Opens a host path in the remote workspace (if not already    /// Opens a host path in the remote workspace (if not already
+    /// Opens a host path in the remote workspace (if not already
     /// open) and reports whether it now has a document. Used by
     /// problem and diagnostic jumps.
     private func openRemoteDocument(_ path: String) async -> Bool {
@@ -2874,80 +2617,6 @@ public struct EditorWindowView: View {
             shortcutDisplay: "⌃⌘N",
             category: "Language Server",
             action: { requestRename() }))
-        registry.register(EditorCommand(
-            id: "toggle-breakpoint",
-            title: "Toggle Breakpoint",
-            subtitle: model.selectedDocument.map {
-                "\(($0.path as NSString).lastPathComponent):\(max(1, model.cursorLine))"
-            },
-            systemImage: "smallcircle.filled.circle",
-            shortcutDisplay: "⌥⌘B",
-            category: "Debug",
-            action: { toggleBreakpointAtCaret() }))
-        registry.register(EditorCommand(
-            id: "start-debugging",
-            title: "Start Debugging…",
-            subtitle: "Run a launch configuration on the remote host",
-            systemImage: "ladybug",
-            category: "Debug",
-            action: { startDebuggingFlow() }))
-        if debug.isActive {
-            registry.register(EditorCommand(
-                id: "debug-continue",
-                title: "Debug: Continue",
-                subtitle: debug.statusText,
-                systemImage: "play.fill",
-                category: "Debug",
-                action: { Task { await debug.perform(.continueExecution) } }))
-            registry.register(EditorCommand(
-                id: "debug-step-over",
-                title: "Debug: Step Over",
-                systemImage: "arrow.right",
-                category: "Debug",
-                action: { Task { await debug.perform(.stepOver) } }))
-            registry.register(EditorCommand(
-                id: "debug-step-in",
-                title: "Debug: Step In",
-                systemImage: "arrow.down.right",
-                category: "Debug",
-                action: { Task { await debug.perform(.stepIn) } }))
-            registry.register(EditorCommand(
-                id: "debug-step-out",
-                title: "Debug: Step Out",
-                systemImage: "arrow.up.left",
-                category: "Debug",
-                action: { Task { await debug.perform(.stepOut) } }))
-            registry.register(EditorCommand(
-                id: "debug-pause",
-                title: "Debug: Pause",
-                systemImage: "pause.fill",
-                category: "Debug",
-                action: { Task { await debug.perform(.pause) } }))
-            if debug.session?.canRestart == true {
-                registry.register(EditorCommand(
-                    id: "debug-restart",
-                    title: "Debug: Restart",
-                    subtitle: "Ask the adapter to restart the debuggee",
-                    systemImage: "arrow.clockwise",
-                    category: "Debug",
-                    action: { Task { await debug.restart() } }))
-            }
-            if debug.session?.canRestartFrame == true {
-                registry.register(EditorCommand(
-                    id: "debug-restart-frame",
-                    title: "Debug: Restart Frame",
-                    subtitle: "Restart the selected stack frame",
-                    systemImage: "arrow.uturn.backward",
-                    category: "Debug",
-                    action: { Task { await debug.restartFrame() } }))
-            }
-            registry.register(EditorCommand(
-                id: "stop-debugging",
-                title: "Stop Debugging",
-                systemImage: "stop.fill",
-                category: "Debug",
-                action: { Task { await debug.stopDebugging() } }))
-        }
         return registry.search("").map { command in
             PaletteCommand(
                 id: command.id,
@@ -3046,20 +2715,8 @@ public struct EditorWindowView: View {
             // disk prompts reload / keep mine / view diff instead
             // of waiting silently for the next save attempt.
             presentExternalConflictsIfNeeded()
-            refreshSourceControlIfReady()
         }
         updateDirectoryWatch()
-    }
-
-    /// Re-scans git status after a file-system mutation so the
-    /// sidebar badge keeps up with saves and external changes. Only
-    /// refreshes an already-loaded repository; the workspace-change
-    /// `.task(id:)` owns the initial load.
-    private func refreshSourceControlIfReady() {
-        guard sourceControl.loadState == .ready, !sourceControl.isWorking else { return }
-        Task { @MainActor in
-            await sourceControl.refresh()
-        }
     }
 
     /// Creates the named file/folder, refreshes the parent listing,
@@ -3074,7 +2731,6 @@ public struct EditorWindowView: View {
             treeStore.expand(directory)
             treeStore.reload(directory)
             refreshWorkspaceFileCache()
-            refreshSourceControlIfReady()
             if isFolder {
                 EditorAccessibilityAnnouncer.announce("Created folder \(url.lastPathComponent).")
             } else {
@@ -3112,7 +2768,6 @@ public struct EditorWindowView: View {
             }
             treeStore.reload(url.deletingLastPathComponent())
             refreshWorkspaceFileCache()
-            refreshSourceControlIfReady()
             EditorAccessibilityAnnouncer.announce("Renamed to \(newURL.lastPathComponent).")
         } catch {
             workspaceSession.errorMessage = error.localizedDescription
@@ -3154,7 +2809,6 @@ public struct EditorWindowView: View {
             treeStore.removeState(under: url)
             treeStore.reload(url.deletingLastPathComponent())
             refreshWorkspaceFileCache()
-            refreshSourceControlIfReady()
             EditorAccessibilityAnnouncer.announce("Deleted \(url.lastPathComponent).")
         } catch {
             workspaceSession.errorMessage = error.localizedDescription
@@ -3484,23 +3138,6 @@ public struct EditorWindowView: View {
         }
     }
 
-    /// Wires the window's remote/Keychain stores into source control and the
-    /// clone model, honoring the user's chosen SSH key for git (if any).
-    private func attachSourceControlRemote() {
-        remoteStore.ensureLoaded()
-        let preferred = UserDefaults.standard
-            .string(forKey: SourceControlSSHAuthProvider.gitSSHKeyDefaultsKey)
-            .flatMap { $0.isEmpty ? nil : UUID(uuidString: $0) }
-        sourceControl.attach(
-            remoteStore: remoteStore,
-            promptCoordinator: hostKeyPrompts,
-            preferredKeyID: preferred)
-        cloneModel.attach(
-            remoteStore: remoteStore,
-            promptCoordinator: hostKeyPrompts,
-            preferredKeyID: preferred)
-    }
-
     /// Opens a picked folder, prompting first when the current
     /// folder holds unsaved edits.
     private func requestOpenFolder(_ url: URL) {
@@ -3572,7 +3209,6 @@ public struct EditorWindowView: View {
                 allSaved = false
             }
         }
-        if allSaved { refreshSourceControlIfReady() }
         return allSaved
     }
 
@@ -4181,9 +3817,6 @@ public struct EditorWindowView: View {
             // beyond the dirty marker clearing — announce it so
             // VoiceOver users get the same confirmation.
             EditorAccessibilityAnnouncer.announce("Saved \(selected.displayName).")
-            refreshSourceControlIfReady()
-            debugBreakpointSyncTask?.cancel()
-            debug.resendBreakpoints(forPath: selected.path)
             return true
         }
         // Issue #73: a refused save over an unresolved iCloud
@@ -4211,9 +3844,6 @@ public struct EditorWindowView: View {
         guard let selected = model.selectedDocument else { return }
         if await model.saveDocumentAsync(forPath: selected.path) {
             EditorAccessibilityAnnouncer.announce("Saved \(selected.displayName).")
-            if !selected.isRemote { refreshSourceControlIfReady() }
-            debugBreakpointSyncTask?.cancel()
-            debug.resendBreakpoints(forPath: selected.path)
             if selected.isRemote, let lsp = remoteSession.lspSession, lsp.isReady,
                let freshText = model.document(forPath: selected.path)?.text {
                 try? await lsp.didChange(path: selected.path, text: freshText)
@@ -4337,36 +3967,25 @@ public struct EditorWindowView: View {
         }
     }
 
-    private func requestCompletions() {
-        guard let document = model.selectedDocument, document.isRemote,
-              let lsp = remoteSession.lspSession else { return }
-        let path = document.path
-        // Editor coordinates are 1-based characters; LSP wants
-        // 0-based line/character. (UTF-16 vs character units differ
-        // only outside the BMP; code at the caret is fine.)
-        let line = max(0, model.cursorLine - 1)
-        let character = max(0, model.cursorColumn - 1)
-        Task {
-            do {
-                completionItems = try await lsp.completion(
-                    path: path, line: line, character: character)
-            } catch {
-                completionItems = []
-                workspaceSession.errorMessage = "Couldn't get completions. \(error.localizedDescription)"
-            }
-            showCompletions = true
+    /// Wires the floating completion popup's controller to the remote
+    /// LSP session on the live editor view. The completion path is
+    /// as-you-type and asynchronous: no server/not-ready/error is a
+    /// silent no-op for auto-trigger, manual invokes may surface the
+    /// existing workspace error message.
+    private func configureCompletionController() {
+        guard let view = metalEditorRef.view else { return }
+        let session = remoteSession
+        completionBackend.lspProvider = { [weak session] in session?.lspSession }
+        let controller = view.completionPopupController
+        controller.backend = completionBackend
+        let workspace = workspaceSession
+        controller.onError = { [weak workspace] error in
+            workspace?.errorMessage = "Couldn't get completions. \(error.localizedDescription)"
         }
-    }
-
-    private func insertCompletion(_ item: RemoteCompletionItem) {
-        guard let document = model.selectedDocument,
-              document.isRemote, !document.isPreviewOnly else { return }
-        let newText = RemoteCompletionInserter.inserting(
-            item.insertionText, into: document.text,
-            atLine: model.cursorLine, column: model.cursorColumn)
-        if let native = model.nativeDocument(forPath: document.path),
-           !native.isPreviewOnly {
-            _ = try? native.setText(newText)
+        controller.onUnavailable = { [weak workspace, weak session] in
+            guard let workspace, workspace.errorMessage == nil else { return }
+            workspace.errorMessage = session?.errorMessage
+                ?? "No language server is running for this file."
         }
     }
 

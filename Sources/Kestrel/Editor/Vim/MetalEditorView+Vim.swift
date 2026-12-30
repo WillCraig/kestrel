@@ -244,20 +244,120 @@ extension MetalEditorView {
 
     // MARK: - Routing entry points (called from the main class)
 
+    /// Shared route inputs. Deliberately excludes the auto-pair context:
+    /// building it costs a text scan, so only the insert/delete routes
+    /// (which actually consult it) attach it (review S1, office-appliance P1).
     func vimRouteContext() -> VimRouteContext {
         VimRouteContext(
             vimEnabled: vimEnabled,
             snapshot: vimController?.lastSnapshot,
-            hasMarkedText: isMarkedTextComposing)
+            hasMarkedText: isMarkedTextComposing,
+            popupVisible: hasVisibleCompletionPopup)
+    }
+
+    // MARK: - Auto-pair (office-appliance P1)
+
+    /// Language edit config for the current document path. `highlightFilename`
+    /// carries the document path (host path for remote docs) regardless of
+    /// absoluteness; `vimFilename` is the absolute-path fallback and the
+    /// document's own path covers standalone views. The first non-empty
+    /// path wins (an empty non-nil value must not shadow later candidates;
+    /// review S3). Unknown/untitled paths yield nil, which disables pairing.
+    func autoPairEditConfig() -> LanguageEditConfig? {
+        let path = [highlightFilename, vimFilename, document?.path]
+            .compactMap { $0 }
+            .first { !$0.isEmpty } ?? ""
+        guard !path.isEmpty else { return nil }
+        return editConfigForPath(path)
+    }
+
+    /// Planner inputs for the current caret, or nil while the setting is off.
+    func autoPairContextIfEnabled() -> AutoPairContext? {
+        guard EditorSettingsStore.shared.autoPairBrackets else { return nil }
+        let chars = Array(text)
+        let caret = max(0, min(caretCharIndex, chars.count))
+        let before = caret > 0 ? chars[caret - 1] : nil
+        let after = caret < chars.count ? chars[caret] : nil
+        let selection = selectedRange
+        let singleSelection = (document?.selections.asSlice.count ?? 1) <= 1
+        let caretOnly = selection.isEmpty && columnSelectionRanges == nil && singleSelection
+        return AutoPairContext(
+            selectionIsEmpty: selection.isEmpty,
+            caretOnly: caretOnly,
+            characterBefore: before,
+            characterAfter: after,
+            isComposing: isMarkedTextComposing,
+            config: autoPairEditConfig())
+    }
+
+    func autoPairInsertionDecision(_ text: String) -> AutoPairDecision {
+        guard let context = autoPairContextIfEnabled() else { return .plain }
+        return AutoPairPlanner.planInsertion(text, context: context)
+    }
+
+    func autoPairBackspaceDecision() -> AutoPairDecision {
+        guard let context = autoPairContextIfEnabled() else { return .plain }
+        return AutoPairPlanner.planBackspace(context: context)
+    }
+
+    /// Executes one planner decision on the view's shared edit/caret
+    /// machinery. Returns true when handled, so the caller skips its
+    /// normal insertion/backspace path.
+    @discardableResult
+    func performAutoPairDecision(_ decision: AutoPairDecision) -> Bool {
+        switch decision {
+        case .insertPair(let open, let close):
+            applyAutoPairInsertion(open: open, close: close)
+            return true
+        case .overtypeClose:
+            applyAutoPairOvertype()
+            return true
+        case .deletePair:
+            applyAutoPairDeletePair()
+            return true
+        case .plain:
+            return false
+        }
+    }
+
+    func applyAutoPairInsertion(open: Character, close: Character) {
+        let caret = caretCharIndex
+        applyEdit(
+            range: caret..<caret, insertion: "\(open)\(close)",
+            groupableTyping: false, caretScalarOffset: 1)
+    }
+
+    func applyAutoPairDeletePair() {
+        let caret = caretCharIndex
+        guard caret > 0, caret < text.count else { return }
+        applyEdit(
+            range: (caret - 1)..<(caret + 1), insertion: "",
+            groupableTyping: false, caretScalarOffset: 0)
+    }
+
+    func applyAutoPairOvertype() {
+        applyCaretSelection(index: min(text.count, caretCharIndex + 1), anchor: nil)
     }
 
     /// `insertText` interception. True when Vim consumed the event.
+    /// The completion popup wins Enter/Tab/Esc even when Vim is off;
+    /// printable characters fall through to the normal typing path
+    /// (Vim insert or plain) and the popup refilters on document change.
+    /// Auto-pair inputs are attached only while Vim is on: the plain
+    /// path consults the same planner separately after this returns
+    /// false, so Vim-off keystrokes must not pay the text scan twice.
     func handleVimInsertTextIfNeeded(_ textToInsert: String) -> Bool {
-        guard vimEnabled, vimController != nil, !isMarkedTextComposing else {
-            return false
+        guard !isMarkedTextComposing else { return false }
+        var context = vimRouteContext()
+        if vimEnabled {
+            context.autoPair = autoPairContextIfEnabled()
         }
-        return executeVimRoute(VimKeyPlanner.routeInsertText(
-            textToInsert, context: vimRouteContext()))
+        let action = VimKeyPlanner.routeInsertText(textToInsert, context: context)
+        if case .completionPopup = action {
+            return executeVimRoute(action)
+        }
+        guard vimEnabled, vimController != nil else { return false }
+        return executeVimRoute(action)
     }
 
     /// `deleteBackward` interception.
@@ -265,25 +365,34 @@ extension MetalEditorView {
         guard vimEnabled, vimController != nil, !isMarkedTextComposing else {
             return false
         }
-        return executeVimRoute(VimKeyPlanner.routeDeleteBackward(context: vimRouteContext()))
+        var context = vimRouteContext()
+        context.autoPair = autoPairContextIfEnabled()
+        return executeVimRoute(VimKeyPlanner.routeDeleteBackward(context: context))
     }
 
     /// Hardware-key press interception (Esc family only; see
-    /// `VimKeyPlanner.routePress`).
+    /// `VimKeyPlanner.routePress`). Esc dismisses a visible completion
+    /// popup first — in Vim insert mode too, leaving the mode unchanged
+    /// — even when Vim is off.
     func handleVimPress(_ press: UIPress) -> Bool {
-        guard vimEnabled, vimController != nil else { return false }
         let characters = press.key?.charactersIgnoringModifiers ?? ""
         let isControl = press.key?.modifierFlags.contains(.control) ?? false
         if isMarkedTextComposing {
+            guard vimEnabled, vimController != nil else { return false }
             // Swallow Esc-family presses while composing so the IME
             // keeps its marked span; never feed Vim mid-composition.
             return characters == "\u{1B}" || (isControl && characters == "[")
         }
-        return executeVimRoute(VimKeyPlanner.routePress(
+        let action = VimKeyPlanner.routePress(
             charactersIgnoringModifiers: characters,
             isControl: isControl,
             isCommand: press.key?.modifierFlags.contains(.command) ?? false,
-            context: vimRouteContext()))
+            context: vimRouteContext())
+        if case .completionPopup = action {
+            return executeVimRoute(action)
+        }
+        guard vimEnabled, vimController != nil else { return false }
+        return executeVimRoute(action)
     }
 
     /// `handleEditorKeyCommand` interception. True when Vim
@@ -339,6 +448,9 @@ extension MetalEditorView {
                 onVimEffects?([.message(message)], vimController?.lastSnapshot)
             }
             return true
+        case .completionPopup(let key):
+            performCompletionPopupKey(key)
+            return true
         }
     }
 
@@ -358,6 +470,12 @@ extension MetalEditorView {
         case .lineEnd: moveToLineEnd(nil)
         case .pageUp: movePage(by: -1, extend: false)
         case .pageDown: movePage(by: 1, extend: false)
+        case .insertPair(let open, let close):
+            applyAutoPairInsertion(open: open, close: close)
+        case .deletePair:
+            applyAutoPairDeletePair()
+        case .overtypeClose:
+            applyAutoPairOvertype()
         }
     }
 

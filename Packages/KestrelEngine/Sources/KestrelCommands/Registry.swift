@@ -307,7 +307,7 @@ extension CommandRegistry: Sequence {
 /// order (issue #207; ids/titles/categories mirror PR #190's vim-side table
 /// so both layers agree).
 ///
-/// Debugger, Copilot and blame entries are stubs: they register so bindings
+/// Copilot and blame entries are stubs: they register so bindings
 /// resolve, and carry a "Not available yet" description until their
 /// subsystems land.
 public func ideavimCommands() -> [Command] {
@@ -374,17 +374,8 @@ public func ideavimCommands() -> [Command] {
         mapped("git.previousHunk", "Previous Hunk", "git"),
         mapped("task.run", "Run", "task"),
         mapped("task.choose", "Choose Configuration", "task"),
-        stubbed("debug.resume", "Resume Debugger", "debug"),
-        stubbed("debug.toggleBreakpoint", "Toggle Breakpoint", "debug"),
-        stubbed("debug.editBreakpoint", "Edit Breakpoint", "debug"),
-        stubbed("debug.runToCursor", "Run to Cursor", "debug"),
-        stubbed("debug.stepInto", "Step Into", "debug"),
-        stubbed("debug.stepOut", "Step Out", "debug"),
-        stubbed("debug.stepOver", "Step Over", "debug"),
-        stubbed("debug.pause", "Pause Debugger", "debug"),
         mapped("task.cancel", "Cancel Task", "task"),
         mapped("task.toggleOutput", "Toggle Run Output", "task"),
-        stubbed("debug.evaluate", "Evaluate Expression", "debug"),
         mapped("task.runContext", "Run Context", "task"),
         stubbed("ai.chat", "Copilot Chat", "ai"),
         stubbed("ai.inlineChat", "Copilot Inline Chat", "ai"),

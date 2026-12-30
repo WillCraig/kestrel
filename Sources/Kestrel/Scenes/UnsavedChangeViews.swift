@@ -1,8 +1,7 @@
 import SwiftUI
 
 /// Disk-vs-buffer diff sheet for an external-change conflict
-/// (issue #50): line hunks from `LineDiffer` (the source-control
-/// differ, reused rather than reinvented), disk side as `old`,
+/// (issue #50): line hunks from `LineDiffer`, disk side as `old`,
 /// buffer side as `new` — so `+` lines are your unsaved edits and
 /// `−` lines are what the other writer changed. A deleted file
 /// diffs against empty (every buffer line reads as added).

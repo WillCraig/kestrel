@@ -209,23 +209,14 @@ nmap <leader>ghd <Action>(Compare.SameVersion)
 nmap ]h <Action>(VcsShowNextChangeMarker)
 nmap [h <Action>(VcsShowPrevChangeMarker)
 
-" --- Debug: Space d (matches LazyVim's DAP extra) ----------------------------
-" IDEA additions: dd starts selected debug config; dS selects a debug config.
-" dc resumes an existing paused session; it does not start a new session.
+" --- Run (IDEA additions): Space d -----------------------------------------
+" These four keep IDEA's key names (the engine aliases them to task
+" commands); the debugger that once lived here is gone (office-appliance
+" P3A) — tasks run on the host through the terminal/run panel instead.
 nmap <leader>dd <Action>(Debug)
 nmap <leader>dS <Action>(ChooseDebugConfiguration)
-nmap <leader>dc <Action>(Resume)
-nmap <leader>db <Action>(ToggleLineBreakpoint)
-nmap <leader>dB <Action>(EditBreakpoint)
-nmap <leader>dC <Action>(RunToCursor)
-nmap <leader>di <Action>(StepInto)
-nmap <leader>do <Action>(StepOut)
-nmap <leader>dO <Action>(StepOver)
-nmap <leader>dP <Action>(Pause)
 nmap <leader>dt <Action>(Stop)
 nmap <leader>du <Action>(ActivateDebugToolWindow)
-nmap <leader>de <Action>(EvaluateExpression)
-xmap <leader>de <Action>(EvaluateExpression)
 
 " --- Run: Space r (IDEA additions) ------------------------------------------
 nmap <leader>rr <Action>(Run)
@@ -320,7 +311,7 @@ if g:lazyvim_which_key
   let g:WhichKeyDesc_w = "<leader>w Windows"
   let g:WhichKeyDesc_g = "<leader>g Git"
   let g:WhichKeyDesc_gh = "<leader>gh Git hunks"
-  let g:WhichKeyDesc_d = "<leader>d Debug"
+  let g:WhichKeyDesc_d = "<leader>d Run (IDEA)"
   let g:WhichKeyDesc_r = "<leader>r Run"
   let g:WhichKeyDesc_a = "<leader>a Copilot"
   let g:WhichKeyDesc_u = "<leader>u Display"
@@ -385,19 +376,10 @@ if g:lazyvim_which_key
   let g:WhichKeyDesc_gb = "<leader>gb Toggle Git annotations"
   let g:WhichKeyDesc_gd = "<leader>gd Current file diff"
   let g:WhichKeyDesc_ghd = "<leader>ghd Current file diff"
-  let g:WhichKeyDesc_dd = "<leader>dd Start debugger"
-  let g:WhichKeyDesc_dS = "<leader>dS Choose debug configuration"
-  let g:WhichKeyDesc_dc = "<leader>dc Resume debugger"
-  let g:WhichKeyDesc_db = "<leader>db Toggle breakpoint"
-  let g:WhichKeyDesc_dB = "<leader>dB Edit existing breakpoint"
-  let g:WhichKeyDesc_dC = "<leader>dC Run to cursor"
-  let g:WhichKeyDesc_di = "<leader>di Step into"
-  let g:WhichKeyDesc_do = "<leader>do Step out"
-  let g:WhichKeyDesc_dO = "<leader>dO Step over"
-  let g:WhichKeyDesc_dP = "<leader>dP Pause"
-  let g:WhichKeyDesc_dt = "<leader>dt Stop"
-  let g:WhichKeyDesc_du = "<leader>du Debug panel"
-  let g:WhichKeyDesc_de = "<leader>de Evaluate expression"
+  let g:WhichKeyDesc_dd = "<leader>dd Run task"
+  let g:WhichKeyDesc_dS = "<leader>dS Choose run configuration"
+  let g:WhichKeyDesc_dt = "<leader>dt Cancel task"
+  let g:WhichKeyDesc_du = "<leader>du Toggle run panel"
   let g:WhichKeyDesc_rr = "<leader>rr Run selected configuration"
   let g:WhichKeyDesc_rc = "<leader>rc Run current context"
   let g:WhichKeyDesc_rs = "<leader>rs Choose run configuration"

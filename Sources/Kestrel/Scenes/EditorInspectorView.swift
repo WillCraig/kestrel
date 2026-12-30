@@ -1,15 +1,13 @@
 import SwiftUI
 
-/// Editor inspector chrome (issue #262): the selected-file / branch /
+/// Editor inspector chrome (issue #262): the selected-file /
 /// diagnostics / Vim panel extracted from `EditorWindowView`. The old
 /// `inspector(mode:)` never read its mode, so it is not an input here.
 struct EditorInspectorView: View {
     @ObservedObject var model: EditorWindowModel
-    @ObservedObject var sourceControl: SourceControlModel
     @ObservedObject var remoteSession: RemoteWorkspaceSession
     @ObservedObject var vimUI: VimUIState
     var panelBackground: Color
-    var onRequestCompletions: () -> Void
     var onRequestHover: () -> Void
     var onGoToDefinition: () -> Void
     var onRequestReferences: () -> Void
@@ -40,9 +38,6 @@ struct EditorInspectorView: View {
                     }
                 }
             }
-            if let branchName = sourceControl.currentBranch?.name {
-                inspectorRow("Branch", branchName)
-            }
             if let document = model.selectedDocument,
                document.isRemote,
                let lsp = remoteSession.lspSession {
@@ -50,7 +45,6 @@ struct EditorInspectorView: View {
                 RemoteDiagnosticsSection(
                     lsp: lsp,
                     documentPath: document.path,
-                    onRequestCompletions: onRequestCompletions,
                     onRequestHover: onRequestHover,
                     onGoToDefinition: onGoToDefinition,
                     onRequestReferences: onRequestReferences,

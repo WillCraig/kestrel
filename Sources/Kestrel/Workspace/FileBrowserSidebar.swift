@@ -513,7 +513,6 @@ struct ScratchpadPinSection: View {
 struct WorkspaceEmptySection: View {
     @ObservedObject var session: WorkspaceSession
     var onOpenFolder: () -> Void
-    var onClone: (() -> Void)? = nil
 
     var body: some View {
         Section {
@@ -521,7 +520,7 @@ struct WorkspaceEmptySection: View {
             VStack(alignment: .leading, spacing: 12) {
                 Label("Open a folder to get started", systemImage: "folder.badge.plus")
                     .font(.headline)
-                Text("Open any folder from Files — iCloud Drive, On My iPad, Working Copy, or a document provider — or clone a Git repository. Kestrel remembers it for next launch.")
+                Text("Open any folder from Files — iCloud Drive, On My iPad, Working Copy, or a document provider. Kestrel remembers it for next launch.")
                     .font(.body)
                     .foregroundStyle(.secondary)
                 Button(action: onOpenFolder) {
@@ -530,15 +529,6 @@ struct WorkspaceEmptySection: View {
                 .accessibilityLabel("Open folder")
                 .accessibilityHint("Choose a folder from Files to open as a workspace")
                 .buttonStyle(.borderedProminent)
-                if let onClone {
-                    Button(action: onClone) {
-                        Label("Clone Repository…", systemImage: "square.and.arrow.down.on.square")
-                    }
-                    .accessibilityLabel("Clone repository")
-                    .accessibilityHint("Clone a Git repository into Kestrel or a folder you choose")
-                    .buttonStyle(.bordered)
-                    .accessibilityIdentifier("workspace.cloneRepository")
-                }
             }
             .padding(.vertical, 4)
             .accessibilityElement(children: .contain)
@@ -602,7 +592,7 @@ struct RecentWorkspacesSection: View {
 
 /// Sidebar section header rendered as an ordinary first list row
 /// (issue #116). SwiftUI's native sidebar `Section` header text
-/// (`workspace.displayName`, "Open Documents", "Development") fails the
+/// (`workspace.displayName`, "Open Documents", "Remote Hosts") fails the
 /// strict Dynamic Type accessibility audit at iPad Air width ("font
 /// sizes are partially unsupported") even with an explicit scalable
 /// font in the header slot. An ordinary row passes that audit when the

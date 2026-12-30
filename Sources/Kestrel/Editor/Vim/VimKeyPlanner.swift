@@ -18,6 +18,13 @@ public enum VimSwiftEdit: Equatable {
     case lineEnd
     case pageUp
     case pageDown
+    /// Auto-pair: insert `open` + `close` with the caret between them
+    /// (one standalone undo step), then sync the mirror.
+    case insertPair(open: Character, close: Character)
+    /// Auto-pair: delete both characters of an empty pair as one step.
+    case deletePair
+    /// Auto-pair: move the caret past an existing closer (no edit).
+    case overtypeClose
 }
 
 /// The routing decision for one hardware/software key event while
@@ -37,6 +44,9 @@ public enum VimRouteAction: Equatable {
     case completeCmdline
     /// Swallow the event, optionally explaining why in the output.
     case ignore(message: String?)
+    /// The completion popup wins this key: navigate, accept, or
+    /// dismiss only the popup (never feed the Vim engine).
+    case completionPopup(CompletionPopupKeyAction)
 }
 
 /// Routing inputs snapshot at event time.
@@ -45,19 +55,47 @@ public struct VimRouteContext: Equatable {
     public var mode: VimMode
     public var hasMarkedText: Bool
     public var cmdline: VimCmdline?
+    /// Auto-pair planner inputs, nil when the setting is off or the
+    /// view has no pair table.
+    public var autoPair: AutoPairContext?
+    /// Buffered mapping-prefix keys (Insert `jj`): while a mapping is
+    /// pending the key must reach the engine so it can resolve it.
+    public var pendingKeys: String
+    /// The caret completion popup is visible and owns its keys first.
+    public var popupVisible: Bool
 
-    public init(vimEnabled: Bool, mode: VimMode, hasMarkedText: Bool, cmdline: VimCmdline?) {
+    public init(
+        vimEnabled: Bool,
+        mode: VimMode,
+        hasMarkedText: Bool,
+        cmdline: VimCmdline?,
+        autoPair: AutoPairContext? = nil,
+        pendingKeys: String = "",
+        popupVisible: Bool = false
+    ) {
         self.vimEnabled = vimEnabled
         self.mode = mode
         self.hasMarkedText = hasMarkedText
         self.cmdline = cmdline
+        self.autoPair = autoPair
+        self.pendingKeys = pendingKeys
+        self.popupVisible = popupVisible
     }
 
-    public init(vimEnabled: Bool, snapshot: VimSnapshot?, hasMarkedText: Bool) {
+    public init(
+        vimEnabled: Bool,
+        snapshot: VimSnapshot?,
+        hasMarkedText: Bool,
+        autoPair: AutoPairContext? = nil,
+        popupVisible: Bool = false
+    ) {
         self.vimEnabled = vimEnabled
         self.mode = snapshot?.mode ?? .normal
         self.hasMarkedText = hasMarkedText
         self.cmdline = snapshot?.cmdline
+        self.autoPair = autoPair
+        self.pendingKeys = snapshot?.pendingKeys ?? ""
+        self.popupVisible = popupVisible
     }
 }
 
@@ -75,6 +113,10 @@ public enum VimKeyPlanner {
     /// Routes `insertText(_:)` (hardware typing, software keyboard,
     /// dictation). IME compositions never reach the engine.
     public static func routeInsertText(_ text: String, context: VimRouteContext) -> VimRouteAction {
+        if let popupKey = CompletionPopupKeyPlanner.insertText(
+            text, popupVisible: context.popupVisible && !context.hasMarkedText) {
+            return .completionPopup(popupKey)
+        }
         guard context.vimEnabled, !context.hasMarkedText else { return .fallThrough }
         if text == "\u{1B}" { return .feed([.esc]) }
         if text == "\n" || text == "\r" || text == "\r\n" { return .feed([.enter]) }
@@ -86,6 +128,17 @@ public enum VimKeyPlanner {
             if character.unicodeScalars.allSatisfy({ $0.value < 0x20 || $0.value == 0x7F }) {
                 if character == "\u{7F}" { return .feed([.backspace]) }
                 return .ignore(message: nil)
+            }
+            if context.mode == .insert, context.cmdline == nil,
+               context.pendingKeys.isEmpty, let autoPair = context.autoPair {
+                switch AutoPairPlanner.planInsertion(text, context: autoPair) {
+                case .insertPair(let open, let close):
+                    return .swiftEdit(.insertPair(open: open, close: close))
+                case .overtypeClose:
+                    return .swiftEdit(.overtypeClose)
+                case .deletePair, .plain:
+                    break
+                }
             }
             return .feed([.char(character)])
         }
@@ -107,6 +160,11 @@ public enum VimKeyPlanner {
     /// Routes `deleteBackward()` (software + hardware Backspace).
     public static func routeDeleteBackward(context: VimRouteContext) -> VimRouteAction {
         guard context.vimEnabled, !context.hasMarkedText else { return .fallThrough }
+        if context.mode == .insert, context.cmdline == nil,
+           context.pendingKeys.isEmpty, let autoPair = context.autoPair,
+           AutoPairPlanner.planBackspace(context: autoPair) == .deletePair {
+            return .swiftEdit(.deletePair)
+        }
         return .feed([.backspace])
     }
 
@@ -124,6 +182,13 @@ public enum VimKeyPlanner {
         isCommand: Bool,
         context: VimRouteContext
     ) -> VimRouteAction {
+        if !isCommand, !context.hasMarkedText,
+           let popupKey = CompletionPopupKeyPlanner.escapePress(
+               charactersIgnoringModifiers: charactersIgnoringModifiers,
+               isControl: isControl,
+               popupVisible: context.popupVisible) {
+            return .completionPopup(popupKey)
+        }
         guard context.vimEnabled, !isCommand, !context.hasMarkedText else {
             return .fallThrough
         }
@@ -142,6 +207,11 @@ public enum VimKeyPlanner {
         modifiers: EditorKeyModifiers,
         context: VimRouteContext
     ) -> VimRouteAction {
+        if !context.hasMarkedText, !modifiers.contains(.command),
+           let popupKey = CompletionPopupKeyPlanner.keyCommand(
+               action, popupVisible: context.popupVisible) {
+            return .completionPopup(popupKey)
+        }
         guard context.vimEnabled, !context.hasMarkedText else { return .fallThrough }
         guard !modifiers.contains(.command) else { return .fallThrough }
 
@@ -238,6 +308,11 @@ public enum VimKeyPlanner {
         case .toggleTerminal:
             // ⌘` (issue #192) is Cmd-modified too: the host owns
             // the terminal pane toggle.
+            return .fallThrough
+        case .showCompletions:
+            // Ctrl+Space is the app's manual completion invoke and
+            // works in every Vim mode (Insert included): hand it to
+            // the plain dispatch, which calls the popup controller.
             return .fallThrough
         }
     }
