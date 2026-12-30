@@ -128,9 +128,13 @@ struct RemoteHostsView: View {
                             .font(.caption)
                             .foregroundStyle(.tertiary)
                     } else {
-                        Text("No daemon token set")
+                        // TCP-only transport: a tokenless host against a
+                        // token-exposed daemon is the main footgun, so
+                        // keep this a visible warning, not a footnote
+                        // (P3C review).
+                        Text("Unauthenticated — no daemon token set")
                             .font(.caption)
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(.orange)
                     }
                     Text("TCP \(host.host):\(host.effectiveDaemonPort)")
                         .font(.system(.caption, design: .monospaced))

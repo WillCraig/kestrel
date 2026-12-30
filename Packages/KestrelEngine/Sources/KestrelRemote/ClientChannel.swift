@@ -1,6 +1,5 @@
 // Framed channel pure pieces: incremental frame splitting and outgoing
-// request framing. The SSH transport/DaemonChannel I/O lives in a separate
-// slice.
+// request framing. Byte transport lives in the shell (TCP frame channel).
 // Ported from core/crates/remote/src/client/channel.rs.
 import Foundation
 import KestrelRemoteProto

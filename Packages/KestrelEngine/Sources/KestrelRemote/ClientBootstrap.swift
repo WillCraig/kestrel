@@ -2,37 +2,6 @@
 // Ported from core/crates/remote/src/client/bootstrap.rs.
 import Foundation
 
-/// Default per-step deadline for daemon bootstrap.
-public let defaultBootstrapCommandTimeout: Duration = .seconds(60)
-
-/// Where the daemon binary lives on the host and how it is started.
-public struct BootstrapConfig: Equatable, Sendable {
-    /// Absolute remote directory holding `bin/kestrel-remote`; `nil`
-    /// resolves `$HOME/.kestrel`.
-    public var remoteDir: String?
-    /// Project roots passed to the daemon as `--root <dir>` flags.
-    public var roots: [String]
-    /// Deadline applied to each bootstrap step (zero disables).
-    public var commandTimeout: Duration
-    /// Optional shared-secret daemon token sent in the Hello handshake
-    /// (`--require-token` daemons); `nil` omits the field.
-    public var authToken: String?
-
-    public init(
-        remoteDir: String? = nil,
-        roots: [String] = [],
-        commandTimeout: Duration = defaultBootstrapCommandTimeout,
-        authToken: String? = nil
-    ) {
-        self.remoteDir = remoteDir
-        self.roots = roots
-        self.commandTimeout = commandTimeout
-        self.authToken = authToken
-    }
-
-    public static let `default` = BootstrapConfig()
-}
-
 /// Validates `$HOME` reported by the host: trims trailing newlines and
 /// requires a non-empty absolute path with no whitespace or quotes.
 public func validateRemoteHome(_ output: String) throws -> String {
