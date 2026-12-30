@@ -513,6 +513,55 @@ final class AutoPairTests: XCTestCase {
         XCTAssertEqual(view.caretCharIndex, 2)
     }
 
+    // MARK: - Review pins (office-appliance P1 review, S4)
+
+    func testViewTypingAfterPairInsertIsSeparateUndoStep() throws {
+        let view = makeView()
+        placeCaret(view, 0)
+        view.insertText("{")
+        XCTAssertEqual(view.text, "{}")
+        view.insertText("x")
+        XCTAssertEqual(view.text, "{}x")
+        let document = try XCTUnwrap(view.document)
+        try document.undo()
+        XCTAssertEqual(view.text, "{}", "the char typed after a pair undoes alone")
+        XCTAssertEqual(document.undoTree.transactionCount, 1, "pair insert stays its own transaction")
+    }
+
+    func testViewMidBufferPairInsertKeepsTrailingText() throws {
+        let view = makeView("ab")
+        placeCaret(view, 1)
+        view.insertText("(")
+        XCTAssertEqual(view.text, "a()b")
+        XCTAssertEqual(view.caretCharIndex, 2)
+        let document = try XCTUnwrap(view.document)
+        try document.undo()
+        XCTAssertEqual(view.text, "ab")
+    }
+
+    func testViewOvertypeBeforeTrailingTextMovesCaretOnly() throws {
+        let view = makeView("()x")
+        placeCaret(view, 1)
+        let document = try XCTUnwrap(view.document)
+        let before = document.undoTree.transactionCount
+        view.insertText(")")
+        XCTAssertEqual(view.text, "()x")
+        XCTAssertEqual(view.caretCharIndex, 2, "caret skips the existing closer, lands before x")
+        XCTAssertEqual(document.undoTree.transactionCount, before)
+    }
+
+    func testViewRustQuoteOvertypeStaysPlain() throws {
+        let view = makeView("''", path: "/tmp/main.rs")
+        placeCaret(view, 1)
+        let document = try XCTUnwrap(view.document)
+        view.insertText("'")
+        XCTAssertEqual(view.text, "'''", "Rust has no ' pair, so the quote inserts plainly")
+        XCTAssertEqual(view.caretCharIndex, 2)
+        XCTAssertEqual(document.undoTree.transactionCount, 1)
+        try document.undo()
+        XCTAssertEqual(view.text, "''")
+    }
+
     // MARK: - Vim ON integration (mirror text + cursor checked)
 
     func testVimInsertPairLandsInDocumentAndMirrorWithOneUndoStep() throws {

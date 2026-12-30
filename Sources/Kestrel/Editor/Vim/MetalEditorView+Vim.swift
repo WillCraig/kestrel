@@ -244,12 +244,14 @@ extension MetalEditorView {
 
     // MARK: - Routing entry points (called from the main class)
 
+    /// Shared route inputs. Deliberately excludes the auto-pair context:
+    /// building it costs a text scan, so only the insert/delete routes
+    /// (which actually consult it) attach it (review S1, office-appliance P1).
     func vimRouteContext() -> VimRouteContext {
         VimRouteContext(
             vimEnabled: vimEnabled,
             snapshot: vimController?.lastSnapshot,
-            hasMarkedText: isMarkedTextComposing,
-            autoPair: autoPairContextIfEnabled())
+            hasMarkedText: isMarkedTextComposing)
     }
 
     // MARK: - Auto-pair (office-appliance P1)
@@ -257,10 +259,13 @@ extension MetalEditorView {
     /// Language edit config for the current document path. `highlightFilename`
     /// carries the document path (host path for remote docs) regardless of
     /// absoluteness; `vimFilename` is the absolute-path fallback and the
-    /// document's own path covers standalone views. Unknown/untitled paths
-    /// yield nil, which disables pairing.
+    /// document's own path covers standalone views. The first non-empty
+    /// path wins (an empty non-nil value must not shadow later candidates;
+    /// review S3). Unknown/untitled paths yield nil, which disables pairing.
     func autoPairEditConfig() -> LanguageEditConfig? {
-        let path = highlightFilename ?? vimFilename ?? document?.path ?? ""
+        let path = [highlightFilename, vimFilename, document?.path]
+            .compactMap { $0 }
+            .first { !$0.isEmpty } ?? ""
         guard !path.isEmpty else { return nil }
         return editConfigForPath(path)
     }
@@ -338,8 +343,10 @@ extension MetalEditorView {
         guard vimEnabled, vimController != nil, !isMarkedTextComposing else {
             return false
         }
+        var context = vimRouteContext()
+        context.autoPair = autoPairContextIfEnabled()
         return executeVimRoute(VimKeyPlanner.routeInsertText(
-            textToInsert, context: vimRouteContext()))
+            textToInsert, context: context))
     }
 
     /// `deleteBackward` interception.
@@ -347,7 +354,9 @@ extension MetalEditorView {
         guard vimEnabled, vimController != nil, !isMarkedTextComposing else {
             return false
         }
-        return executeVimRoute(VimKeyPlanner.routeDeleteBackward(context: vimRouteContext()))
+        var context = vimRouteContext()
+        context.autoPair = autoPairContextIfEnabled()
+        return executeVimRoute(VimKeyPlanner.routeDeleteBackward(context: context))
     }
 
     /// Hardware-key press interception (Esc family only; see
