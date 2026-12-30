@@ -220,6 +220,10 @@ public struct EditorSettings: Codable, Equatable {
     /// Normal documents wrap by default; large-file degradation
     /// keeps soft wrap paused regardless of this preference.
     public var softWrapEnabled: Bool = true
+    /// Auto-pair brackets and quotes while typing (office-appliance P1).
+    /// On by default; the pair table is the per-language
+    /// `KestrelSyntax.LanguageEditConfig.autoCloseFor`.
+    public var autoPairBrackets: Bool = true
     /// Use the Blood-backed fuzzy matcher for the command palette and
     /// quick open. Off selects the original Swift fuzzy implementation.
     public var bloodFuzzyEnabled: Bool = true
@@ -238,6 +242,7 @@ public struct EditorSettings: Codable, Equatable {
         vimEnabled: Bool = false,
         smoothScrollingEnabled: Bool = true,
         softWrapEnabled: Bool = true,
+        autoPairBrackets: Bool = true,
         bloodFuzzyEnabled: Bool = true,
         bloodFindEnabled: Bool = true
     ) {
@@ -247,6 +252,7 @@ public struct EditorSettings: Codable, Equatable {
         self.vimEnabled = vimEnabled
         self.smoothScrollingEnabled = smoothScrollingEnabled
         self.softWrapEnabled = softWrapEnabled
+        self.autoPairBrackets = autoPairBrackets
         self.bloodFuzzyEnabled = bloodFuzzyEnabled
         self.bloodFindEnabled = bloodFindEnabled
     }
@@ -266,6 +272,7 @@ public struct EditorSettings: Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case fontSize, fontFamily, theme, vimEnabled, smoothScrollingEnabled, softWrapEnabled
+        case autoPairBrackets
         case bloodFuzzyEnabled
         case bloodFindEnabled
     }
@@ -286,6 +293,8 @@ public struct EditorSettings: Codable, Equatable {
             try container.decodeIfPresent(Bool.self, forKey: .smoothScrollingEnabled) ?? true
         softWrapEnabled =
             try container.decodeIfPresent(Bool.self, forKey: .softWrapEnabled) ?? true
+        autoPairBrackets =
+            try container.decodeIfPresent(Bool.self, forKey: .autoPairBrackets) ?? true
         bloodFuzzyEnabled =
             try container.decodeIfPresent(Bool.self, forKey: .bloodFuzzyEnabled) ?? true
         bloodFindEnabled =
@@ -300,6 +309,7 @@ public struct EditorSettings: Codable, Equatable {
         try container.encode(vimEnabled, forKey: .vimEnabled)
         try container.encode(smoothScrollingEnabled, forKey: .smoothScrollingEnabled)
         try container.encode(softWrapEnabled, forKey: .softWrapEnabled)
+        try container.encode(autoPairBrackets, forKey: .autoPairBrackets)
         try container.encode(bloodFuzzyEnabled, forKey: .bloodFuzzyEnabled)
         try container.encode(bloodFindEnabled, forKey: .bloodFindEnabled)
     }
@@ -339,6 +349,10 @@ public final class EditorSettingsStore: ObservableObject {
         didSet { persist() }
     }
 
+    @Published public var autoPairBrackets: Bool {
+        didSet { persist() }
+    }
+
     @Published public var bloodFuzzyEnabled: Bool {
         didSet {
             persist()
@@ -362,6 +376,7 @@ public final class EditorSettingsStore: ObservableObject {
         vimEnabled = loaded.vimEnabled
         smoothScrollingEnabled = loaded.smoothScrollingEnabled
         softWrapEnabled = loaded.softWrapEnabled
+        autoPairBrackets = loaded.autoPairBrackets
         bloodFuzzyEnabled = loaded.bloodFuzzyEnabled
         bloodFindEnabled = loaded.bloodFindEnabled
         applyFuzzyEngine()
@@ -378,6 +393,7 @@ public final class EditorSettingsStore: ObservableObject {
             vimEnabled: vimEnabled,
             smoothScrollingEnabled: smoothScrollingEnabled,
             softWrapEnabled: softWrapEnabled,
+            autoPairBrackets: autoPairBrackets,
             bloodFuzzyEnabled: bloodFuzzyEnabled,
             bloodFindEnabled: bloodFindEnabled)
     }

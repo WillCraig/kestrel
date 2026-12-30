@@ -2254,8 +2254,9 @@ public final class MetalEditorView: UIView {
     /// (`applyReplaceRange`), damages only the changed lines, and
     /// notifies. Undo is the document Editor's single undo tree; the
     /// view never keeps a local snapshot stack.
-    private func applyEdit(
-        range: Range<Int>, insertion: String, groupableTyping: Bool = false
+    func applyEdit(
+        range: Range<Int>, insertion: String, groupableTyping: Bool = false,
+        caretScalarOffset: Int? = nil
     ) {
         guard let document, !document.isPreviewOnly else { return }
         let oldText = text
@@ -2264,7 +2265,9 @@ public final class MetalEditorView: UIView {
         let lower = max(0, min(range.lowerBound, oldText.count))
         let upper = max(lower, min(range.upperBound, oldText.count))
         let scalarRange = scalarRange(forCharRange: lower..<upper)
-        let scalarCaret = scalarRange.lowerBound + insertion.unicodeScalars.count
+        let insertedScalars = insertion.unicodeScalars.count
+        let scalarCaret = scalarRange.lowerBound
+            + max(0, min(caretScalarOffset ?? insertedScalars, insertedScalars))
         let selectionAfter = SelectionSet([
             Selection(anchor: scalarCaret, head: scalarCaret)])
         notifyTextInputDelegateTextWillChange()
@@ -2369,12 +2372,16 @@ public final class MetalEditorView: UIView {
         // Issue #16 (additive): with Vim on (and no IME composition
         // active), typed text goes to the core engine instead.
         if handleVimInsertTextIfNeeded(textToInsert) { return }
+        let insertion = textToInsert.replacingOccurrences(of: "\r\n", with: "\n")
+        // Auto-pair decision is taken before any composition commit so a
+        // character arriving mid-composition never pairs (office-appliance P1).
+        let autoPair = autoPairInsertionDecision(insertion)
         // Dictation/typed text arriving mid-composition commits the
         // composition first, so the insertion never lands inside the
         // marked span (issue #4).
         commitMarkedTextIfNeeded()
-        let insertion = textToInsert.replacingOccurrences(of: "\r\n", with: "\n")
         if insertTextIntoColumnSelection(insertion) { return }
+        if performAutoPairDecision(autoPair) { return }
         applyEdit(
             range: selectedRange, insertion: insertion,
             groupableTyping: insertion.unicodeScalars.count == 1)
@@ -2383,8 +2390,10 @@ public final class MetalEditorView: UIView {
     public func deleteBackward() {
         // Issue #16 (additive): Backspace is an engine key in Vim.
         if handleVimDeleteBackwardIfNeeded() { return }
+        let autoPair = autoPairBackspaceDecision()
         commitMarkedTextIfNeeded()
         if deleteColumnSelection() { return }
+        if performAutoPairDecision(autoPair) { return }
         let range = selectedRange
         if !range.isEmpty {
             applyEdit(range: range, insertion: "", groupableTyping: range.count == 1)

@@ -105,6 +105,16 @@ public struct EditorSettingsView: View {
                     + "Turn off to use the original Swift matcher.")
             }
 
+            Section("Editing") {
+                Toggle(isOn: $store.autoPairBrackets) {
+                    Label("Auto-pair Brackets", systemImage: "curlybraces")
+                }
+                .accessibilityLabel("Auto-pair brackets")
+                .accessibilityHint(
+                    "Insert closing brackets and quotes automatically while typing, "
+                    + "overtype an existing closer, and delete empty pairs with Backspace.")
+            }
+
             Section("Keyboard & Motion") {
                 Toggle(isOn: $vimUI.isEnabled) {
                     Label("Vim Mode", systemImage: "keyboard")

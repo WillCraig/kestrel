@@ -248,7 +248,89 @@ extension MetalEditorView {
         VimRouteContext(
             vimEnabled: vimEnabled,
             snapshot: vimController?.lastSnapshot,
-            hasMarkedText: isMarkedTextComposing)
+            hasMarkedText: isMarkedTextComposing,
+            autoPair: autoPairContextIfEnabled())
+    }
+
+    // MARK: - Auto-pair (office-appliance P1)
+
+    /// Language edit config for the current document path. `highlightFilename`
+    /// carries the document path (host path for remote docs) regardless of
+    /// absoluteness; `vimFilename` is the absolute-path fallback and the
+    /// document's own path covers standalone views. Unknown/untitled paths
+    /// yield nil, which disables pairing.
+    func autoPairEditConfig() -> LanguageEditConfig? {
+        let path = highlightFilename ?? vimFilename ?? document?.path ?? ""
+        guard !path.isEmpty else { return nil }
+        return editConfigForPath(path)
+    }
+
+    /// Planner inputs for the current caret, or nil while the setting is off.
+    func autoPairContextIfEnabled() -> AutoPairContext? {
+        guard EditorSettingsStore.shared.autoPairBrackets else { return nil }
+        let chars = Array(text)
+        let caret = max(0, min(caretCharIndex, chars.count))
+        let before = caret > 0 ? chars[caret - 1] : nil
+        let after = caret < chars.count ? chars[caret] : nil
+        let selection = selectedRange
+        let singleSelection = (document?.selections.asSlice.count ?? 1) <= 1
+        let caretOnly = selection.isEmpty && columnSelectionRanges == nil && singleSelection
+        return AutoPairContext(
+            selectionIsEmpty: selection.isEmpty,
+            caretOnly: caretOnly,
+            characterBefore: before,
+            characterAfter: after,
+            isComposing: isMarkedTextComposing,
+            config: autoPairEditConfig())
+    }
+
+    func autoPairInsertionDecision(_ text: String) -> AutoPairDecision {
+        guard let context = autoPairContextIfEnabled() else { return .plain }
+        return AutoPairPlanner.planInsertion(text, context: context)
+    }
+
+    func autoPairBackspaceDecision() -> AutoPairDecision {
+        guard let context = autoPairContextIfEnabled() else { return .plain }
+        return AutoPairPlanner.planBackspace(context: context)
+    }
+
+    /// Executes one planner decision on the view's shared edit/caret
+    /// machinery. Returns true when handled, so the caller skips its
+    /// normal insertion/backspace path.
+    @discardableResult
+    func performAutoPairDecision(_ decision: AutoPairDecision) -> Bool {
+        switch decision {
+        case .insertPair(let open, let close):
+            applyAutoPairInsertion(open: open, close: close)
+            return true
+        case .overtypeClose:
+            applyAutoPairOvertype()
+            return true
+        case .deletePair:
+            applyAutoPairDeletePair()
+            return true
+        case .plain:
+            return false
+        }
+    }
+
+    func applyAutoPairInsertion(open: Character, close: Character) {
+        let caret = caretCharIndex
+        applyEdit(
+            range: caret..<caret, insertion: "\(open)\(close)",
+            groupableTyping: false, caretScalarOffset: 1)
+    }
+
+    func applyAutoPairDeletePair() {
+        let caret = caretCharIndex
+        guard caret > 0, caret < text.count else { return }
+        applyEdit(
+            range: (caret - 1)..<(caret + 1), insertion: "",
+            groupableTyping: false, caretScalarOffset: 0)
+    }
+
+    func applyAutoPairOvertype() {
+        applyCaretSelection(index: min(text.count, caretCharIndex + 1), anchor: nil)
     }
 
     /// `insertText` interception. True when Vim consumed the event.
@@ -358,6 +440,12 @@ extension MetalEditorView {
         case .lineEnd: moveToLineEnd(nil)
         case .pageUp: movePage(by: -1, extend: false)
         case .pageDown: movePage(by: 1, extend: false)
+        case .insertPair(let open, let close):
+            applyAutoPairInsertion(open: open, close: close)
+        case .deletePair:
+            applyAutoPairDeletePair()
+        case .overtypeClose:
+            applyAutoPairOvertype()
         }
     }
 

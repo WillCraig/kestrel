@@ -18,6 +18,13 @@ public enum VimSwiftEdit: Equatable {
     case lineEnd
     case pageUp
     case pageDown
+    /// Auto-pair: insert `open` + `close` with the caret between them
+    /// (one standalone undo step), then sync the mirror.
+    case insertPair(open: Character, close: Character)
+    /// Auto-pair: delete both characters of an empty pair as one step.
+    case deletePair
+    /// Auto-pair: move the caret past an existing closer (no edit).
+    case overtypeClose
 }
 
 /// The routing decision for one hardware/software key event while
@@ -45,19 +52,35 @@ public struct VimRouteContext: Equatable {
     public var mode: VimMode
     public var hasMarkedText: Bool
     public var cmdline: VimCmdline?
+    /// Auto-pair planner inputs, nil when the setting is off or the
+    /// view has no pair table.
+    public var autoPair: AutoPairContext?
+    /// Buffered mapping-prefix keys (Insert `jj`): while a mapping is
+    /// pending the key must reach the engine so it can resolve it.
+    public var pendingKeys: String
 
-    public init(vimEnabled: Bool, mode: VimMode, hasMarkedText: Bool, cmdline: VimCmdline?) {
+    public init(
+        vimEnabled: Bool, mode: VimMode, hasMarkedText: Bool, cmdline: VimCmdline?,
+        autoPair: AutoPairContext? = nil, pendingKeys: String = ""
+    ) {
         self.vimEnabled = vimEnabled
         self.mode = mode
         self.hasMarkedText = hasMarkedText
         self.cmdline = cmdline
+        self.autoPair = autoPair
+        self.pendingKeys = pendingKeys
     }
 
-    public init(vimEnabled: Bool, snapshot: VimSnapshot?, hasMarkedText: Bool) {
+    public init(
+        vimEnabled: Bool, snapshot: VimSnapshot?, hasMarkedText: Bool,
+        autoPair: AutoPairContext? = nil
+    ) {
         self.vimEnabled = vimEnabled
         self.mode = snapshot?.mode ?? .normal
         self.hasMarkedText = hasMarkedText
         self.cmdline = snapshot?.cmdline
+        self.autoPair = autoPair
+        self.pendingKeys = snapshot?.pendingKeys ?? ""
     }
 }
 
@@ -87,6 +110,17 @@ public enum VimKeyPlanner {
                 if character == "\u{7F}" { return .feed([.backspace]) }
                 return .ignore(message: nil)
             }
+            if context.mode == .insert, context.cmdline == nil,
+               context.pendingKeys.isEmpty, let autoPair = context.autoPair {
+                switch AutoPairPlanner.planInsertion(text, context: autoPair) {
+                case .insertPair(let open, let close):
+                    return .swiftEdit(.insertPair(open: open, close: close))
+                case .overtypeClose:
+                    return .swiftEdit(.overtypeClose)
+                case .deletePair, .plain:
+                    break
+                }
+            }
             return .feed([.char(character)])
         }
         // Multi-character insertion (dictation, IME commit): feed
@@ -107,6 +141,11 @@ public enum VimKeyPlanner {
     /// Routes `deleteBackward()` (software + hardware Backspace).
     public static func routeDeleteBackward(context: VimRouteContext) -> VimRouteAction {
         guard context.vimEnabled, !context.hasMarkedText else { return .fallThrough }
+        if context.mode == .insert, context.cmdline == nil,
+           context.pendingKeys.isEmpty, let autoPair = context.autoPair,
+           AutoPairPlanner.planBackspace(context: autoPair) == .deletePair {
+            return .swiftEdit(.deletePair)
+        }
         return .feed([.backspace])
     }
 
